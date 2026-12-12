@@ -26,6 +26,9 @@ const (
 	reactAll
 	reactAllSettled
 	reactRace
+	reactAny
+	reactAsyncFromSync
+	reactAsyncGenYield
 )
 
 type promiseCombinator struct {
@@ -53,7 +56,7 @@ type promiseRecord struct {
 	result    value.Value
 	reactions []promiseReaction
 	handled   bool
-	resolved  bool // guards resolve/reject idempotency across snapshots
+	reported  bool // true once reported at a microtask checkpoint (preserved across snapshots)
 }
 
 type microtaskKind uint8
@@ -141,6 +144,15 @@ func (vm *VM) PromiseState(v value.Value) (string, value.Value, bool) {
 }
 
 func (vm *VM) makeResolvingFunctions(pid int32) (value.Value, value.Value, error) {
+	// Per ECMAScript §27.2.1.3, each resolving-function pair shares its own
+	// mutable [[AlreadyResolved]] record stored as a GC-traced arena KindBoxCell.
+	gateOff, err := vm.allocBoxCell(value.Bool(false))
+	if err != nil {
+		return value.Undefined(), value.Undefined(), err
+	}
+	uGate := vm.pinOff(&gateOff)
+	defer uGate()
+
 	resolveOff, err := vm.newNativeObject("resolve", vm.resolveNativeID)
 	if err != nil {
 		return value.Undefined(), value.Undefined(), err
@@ -148,6 +160,9 @@ func (vm *VM) makeResolvingFunctions(pid int32) (value.Value, value.Value, error
 	uRes := vm.pinOff(&resolveOff)
 	defer uRes()
 	if err := vm.objectSetName(resolveOff, slotPromiseID, value.Int32(pid)); err != nil {
+		return value.Undefined(), value.Undefined(), err
+	}
+	if err := vm.objectSetName(resolveOff, slotAlreadyResolved, value.InternalRef(gateOff)); err != nil {
 		return value.Undefined(), value.Undefined(), err
 	}
 
@@ -160,7 +175,37 @@ func (vm *VM) makeResolvingFunctions(pid int32) (value.Value, value.Value, error
 	if err := vm.objectSetName(rejectOff, slotPromiseID, value.Int32(pid)); err != nil {
 		return value.Undefined(), value.Undefined(), err
 	}
+	if err := vm.objectSetName(rejectOff, slotAlreadyResolved, value.InternalRef(gateOff)); err != nil {
+		return value.Undefined(), value.Undefined(), err
+	}
 	return value.ObjectRef(resolveOff), value.ObjectRef(rejectOff), nil
+}
+
+// invokeResolvingFunc enforces the per-pair [[AlreadyResolved]] gate before
+// forwarding to resolvePromise (isResolve=true) or rejectPromise (isResolve=false).
+func (vm *VM) invokeResolvingFunc(calleeOff uint32, isResolve bool, val value.Value) error {
+	pidVal, ok := vm.arena.ObjectGet(calleeOff, vm.atoms.slotPromiseID)
+	if !ok || !pidVal.IsInt32() {
+		return nil
+	}
+	pid := pidVal.AsInt32()
+	if int(pid) < 0 || int(pid) >= len(vm.promises) || vm.promises[pid] == nil {
+		return nil
+	}
+	gateVal, ok := vm.arena.ObjectGet(calleeOff, vm.atoms.slotAlreadyResolved)
+	if !ok || !gateVal.IsInternal() || vm.arena.CellKindOf(gateVal.RefOffset()) != arena.KindBoxCell {
+		return nil
+	}
+	gateOff := gateVal.RefOffset()
+	if vm.arena.BoxGet(gateOff).AsBool() {
+		return nil
+	}
+	vm.arena.BoxSet(gateOff, value.Bool(true))
+	if isResolve {
+		return vm.resolvePromise(pid, val)
+	}
+	vm.rejectPromise(pid, val)
+	return nil
 }
 
 // invokePromiseInternalNative handles fixed-ID promise helper functions whose state
@@ -168,42 +213,17 @@ func (vm *VM) makeResolvingFunctions(pid int32) (value.Value, value.Value, error
 func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []value.Value) (value.Value, bool, error) {
 	switch nid {
 	case vm.resolveNativeID:
-		pidVal, ok := vm.arena.ObjectGet(calleeOff, vm.atoms.slotPromiseID)
-		if !ok || !pidVal.IsInt32() {
-			return value.Undefined(), true, nil
-		}
-		pid := pidVal.AsInt32()
-		if int(pid) < 0 || int(pid) >= len(vm.promises) || vm.promises[pid] == nil {
-			return value.Undefined(), true, nil
-		}
-		if vm.promises[pid].resolved {
-			return value.Undefined(), true, nil
-		}
-		vm.promises[pid].resolved = true
 		val := value.Undefined()
 		if len(args) > 0 {
 			val = args[0]
 		}
-		return value.Undefined(), true, vm.resolvePromise(pid, val)
+		return value.Undefined(), true, vm.invokeResolvingFunc(calleeOff, true, val)
 	case vm.rejectNativeID:
-		pidVal, ok := vm.arena.ObjectGet(calleeOff, vm.atoms.slotPromiseID)
-		if !ok || !pidVal.IsInt32() {
-			return value.Undefined(), true, nil
-		}
-		pid := pidVal.AsInt32()
-		if int(pid) < 0 || int(pid) >= len(vm.promises) || vm.promises[pid] == nil {
-			return value.Undefined(), true, nil
-		}
-		if vm.promises[pid].resolved {
-			return value.Undefined(), true, nil
-		}
-		vm.promises[pid].resolved = true
 		reason := value.Undefined()
 		if len(args) > 0 {
 			reason = args[0]
 		}
-		vm.rejectPromise(pid, reason)
-		return value.Undefined(), true, nil
+		return value.Undefined(), true, vm.invokeResolvingFunc(calleeOff, false, reason)
 	case vm.finallyPassNativeID:
 		pidVal, ok := vm.arena.ObjectGet(calleeOff, vm.atoms.slotPromiseID)
 		if !ok || !pidVal.IsInt32() {
@@ -311,6 +331,9 @@ func (vm *VM) rejectPromise(pid int32, reason value.Value) {
 	}
 	pr.state = promiseRejected
 	pr.result = reason
+	if !pr.handled && pr.objOff != arena.NullOffset {
+		vm.pendingRejectCheck = append(vm.pendingRejectCheck, pid)
+	}
 	reactions := pr.reactions
 	pr.reactions = nil
 	for _, r := range reactions {
@@ -387,7 +410,51 @@ func (vm *VM) drainMicrotasks() error {
 			return err
 		}
 	}
+	vm.checkUnhandledRejections()
 	return nil
+}
+
+// checkUnhandledRejections runs at the end of a microtask checkpoint and marks
+// any rejected Promises without attached handlers as reported (at most once each).
+func (vm *VM) checkUnhandledRejections() {
+	if len(vm.pendingRejectCheck) == 0 {
+		return
+	}
+	pending := vm.pendingRejectCheck
+	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
+	for _, pid := range pending {
+		if int(pid) < 0 || int(pid) >= len(vm.promises) {
+			continue
+		}
+		if pid == vm.topPromiseID {
+			continue
+		}
+		pr := vm.promises[pid]
+		if pr == nil || pr.state != promiseRejected || pr.handled || pr.reported || pr.objOff == arena.NullOffset {
+			continue
+		}
+		pr.reported = true
+		if vm.onUnhandledRejection != nil {
+			vm.onUnhandledRejection(vm, pr.result)
+		}
+	}
+}
+
+// UnhandledRejections returns the rejection reasons of all rejected Promises
+// that were reported as unhandled at a microtask checkpoint and still have no
+// handler attached (excluding the top-level async function Promise, which is
+// returned directly as an error from Step()).
+func (vm *VM) UnhandledRejections() []value.Value {
+	var out []value.Value
+	for _, pr := range vm.promises {
+		if pr == nil || pr.id == vm.topPromiseID || pr.objOff == arena.NullOffset {
+			continue
+		}
+		if pr.state == promiseRejected && pr.reported && !pr.handled {
+			out = append(out, pr.result)
+		}
+	}
+	return out
 }
 
 func (vm *VM) executeMicrotask(mt microtask) error {
@@ -412,7 +479,9 @@ func (vm *VM) executeMicrotask(mt microtask) error {
 			}
 			var sig jsThrowSignal
 			if errors.As(err, &sig) {
-				vm.rejectPromise(mt.promiseID, sig.val)
+				// Per ECMAScript §27.2.2.2, route abrupt then() completion through
+				// the same resolving-function pair so throws after resolve/reject are ignored.
+				_ = vm.invokeResolvingFunc(rejFn.RefOffset(), false, sig.val)
 				return nil
 			}
 			return err
@@ -512,15 +581,17 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 			vm.rejectPromise(c.targetPID, val)
 			return nil
 		}
-		uRes := vm.pinOff(&c.resultsArrOff)
+		arrOff := c.resultsArrOff
+		uRes := vm.pinOff(&arrOff)
 		defer uRes()
-		if err := vm.arraySet(c.resultsArrOff, r.combinatorIdx, val); err != nil {
+		if err := vm.arraySet(arrOff, r.combinatorIdx, val); err != nil {
 			return err
 		}
+		c.resultsArrOff = arrOff
 		c.remaining--
 		if c.remaining == 0 {
 			c.settled = true
-			vm.fulfillPromise(c.targetPID, value.ObjectRef(c.resultsArrOff))
+			vm.fulfillPromise(c.targetPID, value.ObjectRef(arrOff))
 		}
 		return nil
 
@@ -529,7 +600,8 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 		if c.settled {
 			return nil
 		}
-		uRes := vm.pinOff(&c.resultsArrOff)
+		arrOff := c.resultsArrOff
+		uRes := vm.pinOff(&arrOff)
 		defer uRes()
 		objOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
 		if err != nil {
@@ -560,13 +632,14 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 				return err
 			}
 		}
-		if err := vm.arraySet(c.resultsArrOff, r.combinatorIdx, value.ObjectRef(objOff)); err != nil {
+		if err := vm.arraySet(arrOff, r.combinatorIdx, value.ObjectRef(objOff)); err != nil {
 			return err
 		}
+		c.resultsArrOff = arrOff
 		c.remaining--
 		if c.remaining == 0 {
 			c.settled = true
-			vm.fulfillPromise(c.targetPID, value.ObjectRef(c.resultsArrOff))
+			vm.fulfillPromise(c.targetPID, value.ObjectRef(arrOff))
 		}
 		return nil
 
@@ -581,6 +654,49 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 		}
 		vm.rejectPromise(c.targetPID, val)
 		return nil
+
+	case reactAny:
+		c := r.combinator
+		if c.settled {
+			return nil
+		}
+		if state == promiseFulfilled {
+			c.settled = true
+			return vm.resolvePromise(c.targetPID, val)
+		}
+		arrOff := c.resultsArrOff
+		uArr := vm.pinOff(&arrOff)
+		err := vm.arraySet(arrOff, r.combinatorIdx, val)
+		uArr()
+		if err != nil {
+			return err
+		}
+		c.resultsArrOff = arrOff
+		c.remaining--
+		if c.remaining == 0 {
+			c.settled = true
+			aggErr, err := vm.newAggregateErrorObject(arrOff, "All promises were rejected")
+			if err != nil {
+				return err
+			}
+			vm.rejectPromise(c.targetPID, aggErr)
+		}
+		return nil
+
+	case reactAsyncFromSync:
+		if state == promiseRejected {
+			vm.rejectPromise(r.childPID, val)
+			return nil
+		}
+		resObj, err := vm.makeIterResult(val, false)
+		if err != nil {
+			return err
+		}
+		vm.fulfillPromise(r.childPID, resObj)
+		return nil
+
+	case reactAsyncGenYield:
+		return vm.finishAsyncGenYield(r.asyncFrameID, r.childPID, state, val)
 	}
 	return nil
 }
@@ -757,7 +873,9 @@ func (vm *VM) initPromiseStdlib() error {
 			}
 			var sig jsThrowSignal
 			if errors.As(err, &sig) {
-				vm.rejectPromise(pid, sig.val)
+				// Per ECMAScript §27.2.3.1, route executor exceptions through the
+				// same resolving-function pair so throws after resolve(pending) are ignored.
+				_ = vm.invokeResolvingFunc(rejFn.RefOffset(), false, sig.val)
 				return pVal, nil
 			}
 			return value.Undefined(), err
@@ -824,6 +942,13 @@ func (vm *VM) initPromiseStdlib() error {
 	// Promise.race(iterable)
 	if err := vm.setMethod(ctorOff, "race", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.promiseCombinatorCall(args, reactRace)
+	}); err != nil {
+		return err
+	}
+
+	// Promise.any(iterable)
+	if err := vm.setMethod(ctorOff, "any", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return vm.promiseCombinatorCall(args, reactAny)
 	}); err != nil {
 		return err
 	}
@@ -903,36 +1028,50 @@ func (vm *VM) promiseCombinatorCall(args []value.Value, kind reactionKind) (valu
 		if err != nil {
 			return value.Undefined(), err
 		}
+		if kind == reactAny {
+			aggErr, err := vm.newAggregateErrorObject(emptyOff, "All promises were rejected")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			vm.rejectPromise(pid, aggErr)
+			return pVal, nil
+		}
 		vm.fulfillPromise(pid, value.ObjectRef(emptyOff))
 		return pVal, nil
 	}
 
-	var resultsArrOff uint32
+	resultsArrOff := arena.NullOffset
+	var uRes func()
 	if kind != reactRace {
 		resultsArrOff, err = vm.allocArray(n)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uRes := vm.pinOff(&resultsArrOff)
-		defer uRes()
+		uRes = vm.pinOff(&resultsArrOff)
 		for i := uint32(0); i < n; i++ {
 			if _, err := vm.arrayPush(resultsArrOff, value.Undefined()); err != nil {
+				uRes()
 				return value.Undefined(), err
 			}
 		}
 	}
 
-	comb := &promiseCombinator{
-		targetPID:     pid,
-		resultsArrOff: resultsArrOff,
-		remaining:     int(n),
-	}
-
+	var comb *promiseCombinator
 	for i := uint32(0); i < n; i++ {
 		item := vm.arena.ArrayGet(itemsOff, i)
 		itemPID, _, err := vm.promiseResolveValue(item)
 		if err != nil {
+			if uRes != nil {
+				uRes()
+			}
 			return value.Undefined(), err
+		}
+		if comb == nil {
+			comb = &promiseCombinator{
+				targetPID:     pid,
+				resultsArrOff: resultsArrOff,
+				remaining:     int(n),
+			}
 		}
 		vm.attachReaction(itemPID, promiseReaction{
 			kind:          kind,
@@ -940,6 +1079,10 @@ func (vm *VM) promiseCombinatorCall(args []value.Value, kind reactionKind) (valu
 			combinator:    comb,
 			combinatorIdx: i,
 		})
+		if uRes != nil {
+			uRes()
+			uRes = nil
+		}
 	}
 	return pVal, nil
 }

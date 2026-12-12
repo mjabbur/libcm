@@ -1,0 +1,1128 @@
+package compiler
+
+import (
+	"fmt"
+	"math"
+)
+
+type classContext struct {
+	privNames   map[string]string // "#name" -> synthetic lexical const name in class scope
+	hasSuper    bool
+	protoVar    string
+	clsVar      string
+	instInitVar string
+	hasInstInit bool
+}
+
+type superContext struct {
+	allowSuperCall bool
+	allowSuperProp bool
+	homeVar        string // protoVar (instance) or clsVar (static)
+	instInitVar    string // non-empty in derived constructors that have instance fields
+}
+
+func (p *parser) resolvePrivateVar(privName string) (string, bool) {
+	for i := len(p.classStack) - 1; i >= 0; i-- {
+		if v, ok := p.classStack[i].privNames[privName]; ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func (p *parser) currentSuperCtx() (superContext, bool) {
+	if len(p.superStack) == 0 {
+		return superContext{}, false
+	}
+	return p.superStack[len(p.superStack)-1], true
+}
+
+func (p *parser) pushSuperCtx(ctx superContext) {
+	p.superStack = append(p.superStack, ctx)
+}
+
+func (p *parser) popSuperCtx() {
+	p.superStack = p.superStack[:len(p.superStack)-1]
+}
+
+// parseClassDecl parses `class Name [<T>] [extends Base] [implements ...] { ... }`.
+func (p *parser) parseClassDecl() error {
+	line := p.cur.Line
+	if err := p.advance(); err != nil { // consume 'class'
+		return err
+	}
+	if p.cur.Kind != TokIdent {
+		return p.syntaxErr("expected class name in class declaration")
+	}
+	name := p.cur.Lit
+	if err := p.advance(); err != nil {
+		return err
+	}
+	decl, err := p.declareVar(name, varLet, p.curScopeID)
+	if err != nil {
+		return err
+	}
+	if err := p.parseClassTail(name, false, line); err != nil {
+		return err
+	}
+	p.emitInitName(name, p.curScopeID, decl, line)
+	return nil
+}
+
+// parseClassExpr parses `class [Name] [<T>] [extends Base] [implements ...] { ... }`.
+func (p *parser) parseClassExpr() error {
+	line := p.cur.Line
+	if err := p.advance(); err != nil { // consume 'class'
+		return err
+	}
+	name := ""
+	if p.cur.Kind == TokIdent {
+		name = p.cur.Lit
+		if err := p.advance(); err != nil {
+			return err
+		}
+	}
+	return p.parseClassTail(name, true, line)
+}
+
+func isTSClassModifier(lit string) bool {
+	switch lit {
+	case "public", "private", "protected", "readonly", "override", "abstract", "declare":
+		return true
+	}
+	return false
+}
+
+// preScanClassBody scans top-level class elements between '{' and '}' to discover
+// all declared `#private` names (allowing forward references) and whether any
+// instance fields / private instance members exist.
+func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err error) {
+	cp := p.checkpoint()
+	defer p.restore(cp)
+
+	if err := p.expect(TokLBrace); err != nil {
+		return nil, false, err
+	}
+	seenPriv := make(map[string]uint8) // bit 0: field/method, bit 1: getter, bit 2: setter
+	addPriv := func(name string, kindBit uint8) error {
+		prev := seenPriv[name]
+		if prev == 0 {
+			privList = append(privList, name)
+		} else {
+			// Only getter + setter pair is allowed to share a private name.
+			if kindBit == 1 || prev&1 != 0 || prev&kindBit != 0 {
+				return p.syntaxErr(fmt.Sprintf("duplicate private member %q", name))
+			}
+		}
+		seenPriv[name] = prev | kindBit
+		return nil
+	}
+
+	skipClassElemTail := func() error {
+		// Skip until matching ';' or newline/'}' at brace depth 0, skipping any balanced ()/{}/[].
+		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+			switch p.cur.Kind {
+			case TokSemi:
+				return p.advance()
+			case TokLBrace:
+				return p.skipBalanced(TokLBrace, TokRBrace)
+			case TokLParen:
+				if err := p.skipBalanced(TokLParen, TokRParen); err != nil {
+					return err
+				}
+				// Optional return type annotation before '{'
+				if p.cur.Kind == TokColon {
+					if err := p.skipTypeAnnotation(); err != nil {
+						return err
+					}
+				}
+				if p.cur.Kind == TokLBrace {
+					return p.skipBalanced(TokLBrace, TokRBrace)
+				}
+				if p.cur.Kind == TokSemi {
+					return p.advance()
+				}
+				return nil
+			case TokLBracket:
+				if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
+					return err
+				}
+			case TokAssign:
+				if err := p.advance(); err != nil {
+					return err
+				}
+				// Scan initializer expression until ';' or top-level '}' or line terminator before next member.
+				// Use a conservative expression scan tracking paren/bracket/brace depth.
+				depth := 0
+				for p.cur.Kind != TokEOF {
+					if depth == 0 && (p.cur.Kind == TokSemi || p.cur.Kind == TokRBrace) {
+						if p.cur.Kind == TokSemi {
+							return p.advance()
+						}
+						return nil
+					}
+					if depth == 0 && p.cur.LineTerminatorBefore {
+						// Check if next token could continue an expression (binary op, '.', '[', '(', '?', etc.)
+						switch p.cur.Kind {
+						case TokDot, TokOptChain, TokLBracket, TokLParen, TokQuestion, TokColon,
+							TokPlus, TokMinus, TokStar, TokSlash, TokPercent, TokExp,
+							TokAnd, TokOr, TokNullish, TokEq, TokNeq, TokStrictEq, TokStrictNeq,
+							TokLt, TokLte, TokGt, TokGte, TokBitAnd, TokBitOr, TokBitXor,
+							TokShl, TokShr, TokUShr, TokComma:
+							// continues expression
+						default:
+							return nil
+						}
+					}
+					switch p.cur.Kind {
+					case TokLParen, TokLBracket, TokLBrace:
+						depth++
+					case TokRParen, TokRBracket, TokRBrace:
+						depth--
+					}
+					if err := p.advance(); err != nil {
+						return err
+					}
+				}
+				return nil
+			default:
+				if err := p.advance(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+		if p.cur.Kind == TokSemi {
+			if err := p.advance(); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
+		isStatic := false
+		isDeclare := false
+		isAbstract := false
+		isAsync := false
+		isGen := false
+		isGet := false
+		isSet := false
+
+		// Skip TS modifiers & static
+		for p.cur.Kind == TokIdent {
+			lit := p.cur.Lit
+			if lit == "static" || isTSClassModifier(lit) {
+				cp2 := p.checkpoint()
+				if err := p.advance(); err != nil {
+					return nil, false, err
+				}
+				if p.cur.Kind == TokLParen || p.cur.Kind == TokAssign || p.cur.Kind == TokSemi ||
+					p.cur.Kind == TokRBrace || p.cur.Kind == TokColon || p.cur.Kind == TokQuestion ||
+					p.cur.Kind == TokBang || p.cur.Kind == TokLt {
+					p.restore(cp2)
+					break
+				}
+				if lit == "static" {
+					isStatic = true
+				} else if lit == "declare" {
+					isDeclare = true
+				} else if lit == "abstract" {
+					isAbstract = true
+				}
+				continue
+			}
+			break
+		}
+
+		// async / * / get / set
+		if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+			cp2 := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return nil, false, err
+			}
+			if !p.cur.LineTerminatorBefore && p.cur.Kind != TokLParen && p.cur.Kind != TokAssign &&
+				p.cur.Kind != TokSemi && p.cur.Kind != TokRBrace && p.cur.Kind != TokColon &&
+				p.cur.Kind != TokQuestion && p.cur.Kind != TokBang {
+				isAsync = true
+			} else {
+				p.restore(cp2)
+			}
+		}
+		if p.cur.Kind == TokStar {
+			isGen = true
+			if err := p.advance(); err != nil {
+				return nil, false, err
+			}
+		}
+		if !isAsync && !isGen && p.cur.Kind == TokIdent && (p.cur.Lit == "get" || p.cur.Lit == "set") {
+			lit := p.cur.Lit
+			cp2 := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return nil, false, err
+			}
+			if p.cur.Kind != TokLParen && p.cur.Kind != TokAssign && p.cur.Kind != TokSemi &&
+				p.cur.Kind != TokRBrace && p.cur.Kind != TokColon && p.cur.Kind != TokQuestion &&
+				p.cur.Kind != TokBang && p.cur.Kind != TokLt {
+				if lit == "get" {
+					isGet = true
+				} else {
+					isSet = true
+				}
+			} else {
+				p.restore(cp2)
+			}
+		}
+
+		isPrivate := false
+		privName := ""
+		if p.cur.Kind == TokPrivateIdent {
+			isPrivate = true
+			privName = p.cur.Lit
+			kindBit := uint8(1)
+			if isGet {
+				kindBit = 2
+			} else if isSet {
+				kindBit = 4
+			}
+			if err := addPriv(privName, kindBit); err != nil {
+				return nil, false, err
+			}
+			if err := p.advance(); err != nil {
+				return nil, false, err
+			}
+		} else if p.cur.Kind == TokLBracket {
+			if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
+				return nil, false, err
+			}
+		} else if p.cur.Kind == TokIdent || p.cur.Kind == TokString || p.cur.Kind == TokNumber || p.cur.Kind.IsKeyword() {
+			if err := p.advance(); err != nil {
+				return nil, false, err
+			}
+		} else {
+			return nil, false, p.syntaxErr("unexpected token in class body")
+		}
+
+		// Optional TS ? / !
+		if p.cur.Kind == TokQuestion || p.cur.Kind == TokBang {
+			if err := p.advance(); err != nil {
+				return nil, false, err
+			}
+		}
+
+		isMethod := isGet || isSet || isAsync || isGen || p.cur.Kind == TokLParen || p.cur.Kind == TokLt
+		if !isStatic && !isDeclare && !isAbstract {
+			if !isMethod || isPrivate {
+				hasInstInit = true
+			}
+		}
+		if err := skipClassElemTail(); err != nil {
+			return nil, false, err
+		}
+	}
+	return privList, hasInstInit, nil
+}
+
+type classMemberRec struct {
+	isStatic   bool
+	isAccessor bool
+	isSetter   bool
+	isComputed bool
+	keyConst   uint16
+	keyVar     string
+	childIdx   uint16
+	line       uint32
+}
+
+func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
+	// Optional TS generic type parameters `class Box<T>`
+	p.trySkipTypeParams()
+
+	// Push lexical scope for the class body (holds $super, $proto, $cls, $initFields, $priv_*, and class name if expr).
+	classScopeID := p.pushScope(false)
+
+	// Optional `extends BaseExpr [<T>]`
+	hasSuper := false
+	superVar := p.newTempName()
+	if p.cur.Kind == TokExtends {
+		hasSuper = true
+		if err := p.advance(); err != nil {
+			return err
+		}
+		if _, err := p.parseMemberAndCallExpr(true); err != nil {
+			return err
+		}
+		// Optional TS type args on base class: `extends Base<T>`
+		if p.cur.Kind == TokLt {
+			if err := p.skipTypeArgList(); err != nil {
+				return err
+			}
+		}
+		superDecl, err := p.declareVar(superVar, varConst, classScopeID)
+		if err != nil {
+			return err
+		}
+		p.emitInitName(superVar, classScopeID, superDecl, line)
+	}
+
+	// Optional TS `implements I1, I2<T>`
+	if p.cur.Kind == TokIdent && p.cur.Lit == "implements" {
+		if err := p.advance(); err != nil {
+			return err
+		}
+		for {
+			if err := p.skipType(); err != nil {
+				return err
+			}
+			if p.cur.Kind == TokComma {
+				if err := p.advance(); err != nil {
+					return err
+				}
+				continue
+			}
+			break
+		}
+	}
+
+	// Pre-scan class body for private names and instance field presence.
+	privList, hasInstInit, err := p.preScanClassBody()
+	if err != nil {
+		return err
+	}
+
+	protoVar := p.newTempName()
+	clsVar := p.newTempName()
+	instInitVar := p.newTempName()
+
+	protoDecl, err := p.declareVar(protoVar, varConst, classScopeID)
+	if err != nil {
+		return err
+	}
+	clsDecl, err := p.declareVar(clsVar, varConst, classScopeID)
+	if err != nil {
+		return err
+	}
+	var instInitDecl *varDecl
+	if hasInstInit {
+		instInitDecl, err = p.declareVar(instInitVar, varConst, classScopeID)
+		if err != nil {
+			return err
+		}
+	}
+	var exprNameDecl *varDecl
+	if isExpr && name != "" {
+		exprNameDecl, err = p.declareVar(name, varConst, classScopeID)
+		if err != nil {
+			return err
+		}
+	}
+
+	ctx := &classContext{
+		privNames:   make(map[string]string, len(privList)),
+		hasSuper:    hasSuper,
+		protoVar:    protoVar,
+		clsVar:      clsVar,
+		instInitVar: instInitVar,
+		hasInstInit: hasInstInit,
+	}
+	// Allocate unique private symbol for each declared #private member.
+	for _, pn := range privList {
+		vName := p.newTempName()
+		pDecl, err := p.declareVar(vName, varConst, classScopeID)
+		if err != nil {
+			return err
+		}
+		cidx, err := p.fn.addStringConst(pn)
+		if err != nil {
+			return err
+		}
+		p.fn.emitU16(OpNewPrivateSym, cidx, line)
+		p.emitInitName(vName, classScopeID, pDecl, line)
+		ctx.privNames[pn] = vName
+	}
+
+	p.classStack = append(p.classStack, ctx)
+	defer func() {
+		p.classStack = p.classStack[:len(p.classStack)-1]
+	}()
+
+	// Prepare optional instance & static field initializer FuncProtos.
+	var instInitFn *FuncProto
+	var instInitIdx uint16
+	if hasInstInit {
+		if len(p.fn.ChildFuncs) >= math.MaxUint16 {
+			return p.syntaxErr("too many nested functions")
+		}
+		instInitFn = newFuncProto("<initFields>", p.fn)
+		instInitFn.parentScopeID = classScopeID
+		instInitIdx = uint16(len(p.fn.ChildFuncs))
+		p.fn.ChildFuncs = append(p.fn.ChildFuncs, instInitFn)
+	}
+	var staticInitFn *FuncProto
+	var staticInitIdx uint16
+	ensureStaticInit := func() error {
+		if staticInitFn != nil {
+			return nil
+		}
+		if len(p.fn.ChildFuncs) >= math.MaxUint16 {
+			return p.syntaxErr("too many nested functions")
+		}
+		staticInitFn = newFuncProto("<initStatic>", p.fn)
+		staticInitFn.parentScopeID = classScopeID
+		staticInitIdx = uint16(len(p.fn.ChildFuncs))
+		p.fn.ChildFuncs = append(p.fn.ChildFuncs, staticInitFn)
+		return nil
+	}
+
+	if err := p.expect(TokLBrace); err != nil {
+		return err
+	}
+
+	hasCtor := false
+	var ctorIdx uint16
+	var members []classMemberRec
+
+	for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+		if p.cur.Kind == TokSemi {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			continue
+		}
+		mLine := p.cur.Line
+		isStatic := false
+		isDeclare := false
+		isAbstract := false
+		isAsync := false
+		isGen := false
+		isGet := false
+		isSet := false
+
+		// Parse TS modifiers & `static`
+		for p.cur.Kind == TokIdent {
+			lit := p.cur.Lit
+			if lit == "static" || isTSClassModifier(lit) {
+				cp := p.checkpoint()
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokLParen || p.cur.Kind == TokAssign || p.cur.Kind == TokSemi ||
+					p.cur.Kind == TokRBrace || p.cur.Kind == TokColon || p.cur.Kind == TokQuestion ||
+					p.cur.Kind == TokBang || p.cur.Kind == TokLt {
+					p.restore(cp)
+					break
+				}
+				switch lit {
+				case "static":
+					isStatic = true
+				case "declare":
+					isDeclare = true
+				case "abstract":
+					isAbstract = true
+				}
+				continue
+			}
+			break
+		}
+
+		// Parse `async` / `*` / `get` / `set`
+		if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+			cp := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if !p.cur.LineTerminatorBefore && p.cur.Kind != TokLParen && p.cur.Kind != TokAssign &&
+				p.cur.Kind != TokSemi && p.cur.Kind != TokRBrace && p.cur.Kind != TokColon &&
+				p.cur.Kind != TokQuestion && p.cur.Kind != TokBang {
+				isAsync = true
+			} else {
+				p.restore(cp)
+			}
+		}
+		if p.cur.Kind == TokStar {
+			isGen = true
+			if err := p.advance(); err != nil {
+				return err
+			}
+		}
+		if !isAsync && !isGen && p.cur.Kind == TokIdent && (p.cur.Lit == "get" || p.cur.Lit == "set") {
+			lit := p.cur.Lit
+			cp := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if p.cur.Kind != TokLParen && p.cur.Kind != TokAssign && p.cur.Kind != TokSemi &&
+				p.cur.Kind != TokRBrace && p.cur.Kind != TokColon && p.cur.Kind != TokQuestion &&
+				p.cur.Kind != TokBang && p.cur.Kind != TokLt {
+				if lit == "get" {
+					isGet = true
+				} else {
+					isSet = true
+				}
+			} else {
+				p.restore(cp)
+			}
+		}
+
+		// Parse member key: `#private`, `[computed]`, or identifier/keyword/string/number.
+		isPrivate := false
+		isComputed := false
+		propName := ""
+		compKeyVar := ""
+
+		switch {
+		case p.cur.Kind == TokPrivateIdent:
+			isPrivate = true
+			propName = p.cur.Lit
+			if err := p.advance(); err != nil {
+				return err
+			}
+		case p.cur.Kind == TokLBracket:
+			isComputed = true
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			if err := p.expect(TokRBracket); err != nil {
+				return err
+			}
+			compKeyVar = p.newTempName()
+			ckDecl, err := p.declareVar(compKeyVar, varConst, classScopeID)
+			if err != nil {
+				return err
+			}
+			p.emitInitName(compKeyVar, classScopeID, ckDecl, mLine)
+		case p.cur.Kind == TokIdent || p.cur.Kind == TokString || p.cur.Kind == TokNumber || p.cur.Kind.IsKeyword():
+			propName = p.cur.Lit
+			if err := p.advance(); err != nil {
+				return err
+			}
+		default:
+			return p.syntaxErr("expected class member name")
+		}
+
+		// Optional TS `?` or `!` after field/method name
+		if p.cur.Kind == TokQuestion || p.cur.Kind == TokBang {
+			if err := p.advance(); err != nil {
+				return err
+			}
+		}
+
+		isMethod := isGet || isSet || isAsync || isGen || p.cur.Kind == TokLParen || p.cur.Kind == TokLt
+
+		// TS `declare` or `abstract` member: erase completely!
+		if isDeclare || isAbstract {
+			if isMethod {
+				p.trySkipTypeParams()
+				if p.cur.Kind == TokLParen {
+					if err := p.skipBalanced(TokLParen, TokRParen); err != nil {
+						return err
+					}
+				}
+				if err := p.skipTypeAnnotation(); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokLBrace {
+					if err := p.skipBalanced(TokLBrace, TokRBrace); err != nil {
+						return err
+					}
+				} else if err := p.consumeOptionalSemi(); err != nil {
+					return err
+				}
+			} else {
+				if err := p.skipTypeAnnotation(); err != nil {
+					return err
+				}
+				if err := p.consumeOptionalSemi(); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		homeVar := protoVar
+		if isStatic {
+			homeVar = clsVar
+		}
+
+		// ---- Constructor ----
+		if !isStatic && !isComputed && !isPrivate && !isGet && !isSet && !isAsync && !isGen && propName == "constructor" && isMethod {
+			if hasCtor {
+				return p.syntaxErr("a class may only have one constructor")
+			}
+			hasCtor = true
+			sCtx := superContext{
+				allowSuperCall: hasSuper,
+				allowSuperProp: true,
+				homeVar:        protoVar,
+			}
+			if hasSuper && hasInstInit {
+				sCtx.instInitVar = instInitVar
+			}
+			p.pushSuperCtx(sCtx)
+			cIdx, err := p.parseClassConstructorBody(name, hasSuper, hasInstInit, instInitVar, mLine)
+			p.popSuperCtx()
+			if err != nil {
+				return err
+			}
+			ctorIdx = cIdx
+			continue
+		}
+
+		// ---- Method / Getter / Setter ----
+		if isMethod {
+			if isPrivate {
+				privVar := ctx.privNames[propName]
+				p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
+				fnIdx, err := p.parseFuncBodyEx(propName, isAsync, isGen, false, true)
+				p.popSuperCtx()
+				if err != nil {
+					return err
+				}
+				// Private methods & accessors are installed during instance/static initialization.
+				targetFn := instInitFn
+				if isStatic {
+					if err := ensureStaticInit(); err != nil {
+						return err
+					}
+					targetFn = staticInitFn
+				}
+				// Re-attach compiled method closure onto targetFn.ChildFuncs so targetFn can OpNewClosure it!
+				methodProto := p.fn.ChildFuncs[fnIdx]
+				p.fn.ChildFuncs = p.fn.ChildFuncs[:fnIdx]
+				methodProto.parent = targetFn
+				methodProto.parentScopeID = 0
+				subIdx := uint16(len(targetFn.ChildFuncs))
+				targetFn.ChildFuncs = append(targetFn.ChildFuncs, methodProto)
+
+				savedFn := p.fn
+				savedScope := p.curScopeID
+				p.fn = targetFn
+				p.curScopeID = 0
+				p.emitGetName("this", 0, mLine)
+				p.emitGetName(privVar, 0, mLine)
+				p.fn.emitU16(OpNewClosure, subIdx, mLine)
+				if isGet || isSet {
+					var fl uint16
+					if isSet {
+						fl |= 1
+					}
+					p.fn.emitU16(OpDefineAccessor, fl, mLine)
+					p.fn.emitOp(OpPop, mLine)
+				} else {
+					p.fn.emitU16(OpDefinePrivateField, 0, mLine) // non-writable private method
+				}
+				p.fn = savedFn
+				p.curScopeID = savedScope
+				continue
+			}
+
+			methodName := propName
+			if isComputed {
+				methodName = "<method>"
+			}
+			p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
+			fnIdx, err := p.parseFuncBodyEx(methodName, isAsync, isGen, false, true)
+			p.popSuperCtx()
+			if err != nil {
+				return err
+			}
+			rec := classMemberRec{
+				isStatic:   isStatic,
+				isAccessor: isGet || isSet,
+				isSetter:   isSet,
+				isComputed: isComputed,
+				keyVar:     compKeyVar,
+				childIdx:   fnIdx,
+				line:       mLine,
+			}
+			if !isComputed {
+				cidx, err := p.fn.addStringConst(propName)
+				if err != nil {
+					return err
+				}
+				rec.keyConst = cidx
+			}
+			members = append(members, rec)
+			continue
+		}
+
+		// ---- Class Field (instance or static, public or private) ----
+		if err := p.skipTypeAnnotation(); err != nil {
+			return err
+		}
+		targetFn := instInitFn
+		if isStatic {
+			if err := ensureStaticInit(); err != nil {
+				return err
+			}
+			targetFn = staticInitFn
+		}
+		savedFn := p.fn
+		savedScope := p.curScopeID
+		savedCF := p.cfStack
+		p.fn = targetFn
+		p.curScopeID = 0
+		p.cfStack = nil
+
+		p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
+		p.emitGetName("this", 0, mLine)
+		if isPrivate {
+			p.emitGetName(ctx.privNames[propName], 0, mLine)
+		} else if isComputed {
+			p.emitGetName(compKeyVar, 0, mLine)
+		} else {
+			cidx, err := p.fn.addStringConst(propName)
+			if err != nil {
+				p.popSuperCtx()
+				p.fn = savedFn
+				p.curScopeID = savedScope
+				p.cfStack = savedCF
+				return err
+			}
+			p.fn.emitU16(OpPushConst, cidx, mLine)
+		}
+
+		if p.cur.Kind == TokAssign {
+			if err := p.advance(); err != nil {
+				p.popSuperCtx()
+				p.fn = savedFn
+				p.curScopeID = savedScope
+				p.cfStack = savedCF
+				return err
+			}
+			if err := p.parseAssignExpr(true); err != nil {
+				p.popSuperCtx()
+				p.fn = savedFn
+				p.curScopeID = savedScope
+				p.cfStack = savedCF
+				return err
+			}
+		} else {
+			p.fn.emitOp(OpPushUndef, mLine)
+		}
+		p.popSuperCtx()
+
+		if isPrivate {
+			p.fn.emitU16(OpDefinePrivateField, 1, mLine) // writable=1
+		} else {
+			// Public field: enumerable | writable | configurable (bits 0,1,2 = 7)
+			p.fn.emitU16(OpDefineProp, 7, mLine)
+			p.fn.emitOp(OpPop, mLine)
+		}
+
+		p.fn = savedFn
+		p.curScopeID = savedScope
+		p.cfStack = savedCF
+
+		if err := p.consumeOptionalSemi(); err != nil {
+			return err
+		}
+	}
+
+	if err := p.expect(TokRBrace); err != nil {
+		return err
+	}
+
+	// Finish instance field initializer closure if present.
+	if hasInstInit {
+		instInitFn.emitOp(OpReturnUndef, line)
+		p.fn.emitU16(OpNewClosure, instInitIdx, line)
+		p.emitInitName(instInitVar, classScopeID, instInitDecl, line)
+	}
+
+	// Synthesize default constructor if none was provided.
+	if !hasCtor {
+		cIdx, err := p.synthesizeDefaultCtor(name, hasSuper, hasInstInit, instInitVar, classScopeID, line)
+		if err != nil {
+			return err
+		}
+		ctorIdx = cIdx
+	}
+
+	// Setup class constructor & prototype chain.
+	p.fn.emitU16(OpNewClosure, ctorIdx, line)
+	var setupFlags uint16
+	if hasSuper {
+		setupFlags = 1
+		p.emitGetName(superVar, classScopeID, line)
+	}
+	p.fn.emitU16(OpSetupClass, setupFlags, line) // stack: [ctor, protoObj]
+
+	// Bind $proto and $cls (and named class expression binding).
+	p.fn.emitOp(OpDup, line)
+	p.emitInitName(protoVar, classScopeID, protoDecl, line)
+	p.fn.emitOp(OpSwap, line) // stack: [protoObj, ctor]
+	p.fn.emitOp(OpDup, line)
+	p.emitInitName(clsVar, classScopeID, clsDecl, line)
+	if isExpr && name != "" {
+		p.fn.emitOp(OpDup, line)
+		p.emitInitName(name, classScopeID, exprNameDecl, line)
+	}
+
+	// Install non-private methods & accessors on protoObj / ctor (non-enumerable per ES2023).
+	for _, m := range members {
+		if m.isStatic {
+			p.emitGetName(clsVar, classScopeID, m.line)
+		} else {
+			p.emitGetName(protoVar, classScopeID, m.line)
+		}
+		if m.isComputed {
+			p.emitGetName(m.keyVar, classScopeID, m.line)
+		} else {
+			p.fn.emitU16(OpPushConst, m.keyConst, m.line)
+		}
+		p.fn.emitU16(OpNewClosure, m.childIdx, m.line)
+		if m.isAccessor {
+			var fl uint16 // enumerable=0 for class accessors
+			if m.isSetter {
+				fl |= 1
+			}
+			p.fn.emitU16(OpDefineAccessor, fl, m.line)
+		} else {
+			// Class methods: writable=1, configurable=1, enumerable=0 => flags = 2|4 = 6
+			p.fn.emitU16(OpDefineProp, 6, m.line)
+		}
+		p.fn.emitOp(OpPop, m.line)
+	}
+
+	// Run static field initializers with `this = ctor`.
+	if staticInitFn != nil {
+		staticInitFn.emitOp(OpReturnUndef, line)
+		p.fn.emitU16(OpNewClosure, staticInitIdx, line)
+		p.emitGetName(clsVar, classScopeID, line)
+		p.fn.emitU16(OpCallWithThis, 0, line)
+		p.fn.emitOp(OpPop, line)
+	}
+
+	// Stack currently has [protoObj, ctor]; drop protoObj and leave ctor on top.
+	p.fn.emitOp(OpSwap, line)
+	p.fn.emitOp(OpPop, line)
+
+	p.popScope()
+	return nil
+}
+
+func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstInit bool, instInitVar string, line uint32) (uint16, error) {
+	parentFn := p.fn
+	parentScope := p.curScopeID
+	parentCF := p.cfStack
+
+	child := newFuncProto(className, parentFn)
+	child.IsClassCtor = true
+	child.IsDerivedCtor = hasSuper
+	child.parentScopeID = parentScope
+
+	if len(parentFn.ChildFuncs) >= math.MaxUint16 {
+		return 0, p.syntaxErr("too many nested functions")
+	}
+	childIdx := uint16(len(parentFn.ChildFuncs))
+	parentFn.ChildFuncs = append(parentFn.ChildFuncs, child)
+
+	p.fn = child
+	p.curScopeID = 0
+	p.cfStack = nil
+	defer func() {
+		p.fn = parentFn
+		p.curScopeID = parentScope
+		p.cfStack = parentCF
+	}()
+
+	p.trySkipTypeParams()
+	if err := p.parseParamList(child); err != nil {
+		return 0, err
+	}
+	if err := p.skipTypeAnnotation(); err != nil {
+		return 0, err
+	}
+	child.scopes[0].entryPC = len(child.Code)
+
+	// For base classes with instance fields, initialize fields before constructor body runs.
+	if !hasSuper && hasInstInit {
+		p.emitGetName(instInitVar, 0, line)
+		p.emitGetName("this", 0, line)
+		child.emitU16(OpCallWithThis, 0, line)
+		child.emitOp(OpPop, line)
+	}
+
+	if err := p.expect(TokLBrace); err != nil {
+		return 0, err
+	}
+	for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+		if err := p.parseStmt(false); err != nil {
+			return 0, err
+		}
+	}
+	if err := p.expect(TokRBrace); err != nil {
+		return 0, err
+	}
+	child.emitOp(OpReturnUndef, p.cur.Line)
+	return childIdx, nil
+}
+
+func (p *parser) synthesizeDefaultCtor(className string, hasSuper, hasInstInit bool, instInitVar string, classScopeID int, line uint32) (uint16, error) {
+	parentFn := p.fn
+	parentScope := p.curScopeID
+	parentCF := p.cfStack
+
+	child := newFuncProto(className, parentFn)
+	child.IsClassCtor = true
+	child.IsDerivedCtor = hasSuper
+	child.parentScopeID = classScopeID
+
+	if len(parentFn.ChildFuncs) >= math.MaxUint16 {
+		return 0, p.syntaxErr("too many nested functions")
+	}
+	childIdx := uint16(len(parentFn.ChildFuncs))
+	parentFn.ChildFuncs = append(parentFn.ChildFuncs, child)
+
+	p.fn = child
+	p.curScopeID = 0
+	p.cfStack = nil
+	defer func() {
+		p.fn = parentFn
+		p.curScopeID = parentScope
+		p.cfStack = parentCF
+	}()
+
+	if hasSuper {
+		child.HasRestParam = true
+		if _, err := p.declareVar("$args", varParam, 0); err != nil {
+			return 0, err
+		}
+		p.emitGetName("$args", 0, line)
+		child.emitOp(OpSuperCallSpread, line)
+		child.emitOp(OpPop, line)
+	}
+	if hasInstInit {
+		p.emitGetName(instInitVar, 0, line)
+		p.emitGetName("this", 0, line)
+		child.emitU16(OpCallWithThis, 0, line)
+		child.emitOp(OpPop, line)
+	}
+	child.emitOp(OpReturnUndef, line)
+	return childIdx, nil
+}
+
+func (p *parser) parseSuperPrimary(line uint32) (lhsInfo, error) {
+	if err := p.advance(); err != nil { // consume 'super'
+		return lhsInfo{}, err
+	}
+	sCtx, hasCtx := p.currentSuperCtx()
+	switch p.cur.Kind {
+	case TokLParen:
+		if !hasCtx || !sCtx.allowSuperCall {
+			return lhsInfo{}, p.syntaxErr("'super()' is only valid inside a derived class constructor")
+		}
+		if err := p.advance(); err != nil { // consume '('
+			return lhsInfo{}, err
+		}
+		hasSpread := p.callArgsHaveSpread()
+		if hasSpread {
+			p.fn.emitU16(OpNewArray, 0, line)
+			for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+				if p.cur.Kind == TokEllipsis {
+					if err := p.advance(); err != nil {
+						return lhsInfo{}, err
+					}
+					if err := p.parseAssignExpr(true); err != nil {
+						return lhsInfo{}, err
+					}
+					p.fn.emitOp(OpArraySpread, line)
+				} else {
+					if err := p.parseAssignExpr(true); err != nil {
+						return lhsInfo{}, err
+					}
+					p.fn.emitOp(OpArrayPush, line)
+				}
+				if p.cur.Kind == TokComma {
+					if err := p.advance(); err != nil {
+						return lhsInfo{}, err
+					}
+					continue
+				}
+				break
+			}
+			if err := p.expect(TokRParen); err != nil {
+				return lhsInfo{}, err
+			}
+			p.fn.emitOp(OpSuperCallSpread, line)
+		} else {
+			var argc uint16
+			for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+				if err := p.parseAssignExpr(true); err != nil {
+					return lhsInfo{}, err
+				}
+				argc++
+				if p.cur.Kind == TokComma {
+					if err := p.advance(); err != nil {
+						return lhsInfo{}, err
+					}
+					continue
+				}
+				break
+			}
+			if err := p.expect(TokRParen); err != nil {
+				return lhsInfo{}, err
+			}
+			p.fn.emitU16(OpSuperCall, argc, line)
+		}
+		// Run derived class instance field initializers immediately after super() initializes `this`.
+		if sCtx.instInitVar != "" {
+			p.fn.emitOp(OpDup, line) // [newThis, newThis]
+			p.emitGetName(sCtx.instInitVar, p.curScopeID, line)
+			p.fn.emitOp(OpSwap, line) // [newThis, initFn, newThis]
+			p.fn.emitU16(OpCallWithThis, 0, line)
+			p.fn.emitOp(OpPop, line) // [newThis]
+		}
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokDot:
+		if !hasCtx || !sCtx.allowSuperProp {
+			return lhsInfo{}, p.syntaxErr("'super' property access is only valid inside a class method or constructor")
+		}
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if !p.isIdentOrKeyword() {
+			return lhsInfo{}, p.syntaxErr("expected property name after 'super.'")
+		}
+		propName := p.cur.Lit
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		cidx, err := p.fn.addStringConst(propName)
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		p.emitGetName(sCtx.homeVar, p.curScopeID, line)
+		p.emitGetName("this", p.curScopeID, line)
+		codePos := len(p.fn.Code)
+		p.fn.emitU16(OpSuperGetProp, cidx, line)
+		return lhsInfo{kind: lhsSuperProp, codePos: codePos, propIdx: cidx, name: propName, line: line}, nil
+
+	case TokLBracket:
+		if !hasCtx || !sCtx.allowSuperProp {
+			return lhsInfo{}, p.syntaxErr("'super' property access is only valid inside a class method or constructor")
+		}
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.emitGetName(sCtx.homeVar, p.curScopeID, line)
+		p.emitGetName("this", p.curScopeID, line)
+		if err := p.parseExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		if err := p.expect(TokRBracket); err != nil {
+			return lhsInfo{}, err
+		}
+		codePos := len(p.fn.Code)
+		p.fn.emitOp(OpSuperGetElem, line)
+		return lhsInfo{kind: lhsSuperElem, codePos: codePos, line: line}, nil
+
+	default:
+		return lhsInfo{}, p.syntaxErr("'super' keyword unexpected here")
+	}
+}

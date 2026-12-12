@@ -49,6 +49,15 @@ func WithNowFn(fn func() time.Time) Option {
 	}
 }
 
+// WithUnhandledRejectionHandler registers a callback invoked at microtask
+// checkpoints whenever a rejected Promise has no rejection handler attached.
+// Each rejected Promise is reported at most once (preserved across snapshots).
+func WithUnhandledRejectionHandler(fn func(vm *VM, reason value.Value)) Option {
+	return func(v *VM) {
+		v.onUnhandledRejection = fn
+	}
+}
+
 // Object cell header flags (stored in the 16-bit CellHeader flags field of KindObject / KindArray).
 const (
 	objFlagFrozen   uint16 = 1 << 0
@@ -58,9 +67,15 @@ const (
 	objFlagRegExp   uint16 = 1 << 4
 	objFlagDate     uint16 = 1 << 5
 	objFlagError     uint16 = 1 << 6
-	objFlagIter      uint16 = 1 << 7
-	objFlagPromise   uint16 = 1 << 8
-	objFlagGenerator uint16 = 1 << 9
+	objFlagIter        uint16 = 1 << 7
+	objFlagPromise     uint16 = 1 << 8
+	objFlagGenerator   uint16 = 1 << 9
+	objFlagArrayBuffer uint16 = 1 << 10
+	objFlagTypedArray  uint16 = 1 << 11
+	objFlagDataView    uint16 = 1 << 12
+	objFlagURL         uint16 = 1 << 13
+	objFlagURLParams   uint16 = 1 << 14
+	objFlagAsyncGen    uint16 = 1 << 15
 )
 
 // Well-known prototype & constructor slots stored inside the KindValueArray rooted at arena.RootUser0.
@@ -96,6 +111,42 @@ const (
 	wkPromiseProto
 	wkPromiseCtor
 	wkGeneratorProto
+	wkSymbolProto
+	wkSymbolCtor
+	wkSymbolRegistry
+	wkSymIterator
+	wkSymAsyncIterator
+	wkSymToStringTag
+	wkSymToPrimitive
+	wkSymHasInstance
+	// Phase A2: BigInt, AggregateError, AsyncGenerator, Binary Data, Web APIs
+	wkBigIntProto
+	wkBigIntCtor
+	wkAggregateErrorProto
+	wkAggregateErrorCtor
+	wkAsyncGeneratorProto
+	wkArrayBufferProto
+	wkArrayBufferCtor
+	wkTypedArrayProto
+	wkUint8ArrayProto
+	wkUint8ClampedArrayProto
+	wkInt8ArrayProto
+	wkInt16ArrayProto
+	wkUint16ArrayProto
+	wkInt32ArrayProto
+	wkUint32ArrayProto
+	wkFloat32ArrayProto
+	wkFloat64ArrayProto
+	wkDataViewProto
+	wkDataViewCtor
+	wkTextEncoderProto
+	wkTextEncoderCtor
+	wkTextDecoderProto
+	wkTextDecoderCtor
+	wkURLProto
+	wkURLCtor
+	wkURLSearchParamsProto
+	wkURLSearchParamsCtor
 	wkCount
 )
 
@@ -116,8 +167,18 @@ const (
 	slotBoundTarget = "\x00btarget"
 	slotBoundThis   = "\x00bthis"
 	slotBoundArgs   = "\x00bargs"
-	slotPromiseID   = "\x00pid"
-	slotGenID       = "\x00gid"
+	slotPromiseID       = "\x00pid"
+	slotAlreadyResolved = "\x00ares"
+	slotGenID           = "\x00gid"
+	slotAsyncGenQueue   = "\x00agq"
+	slotBufData         = "\x00bdata"
+	slotViewBuf         = "\x00vbuf"
+	slotViewOff         = "\x00voff"
+	slotViewLen         = "\x00vlen"
+	slotViewKind        = "\x00vkind"
+	slotURLHref         = "\x00uhref"
+	slotURLParams       = "\x00uparams"
+	slotURLParamsOwner  = "\x00uowner"
 )
 
 // Iterator kinds stored in slotIterKind.
@@ -132,6 +193,11 @@ const (
 	iterKindMatchAll
 	iterKindGenerator
 	iterKindCustom
+	iterKindTypedArray
+	iterKindAsyncFromSync
+	iterKindURLParamsEntries
+	iterKindURLParamsKeys
+	iterKindURLParamsValues
 )
 
 const (
@@ -167,6 +233,7 @@ type callFrame struct {
 	locals      []value.Value // local slots (captured slots hold InternalRef(KindBoxCell))
 	isNew       bool
 	newObj      value.Value // newly allocated object for `new fn(...)`
+	newTarget   value.Value // constructor passed to `new` (for derived class super() prototype)
 	suspendID   int32       // >= 0 if running an async or generator SuspendedFrame, -1 otherwise
 }
 
@@ -226,8 +293,24 @@ type hotAtoms struct {
 	slotIterKind    uint32
 	slotIterTarget  uint32
 	slotIterIndex   uint32
-	slotPromiseID   uint32
-	slotGenID       uint32
+	slotPromiseID       uint32
+	slotAlreadyResolved uint32
+	slotGenID           uint32
+	slotAsyncGenQueue   uint32
+	slotBufData         uint32
+	slotViewBuf         uint32
+	slotViewOff         uint32
+	slotViewLen         uint32
+	slotViewKind        uint32
+	slotURLHref         uint32
+	slotURLParams       uint32
+	slotURLParamsOwner  uint32
+}
+
+type cachedUnit struct {
+	unit       *compiler.CompiledUnit
+	protoID    uint16
+	registered bool
 }
 
 // jsThrowSignal is an internal Go error sentinel indicating a guest JS exception was thrown.
@@ -254,7 +337,7 @@ type VM struct {
 	protos  []*compiler.FuncProto
 	atoms   hotAtoms
 
-	unitCache  map[string]*compiler.CompiledUnit
+	unitCache  map[string]cachedUnit
 	regexCache map[string]*regexp.Regexp
 	regexOrder []string
 
@@ -269,11 +352,13 @@ type VM struct {
 	stepCount uint32
 
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
-	promises         []*promiseRecord
-	microtasks       []microtask
-	suspended        []*SuspendedFrame
-	pendingHostCalls []PendingHostCall
-	nextHostCallID   uint32
+	promises             []*promiseRecord
+	microtasks           []microtask
+	suspended            []*SuspendedFrame
+	pendingHostCalls     []PendingHostCall
+	pendingRejectCheck   []int32
+	onUnhandledRejection func(vm *VM, reason value.Value)
+	nextHostCallID       uint32
 	topPromiseID     int32
 	lastResult       value.Value
 	exited           bool
@@ -311,7 +396,7 @@ func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 		stack:        make([]value.Value, 0, 128),
 		tryStack:     make([]tryHandler, 0, 8),
 		pending:      make([]pendingCompletion, 0, 4),
-		unitCache:    make(map[string]*compiler.CompiledUnit),
+		unitCache:    make(map[string]cachedUnit),
 		regexCache:   make(map[string]*regexp.Regexp),
 		topPromiseID: -1,
 		lastResult:   value.Undefined(),
@@ -372,7 +457,17 @@ func (vm *VM) initHotAtoms() error {
 		{&vm.atoms.slotIterTarget, slotIterTarget},
 		{&vm.atoms.slotIterIndex, slotIterIndex},
 		{&vm.atoms.slotPromiseID, slotPromiseID},
+		{&vm.atoms.slotAlreadyResolved, slotAlreadyResolved},
 		{&vm.atoms.slotGenID, slotGenID},
+		{&vm.atoms.slotAsyncGenQueue, slotAsyncGenQueue},
+		{&vm.atoms.slotBufData, slotBufData},
+		{&vm.atoms.slotViewBuf, slotViewBuf},
+		{&vm.atoms.slotViewOff, slotViewOff},
+		{&vm.atoms.slotViewLen, slotViewLen},
+		{&vm.atoms.slotViewKind, slotViewKind},
+		{&vm.atoms.slotURLHref, slotURLHref},
+		{&vm.atoms.slotURLParams, slotURLParams},
+		{&vm.atoms.slotURLParamsOwner, slotURLParamsOwner},
 	}
 	for _, p := range pairs {
 		if err := intern(p.dst, p.s); err != nil {
@@ -382,8 +477,8 @@ func (vm *VM) initHotAtoms() error {
 	return nil
 }
 
-func (vm *VM) hotAtomPtrs() [29]*uint32 {
-	return [29]*uint32{
+func (vm *VM) hotAtomPtrs() [39]*uint32 {
+	return [39]*uint32{
 		&vm.atoms.empty,
 		&vm.atoms.length,
 		&vm.atoms.size,
@@ -412,8 +507,60 @@ func (vm *VM) hotAtomPtrs() [29]*uint32 {
 		&vm.atoms.slotIterTarget,
 		&vm.atoms.slotIterIndex,
 		&vm.atoms.slotPromiseID,
+		&vm.atoms.slotAlreadyResolved,
 		&vm.atoms.slotGenID,
+		&vm.atoms.slotAsyncGenQueue,
+		&vm.atoms.slotBufData,
+		&vm.atoms.slotViewBuf,
+		&vm.atoms.slotViewOff,
+		&vm.atoms.slotViewLen,
+		&vm.atoms.slotViewKind,
+		&vm.atoms.slotURLHref,
+		&vm.atoms.slotURLParams,
+		&vm.atoms.slotURLParamsOwner,
 	}
+}
+
+var hotAtomNames = [39]string{
+	"",
+	"length",
+	"size",
+	"source",
+	"flags",
+	"global",
+	"ignoreCase",
+	"multiline",
+	"sticky",
+	"lastIndex",
+	"name",
+	"message",
+	"stack",
+	"prototype",
+	"constructor",
+	slotNativeID,
+	slotBoundTarget,
+	slotBoundThis,
+	slotBoundArgs,
+	slotRegexSource,
+	slotRegexFlags,
+	slotMapEntries,
+	slotSetEntries,
+	slotDateMs,
+	slotIterKind,
+	slotIterTarget,
+	slotIterIndex,
+	slotPromiseID,
+	slotAlreadyResolved,
+	slotGenID,
+	slotAsyncGenQueue,
+	slotBufData,
+	slotViewBuf,
+	slotViewOff,
+	slotViewLen,
+	slotViewKind,
+	slotURLHref,
+	slotURLParams,
+	slotURLParamsOwner,
 }
 
 func (vm *VM) lookupHotAtom(name string) (uint32, bool) {
@@ -472,8 +619,28 @@ func (vm *VM) lookupHotAtom(name string) (uint32, bool) {
 		return vm.atoms.slotIterIndex, true
 	case slotPromiseID:
 		return vm.atoms.slotPromiseID, true
+	case slotAlreadyResolved:
+		return vm.atoms.slotAlreadyResolved, true
 	case slotGenID:
 		return vm.atoms.slotGenID, true
+	case slotAsyncGenQueue:
+		return vm.atoms.slotAsyncGenQueue, true
+	case slotBufData:
+		return vm.atoms.slotBufData, true
+	case slotViewBuf:
+		return vm.atoms.slotViewBuf, true
+	case slotViewOff:
+		return vm.atoms.slotViewOff, true
+	case slotViewLen:
+		return vm.atoms.slotViewLen, true
+	case slotViewKind:
+		return vm.atoms.slotViewKind, true
+	case slotURLHref:
+		return vm.atoms.slotURLHref, true
+	case slotURLParams:
+		return vm.atoms.slotURLParams, true
+	case slotURLParamsOwner:
+		return vm.atoms.slotURLParamsOwner, true
 	default:
 		return arena.NullOffset, false
 	}
@@ -570,11 +737,15 @@ func (vm *VM) getWellKnown(idx uint32) uint32 {
 }
 
 func (vm *VM) setWellKnown(idx uint32, off uint32) {
+	vm.setWellKnownVal(idx, value.ObjectRef(off))
+}
+
+func (vm *VM) setWellKnownVal(idx uint32, v value.Value) {
 	arr := vm.arena.GetRoot(arena.RootUser0)
 	if arr == arena.NullOffset {
 		return
 	}
-	vm.arena.ValueArraySet(arr, idx, value.ObjectRef(off))
+	vm.arena.ValueArraySet(arr, idx, v)
 }
 
 func (vm *VM) getTemplateOff(protoID uint16) uint32 {
@@ -616,6 +787,12 @@ func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
 				vm.arena.ValueArraySet(constsOff, uint32(i), value.StringRef(sOff))
 			case compiler.ConstFloat64:
 				vm.arena.ValueArraySet(constsOff, uint32(i), value.NumberOrInt32(c.Float64))
+			case compiler.ConstBigInt:
+				biVal, err := vm.allocBigIntFromDecimal(c.Str)
+				if err != nil {
+					return 0, err
+				}
+				vm.arena.ValueArraySet(constsOff, uint32(i), biVal)
 			}
 		}
 	}
@@ -729,6 +906,7 @@ func (vm *VM) collectGC() {
 		addOff(f.constsOff)
 		addVal(f.thisVal)
 		addVal(f.newObj)
+		addVal(f.newTarget)
 		for _, lv := range f.locals {
 			addVal(lv)
 		}
@@ -779,7 +957,13 @@ func (vm *VM) collectGC() {
 		}
 	}
 	for _, sf := range vm.suspended {
-		if sf == nil || sf.State == SuspendCompleted || sf.State == SuspendRunning {
+		if sf == nil || sf.State == SuspendCompleted {
+			continue
+		}
+		if sf.State == SuspendRunning {
+			if sf.Kind == SuspendAsyncGenerator || sf.DelegatedIter.IsRef() {
+				addVal(sf.DelegatedIter)
+			}
 			continue
 		}
 		addOff(sf.ClosureOff)
@@ -823,6 +1007,7 @@ func (vm *VM) collectGC() {
 			}
 			f.thisVal = remapVal(f.thisVal)
 			f.newObj = remapVal(f.newObj)
+			f.newTarget = remapVal(f.newTarget)
 			for j := range f.locals {
 				f.locals[j] = remapVal(f.locals[j])
 			}
@@ -833,9 +1018,17 @@ func (vm *VM) collectGC() {
 		for _, p := range vm.pinnedVals {
 			*p = remapVal(*p)
 		}
-		for _, p := range vm.pinnedOffs {
-			if *p != arena.NullOffset {
-				*p = remap(*p)
+		var remappedOffPtrs map[*uint32]struct{}
+		if len(vm.pinnedOffs) > 0 {
+			remappedOffPtrs = make(map[*uint32]struct{}, len(vm.pinnedOffs))
+			for _, p := range vm.pinnedOffs {
+				if _, done := remappedOffPtrs[p]; done {
+					continue
+				}
+				remappedOffPtrs[p] = struct{}{}
+				if *p != arena.NullOffset {
+					*p = remap(*p)
+				}
 			}
 		}
 		for _, p := range atomPtrs {
@@ -852,7 +1045,7 @@ func (vm *VM) collectGC() {
 			r.onFinally = remapVal(r.onFinally)
 			if r.combinator != nil && !remappedCombinators[r.combinator] {
 				remappedCombinators[r.combinator] = true
-				if r.combinator.resultsArrOff != arena.NullOffset {
+				if _, already := remappedOffPtrs[&r.combinator.resultsArrOff]; !already && r.combinator.resultsArrOff != arena.NullOffset {
 					r.combinator.resultsArrOff = remap(r.combinator.resultsArrOff)
 				}
 			}
@@ -877,7 +1070,13 @@ func (vm *VM) collectGC() {
 			remapReaction(&mt.reaction)
 		}
 		for _, sf := range vm.suspended {
-			if sf == nil || sf.State == SuspendCompleted || sf.State == SuspendRunning {
+			if sf == nil || sf.State == SuspendCompleted {
+				continue
+			}
+			if sf.State == SuspendRunning {
+				if sf.Kind == SuspendAsyncGenerator || sf.DelegatedIter.IsRef() {
+					sf.DelegatedIter = remapVal(sf.DelegatedIter)
+				}
 				continue
 			}
 			if sf.ClosureOff != arena.NullOffset {
@@ -1060,6 +1259,54 @@ func (vm *VM) objectSet(objOff, keyAtom uint32, val value.Value) error {
 	return err
 }
 
+func (vm *VM) objectDefineProp(objOff, keyAtom uint32, val value.Value, flags uint32) error {
+	if err := vm.chargeFuel(1); err != nil {
+		return err
+	}
+	u1 := vm.pinOff(&objOff)
+	defer u1()
+	u2 := vm.pinOff(&keyAtom)
+	defer u2()
+	u3 := vm.pinVal(&val)
+	defer u3()
+	err := vm.arena.ObjectDefineProp(objOff, keyAtom, val, flags)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		err = vm.arena.ObjectDefineProp(objOff, keyAtom, val, flags)
+	}
+	return err
+}
+
+func (vm *VM) allocSymbol(descAtom uint32, flags uint16) (uint32, error) {
+	if err := vm.chargeFuel(1); err != nil {
+		return arena.NullOffset, err
+	}
+	u1 := vm.pinOff(&descAtom)
+	defer u1()
+	off, err := vm.arena.AllocSymbol(descAtom, flags)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocSymbol(descAtom, flags)
+	}
+	return off, err
+}
+
+func (vm *VM) allocAccessor(getter, setter uint32) (uint32, error) {
+	if err := vm.chargeFuel(1); err != nil {
+		return arena.NullOffset, err
+	}
+	u1 := vm.pinOff(&getter)
+	defer u1()
+	u2 := vm.pinOff(&setter)
+	defer u2()
+	off, err := vm.arena.AllocAccessor(getter, setter)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocAccessor(getter, setter)
+	}
+	return off, err
+}
+
 func (vm *VM) objectSetName(objOff uint32, name string, val value.Value) error {
 	u1 := vm.pinOff(&objOff)
 	defer u1()
@@ -1076,6 +1323,8 @@ func (vm *VM) objectGetName(objOff uint32, name string) (value.Value, bool) {
 	if atom, ok := vm.lookupHotAtom(name); ok && atom != arena.NullOffset {
 		return vm.arena.ObjectGet(objOff, atom)
 	}
+	u := vm.pinOff(&objOff)
+	defer u()
 	keyAtom, err := vm.internString(name)
 	if err != nil {
 		return value.Undefined(), false
@@ -1128,6 +1377,8 @@ func (vm *VM) newErrorObject(kind string, msg string) (value.Value, error) {
 		proto = vm.getWellKnown(wkSyntaxErrorProto)
 	case "ReferenceError":
 		proto = vm.getWellKnown(wkReferenceErrorProto)
+	case "AggregateError":
+		proto = vm.getWellKnown(wkAggregateErrorProto)
 	default:
 		kind = "Error"
 		proto = vm.arena.GetRoot(arena.RootErrorProto)
@@ -1163,6 +1414,21 @@ func (vm *VM) newErrorObject(kind string, msg string) (value.Value, error) {
 		return value.Undefined(), err
 	}
 	return value.ObjectRef(objOff), nil
+}
+
+func (vm *VM) newAggregateErrorObject(errorsArrOff uint32, msg string) (value.Value, error) {
+	uArr := vm.pinOff(&errorsArrOff)
+	defer uArr()
+	errVal, err := vm.newErrorObject("AggregateError", msg)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uErr := vm.pinVal(&errVal)
+	defer uErr()
+	if err := vm.objectSetName(errVal.RefOffset(), "errors", value.ObjectRef(errorsArrOff)); err != nil {
+		return value.Undefined(), err
+	}
+	return errVal, nil
 }
 
 func (vm *VM) formatStackTrace(name, msg string) string {

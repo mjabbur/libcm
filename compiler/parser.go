@@ -96,6 +96,8 @@ type parser struct {
 	curScopeID int
 	cfStack    []*cfEntry
 	tempSeq    int
+	classStack []*classContext
+	superStack []superContext
 }
 
 func (p *parser) pushCF(e *cfEntry) {
@@ -319,7 +321,7 @@ func (p *parser) parseStmt(captureResult bool) error {
 	case TokEnum:
 		return p.unsupportedErr("TypeScript 'enum' is not supported")
 	case TokClass:
-		return p.unsupportedErr("'class' declarations are not supported in v1")
+		return p.parseClassDecl()
 	case TokDebugger:
 		if err := p.advance(); err != nil {
 			return err
@@ -397,6 +399,15 @@ func (p *parser) parseStmt(captureResult bool) error {
 			}
 			if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
 				return p.unsupportedErr("TypeScript 'namespace' is not supported")
+			}
+			p.restore(cp)
+		case "abstract":
+			cp := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if p.cur.Kind == TokClass && !p.cur.LineTerminatorBefore {
+				return p.parseClassDecl()
 			}
 			p.restore(cp)
 		case "using":
@@ -963,8 +974,15 @@ func (p *parser) parseForStmt(label string) error {
 	if err := p.advance(); err != nil { // consume 'for'
 		return err
 	}
+	isForAwait := false
 	if p.cur.Kind == TokAwait {
-		return p.unsupportedErr("'for await' loops are not supported")
+		if !p.fn.IsAsync {
+			return p.syntaxErr("'for await' is only valid in async functions")
+		}
+		isForAwait = true
+		if err := p.advance(); err != nil {
+			return err
+		}
 	}
 	if err := p.expect(TokLParen); err != nil {
 		return err
@@ -1008,10 +1026,16 @@ func (p *parser) parseForStmt(label string) error {
 		}
 		if (p.cur.Kind == TokIdent && p.cur.Lit == "of") || p.cur.Kind == TokIn {
 			isForIn := p.cur.Kind == TokIn
+			if isForAwait && isForIn {
+				return p.syntaxErr("'for await' cannot be used with 'in'")
+			}
 			if err := p.advance(); err != nil {
 				return err
 			}
-			return p.parseForEachLoop(label, patCP, declKind, true, isForIn, line)
+			return p.parseForEachLoop(label, patCP, declKind, true, isForIn, isForAwait, line)
+		}
+		if isForAwait {
+			return p.syntaxErr("expected 'of' in 'for await' loop")
 		}
 		// Classic `for (const/let/var ...; cond; post)`
 		p.restore(headerCP)
@@ -1021,7 +1045,10 @@ func (p *parser) parseForStmt(label string) error {
 		if err := p.parseVarDeclList(declKind, false); err != nil {
 			return err
 		}
-		if err := p.expect(TokSemi); err != nil {
+		if isForAwait {
+		return p.syntaxErr("expected 'of' in 'for await' loop")
+	}
+	if err := p.expect(TokSemi); err != nil {
 			return err
 		}
 		return p.parseClassicForTail(label, line, declKind == varLet)
@@ -1047,10 +1074,16 @@ func (p *parser) parseForStmt(label string) error {
 			}
 			if (p.cur.Kind == TokIdent && p.cur.Lit == "of") || p.cur.Kind == TokIn {
 				isForIn := p.cur.Kind == TokIn
+				if isForAwait && isForIn {
+					return p.syntaxErr("'for await' cannot be used with 'in'")
+				}
 				if err := p.advance(); err != nil {
 					return err
 				}
-				return p.parseForEachLoop(label, patCP, varVar, false, isForIn, line)
+				return p.parseForEachLoop(label, patCP, varVar, false, isForIn, isForAwait, line)
+			}
+			if isForAwait {
+				return p.syntaxErr("expected 'of' in 'for await' loop")
 			}
 			p.restore(patCP)
 		}
@@ -1059,13 +1092,16 @@ func (p *parser) parseForStmt(label string) error {
 		}
 		p.fn.emitOp(OpPop, line)
 	}
+	if isForAwait {
+		return p.syntaxErr("expected 'of' in 'for await' loop")
+	}
 	if err := p.expect(TokSemi); err != nil {
 		return err
 	}
 	return p.parseClassicForTail(label, line, false)
 }
 
-func (p *parser) parseForEachLoop(label string, patCP parserCheckpoint, declKind varKind, isDecl bool, isForIn bool, line uint32) error {
+func (p *parser) parseForEachLoop(label string, patCP parserCheckpoint, declKind varKind, isDecl bool, isForIn bool, isForAwait bool, line uint32) error {
 	if isForIn {
 		if err := p.parseExpr(); err != nil {
 			return err
@@ -1082,6 +1118,8 @@ func (p *parser) parseForEachLoop(label string, patCP parserCheckpoint, declKind
 
 	if isForIn {
 		p.fn.emitOp(OpForInInit, line)
+	} else if isForAwait {
+		p.fn.emitOp(OpGetAsyncIter, line)
 	} else {
 		p.fn.emitOp(OpGetIter, line)
 	}
@@ -1094,6 +1132,10 @@ func (p *parser) parseForEachLoop(label string, patCP parserCheckpoint, declKind
 	p.fn.emitOp(OpDup, line)
 	if isForIn {
 		p.fn.emitOp(OpForInNext, line) // [iter, key, done]
+	} else if isForAwait {
+		p.fn.emitOp(OpAsyncIterNext, line) // [iter, nextPromise]
+		p.fn.emitOp(OpAwait, line)         // [iter, resultObj]
+		p.fn.emitOp(OpIterResult, line)    // [iter, val, done]
 	} else {
 		p.fn.emitOp(OpIterNext, line) // [iter, val, done]
 	}
@@ -1536,9 +1578,6 @@ func (p *parser) parseFuncDecl(isAsync bool) error {
 	}
 	isGen := false
 	if p.cur.Kind == TokStar {
-		if isAsync {
-			return p.unsupportedErr("'async function*' async generators are not supported")
-		}
 		isGen = true
 		if err := p.advance(); err != nil {
 			return err
@@ -1575,9 +1614,14 @@ func (p *parser) parseFuncDecl(isAsync bool) error {
 // parseFuncBody compiles `[<T>](params)[: RetType] { body }` (or arrow `=> expr|{body}`)
 // into a new child FuncProto and returns its index in p.fn.ChildFuncs.
 func (p *parser) parseFuncBody(name string, isAsync, isGen, isArrow bool) (uint16, error) {
+	return p.parseFuncBodyEx(name, isAsync, isGen, isArrow, isArrow)
+}
+
+func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper bool) (uint16, error) {
 	parentFn := p.fn
 	parentScope := p.curScopeID
 	parentCF := p.cfStack
+	parentSuper := p.superStack
 
 	child := newFuncProto(name, parentFn)
 	child.IsAsync = isAsync
@@ -1594,10 +1638,14 @@ func (p *parser) parseFuncBody(name string, isAsync, isGen, isArrow bool) (uint1
 	p.fn = child
 	p.curScopeID = 0
 	p.cfStack = nil
+	if !keepSuper {
+		p.superStack = nil
+	}
 	defer func() {
 		p.fn = parentFn
 		p.curScopeID = parentScope
 		p.cfStack = parentCF
+		p.superStack = parentSuper
 	}()
 
 	// Optional TS generic type parameters `<T, K extends keyof T>`
@@ -1692,7 +1740,19 @@ func (p *parser) parseParamList(fn *FuncProto) error {
 			}
 		}
 
-		// Optional TS parameter accessibility modifiers (rare, harmless to skip)
+		// Optional TS parameter accessibility/readonly modifiers (e.g. `constructor(public readonly x: number)`)
+		for !isRest && p.cur.Kind == TokIdent && (p.cur.Lit == "public" || p.cur.Lit == "private" || p.cur.Lit == "protected" || p.cur.Lit == "readonly" || p.cur.Lit == "override") {
+			cp := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if p.cur.Kind == TokIdent {
+				continue
+			}
+			p.restore(cp)
+			break
+		}
+
 		switch p.cur.Kind {
 		case TokIdent:
 			name := p.cur.Lit

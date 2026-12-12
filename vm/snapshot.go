@@ -2,6 +2,7 @@ package vm
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"regexp"
 
@@ -46,7 +47,7 @@ type PromiseSnapshot struct {
 	State     uint8
 	Result    value.Value
 	Handled   bool
-	Resolved  bool
+	Reported  bool
 	Reactions []ReactionSnapshot
 }
 
@@ -101,6 +102,7 @@ type PendingHostCallSnapshot struct {
 // SnapshotState holds the complete serializable state of a VM paused at StatusIdle.
 type SnapshotState struct {
 	ScriptHash        [32]byte
+	ABIFingerprint    [32]byte
 	ScriptMode        compiler.CompileMode
 	ProtoCount        uint32
 	ScriptProtoBase   uint32
@@ -109,7 +111,7 @@ type SnapshotState struct {
 
 	Arena arena.Snapshot
 
-	HotAtoms       [29]uint32
+	HotAtoms       [39]uint32
 	Combinators    []CombinatorSnapshot
 	Promises       []PromiseSnapshot
 	Suspended      []SuspendedFrameSnapshot
@@ -122,6 +124,48 @@ type SnapshotState struct {
 	FuelUsed       uint64
 	FuelLimit      uint64
 	StepCount      uint32
+}
+
+// computeABIFingerprint computes a deterministic SHA-256 digest of the executable
+// ABI: bytecode ISA/opcode table + compiler version tag, compile mode, stdlib
+// native identities/count, and pre-bound prelude proto bytecode layouts.
+func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProtoCount uint32) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+
+	isa := compiler.BytecodeABIDigest()
+	h.Write(isa[:])
+
+	buf[0] = byte(scriptMode)
+	h.Write(buf[:1])
+
+	binary.LittleEndian.PutUint32(buf[0:4], vm.stdlibNativeCount)
+	h.Write(buf[:4])
+	limit := int(vm.stdlibNativeCount)
+	if limit > len(vm.natives) {
+		limit = len(vm.natives)
+	}
+	for i := 0; i < limit; i++ {
+		ne := vm.natives[i]
+		buf[0] = byte(ne.kind)
+		binary.LittleEndian.PutUint32(buf[1:5], uint32(len(ne.name)))
+		h.Write(buf[:5])
+		h.Write([]byte(ne.name))
+	}
+
+	pCount := int(preludeProtoCount)
+	if pCount > len(vm.protos) {
+		pCount = len(vm.protos)
+	}
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(pCount))
+	h.Write(buf[:4])
+	for i := 0; i < pCount; i++ {
+		compiler.HashFuncProto(h, vm.protos[i])
+	}
+
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 // ExportIdleState captures a deterministic, self-contained SnapshotState from a VM
@@ -158,7 +202,7 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 	}
 
 	// Capture hot atom offsets in fixed order.
-	var hotAtoms [29]uint32
+	var hotAtoms [39]uint32
 	for i, p := range vm.hotAtomPtrs() {
 		hotAtoms[i] = *p
 	}
@@ -178,7 +222,7 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 			State:    uint8(pr.state),
 			Result:   pr.result,
 			Handled:  pr.handled,
-			Resolved: pr.resolved,
+			Reported: pr.reported,
 		}
 		if len(pr.reactions) > 0 {
 			ps.Reactions = make([]ReactionSnapshot, len(pr.reactions))
@@ -288,6 +332,7 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 
 	return &SnapshotState{
 		ScriptHash:        vm.scriptHash,
+		ABIFingerprint:    vm.computeABIFingerprint(vm.scriptMode, vm.scriptProtoBase),
 		ScriptMode:        vm.scriptMode,
 		ProtoCount:        uint32(len(vm.protos)),
 		ScriptProtoBase:   vm.scriptProtoBase,
@@ -330,7 +375,12 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		return fmt.Errorf("%w: script source hash does not match snapshot", libcm.ErrSnapshotMismatch)
 	}
 
-	// 2. Verify stdlib native ABI count and pre-bound prelude proto count match.
+	// 2. Verify stdlib native ABI count, pre-bound prelude proto count, compile mode,
+	// and full executable ABI fingerprint match.
+	if compileOpts != nil && compileOpts.Mode != state.ScriptMode {
+		return fmt.Errorf("%w: compile mode override %d != snapshot script mode %d",
+			libcm.ErrSnapshotMismatch, compileOpts.Mode, state.ScriptMode)
+	}
 	if state.StdlibNativeCount != vm.stdlibNativeCount {
 		return fmt.Errorf("%w: stdlib native count %d != expected %d",
 			libcm.ErrSnapshotMismatch, state.StdlibNativeCount, vm.stdlibNativeCount)
@@ -339,11 +389,15 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		return fmt.Errorf("%w: pre-existing proto count %d != snapshot scriptProtoBase %d",
 			libcm.ErrSnapshotMismatch, len(vm.protos), state.ScriptProtoBase)
 	}
+	gotABI := vm.computeABIFingerprint(state.ScriptMode, uint32(len(vm.protos)))
+	if gotABI != state.ABIFingerprint {
+		return fmt.Errorf("%w: executable ABI fingerprint mismatch", libcm.ErrSnapshotMismatch)
+	}
 
 	// 3. Recompile scriptSource to rebuild user script protos in identical DFS order without touching the arena.
 	opts := compiler.CompileOptions{Mode: state.ScriptMode}
 	if compileOpts != nil {
-		opts = *compileOpts
+		opts.Filename = compileOpts.Filename
 	}
 	unit, err := compiler.Compile(scriptSource, opts)
 	if err != nil {
@@ -418,7 +472,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		if !v.IsRef() {
 			return true
 		}
-		if v.Tag() > value.TagInternal {
+		if v.Tag() > value.TagBigInt {
 			return false
 		}
 		off := v.RefOffset()
@@ -432,10 +486,25 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		if v.IsString() {
 			return k == arena.KindString
 		}
+		if v.IsSymbol() {
+			return k == arena.KindSymbol
+		}
+		if v.IsBigInt() {
+			return k == arena.KindBigInt
+		}
 		if v.IsObject() {
 			return k == arena.KindObject || k == arena.KindArray || k == arena.KindClosure
 		}
-		return true
+		if v.IsInternal() {
+			switch k {
+			case arena.KindValueArray, arena.KindByteArray, arena.KindPropTable, arena.KindBoxCell,
+				arena.KindFuncTemplate, arena.KindFrameSlice, arena.KindHostCall, arena.KindAccessor:
+				return true
+			default:
+				return false
+			}
+		}
+		return false
 	}
 
 	// 5b. Validate every KindFuncTemplate cell in the arena references a valid proto and handles.
@@ -458,11 +527,14 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		off += sz
 	}
 
-	// 6. Validate hot atom offsets point to KindString cells and LastResult is a valid ref.
+	// 6. Validate hot atom offsets point to expected KindString cells and LastResult is a valid ref.
 	for i, off := range state.HotAtoms {
-		if !validCell(off, arena.KindString) {
+		if !validCell(off, arena.KindString) || newArena.ReadString(off) != hotAtomNames[i] {
 			return fmt.Errorf("%w: invalid hotAtom[%d] offset %d", libcm.ErrSnapshotCorrupt, i, off)
 		}
+	}
+	if err := validateRestoredObjects(newArena, state.HotAtoms, validCell); err != nil {
+		return err
 	}
 	if !validValRef(state.LastResult) {
 		return fmt.Errorf("%w: invalid lastResult value reference", libcm.ErrSnapshotCorrupt)
@@ -506,12 +578,12 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			state:    promiseState(ps.State),
 			result:   ps.Result,
 			handled:  ps.Handled,
-			resolved: ps.Resolved,
+			reported: ps.Reported,
 		}
 		if len(ps.Reactions) > 0 {
 			pr.reactions = make([]promiseReaction, len(ps.Reactions))
 			for j, rs := range ps.Reactions {
-				if rs.Kind > uint8(reactRace) {
+				if rs.Kind > uint8(reactAsyncGenYield) {
 					return fmt.Errorf("%w: promise[%d].reaction[%d] invalid kind %d", libcm.ErrSnapshotCorrupt, i, j, rs.Kind)
 				}
 				if !validValRef(rs.OnFulfilled) || !validValRef(rs.OnRejected) || !validValRef(rs.OnFinally) {
@@ -519,13 +591,13 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				}
 				var comb *promiseCombinator
 				switch reactionKind(rs.Kind) {
-				case reactAll, reactAllSettled, reactRace:
+				case reactAll, reactAllSettled, reactRace, reactAny:
 					if rs.CombinatorRef < 0 || int(rs.CombinatorRef) >= len(combs) {
 						return fmt.Errorf("%w: promise[%d].reaction[%d] missing/invalid combinator ref %d",
 							libcm.ErrSnapshotCorrupt, i, j, rs.CombinatorRef)
 					}
 					comb = combs[rs.CombinatorRef]
-					if (reactionKind(rs.Kind) == reactAll || reactionKind(rs.Kind) == reactAllSettled) && comb.resultsArrOff == arena.NullOffset {
+					if (reactionKind(rs.Kind) == reactAll || reactionKind(rs.Kind) == reactAllSettled || reactionKind(rs.Kind) == reactAny) && comb.resultsArrOff == arena.NullOffset {
 						return fmt.Errorf("%w: promise[%d].reaction[%d] combinator missing results array",
 							libcm.ErrSnapshotCorrupt, i, j)
 					}
@@ -540,6 +612,15 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 					if rs.AsyncFrameID < 0 || int(rs.AsyncFrameID) >= len(state.Suspended) || !state.Suspended[rs.AsyncFrameID].Present {
 						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid asyncFrameID %d",
 							libcm.ErrSnapshotCorrupt, i, j, rs.AsyncFrameID)
+					}
+				case reactAsyncGenYield:
+					if rs.AsyncFrameID < 0 || int(rs.AsyncFrameID) >= len(state.Suspended) || !state.Suspended[rs.AsyncFrameID].Present {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid asyncFrameID %d",
+							libcm.ErrSnapshotCorrupt, i, j, rs.AsyncFrameID)
+					}
+					if rs.ChildPID >= 0 && (int(rs.ChildPID) >= len(state.Promises) || !state.Promises[rs.ChildPID].Present) {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid childPID %d",
+							libcm.ErrSnapshotCorrupt, i, j, rs.ChildPID)
 					}
 				default:
 					if rs.CombinatorRef >= 0 {
@@ -575,11 +656,11 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		if !sfs.Present {
 			continue
 		}
-		if sfs.Kind > uint8(SuspendGenerator) || sfs.State > uint8(SuspendCompleted) {
+		if sfs.Kind > uint8(SuspendAsyncGenerator) || sfs.State > uint8(SuspendDelegating) {
 			return fmt.Errorf("%w: suspended[%d] invalid kind/state (%d/%d)", libcm.ErrSnapshotCorrupt, i, sfs.Kind, sfs.State)
 		}
-		if sfs.State == uint8(SuspendRunning) {
-			return fmt.Errorf("%w: suspended[%d] cannot have SuspendRunning state at StatusIdle", libcm.ErrSnapshotCorrupt, i)
+		if sfs.State == uint8(SuspendRunning) || sfs.State == uint8(SuspendDelegating) {
+			return fmt.Errorf("%w: suspended[%d] cannot have active running/delegating state at StatusIdle", libcm.ErrSnapshotCorrupt, i)
 		}
 		if int(sfs.ProtoID) >= len(allProtos) {
 			return fmt.Errorf("%w: suspended[%d] protoID %d out of range (%d)",
@@ -610,6 +691,14 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			if sfs.Kind == uint8(SuspendAsync) {
 				if sfs.PromiseID < 0 || int(sfs.PromiseID) >= len(promises) || promises[sfs.PromiseID] == nil {
 					return fmt.Errorf("%w: suspended[%d] invalid promiseID %d", libcm.ErrSnapshotCorrupt, i, sfs.PromiseID)
+				}
+			} else if sfs.Kind == uint8(SuspendAsyncGenerator) {
+				if sfs.PromiseID != -1 && (sfs.PromiseID < 0 || int(sfs.PromiseID) >= len(promises) || promises[sfs.PromiseID] == nil) {
+					return fmt.Errorf("%w: suspended[%d] invalid async generator promiseID %d", libcm.ErrSnapshotCorrupt, i, sfs.PromiseID)
+				}
+				if !sfs.DelegatedIter.IsObject() || newArena.CellKindOf(sfs.DelegatedIter.RefOffset()) != arena.KindObject ||
+					(newArena.CellFlagsOf(sfs.DelegatedIter.RefOffset())&objFlagAsyncGen) == 0 {
+					return fmt.Errorf("%w: suspended[%d] async generator missing valid DelegatedIter object", libcm.ErrSnapshotCorrupt, i)
 				}
 			}
 			for j, lv := range sfs.Locals {
@@ -756,6 +845,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.promises = promises
 	vm.suspended = suspended
 	vm.pendingHostCalls = pendingCalls
+	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
 	vm.nextHostCallID = state.NextHostCallID
 	vm.topPromiseID = state.TopPromiseID
 	vm.lastResult = state.LastResult
@@ -769,12 +859,90 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 	vm.stepCount = state.StepCount
 
-	vm.unitCache = make(map[string]*compiler.CompiledUnit)
+	vm.unitCache = make(map[string]cachedUnit)
 	vm.regexCache = make(map[string]*regexp.Regexp)
 	vm.regexOrder = nil
 
 	vm.status = StatusIdle
 	return vm.assertIdleInvariant()
+}
+
+func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCell func(uint32, arena.CellKind) bool) error {
+	asyncGenQueueAtom := hotAtoms[30]
+	bufDataAtom := hotAtoms[31]
+	viewBufAtom := hotAtoms[32]
+	viewOffAtom := hotAtoms[33]
+	viewLenAtom := hotAtoms[34]
+	viewKindAtom := hotAtoms[35]
+
+	for off := uint32(0); off < newArena.UsedBytes(); {
+		sz := newArena.CellSizeOf(off)
+		if newArena.CellKindOf(off) == arena.KindObject {
+			flags := newArena.CellFlagsOf(off)
+
+			bufDataVal, hasBufData := newArena.ObjectGet(off, bufDataAtom)
+			if hasBufData || (flags&objFlagArrayBuffer) != 0 {
+				if !hasBufData || !bufDataVal.IsInternal() || !validCell(bufDataVal.RefOffset(), arena.KindByteArray) {
+					return fmt.Errorf("%w: Object at %d has invalid slotBufData", libcm.ErrSnapshotCorrupt, off)
+				}
+			}
+
+			viewBufVal, hasViewBuf := newArena.ObjectGet(off, viewBufAtom)
+			if hasViewBuf || (flags&(objFlagTypedArray|objFlagDataView)) != 0 {
+				if !hasViewBuf || !viewBufVal.IsObject() || !validCell(viewBufVal.RefOffset(), arena.KindObject) {
+					return fmt.Errorf("%w: View object at %d has invalid slotViewBuf", libcm.ErrSnapshotCorrupt, off)
+				}
+				bufOff := viewBufVal.RefOffset()
+				if (newArena.CellFlagsOf(bufOff) & objFlagArrayBuffer) == 0 {
+					return fmt.Errorf("%w: View object at %d slotViewBuf %d is not an ArrayBuffer", libcm.ErrSnapshotCorrupt, off, bufOff)
+				}
+				baVal, hasBA := newArena.ObjectGet(bufOff, bufDataAtom)
+				if !hasBA || !baVal.IsInternal() || !validCell(baVal.RefOffset(), arena.KindByteArray) {
+					return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d without valid ByteArray", libcm.ErrSnapshotCorrupt, off, bufOff)
+				}
+				bufByteLen := newArena.ByteArrayLen(baVal.RefOffset())
+
+				offVal, hasOff := newArena.ObjectGet(off, viewOffAtom)
+				lenVal, hasLen := newArena.ObjectGet(off, viewLenAtom)
+				if !hasOff || !offVal.IsInt32() || offVal.AsInt32() < 0 || !hasLen || !lenVal.IsInt32() || lenVal.AsInt32() < 0 {
+					return fmt.Errorf("%w: View object at %d has invalid slotViewOff/slotViewLen", libcm.ErrSnapshotCorrupt, off)
+				}
+				viewOff := uint64(uint32(offVal.AsInt32()))
+				viewLen := uint64(uint32(lenVal.AsInt32()))
+
+				kindVal, hasKind := newArena.ObjectGet(off, viewKindAtom)
+				var viewByteLen uint64
+				if (flags&objFlagTypedArray) != 0 || hasKind {
+					if !hasKind || !kindVal.IsInt32() {
+						return fmt.Errorf("%w: TypedArray at %d missing/invalid slotViewKind", libcm.ErrSnapshotCorrupt, off)
+					}
+					k := kindVal.AsInt32()
+					if k < taUint8 || k > taFloat64 {
+						return fmt.Errorf("%w: TypedArray at %d invalid kind %d", libcm.ErrSnapshotCorrupt, off, k)
+					}
+					viewByteLen = viewLen * uint64(taSpecByKind(k).elemSize)
+				} else {
+					viewByteLen = viewLen
+				}
+				if viewOff+viewByteLen > uint64(bufByteLen) {
+					return fmt.Errorf("%w: View object at %d range [%d+%d] exceeds ArrayBuffer len %d",
+						libcm.ErrSnapshotCorrupt, off, viewOff, viewByteLen, bufByteLen)
+				}
+			}
+
+			agqVal, hasAGQ := newArena.ObjectGet(off, asyncGenQueueAtom)
+			if hasAGQ || (flags&objFlagAsyncGen) != 0 {
+				if !hasAGQ || !agqVal.IsInternal() || !validCell(agqVal.RefOffset(), arena.KindValueArray) {
+					return fmt.Errorf("%w: AsyncGenerator at %d has invalid slotAsyncGenQueue", libcm.ErrSnapshotCorrupt, off)
+				}
+				if newArena.ValueArrayLen(agqVal.RefOffset())%3 != 0 {
+					return fmt.Errorf("%w: AsyncGenerator at %d queue length not divisible by 3", libcm.ErrSnapshotCorrupt, off)
+				}
+			}
+		}
+		off += sz
+	}
+	return nil
 }
 
 func flattenProtos(fn *compiler.FuncProto, dst *[]*compiler.FuncProto) {

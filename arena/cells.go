@@ -28,6 +28,14 @@ const (
 	baDataOff  uint32 = 16
 	baBaseSize uint32 = 16
 
+	// KindBigInt: [header 8B][byteLen u32][sign u32][big-endian magnitude bytes...]
+	// sign: 0 = non-negative, 1 = negative. Zero is canonicalized as byteLen=0, sign=0.
+	biLenOff       uint32 = 8
+	biSignOff      uint32 = 12
+	biDataOff      uint32 = 16
+	biBaseSize     uint32 = 16
+	MaxBigIntBytes uint32 = 1 << 20 // 1 MiB cap to prevent BigInt memory DoS
+
 	// KindPropTable: [header 8B][count u32][cap u32][nextOrder u32][reserved u32][entries...]
 	// Entry (16B): [keyAtom u32][flags u32][val Value]
 	// Entry flags: low 8 bits = property flags, upper 24 bits = 1-based insertion order.
@@ -44,6 +52,29 @@ const (
 	propFlagLive   uint32 = 1 << 0
 	propOrderShift        = 8
 	maxPropOrder   uint32 = (1 << 24) - 1
+
+	// Exported property attribute flags stored in the low 8 bits of PropTable entry flags.
+	PropFlagLive         uint32 = 1 << 0
+	PropFlagWritable     uint32 = 1 << 1
+	PropFlagEnumerable   uint32 = 1 << 2
+	PropFlagConfigurable uint32 = 1 << 3
+	PropFlagAccessor     uint32 = 1 << 4 // entry value is InternalRef(KindAccessor)
+	PropFlagDefault             = PropFlagLive | PropFlagWritable | PropFlagEnumerable | PropFlagConfigurable
+
+	// KindSymbol header flags (stored in CellHeader flags uint16).
+	SymFlagHasDesc    uint16 = 1 << 0
+	SymFlagRegistered uint16 = 1 << 1
+	SymFlagPrivate    uint16 = 1 << 2
+
+	// KindSymbol: [header 8B][id u32][descAtom u32]
+	symIDOff    uint32 = 8
+	symDescOff  uint32 = 12
+	symCellSize uint32 = 16
+
+	// KindAccessor: [header 8B][getter u32][setter u32]
+	accGetterOff uint32 = 8
+	accSetterOff uint32 = 12
+	accCellSize  uint32 = 16
 
 	// KindObject: [header 8B][proto u32][propTable u32]
 	objProtoOff     uint32 = 8
@@ -71,11 +102,12 @@ const (
 	ftFlagsOff    uint32 = 30
 	ftCellSize    uint32 = 32
 
-	// KindClosure: [header 8B][template u32][upvalues u32][proto u32][reserved u32]
-	clTemplateOff uint32 = 8
-	clUpvaluesOff uint32 = 12
-	clProtoOff    uint32 = 16
-	clCellSize    uint32 = 24
+	// KindClosure: [header 8B][template u32][upvalues u32][proto u32][propTable u32]
+	clTemplateOff  uint32 = 8
+	clUpvaluesOff  uint32 = 12
+	clProtoOff     uint32 = 16
+	clPropTableOff uint32 = 20
+	clCellSize     uint32 = 24
 
 	// KindFrameSlice: [header 8B][count u32][reserved u32][Value * count]
 	fsCountOff uint32 = 8
@@ -385,6 +417,69 @@ func (a *Arena) ByteArrayLen(off uint32) uint32 {
 	return a.getU32(off + baLenOff)
 }
 
+// AllocZeroByteArray allocates a zero-initialized KindByteArray cell of byteLen bytes.
+func (a *Arena) AllocZeroByteArray(byteLen uint32) (uint32, error) {
+	if uint64(byteLen) > uint64(math.MaxUint32-baBaseSize-7) {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+	off, err := a.allocRaw(KindByteArray, baBaseSize+byteLen)
+	if err != nil {
+		return NullOffset, err
+	}
+	a.putU32(off+baLenOff, byteLen)
+	return off, nil
+}
+
+// ByteArraySlice returns a direct slice view into the KindByteArray payload in a.buf.
+// Callers MUST NOT retain this slice across arena allocations or GC cycles.
+func (a *Arena) ByteArraySlice(off uint32) []byte {
+	n := a.getU32(off + baLenOff)
+	return a.buf[off+baDataOff : off+baDataOff+n]
+}
+
+// ---- BigInt ----
+
+// AllocBigInt allocates a canonical KindBigInt cell from a sign flag and big-endian magnitude bytes.
+func (a *Arena) AllocBigInt(neg bool, mag []byte) (uint32, error) {
+	// Strip leading zero bytes for canonical representation.
+	i := 0
+	for i < len(mag) && mag[i] == 0 {
+		i++
+	}
+	mag = mag[i:]
+	if len(mag) == 0 {
+		neg = false
+	}
+	if uint64(len(mag)) > uint64(MaxBigIntBytes) {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+	byteLen := uint32(len(mag))
+	off, err := a.allocRaw(KindBigInt, biBaseSize+byteLen)
+	if err != nil {
+		return NullOffset, err
+	}
+	a.putU32(off+biLenOff, byteLen)
+	if neg {
+		a.putU32(off+biSignOff, 1)
+	} else {
+		a.putU32(off+biSignOff, 0)
+	}
+	copy(a.buf[off+biDataOff:off+biDataOff+byteLen], mag)
+	return off, nil
+}
+
+// BigIntSign reports whether the KindBigInt cell at off is negative.
+func (a *Arena) BigIntSign(off uint32) bool {
+	return a.getU32(off+biSignOff) != 0
+}
+
+// BigIntBytes returns a direct slice view of the big-endian magnitude bytes of a KindBigInt cell.
+// Callers MUST NOT mutate the returned slice or retain it across arena allocations/GC.
+func (a *Arena) BigIntBytes(off uint32) []byte {
+	n := a.getU32(off + biLenOff)
+	return a.buf[off+biDataOff : off+biDataOff+n]
+}
+
 // ---- Dense JS Array ----
 
 // AllocArray allocates a KindArray cell with an optional initial backing capacity.
@@ -555,10 +650,38 @@ func (a *Arena) allocPropTable(capacity uint32) (uint32, error) {
 	return off, nil
 }
 
+func (a *Arena) propTableFieldOff(objOff uint32) uint32 {
+	if a.CellKindOf(objOff) == KindClosure {
+		return objOff + clPropTableOff
+	}
+	return objOff + objPropTableOff
+}
+
+func (a *Arena) propKeyHash(keyOff uint32) uint32 {
+	if a.CellKindOf(keyOff) == KindSymbol {
+		return a.SymbolHash(keyOff)
+	}
+	return a.StringHash(keyOff)
+}
+
+func (a *Arena) propKeysEqual(keyA, keyB uint32) bool {
+	if keyA == keyB {
+		return true
+	}
+	kA := a.CellKindOf(keyA)
+	if kA != a.CellKindOf(keyB) {
+		return false
+	}
+	if kA == KindSymbol {
+		return a.getU32(keyA+symIDOff) == a.getU32(keyB+symIDOff)
+	}
+	return a.StringsEqual(keyA, keyB)
+}
+
 func (a *Arena) propTableFind(tableOff, keyAtom uint32) (slot uint32, found bool) {
 	capVal := a.getU32(tableOff + ptCapOff)
 	mask := capVal - 1
-	h := a.StringHash(keyAtom)
+	h := a.propKeyHash(keyAtom)
 	for i := uint32(0); i < capVal; i++ {
 		idx := (h + i) & mask
 		eOff := tableOff + ptEntriesOff + idx*ptEntrySize
@@ -566,7 +689,7 @@ func (a *Arena) propTableFind(tableOff, keyAtom uint32) (slot uint32, found bool
 		if k == NullOffset {
 			return idx, false
 		}
-		if k == keyAtom || a.StringsEqual(k, keyAtom) {
+		if a.propKeysEqual(k, keyAtom) {
 			return idx, true
 		}
 	}
@@ -613,33 +736,40 @@ func (a *Arena) nextPropOrder(tableOff uint32) (uint32, error) {
 	return next, nil
 }
 
-// ObjectCount returns the number of own properties stored on a KindObject cell.
+// ObjectCount returns the number of own properties stored on a KindObject or KindClosure cell.
 func (a *Arena) ObjectCount(objOff uint32) uint32 {
-	tableOff := a.getU32(objOff + objPropTableOff)
+	tableOff := a.getU32(a.propTableFieldOff(objOff))
 	if tableOff == NullOffset {
 		return 0
 	}
 	return a.getU32(tableOff + ptCountOff)
 }
 
-// ObjectGet looks up own property keyAtom on objOff.
+// ObjectGet looks up own property keyAtom (KindString or KindSymbol) on objOff.
 // Returns (val, true) if present, or (value.Undefined(), false) if absent.
 func (a *Arena) ObjectGet(objOff, keyAtom uint32) (value.Value, bool) {
-	tableOff := a.getU32(objOff + objPropTableOff)
+	v, _, ok := a.ObjectGetEntry(objOff, keyAtom)
+	return v, ok
+}
+
+// ObjectGetEntry looks up own property keyAtom on objOff and returns its value,
+// low-8-bit property descriptor flags, and whether it was found.
+func (a *Arena) ObjectGetEntry(objOff, keyAtom uint32) (value.Value, uint32, bool) {
+	tableOff := a.getU32(a.propTableFieldOff(objOff))
 	if tableOff == NullOffset {
-		return value.Undefined(), false
+		return value.Undefined(), 0, false
 	}
 	slot, found := a.propTableFind(tableOff, keyAtom)
 	if !found {
-		return value.Undefined(), false
+		return value.Undefined(), 0, false
 	}
 	eOff := tableOff + ptEntriesOff + slot*ptEntrySize
-	return a.getVal(eOff + ptEntryValOff), true
+	return a.getVal(eOff + ptEntryValOff), a.getU32(eOff+ptEntryFlgOff) & 0xFF, true
 }
 
 // ObjectHas reports whether objOff has an own property matching keyAtom.
 func (a *Arena) ObjectHas(objOff, keyAtom uint32) bool {
-	tableOff := a.getU32(objOff + objPropTableOff)
+	tableOff := a.getU32(a.propTableFieldOff(objOff))
 	if tableOff == NullOffset {
 		return false
 	}
@@ -649,20 +779,37 @@ func (a *Arena) ObjectHas(objOff, keyAtom uint32) bool {
 
 // ObjectSet sets own property keyAtom to val on objOff, growing and rehashing
 // the underlying KindPropTable when needed while preserving insertion order.
+// Existing property flags are preserved when updating an existing key; newly
+// inserted keys receive PropFlagDefault.
 func (a *Arena) ObjectSet(objOff, keyAtom uint32, val value.Value) error {
-	tableOff := a.getU32(objOff + objPropTableOff)
+	return a.objectSetInternal(objOff, keyAtom, val, PropFlagDefault, false)
+}
+
+// ObjectDefineProp defines or updates own property keyAtom on objOff with explicit
+// low-8-bit descriptor flags (PropFlagLive is always ensured).
+func (a *Arena) ObjectDefineProp(objOff, keyAtom uint32, val value.Value, flags uint32) error {
+	return a.objectSetInternal(objOff, keyAtom, val, (flags&0xFF)|PropFlagLive, true)
+}
+
+func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags uint32, updateFlags bool) error {
+	ptField := a.propTableFieldOff(objOff)
+	tableOff := a.getU32(ptField)
 	if tableOff == NullOffset {
 		var err error
 		tableOff, err = a.allocPropTable(initialPropTableCap)
 		if err != nil {
 			return err
 		}
-		a.putU32(objOff+objPropTableOff, tableOff)
+		a.putU32(ptField, tableOff)
 	}
 
 	if slot, found := a.propTableFind(tableOff, keyAtom); found {
 		eOff := tableOff + ptEntriesOff + slot*ptEntrySize
 		a.putVal(eOff+ptEntryValOff, val)
+		if updateFlags {
+			oldFlg := a.getU32(eOff + ptEntryFlgOff)
+			a.putU32(eOff+ptEntryFlgOff, (oldFlg&^0xFF)|(flags&0xFF))
+		}
 		return nil
 	}
 
@@ -687,7 +834,7 @@ func (a *Arena) ObjectSet(objOff, keyAtom uint32, val value.Value) error {
 			}
 			fl := a.getU32(oldE + ptEntryFlgOff)
 			v := a.getVal(oldE + ptEntryValOff)
-			h := a.StringHash(k)
+			h := a.propKeyHash(k)
 			for probe := uint32(0); probe < newCap; probe++ {
 				idx := (h + probe) & newMask
 				newE := newTable + ptEntriesOff + idx*ptEntrySize
@@ -700,13 +847,13 @@ func (a *Arena) ObjectSet(objOff, keyAtom uint32, val value.Value) error {
 			}
 		}
 		a.putU32(newTable+ptCountOff, count)
-		a.putU32(objOff+objPropTableOff, newTable)
+		a.putU32(ptField, newTable)
 		tableOff = newTable
 		capVal = newCap
 	}
 
 	mask := capVal - 1
-	h := a.StringHash(keyAtom)
+	h := a.propKeyHash(keyAtom)
 	for probe := uint32(0); probe < capVal; probe++ {
 		idx := (h + probe) & mask
 		eOff := tableOff + ptEntriesOff + idx*ptEntrySize
@@ -716,7 +863,7 @@ func (a *Arena) ObjectSet(objOff, keyAtom uint32, val value.Value) error {
 				return err
 			}
 			a.putU32(eOff+ptEntryKeyOff, keyAtom)
-			a.putU32(eOff+ptEntryFlgOff, propFlagLive|(order<<propOrderShift))
+			a.putU32(eOff+ptEntryFlgOff, (flags&0xFF)|propFlagLive|(order<<propOrderShift))
 			a.putVal(eOff+ptEntryValOff, val)
 			a.putU32(tableOff+ptCountOff, count+1)
 			return nil
@@ -728,7 +875,7 @@ func (a *Arena) ObjectSet(objOff, keyAtom uint32, val value.Value) error {
 // ObjectDelete removes own property keyAtom from objOff using backward-shift
 // linear-probe deletion (zero tombstones). Returns true if the property existed.
 func (a *Arena) ObjectDelete(objOff, keyAtom uint32) bool {
-	tableOff := a.getU32(objOff + objPropTableOff)
+	tableOff := a.getU32(a.propTableFieldOff(objOff))
 	if tableOff == NullOffset {
 		return false
 	}
@@ -745,7 +892,7 @@ func (a *Arena) ObjectDelete(objOff, keyAtom uint32) bool {
 		if jKey == NullOffset {
 			break
 		}
-		natural := a.StringHash(jKey) & mask
+		natural := a.propKeyHash(jKey) & mask
 		if ((j - natural) & mask) >= ((j - i) & mask) {
 			iOff := tableOff + ptEntriesOff + i*ptEntrySize
 			copy(a.buf[iOff:iOff+ptEntrySize], a.buf[jOff:jOff+ptEntrySize])
@@ -760,9 +907,8 @@ func (a *Arena) ObjectDelete(objOff, keyAtom uint32) bool {
 	return true
 }
 
-// ObjectKeys returns the own property keyAtom offsets of objOff in insertion order.
-func (a *Arena) ObjectKeys(objOff uint32) []uint32 {
-	tableOff := a.getU32(objOff + objPropTableOff)
+func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bool, skipPrivate bool) []uint32 {
+	tableOff := a.getU32(a.propTableFieldOff(objOff))
 	if tableOff == NullOffset {
 		return nil
 	}
@@ -782,8 +928,18 @@ func (a *Arena) ObjectKeys(objOff uint32) []uint32 {
 		if k == NullOffset {
 			continue
 		}
-		ord := a.getU32(eOff+ptEntryFlgOff) >> propOrderShift
-		entries = append(entries, orderedKey{order: ord, key: k})
+		kk := a.CellKindOf(k)
+		if wantKind != KindInvalid && kk != wantKind {
+			continue
+		}
+		if skipPrivate && kk == KindSymbol && (a.CellFlagsOf(k)&SymFlagPrivate) != 0 {
+			continue
+		}
+		flg := a.getU32(eOff + ptEntryFlgOff)
+		if onlyEnum && (flg&PropFlagEnumerable) == 0 {
+			continue
+		}
+		entries = append(entries, orderedKey{order: flg >> propOrderShift, key: k})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].order < entries[j].order })
 	keys := make([]uint32, len(entries))
@@ -791,6 +947,26 @@ func (a *Arena) ObjectKeys(objOff uint32) []uint32 {
 		keys[i] = e.key
 	}
 	return keys
+}
+
+// ObjectKeys returns the own string property keyAtom offsets of objOff in insertion order.
+func (a *Arena) ObjectKeys(objOff uint32) []uint32 {
+	return a.objectKeysFiltered(objOff, KindString, false, true)
+}
+
+// ObjectKeysEnumerable returns the own enumerable string property keyAtom offsets of objOff in insertion order.
+func (a *Arena) ObjectKeysEnumerable(objOff uint32) []uint32 {
+	return a.objectKeysFiltered(objOff, KindString, true, true)
+}
+
+// ObjectSymbolKeys returns the own non-private KindSymbol property key offsets of objOff in insertion order.
+func (a *Arena) ObjectSymbolKeys(objOff uint32) []uint32 {
+	return a.objectKeysFiltered(objOff, KindSymbol, false, true)
+}
+
+// ObjectSymbolKeysEnumerable returns the own enumerable non-private KindSymbol property key offsets of objOff in insertion order.
+func (a *Arena) ObjectSymbolKeysEnumerable(objOff uint32) []uint32 {
+	return a.objectKeysFiltered(objOff, KindSymbol, true, true)
 }
 
 // ---- BoxCell (Captured Closure Upvalue) ----
@@ -864,6 +1040,11 @@ func (a *Arena) ClosureHandles(off uint32) (template, upvalues, proto uint32) {
 		a.getU32(off + clProtoOff)
 }
 
+// SetClosureProto updates the prototype offset of a KindClosure cell.
+func (a *Arena) SetClosureProto(clOff, protoOff uint32) {
+	a.putU32(clOff+clProtoOff, protoOff)
+}
+
 // AllocFrameSlice allocates a KindFrameSlice cell with count Value slots.
 func (a *Arena) AllocFrameSlice(count uint32) (uint32, error) {
 	if uint64(count) > uint64(math.MaxUint32-fsBaseSize-7)/8 {
@@ -911,4 +1092,63 @@ func (a *Arena) HostCallHandles(off uint32) (nameAtom, args, promise uint32) {
 	return a.getU32(off + hcNameOff),
 		a.getU32(off + hcArgsOff),
 		a.getU32(off + hcPromiseOff)
+}
+
+// ---- Symbol & Accessor Cells ----
+
+// AllocSymbol allocates a unique KindSymbol cell with an optional KindString
+// description offset (NullOffset when absent) and header flags (SymFlag*).
+func (a *Arena) AllocSymbol(descAtom uint32, flags uint16) (uint32, error) {
+	off, err := a.allocRaw(KindSymbol, symCellSize)
+	if err != nil {
+		return NullOffset, err
+	}
+	id := a.getU32(rootsSymbolCounterOff) + 1
+	a.putU32(rootsSymbolCounterOff, id)
+	a.SetCellFlags(off, flags)
+	a.putU32(off+symIDOff, id)
+	a.putU32(off+symDescOff, descAtom)
+	return off, nil
+}
+
+// SymbolID returns the unique monotonic ID of a KindSymbol cell.
+func (a *Arena) SymbolID(off uint32) uint32 {
+	return a.getU32(off + symIDOff)
+}
+
+// SymbolDesc returns the KindString description offset of a KindSymbol cell (or NullOffset).
+func (a *Arena) SymbolDesc(off uint32) uint32 {
+	return a.getU32(off + symDescOff)
+}
+
+// SymbolHash returns a deterministic, GC-invariant 32-bit hash for a KindSymbol cell.
+func (a *Arena) SymbolHash(off uint32) uint32 {
+	return a.getU32(off+symIDOff) * 2654435761
+}
+
+// AllocAccessor allocates a KindAccessor cell storing getter and setter callable
+// cell offsets (either may be NullOffset to represent undefined).
+func (a *Arena) AllocAccessor(getter, setter uint32) (uint32, error) {
+	off, err := a.allocRaw(KindAccessor, accCellSize)
+	if err != nil {
+		return NullOffset, err
+	}
+	a.putU32(off+accGetterOff, getter)
+	a.putU32(off+accSetterOff, setter)
+	return off, nil
+}
+
+// AccessorHandles returns (getter, setter) offsets for a KindAccessor cell.
+func (a *Arena) AccessorHandles(off uint32) (getter, setter uint32) {
+	return a.getU32(off + accGetterOff), a.getU32(off + accSetterOff)
+}
+
+// SetAccessorGetter updates the getter handle of a KindAccessor cell.
+func (a *Arena) SetAccessorGetter(off, getter uint32) {
+	a.putU32(off+accGetterOff, getter)
+}
+
+// SetAccessorSetter updates the setter handle of a KindAccessor cell.
+func (a *Arena) SetAccessorSetter(off, setter uint32) {
+	a.putU32(off+accSetterOff, setter)
 }

@@ -16,7 +16,9 @@ type TokenKind uint16
 const (
 	TokEOF TokenKind = iota
 	TokIdent
+	TokPrivateIdent // #name
 	TokNumber
+	TokBigInt
 	TokString
 	TokNoSubTemplate  // `...`
 	TokTemplateHead   // `...${
@@ -359,12 +361,26 @@ func (l *Lexer) Next() (Token, error) {
 
 	ch := l.src[pos]
 
-	// Fail-closed lexical rejections: decorators (@) and private fields (#).
+	// Fail-closed lexical rejection: decorators (@).
 	if ch == '@' {
 		return Token{}, fmt.Errorf("%w: decorators ('@') are not supported at line %d:%d", libcm.ErrUnsupportedSyntax, line, col)
 	}
+	// Private identifier (`#name`)
 	if ch == '#' {
-		return Token{}, fmt.Errorf("%w: private fields ('#') are not supported at line %d:%d", libcm.ErrUnsupportedSyntax, line, col)
+		l.advance()
+		nextCh := l.peek()
+		if !isIdentStart(nextCh) && !(nextCh >= 0x80 && isUnicodeIdentStart(l.src[l.state.pos:])) {
+			return Token{}, fmt.Errorf("%w: expected identifier after '#' at line %d:%d", libcm.ErrSyntax, line, col)
+		}
+		tok := l.scanIdent(l.state.pos, line, col, lineTerm)
+		return Token{
+			Kind:                 TokPrivateIdent,
+			Lit:                  "#" + tok.Lit,
+			Pos:                  pos,
+			Line:                 line,
+			Col:                  col,
+			LineTerminatorBefore: lineTerm,
+		}, nil
 	}
 
 	// Identifiers and keywords
@@ -517,9 +533,33 @@ func (l *Lexer) scanNumber(pos int, line, col uint32, lineTerm bool) (Token, err
 
 func (l *Lexer) finishNumber(start, pos int, line, col uint32, lineTerm bool) (Token, error) {
 	if l.peek() == 'n' {
+		raw := l.src[start:l.state.pos]
 		l.advance()
-		return Token{}, fmt.Errorf("%w: BigInt literal %q is not supported at line %d:%d",
-			libcm.ErrUnsupportedSyntax, l.src[start:l.state.pos], line, col)
+		if isIdentStart(l.peek()) || isDigit(l.peek()) {
+			return Token{}, fmt.Errorf("%w: identifier immediately after BigInt literal at line %d:%d",
+				libcm.ErrSyntax, line, col)
+		}
+		// BigInt literals cannot have decimal points, exponents (unless 0x hex), or legacy octal leading zero.
+		isPrefixed := len(raw) >= 2 && raw[0] == '0' &&
+			(raw[1] == 'x' || raw[1] == 'X' || raw[1] == 'b' || raw[1] == 'B' || raw[1] == 'o' || raw[1] == 'O')
+		if !isPrefixed {
+			if strings.ContainsAny(raw, ".eE") {
+				return Token{}, fmt.Errorf("%w: invalid BigInt literal %qn at line %d:%d",
+					libcm.ErrSyntax, raw, line, col)
+			}
+			if len(raw) > 1 && raw[0] == '0' {
+				return Token{}, fmt.Errorf("%w: invalid BigInt literal %qn with leading zero at line %d:%d",
+					libcm.ErrSyntax, raw, line, col)
+			}
+		}
+		return Token{
+			Kind:                 TokBigInt,
+			Lit:                  raw,
+			Pos:                  pos,
+			Line:                 line,
+			Col:                  col,
+			LineTerminatorBefore: lineTerm,
+		}, nil
 	}
 	if isIdentStart(l.peek()) {
 		return Token{}, fmt.Errorf("%w: identifier immediately after number literal at line %d:%d",

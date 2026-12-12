@@ -41,12 +41,13 @@ const (
 	// KindRoots layout (64 bytes total):
 	//   [0..7]   header (KindRoots, size=64)
 	//   [8..11]  atomCount (uint32, non-pointer metadata)
-	//   [12..15] reserved  (uint32, non-pointer metadata)
+	//   [12..15] nextSymbolID (uint32, non-pointer metadata)
 	//   [16..63] 12 traced uint32 root slots
-	rootsAtomCountOff uint32 = 8
-	rootsSlotsOff     uint32 = 16
-	numRootSlots             = 12
-	rootsCellSize     uint32 = 16 + numRootSlots*4 // 64 bytes
+	rootsAtomCountOff     uint32 = 8
+	rootsSymbolCounterOff uint32 = 12
+	rootsSlotsOff         uint32 = 16
+	numRootSlots                 = 12
+	rootsCellSize         uint32 = 16 + numRootSlots*4 // 64 bytes
 )
 
 // CellKind identifies the layout and GC tracing rules of a heap cell.
@@ -67,6 +68,9 @@ const (
 	KindClosure      CellKind = 11
 	KindFrameSlice   CellKind = 12
 	KindHostCall     CellKind = 13
+	KindSymbol       CellKind = 14
+	KindAccessor     CellKind = 15
+	KindBigInt       CellKind = 16
 )
 
 // RootSlot identifies a traced root slot inside the fixed KindRoots cell at offset 0.

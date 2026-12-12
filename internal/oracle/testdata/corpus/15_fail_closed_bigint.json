@@ -1,12 +1,11 @@
 {
   "id": "15_fail_closed_bigint",
-  "category": "fail-closed",
-  "description": "BigInt literals (1n) are excluded from libcm v1 and must fail closed",
+  "category": "bigint",
+  "description": "BigInt literals and arithmetic are supported in libcm (Phase A2)",
   "mode": "js",
-  "source": "1n + 2n",
+  "source": "(1n + 2n).toString()",
   "expect": {
-    "kind": "error",
-    "error_kind": "UnsupportedSyntax"
-  },
-  "oracle_skip": ["bun", "node", "qjs"]
+    "kind": "value",
+    "value": "3"
+  }
 }

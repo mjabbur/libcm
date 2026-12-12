@@ -48,6 +48,8 @@ const (
 	TagObject   Tag = 9
 	TagHostRef  Tag = 10
 	TagInternal Tag = 11
+	TagSymbol   Tag = 12
+	TagBigInt   Tag = 13
 
 	tagRefMin Tag = TagString
 )
@@ -144,6 +146,16 @@ func InternalRef(off uint32) Value {
 	return makeTagged(TagInternal, off)
 }
 
+// SymbolRef returns a traced reference to a KindSymbol cell at arena offset off.
+func SymbolRef(off uint32) Value {
+	return makeTagged(TagSymbol, off)
+}
+
+// BigIntRef returns a traced reference to a KindBigInt cell at arena offset off.
+func BigIntRef(off uint32) Value {
+	return makeTagged(TagBigInt, off)
+}
+
 // IsTagged reports whether v carries the 0xFFF8 NaN-boxing tag prefix.
 func (v Value) IsTagged() bool {
 	return (uint64(v) & tagPrefixMask) == tagPrefix
@@ -220,6 +232,16 @@ func (v Value) IsHostRef() bool {
 // IsInternal reports whether v is an InternalRef.
 func (v Value) IsInternal() bool {
 	return v.Tag() == TagInternal
+}
+
+// IsSymbol reports whether v is a SymbolRef.
+func (v Value) IsSymbol() bool {
+	return v.Tag() == TagSymbol
+}
+
+// IsBigInt reports whether v is a BigIntRef.
+func (v Value) IsBigInt() bool {
+	return v.Tag() == TagBigInt
 }
 
 // AsFloat64 extracts the float64 value of a Number (both unboxed float64 and tagged int32).

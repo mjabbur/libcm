@@ -461,14 +461,14 @@ func (p *parser) skipPrimaryType() error {
 	case TokLBracket:
 		return p.skipTupleType()
 
-	case TokString, TokNumber, TokTrue, TokFalse, TokNull, TokVoid, TokThis, TokConst, TokNoSubTemplate:
+	case TokString, TokNumber, TokBigInt, TokTrue, TokFalse, TokNull, TokVoid, TokThis, TokConst, TokNoSubTemplate:
 		return p.advance()
 
 	case TokMinus, TokPlus:
 		if err := p.advance(); err != nil {
 			return err
 		}
-		if p.cur.Kind != TokNumber {
+		if p.cur.Kind != TokNumber && p.cur.Kind != TokBigInt {
 			return p.syntaxErr("expected numeric literal in type")
 		}
 		return p.advance()

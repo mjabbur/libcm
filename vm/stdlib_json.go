@@ -170,6 +170,9 @@ func (vm *VM) stringifyValue(
 		b, _ := json.Marshal(vm.arena.ReadString(val.RefOffset()))
 		return string(b), true, nil
 	}
+	if val.IsBigInt() {
+		return "", false, vm.throwNewError("TypeError", "Do not know how to serialize a BigInt")
+	}
 	if !val.IsObject() {
 		return "", false, nil
 	}
@@ -233,7 +236,7 @@ func (vm *VM) stringifyValue(
 	if hasAllowList {
 		keys = allowKeys
 	} else {
-		rawKeys := vm.arena.ObjectKeys(off)
+		rawKeys := vm.arena.ObjectKeysEnumerable(off)
 		keys = make([]string, 0, len(rawKeys))
 		for _, ko := range rawKeys {
 			ks := vm.arena.ReadString(ko)
@@ -251,9 +254,12 @@ func (vm *VM) stringifyValue(
 		if err != nil {
 			return "", false, err
 		}
-		v, exists := vm.arena.ObjectGet(val.RefOffset(), ka)
-		if !exists {
+		if !vm.arena.ObjectHas(val.RefOffset(), ka) {
 			continue
+		}
+		v, err := vm.getPropertyAtom(val, ka)
+		if err != nil {
+			return "", false, err
 		}
 		s, ok, err := vm.stringifyValue(v, ks, val, allowKeys, hasAllowList, replFn, hasReplFn, indent, depth+1, visiting)
 		if err != nil {

@@ -94,3 +94,33 @@ func BenchmarkVM_JSONParseAndStringify(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkVM_ColdStart_New(b *testing.B) {
+	cfg := libcm.DefaultConfig()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		v, err := vm.New(cfg)
+		if err != nil {
+			b.Fatalf("vm.New: %v", err)
+		}
+		_ = v
+	}
+}
+
+func BenchmarkVM_ColdStart_NewFromBase(b *testing.B) {
+	cfg := libcm.DefaultConfig()
+	img, err := vm.BuildBaseImage(cfg)
+	if err != nil {
+		b.Fatalf("BuildBaseImage: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		v, err := vm.NewFromBase(img, cfg)
+		if err != nil {
+			b.Fatalf("NewFromBase: %v", err)
+		}
+		_ = v
+	}
+}

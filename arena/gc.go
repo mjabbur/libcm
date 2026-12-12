@@ -261,6 +261,7 @@ func (a *Arena) traceCell(off uint32, markOff func(uint32), markVal func(value.V
 		markOff(a.getU32(off + clTemplateOff))
 		markOff(a.getU32(off + clUpvaluesOff))
 		markOff(a.getU32(off + clProtoOff))
+		markOff(a.getU32(off + clPropTableOff))
 	case KindFrameSlice:
 		n := a.getU32(off + fsCountOff)
 		base := off + fsDataOff
@@ -271,7 +272,12 @@ func (a *Arena) traceCell(off uint32, markOff func(uint32), markVal func(value.V
 		markOff(a.getU32(off + hcNameOff))
 		markOff(a.getU32(off + hcArgsOff))
 		markOff(a.getU32(off + hcPromiseOff))
-	case KindFree, KindString, KindByteArray:
+	case KindSymbol:
+		markOff(a.getU32(off + symDescOff))
+	case KindAccessor:
+		markOff(a.getU32(off + accGetterOff))
+		markOff(a.getU32(off + accSetterOff))
+	case KindFree, KindString, KindByteArray, KindBigInt:
 		// Leaf cells: no outgoing references.
 	}
 }
@@ -319,6 +325,7 @@ func (a *Arena) updateCell(off uint32, remap func(uint32) uint32, remapVal func(
 		a.putU32(off+clTemplateOff, remap(a.getU32(off+clTemplateOff)))
 		a.putU32(off+clUpvaluesOff, remap(a.getU32(off+clUpvaluesOff)))
 		a.putU32(off+clProtoOff, remap(a.getU32(off+clProtoOff)))
+		a.putU32(off+clPropTableOff, remap(a.getU32(off+clPropTableOff)))
 	case KindFrameSlice:
 		n := a.getU32(off + fsCountOff)
 		base := off + fsDataOff
@@ -330,7 +337,12 @@ func (a *Arena) updateCell(off uint32, remap func(uint32) uint32, remapVal func(
 		a.putU32(off+hcNameOff, remap(a.getU32(off+hcNameOff)))
 		a.putU32(off+hcArgsOff, remap(a.getU32(off+hcArgsOff)))
 		a.putU32(off+hcPromiseOff, remap(a.getU32(off+hcPromiseOff)))
-	case KindFree, KindString, KindByteArray:
+	case KindSymbol:
+		a.putU32(off+symDescOff, remap(a.getU32(off+symDescOff)))
+	case KindAccessor:
+		a.putU32(off+accGetterOff, remap(a.getU32(off+accGetterOff)))
+		a.putU32(off+accSetterOff, remap(a.getU32(off+accSetterOff)))
+	case KindFree, KindString, KindByteArray, KindBigInt:
 		// Leaf cells: no outgoing references.
 	}
 }

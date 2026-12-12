@@ -67,6 +67,9 @@ func (vm *VM) initStdlib() error {
 		slotNativeID, slotMapEntries, slotSetEntries, slotRegexSource, slotRegexFlags,
 		slotDateMs, slotIterKind, slotIterTarget, slotIterIndex, slotIterExtra,
 		slotFuncName, slotFuncLength, slotBoundTarget, slotBoundThis, slotBoundArgs,
+		slotPromiseID, slotAlreadyResolved, slotGenID,
+		slotAsyncGenQueue, slotBufData, slotViewBuf, slotViewOff, slotViewLen, slotViewKind,
+		slotURLHref, slotURLParams, slotURLParamsOwner,
 		"name", "message", "stack", "prototype", "length", "lastIndex", "size",
 		"value", "writable", "enumerable", "configurable", "constructor", "index", "input",
 	}
@@ -165,6 +168,48 @@ func (vm *VM) initStdlib() error {
 	if err := allocProto(wkGeneratorProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
 		return err
 	}
+	if err := allocProto(wkSymbolProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkBigIntProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkAggregateErrorProto, vm.arena.GetRoot(arena.RootErrorProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkAsyncGeneratorProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkArrayBufferProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkTypedArrayProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	for _, wkTA := range []uint32{
+		wkUint8ArrayProto, wkUint8ClampedArrayProto, wkInt8ArrayProto,
+		wkInt16ArrayProto, wkUint16ArrayProto, wkInt32ArrayProto,
+		wkUint32ArrayProto, wkFloat32ArrayProto, wkFloat64ArrayProto,
+	} {
+		if err := allocProto(wkTA, vm.getWellKnown(wkTypedArrayProto)); err != nil {
+			return err
+		}
+	}
+	if err := allocProto(wkDataViewProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkTextEncoderProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkTextDecoderProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkURLProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkURLSearchParamsProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
 
 	// Global object.
 	globalObj, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
@@ -175,6 +220,10 @@ func (vm *VM) initStdlib() error {
 
 	// Populate Function.prototype.{call,apply,bind}.
 	if err := vm.initFunctionProto(); err != nil {
+		return err
+	}
+	// Populate Symbol & well-known symbols first so other stdlib modules can reference them.
+	if err := vm.initSymbolStdlib(); err != nil {
 		return err
 	}
 	// Populate each core stdlib module.
@@ -200,6 +249,20 @@ func (vm *VM) initStdlib() error {
 		return err
 	}
 	if err := vm.initGeneratorStdlib(); err != nil {
+		return err
+	}
+	if err := vm.initBigIntStdlib(); err != nil {
+		return err
+	}
+	if err := vm.initBinaryStdlib(); err != nil {
+		return err
+	}
+	if err := vm.initWebStdlib(); err != nil {
+		return err
+	}
+
+	// Wire [Symbol.iterator] onto built-in iterable prototypes.
+	if err := vm.initBuiltinIterators(); err != nil {
 		return err
 	}
 
@@ -237,6 +300,26 @@ func (vm *VM) initStdlib() error {
 		vm.getWellKnown(wkDateProto),
 		vm.getWellKnown(wkPromiseProto),
 		vm.getWellKnown(wkGeneratorProto),
+		vm.getWellKnown(wkSymbolProto),
+		vm.getWellKnown(wkBigIntProto),
+		vm.getWellKnown(wkAggregateErrorProto),
+		vm.getWellKnown(wkAsyncGeneratorProto),
+		vm.getWellKnown(wkArrayBufferProto),
+		vm.getWellKnown(wkTypedArrayProto),
+		vm.getWellKnown(wkUint8ArrayProto),
+		vm.getWellKnown(wkUint8ClampedArrayProto),
+		vm.getWellKnown(wkInt8ArrayProto),
+		vm.getWellKnown(wkInt16ArrayProto),
+		vm.getWellKnown(wkUint16ArrayProto),
+		vm.getWellKnown(wkInt32ArrayProto),
+		vm.getWellKnown(wkUint32ArrayProto),
+		vm.getWellKnown(wkFloat32ArrayProto),
+		vm.getWellKnown(wkFloat64ArrayProto),
+		vm.getWellKnown(wkDataViewProto),
+		vm.getWellKnown(wkTextEncoderProto),
+		vm.getWellKnown(wkTextDecoderProto),
+		vm.getWellKnown(wkURLProto),
+		vm.getWellKnown(wkURLSearchParamsProto),
 	}
 	for _, p := range protosToFreeze {
 		if p != arena.NullOffset {

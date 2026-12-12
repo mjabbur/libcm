@@ -74,7 +74,74 @@ func (vm *VM) initErrorStdlib() error {
 	if err := registerErrCtor("SyntaxError", vm.getWellKnown(wkSyntaxErrorProto), wkSyntaxErrorCtor); err != nil {
 		return err
 	}
-	return registerErrCtor("ReferenceError", vm.getWellKnown(wkReferenceErrorProto), wkReferenceErrorCtor)
+	if err := registerErrCtor("ReferenceError", vm.getWellKnown(wkReferenceErrorProto), wkReferenceErrorCtor); err != nil {
+		return err
+	}
+
+	// AggregateError(errors, message?)
+	aggProto := vm.getWellKnown(wkAggregateErrorProto)
+	uAggProto := vm.pinOff(&aggProto)
+	nameOff, err := vm.internString("AggregateError")
+	if err != nil {
+		uAggProto()
+		return err
+	}
+	if err := vm.objectSetName(aggProto, "name", value.StringRef(nameOff)); err != nil {
+		uAggProto()
+		return err
+	}
+	uAggProto()
+	aggCtor, err := vm.registerNative("AggregateError", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		arrOff, err := vm.allocArray(4)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uArr := vm.pinOff(&arrOff)
+		defer uArr()
+		if len(args) > 0 && !args[0].IsUndefined() {
+			iterArg := args[0]
+			uIterArg := vm.pinVal(&iterArg)
+			itVal, err := vm.createIterator(iterArg)
+			uIterArg()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uIt := vm.pinVal(&itVal)
+			var idx uint32
+			for {
+				v, done, err := vm.iterNext(itVal)
+				if err != nil {
+					uIt()
+					return value.Undefined(), err
+				}
+				if done {
+					break
+				}
+				if err := vm.arraySet(arrOff, idx, v); err != nil {
+					uIt()
+					return value.Undefined(), err
+				}
+				idx++
+			}
+			uIt()
+		}
+		msg := ""
+		if len(args) > 1 && !args[1].IsUndefined() {
+			msg = vm.toStringNoAlloc(args[1])
+		}
+		return vm.newAggregateErrorObject(arrOff, msg)
+	})
+	if err != nil {
+		return err
+	}
+	vm.setWellKnown(wkAggregateErrorCtor, aggCtor)
+	uAgg := vm.pinOff(&aggCtor)
+	defer uAgg()
+	if err := vm.objectSetName(aggCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkAggregateErrorProto))); err != nil {
+		return err
+	}
+	g := vm.arena.GetRoot(arena.RootGlobalObject)
+	return vm.objectSetName(g, "AggregateError", value.ObjectRef(aggCtor))
 }
 
 // ---- Map ----

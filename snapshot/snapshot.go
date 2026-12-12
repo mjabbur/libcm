@@ -17,7 +17,7 @@ import (
 
 const (
 	// FormatVersion is the current binary snapshot wire format version.
-	FormatVersion uint32 = 1
+	FormatVersion uint32 = 2
 
 	headerSize   = 8 + 4 + 4 // magic(8) + version(4) + payloadLen(4)
 	checksumSize = 32        // trailing SHA-256
@@ -77,6 +77,7 @@ func EncodeState(st *vm.SnapshotState) ([]byte, error) {
 
 	// 1. Metadata & scalar VM fields.
 	w.writeRaw(st.ScriptHash[:])
+	w.writeRaw(st.ABIFingerprint[:])
 	w.writeU8(uint8(st.ScriptMode))
 	w.writeU32(st.ProtoCount)
 	w.writeU32(st.StdlibNativeCount)
@@ -131,7 +132,7 @@ func EncodeState(st *vm.SnapshotState) ([]byte, error) {
 		w.writeU8(p.State)
 		w.writeU64(uint64(p.Result))
 		w.writeBool(p.Handled)
-		w.writeBool(p.Resolved)
+		w.writeBool(p.Reported)
 		w.writeU32(uint32(len(p.Reactions)))
 		for _, r := range p.Reactions {
 			w.writeU8(r.Kind)
@@ -237,6 +238,12 @@ func Decode(data []byte) (*EncodedSnapshot, error) {
 		return nil, err
 	}
 	copy(st.ScriptHash[:], hashBytes)
+
+	abiBytes, err := r.readRaw(32)
+	if err != nil {
+		return nil, err
+	}
+	copy(st.ABIFingerprint[:], abiBytes)
 
 	scriptMode, err := r.readU8()
 	if err != nil {
@@ -394,7 +401,7 @@ func Decode(data []byte) (*EncodedSnapshot, error) {
 			if p.Handled, err = r.readBool(); err != nil {
 				return nil, err
 			}
-			if p.Resolved, err = r.readBool(); err != nil {
+			if p.Reported, err = r.readBool(); err != nil {
 				return nil, err
 			}
 			// Each reaction is 1 + 4 + 4 + 8 + 8 + 8 + 4 + 4 = 41 bytes.

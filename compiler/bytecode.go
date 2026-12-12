@@ -4,10 +4,17 @@
 package compiler
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"math"
 )
+
+// CompilerABIVersion identifies the compiler codegen & bytecode ISA layout
+// included in snapshot ABI fingerprints. Bump whenever codegen semantics or
+// bytecode instruction layouts change incompatibly.
+const CompilerABIVersion = "libcm-isa-v3"
 
 // CompileMode selects how the top-level source text is compiled.
 type CompileMode uint8
@@ -149,6 +156,28 @@ const (
 	OpYield     // (val) -> sent
 	OpYieldStar // (iterable) -> res
 
+	// Phase A1: Descriptors, Accessors, Classes, Super & Private Members
+	OpDefineProp         // [u16 flags] (obj, key, val) -> obj
+	OpDefineAccessor     // [u16 flags] (obj, key, fn) -> obj (bit0=isSetter, bit1=enumerable)
+	OpSetupClass         // [u16 flags] (ctor, [super]) -> (ctor, proto) (bit0=hasSuper)
+	OpCallWithThis       // [u16 argc] (callee, thisVal, arg0..argN-1) -> res
+	OpSuperCall          // [u16 argc] (arg0..argN-1) -> newThis
+	OpSuperCallSpread    // (argsArr) -> newThis
+	OpSuperGetProp       // [u16 nameIdx] (homeObj, receiver) -> val
+	OpSuperGetElem       // (homeObj, receiver, key) -> val
+	OpSuperSetProp       // [u16 nameIdx] (homeObj, receiver, val) -> val
+	OpSuperSetElem       // (homeObj, receiver, key, val) -> val
+	OpNewPrivateSym      // [u16 nameIdx] () -> privSym
+	OpDefinePrivateField // [u16 flags] (obj, privSym, val) -> () (bit0=writable)
+	OpGetPrivate         // (obj, privSym) -> val
+	OpSetPrivate         // (obj, privSym, val) -> val
+	OpHasPrivate         // (privSym, obj) -> bool
+
+	// Phase A2: Async iterators (for await..of)
+	OpGetAsyncIter  // (iterable) -> asyncIter
+	OpAsyncIterNext // (asyncIter) -> nextPromise
+	OpIterResult    // (resultObj) -> (val, done)
+
 	opMax
 )
 
@@ -265,9 +294,27 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpIterNext:         {"ITER_NEXT", FmtNone},
 	OpForInInit:        {"FOR_IN_INIT", FmtNone},
 	OpForInNext:        {"FOR_IN_NEXT", FmtNone},
-	OpAwait:            {"AWAIT", FmtNone},
-	OpYield:            {"YIELD", FmtNone},
-	OpYieldStar:        {"YIELD_STAR", FmtNone},
+	OpAwait:              {"AWAIT", FmtNone},
+	OpYield:              {"YIELD", FmtNone},
+	OpYieldStar:          {"YIELD_STAR", FmtNone},
+	OpDefineProp:         {"DEFINE_PROP", FmtU16},
+	OpDefineAccessor:     {"DEFINE_ACCESSOR", FmtU16},
+	OpSetupClass:         {"SETUP_CLASS", FmtU16},
+	OpCallWithThis:       {"CALL_WITH_THIS", FmtU16},
+	OpSuperCall:          {"SUPER_CALL", FmtU16},
+	OpSuperCallSpread:    {"SUPER_CALL_SPREAD", FmtNone},
+	OpSuperGetProp:       {"SUPER_GET_PROP", FmtU16},
+	OpSuperGetElem:       {"SUPER_GET_ELEM", FmtNone},
+	OpSuperSetProp:       {"SUPER_SET_PROP", FmtU16},
+	OpSuperSetElem:       {"SUPER_SET_ELEM", FmtNone},
+	OpNewPrivateSym:      {"NEW_PRIVATE_SYM", FmtU16},
+	OpDefinePrivateField: {"DEFINE_PRIVATE_FIELD", FmtU16},
+	OpGetPrivate:         {"GET_PRIVATE", FmtNone},
+	OpSetPrivate:         {"SET_PRIVATE", FmtNone},
+	OpHasPrivate:         {"HAS_PRIVATE", FmtNone},
+	OpGetAsyncIter:       {"GET_ASYNC_ITER", FmtNone},
+	OpAsyncIterNext:      {"ASYNC_ITER_NEXT", FmtNone},
+	OpIterResult:         {"ITER_RESULT", FmtNone},
 }
 
 // Info returns the static metadata for op.
@@ -305,6 +352,7 @@ type ConstKind uint8
 const (
 	ConstString ConstKind = iota
 	ConstFloat64
+	ConstBigInt
 )
 
 // ConstValue holds a compile-time constant in a FuncProto's constant pool.
@@ -333,6 +381,8 @@ func (c ConstValue) String() string {
 			return "-0"
 		}
 		return fmt.Sprintf("%g", c.Float64)
+	case ConstBigInt:
+		return c.Str + "n"
 	default:
 		return "<invalid>"
 	}
@@ -361,6 +411,8 @@ type FuncProto struct {
 	IsAsync        bool
 	IsGenerator    bool
 	IsArrow        bool
+	IsClassCtor    bool
+	IsDerivedCtor  bool
 	Code           []byte
 	Consts         []ConstValue
 	Upvalues       []UpvalueDesc
@@ -371,7 +423,8 @@ type FuncProto struct {
 
 	// Unexported Phase-1 metadata used by resolve.go and cleared after resolution.
 	constStrMap   map[string]uint16
-	constFloatMap map[uint64]uint16
+	constFloatMap  map[uint64]uint16
+	constBigIntMap map[string]uint16
 	scopes        []*lexScope
 	nameRefs      []nameRef
 	hoistedFuncs  []hoistedFunc
@@ -392,8 +445,9 @@ func newFuncProto(name string, parent *FuncProto) *FuncProto {
 	fn := &FuncProto{
 		Name:          name,
 		parent:        parent,
-		constStrMap:   make(map[string]uint16),
-		constFloatMap: make(map[uint64]uint16),
+		constStrMap:    make(map[string]uint16),
+		constFloatMap:  make(map[uint64]uint16),
+		constBigIntMap: make(map[string]uint16),
 	}
 	// Scope 0 is always the function's root scope.
 	fn.scopes = append(fn.scopes, &lexScope{
@@ -429,6 +483,19 @@ func (fn *FuncProto) addFloatConst(f float64) (uint16, error) {
 	idx := uint16(len(fn.Consts))
 	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstFloat64, Float64: f})
 	fn.constFloatMap[bits] = idx
+	return idx, nil
+}
+
+func (fn *FuncProto) addBigIntConst(decStr string) (uint16, error) {
+	if idx, ok := fn.constBigIntMap[decStr]; ok {
+		return idx, nil
+	}
+	if len(fn.Consts) >= math.MaxUint16 {
+		return 0, fmt.Errorf("constant pool overflow (> %d constants)", math.MaxUint16)
+	}
+	idx := uint16(len(fn.Consts))
+	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstBigInt, Str: decStr})
+	fn.constBigIntMap[decStr] = idx
 	return idx, nil
 }
 
@@ -530,4 +597,100 @@ func readU16(code []byte, off int) uint16 {
 
 func readI32(code []byte, off int) int32 {
 	return int32(binary.LittleEndian.Uint32(code[off : off+4]))
+}
+
+// BytecodeABIDigest computes a deterministic SHA-256 digest covering the compiler
+// ABI version tag, compile modes, and the complete bytecode opcode table (opcode
+// numbers, names, and operand formats).
+func BytecodeABIDigest() [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	h.Write([]byte(CompilerABIVersion))
+	h.Write([]byte{0, byte(ModeScript), byte(ModeAsyncFunction), byte(opMax)})
+	for op := Opcode(0); op < opMax; op++ {
+		info := op.Info()
+		buf[0] = byte(op)
+		buf[1] = byte(info.Format)
+		binary.LittleEndian.PutUint16(buf[2:4], uint16(len(info.Name)))
+		h.Write(buf[:4])
+		h.Write([]byte(info.Name))
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// HashFuncProto writes a deterministic digest of fn's executable bytecode layout
+// (header flags, bytecode bytes, constants, upvalue descriptors, local metadata,
+// and child count) into h.
+func HashFuncProto(h hash.Hash, fn *FuncProto) {
+	if fn == nil {
+		h.Write([]byte{0})
+		return
+	}
+	var buf [16]byte
+	h.Write([]byte{1})
+	binary.LittleEndian.PutUint32(buf[0:4], fn.ProtoID)
+	binary.LittleEndian.PutUint16(buf[4:6], fn.ParamCount)
+	binary.LittleEndian.PutUint16(buf[6:8], fn.LocalCount)
+	var flags byte
+	if fn.HasRestParam {
+		flags |= 1 << 0
+	}
+	if fn.IsAsync {
+		flags |= 1 << 1
+	}
+	if fn.IsGenerator {
+		flags |= 1 << 2
+	}
+	if fn.IsArrow {
+		flags |= 1 << 3
+	}
+	if fn.IsClassCtor {
+		flags |= 1 << 4
+	}
+	if fn.IsDerivedCtor {
+		flags |= 1 << 5
+	}
+	buf[8] = flags
+	h.Write(buf[:9])
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.Name)))
+	h.Write(buf[:4])
+	h.Write([]byte(fn.Name))
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.Code)))
+	h.Write(buf[:4])
+	h.Write(fn.Code)
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.Consts)))
+	h.Write(buf[:4])
+	for _, c := range fn.Consts {
+		buf[0] = byte(c.Kind)
+		h.Write(buf[:1])
+		switch c.Kind {
+		case ConstString, ConstBigInt:
+			binary.LittleEndian.PutUint32(buf[0:4], uint32(len(c.Str)))
+			h.Write(buf[:4])
+			h.Write([]byte(c.Str))
+		case ConstFloat64:
+			binary.LittleEndian.PutUint64(buf[0:8], math.Float64bits(c.Float64))
+			h.Write(buf[:8])
+		}
+	}
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.Upvalues)))
+	h.Write(buf[:4])
+	for _, uv := range fn.Upvalues {
+		if uv.IsLocal {
+			buf[0] = 1
+		} else {
+			buf[0] = 0
+		}
+		binary.LittleEndian.PutUint16(buf[1:3], uv.Index)
+		h.Write(buf[:3])
+	}
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.ChildFuncs)))
+	h.Write(buf[:4])
 }

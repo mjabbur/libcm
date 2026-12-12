@@ -80,8 +80,8 @@ func TestCorpusEndToEnd(t *testing.T) {
 		})
 	}
 
-	if posPassed != 10 || negPassed != 6 {
-		t.Fatalf("expected 10 positive + 6 negative corpus cases, got %d pos + %d neg", posPassed, negPassed)
+	if posPassed != 11 || negPassed != 5 {
+		t.Fatalf("expected 11 positive + 5 negative corpus cases, got %d pos + %d neg", posPassed, negPassed)
 	}
 }
 

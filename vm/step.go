@@ -154,6 +154,20 @@ func (vm *VM) RegisterAsyncHostFunc(name string) error {
 	return vm.SetGlobal(name, v)
 }
 
+// HasPendingHostCalls reports whether any asynchronous host calls remain unresolved.
+// Note: when a top-level async function (ModeAsyncFunction) settles while detached
+// background async host calls are still outstanding, Step() returns StatusDone with
+// the top-level result/error; callers should check HasPendingHostCalls() if they need
+// to detect, drain, or cancel detached host operations.
+func (vm *VM) HasPendingHostCalls() bool {
+	return len(vm.pendingHostCalls) > 0
+}
+
+// PendingHostCallCount returns the number of currently unresolved async host calls.
+func (vm *VM) PendingHostCallCount() int {
+	return len(vm.pendingHostCalls)
+}
+
 // PendingHostCalls returns a copy of the currently pending async host calls.
 func (vm *VM) PendingHostCalls() []PendingHostCall {
 	if len(vm.pendingHostCalls) == 0 {
@@ -234,23 +248,54 @@ func (vm *VM) RejectHostCallError(callID uint32, err error) error {
 // Call Step() to advance execution until StatusDone, StatusIdle, StatusOutOfFuel, or StatusOutOfMemory.
 func (vm *VM) Start(src string, opts compiler.CompileOptions) error {
 	cacheKey := fmt.Sprintf("%d:%s:%s", opts.Mode, opts.Filename, src)
-	unit, ok := vm.unitCache[cacheKey]
+	cu, ok := vm.unitCache[cacheKey]
 	if !ok {
-		var err error
-		unit, err = compiler.Compile(src, opts)
+		unit, err := compiler.Compile(src, opts)
 		if err != nil {
 			return err
 		}
-		vm.unitCache[cacheKey] = unit
+		cu = cachedUnit{unit: unit}
+		vm.unitCache[cacheKey] = cu
 	}
 	vm.scriptHash = sha256.Sum256([]byte(src))
 	vm.scriptMode = opts.Mode
-	vm.scriptProtoBase = uint32(len(vm.protos))
 	vm.hasScript = true
-	return vm.startUnit(unit)
+	protoID, registered, err := vm.startUnitCached(cu)
+	if err != nil {
+		return err
+	}
+	if registered && !cu.registered {
+		cu.protoID = protoID
+		cu.registered = true
+		vm.unitCache[cacheKey] = cu
+	}
+	return nil
 }
 
 func (vm *VM) startUnit(unit *compiler.CompiledUnit) error {
+	_, _, err := vm.startUnitCached(cachedUnit{unit: unit})
+	return err
+}
+
+func (vm *VM) canReclaimAsyncTables() bool {
+	if len(vm.pendingHostCalls) != 0 || len(vm.microtasks) != 0 {
+		return false
+	}
+	for _, pr := range vm.promises {
+		if pr != nil && pr.state == promisePending {
+			return false
+		}
+	}
+	for _, sf := range vm.suspended {
+		if sf != nil && sf.State != SuspendCompleted {
+			return false
+		}
+	}
+	return true
+}
+
+func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
+	unit := cu.unit
 	vm.status = StatusReady
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
@@ -258,18 +303,38 @@ func (vm *VM) startUnit(unit *compiler.CompiledUnit) error {
 	vm.pending = vm.pending[:0]
 	vm.microtasks = vm.microtasks[:0]
 	vm.pendingHostCalls = vm.pendingHostCalls[:0]
+	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
 	vm.topPromiseID = -1
 	vm.lastResult = value.Undefined()
 	vm.exited = false
 	vm.exitCode = 0
 
-	if unit == nil || unit.Main == nil {
-		return nil
+	// Reclaim completed promise and suspended-frame metadata when no pending
+	// async operations or active generators remain, preventing unbounded growth
+	// across repeated warm Eval() calls on a reused VM.
+	if (len(vm.promises) > 0 || len(vm.suspended) > 0) && vm.canReclaimAsyncTables() {
+		clear(vm.promises)
+		vm.promises = vm.promises[:0]
+		clear(vm.suspended)
+		vm.suspended = vm.suspended[:0]
 	}
 
-	protoID, err := vm.registerProtoTree(unit.Main)
-	if err != nil {
-		return err
+	if unit == nil || unit.Main == nil {
+		vm.scriptProtoBase = uint32(len(vm.protos))
+		return 0, false, nil
+	}
+
+	var protoID uint16
+	if cu.registered && int(cu.protoID) < len(vm.protos) && vm.protos[cu.protoID] == unit.Main && vm.getTemplateOff(cu.protoID) != arena.NullOffset {
+		protoID = cu.protoID
+		vm.scriptProtoBase = uint32(protoID)
+	} else {
+		vm.scriptProtoBase = uint32(len(vm.protos))
+		var err error
+		protoID, err = vm.registerProtoTree(unit.Main)
+		if err != nil {
+			return 0, false, err
+		}
 	}
 	tmplOff := vm.getTemplateOff(protoID)
 	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
@@ -278,22 +343,24 @@ func (vm *VM) startUnit(unit *compiler.CompiledUnit) error {
 	if unit.Main.IsAsync {
 		pid, err := vm.startAsyncFrame(unit.Main, protoID, protoBaseID, arena.NullOffset, constsOff, value.Undefined(), nil)
 		if err != nil {
-			return err
+			return protoID, true, err
 		}
 		vm.topPromiseID = pid
-		return nil
+		return protoID, true, nil
 	}
 
 	frame, err := vm.initFrame(unit.Main, protoBaseID, arena.NullOffset, constsOff, value.Undefined(), nil, false, value.Undefined())
 	if err != nil {
-		return err
+		return protoID, true, err
 	}
 	vm.frames = append(vm.frames, frame)
-	return nil
+	return protoID, true, nil
 }
 
 // Step advances VM execution through active frames and queued microtasks until:
-//   - StatusDone: execution completed (or exited cleanly via exit(), or failed with err)
+//   - StatusDone: execution completed (or exited cleanly via exit(), or failed with err).
+//     For ModeAsyncFunction, once the top-level Promise settles, Step returns StatusDone
+//     even if detached background host calls remain; inspect HasPendingHostCalls() to check.
 //   - StatusIdle: execution is paused waiting on >= 1 PendingHostCalls (safe for snapshots)
 //   - StatusOutOfFuel / StatusOutOfMemory: execution hit a hard resource limit
 func (vm *VM) Step() (st Status, val value.Value, err error) {

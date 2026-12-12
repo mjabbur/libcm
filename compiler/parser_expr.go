@@ -3,6 +3,8 @@ package compiler
 import (
 	"fmt"
 	"math"
+	"math/big"
+	"strings"
 )
 
 type lhsKind uint8
@@ -12,6 +14,9 @@ const (
 	lhsIdent
 	lhsProp
 	lhsElem
+	lhsPrivate
+	lhsSuperProp
+	lhsSuperElem
 )
 
 type lhsInfo struct {
@@ -180,6 +185,34 @@ func (p *parser) emitAssignment(lhs lhsInfo, opKind TokenKind, allowIn bool, lin
 	case lhsElem:
 		p.fn.emitOp(OpDup2, line)
 		p.fn.emitOp(OpGetElem, line)
+	case lhsPrivate:
+		p.fn.emitOp(OpDup2, line)
+		p.fn.emitOp(OpGetPrivate, line)
+	case lhsSuperProp:
+		p.fn.emitOp(OpDup2, line)
+		p.fn.emitU16(OpSuperGetProp, lhs.propIdx, line)
+	case lhsSuperElem:
+		// Stack: [home, this, key] -> keep them and evaluate super[key]
+		tmpKey := p.newTempName()
+		decl, err := p.declareVar(tmpKey, varLet, p.curScopeID)
+		if err != nil {
+			return err
+		}
+		p.fn.emitOp(OpDup, line)
+		p.emitInitName(tmpKey, p.curScopeID, decl, line)
+		p.fn.emitOp(OpPop, line) // [home, this]
+		p.fn.emitOp(OpDup2, line)
+		p.emitGetName(tmpKey, p.curScopeID, line)
+		p.fn.emitOp(OpSuperGetElem, line) // [home, this, oldVal]
+		// Re-push key underneath oldVal? Simpler: save oldVal in tmp, push key, push oldVal.
+		tmpOld := p.newTempName()
+		oldDecl, err := p.declareVar(tmpOld, varLet, p.curScopeID)
+		if err != nil {
+			return err
+		}
+		p.emitInitName(tmpOld, p.curScopeID, oldDecl, line) // [home, this]
+		p.emitGetName(tmpKey, p.curScopeID, line)           // [home, this, key]
+		p.emitGetName(tmpOld, p.curScopeID, line)           // [home, this, key, oldVal]
 	}
 	if err := p.parseAssignExpr(allowIn); err != nil {
 		return err
@@ -231,17 +264,23 @@ func (p *parser) emitLogicalAssignment(lhs lhsInfo, opKind TokenKind, allowIn bo
 		p.fn.patchJump(endJump)
 		return nil
 
-	case lhsElem:
+	case lhsElem, lhsPrivate:
 		// Stack on entry: [obj, key]
+		getOp := OpGetElem
+		setOp := OpSetElem
+		if lhs.kind == lhsPrivate {
+			getOp = OpGetPrivate
+			setOp = OpSetPrivate
+		}
 		p.fn.emitOp(OpDup2, line)               // [obj, key, obj, key]
-		p.fn.emitOp(OpGetElem, line)            // [obj, key, oldVal]
+		p.fn.emitOp(getOp, line)                // [obj, key, oldVal]
 		p.fn.emitOp(OpDup, line)                // [obj, key, oldVal, oldVal]
 		skipJump := p.fn.emitJump(jumpOp, line) // [obj, key, oldVal]
 		p.fn.emitOp(OpPop, line)                // [obj, key]
 		if err := p.parseAssignExpr(allowIn); err != nil {
 			return err
 		}
-		p.fn.emitOp(OpSetElem, line) // [newVal]
+		p.fn.emitOp(setOp, line) // [newVal]
 		endJump := p.fn.emitJump(OpJump, line)
 		p.fn.patchJump(skipJump) // [obj, key, oldVal]
 		// Remove obj and key underneath oldVal using a temporary local.
@@ -268,6 +307,12 @@ func (p *parser) emitLHSStore(lhs lhsInfo, line uint32) {
 		p.fn.emitU16(OpSetProp, lhs.propIdx, line)
 	case lhsElem:
 		p.fn.emitOp(OpSetElem, line)
+	case lhsPrivate:
+		p.fn.emitOp(OpSetPrivate, line)
+	case lhsSuperProp:
+		p.fn.emitU16(OpSuperSetProp, lhs.propIdx, line)
+	case lhsSuperElem:
+		p.fn.emitOp(OpSuperSetElem, line)
 	}
 }
 
@@ -527,10 +572,40 @@ func binaryPrec(k TokenKind, allowIn bool) (prec int, op Opcode, rightAssoc bool
 }
 
 func (p *parser) parseBinaryExpr(allowIn bool, minPrec int) (lhsInfo, error) {
+	// Ergonomic brand check: `#field in obj` (valid only at relational precedence <= 7 when allowIn is true).
+	if allowIn && minPrec <= 7 && p.cur.Kind == TokPrivateIdent {
+		privName := p.cur.Lit
+		line := p.cur.Line
+		privVar, ok := p.resolvePrivateVar(privName)
+		if !ok {
+			return lhsInfo{}, p.syntaxErr(fmt.Sprintf("private identifier %q must be declared in an enclosing class", privName))
+		}
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if p.cur.Kind != TokIn {
+			return lhsInfo{}, p.syntaxErr(fmt.Sprintf("unexpected private identifier %q", privName))
+		}
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.emitGetName(privVar, p.curScopeID, line)
+		if _, err := p.parseBinaryExpr(allowIn, 8); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpHasPrivate, line)
+		// Continue parsing any lower-precedence binary operators after `#x in obj`.
+		return p.parseBinaryTail(lhsInfo{kind: lhsNone}, allowIn, minPrec)
+	}
+
 	lhs, err := p.parseUnaryExpr()
 	if err != nil {
 		return lhsInfo{}, err
 	}
+	return p.parseBinaryTail(lhs, allowIn, minPrec)
+}
+
+func (p *parser) parseBinaryTail(lhs lhsInfo, allowIn bool, minPrec int) (lhsInfo, error) {
 
 	for {
 		// Inline TypeScript `expr as Type` and `expr satisfies Type` at relational precedence (7)
@@ -722,9 +797,15 @@ func (p *parser) emitUpdateExpr(target lhsInfo, isInc bool, isPostfix bool, line
 			p.fn.emitOp(op, line)
 			p.fn.emitU16(OpSetProp, target.propIdx, line)
 		}
-	case lhsElem:
+	case lhsElem, lhsPrivate:
+		getOp := OpGetElem
+		setOp := OpSetElem
+		if target.kind == lhsPrivate {
+			getOp = OpGetPrivate
+			setOp = OpSetPrivate
+		}
 		p.fn.emitOp(OpDup2, line)
-		p.fn.emitOp(OpGetElem, line)
+		p.fn.emitOp(getOp, line)
 		p.fn.emitOp(OpPos, line)
 		if isPostfix {
 			// [obj, key, oldNum] -> [oldNum, obj, key, oldNum] -> [oldNum, obj, key, newNum] -> [oldNum]
@@ -732,12 +813,12 @@ func (p *parser) emitUpdateExpr(target lhsInfo, isInc bool, isPostfix bool, line
 			p.fn.emitOp(OpRot4, line)
 			p.fn.emitI32(OpPushInt32, 1, line)
 			p.fn.emitOp(op, line)
-			p.fn.emitOp(OpSetElem, line)
+			p.fn.emitOp(setOp, line)
 			p.fn.emitOp(OpPop, line)
 		} else {
 			p.fn.emitI32(OpPushInt32, 1, line)
 			p.fn.emitOp(op, line)
-			p.fn.emitOp(OpSetElem, line)
+			p.fn.emitOp(setOp, line)
 		}
 	}
 	return nil
@@ -806,6 +887,21 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 		case TokDot:
 			if err := p.advance(); err != nil {
 				return lhsInfo{}, err
+			}
+			if p.cur.Kind == TokPrivateIdent {
+				privName := p.cur.Lit
+				privVar, ok := p.resolvePrivateVar(privName)
+				if !ok {
+					return lhsInfo{}, p.syntaxErr(fmt.Sprintf("private identifier %q must be declared in an enclosing class", privName))
+				}
+				if err := p.advance(); err != nil {
+					return lhsInfo{}, err
+				}
+				p.emitGetName(privVar, p.curScopeID, line)
+				codePos := len(p.fn.Code)
+				p.fn.emitOp(OpGetPrivate, line)
+				lhs = lhsInfo{kind: lhsPrivate, codePos: codePos, name: privName, line: line, inOptChain: inOptChain}
+				break
 			}
 			if !p.isIdentOrKeyword() {
 				return lhsInfo{}, p.syntaxErr("expected property name after '.'")
@@ -880,6 +976,21 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 			default:
 				p.fn.emitOp(OpDup, line)
 				optShortJumps = append(optShortJumps, p.fn.emitJump(OpJumpIfNullish, line))
+				if p.cur.Kind == TokPrivateIdent {
+					privName := p.cur.Lit
+					privVar, ok := p.resolvePrivateVar(privName)
+					if !ok {
+						return lhsInfo{}, p.syntaxErr(fmt.Sprintf("private identifier %q must be declared in an enclosing class", privName))
+					}
+					if err := p.advance(); err != nil {
+						return lhsInfo{}, err
+					}
+					p.emitGetName(privVar, p.curScopeID, line)
+					codePos := len(p.fn.Code)
+					p.fn.emitOp(OpGetPrivate, line)
+					lhs = lhsInfo{kind: lhsPrivate, codePos: codePos, name: privName, line: line, inOptChain: true}
+					break
+				}
 				if !p.isIdentOrKeyword() {
 					return lhsInfo{}, p.syntaxErr("expected property name, '[' or '(' after '?.'")
 				}
@@ -1044,7 +1155,7 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 		return nil
 	}
 
-	if hasSpread || calleeLHS.kind == lhsElem {
+	if hasSpread || calleeLHS.kind == lhsElem || calleeLHS.kind == lhsPrivate || calleeLHS.kind == lhsSuperProp || calleeLHS.kind == lhsSuperElem {
 		// Stack layout for OpCallSpread: [callee, thisVal, argsArr]
 		switch calleeLHS.kind {
 		case lhsProp:
@@ -1057,8 +1168,46 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 				return err
 			}
 			p.fn.emitOp(OpSwap, line)
+		case lhsPrivate:
+			// Stack before rewind: [obj, privSym] -> produce [callee, obj]
+			p.rewindLHS(calleeLHS)
+			tmpSym := p.newTempName()
+			symDecl, err := p.declareVar(tmpSym, varLet, p.curScopeID)
+			if err != nil {
+				return err
+			}
+			p.emitInitName(tmpSym, p.curScopeID, symDecl, line) // [obj]
+			p.fn.emitOp(OpDup, line)                             // [obj, obj]
+			p.emitGetName(tmpSym, p.curScopeID, line)            // [obj, obj, privSym]
+			p.fn.emitOp(OpGetPrivate, line)                      // [obj, callee]
+			p.fn.emitOp(OpSwap, line)                            // [callee, obj]
+		case lhsSuperProp, lhsSuperElem:
+			// Stack already has [callee]; push `this` as receiver!
+			p.emitGetName("this", p.curScopeID, line)
 		default:
 			p.fn.emitOp(OpPushUndef, line) // thisVal
+		}
+		if !hasSpread {
+			// Fast path with OpCallWithThis(argc) (no args array allocation)
+			var argc uint16
+			for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+				if err := p.parseAssignExpr(true); err != nil {
+					return err
+				}
+				argc++
+				if p.cur.Kind == TokComma {
+					if err := p.advance(); err != nil {
+						return err
+					}
+					continue
+				}
+				break
+			}
+			if err := p.expect(TokRParen); err != nil {
+				return err
+			}
+			p.fn.emitU16(OpCallWithThis, argc, line)
+			return nil
 		}
 		return p.emitSpreadCallArgs(line)
 	}
@@ -1145,6 +1294,9 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		p.emitGetName("this", p.curScopeID, line)
 		return lhsInfo{kind: lhsNone}, nil
 
+	case TokSuper:
+		return p.parseSuperPrimary(line)
+
 	case TokNumber:
 		raw := p.cur.Lit
 		if err := p.advance(); err != nil {
@@ -1162,6 +1314,22 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 			}
 		}
 		cidx, err := p.fn.addFloatConst(f)
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitU16(OpPushConst, cidx, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokBigInt:
+		raw := p.cur.Lit
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		bi, ok := parseBigIntLiteral(raw)
+		if !ok {
+			return lhsInfo{}, p.syntaxErr(fmt.Sprintf("invalid BigInt literal %qn", raw))
+		}
+		cidx, err := p.fn.addBigIntConst(bi.String())
 		if err != nil {
 			return lhsInfo{}, err
 		}
@@ -1278,7 +1446,7 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		return lhsInfo{}, p.unsupportedErr("dynamic 'import()' is not supported")
 
 	case TokClass:
-		return lhsInfo{}, p.unsupportedErr("'class' expressions are not supported in v1")
+		return lhsInfo{kind: lhsNone}, p.parseClassExpr()
 
 	default:
 		return lhsInfo{}, p.syntaxErr(fmt.Sprintf("unexpected token %q in expression", p.cur.Lit))
@@ -1398,9 +1566,11 @@ func (p *parser) parseObjectLiteral() error {
 			break
 		}
 
-		// Check for `async method() {}` or `*genMethod() {}`
+		// Check for `get prop() {}` / `set prop(v) {}` / `async method() {}` / `*genMethod() {}`
 		isAsyncMethod := false
 		isGenMethod := false
+		isGetter := false
+		isSetter := false
 		if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
@@ -1413,43 +1583,76 @@ func (p *parser) parseObjectLiteral() error {
 			}
 		}
 		if p.cur.Kind == TokStar {
-			if isAsyncMethod {
-				return p.unsupportedErr("'async *method()' async generator methods are not supported")
-			}
 			isGenMethod = true
 			if err := p.advance(); err != nil {
 				return err
 			}
 		}
+		if !isAsyncMethod && !isGenMethod && p.cur.Kind == TokIdent && (p.cur.Lit == "get" || p.cur.Lit == "set") {
+			lit := p.cur.Lit
+			cp := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if p.cur.Kind != TokColon && p.cur.Kind != TokComma && p.cur.Kind != TokRBrace && p.cur.Kind != TokLParen && p.cur.Kind != TokLt && p.cur.Kind != TokEOF {
+				if lit == "get" {
+					isGetter = true
+				} else {
+					isSetter = true
+				}
+			} else {
+				p.restore(cp)
+			}
+		}
 
-		// Computed property name `[expr]: val` or `[expr]() {}`
+		// Computed property name `[expr]: val` or `[expr]() {}` or `get [expr]() {}`
 		if p.cur.Kind == TokLBracket {
 			if err := p.advance(); err != nil {
 				return err
 			}
-			p.fn.emitOp(OpDup, propLine) // [obj, obj]
-			if err := p.parseAssignExpr(true); err != nil {
-				return err
-			}
-			if err := p.expect(TokRBracket); err != nil {
-				return err
-			}
-			if p.cur.Kind == TokLParen || p.cur.Kind == TokLt {
-				childIdx, err := p.parseFuncBody("<method>", isAsyncMethod, isGenMethod, false)
+			if isGetter || isSetter {
+				// Stack: [obj] -> [obj, key, fn] -> OpDefineAccessor -> [obj]
+				if err := p.parseAssignExpr(true); err != nil {
+					return err
+				}
+				if err := p.expect(TokRBracket); err != nil {
+					return err
+				}
+				childIdx, err := p.parseFuncBody("<accessor>", false, false, false)
 				if err != nil {
 					return err
 				}
 				p.fn.emitU16(OpNewClosure, childIdx, propLine)
-			} else {
-				if err := p.expect(TokColon); err != nil {
-					return err
+				var accFlags uint16 = 2 // enumerable=1 in object literal
+				if isSetter {
+					accFlags |= 1
 				}
+				p.fn.emitU16(OpDefineAccessor, accFlags, propLine)
+			} else {
+				p.fn.emitOp(OpDup, propLine) // [obj, obj]
 				if err := p.parseAssignExpr(true); err != nil {
 					return err
 				}
+				if err := p.expect(TokRBracket); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokLParen || p.cur.Kind == TokLt {
+					childIdx, err := p.parseFuncBody("<method>", isAsyncMethod, isGenMethod, false)
+					if err != nil {
+						return err
+					}
+					p.fn.emitU16(OpNewClosure, childIdx, propLine)
+				} else {
+					if err := p.expect(TokColon); err != nil {
+						return err
+					}
+					if err := p.parseAssignExpr(true); err != nil {
+						return err
+					}
+				}
+				p.fn.emitOp(OpSetElem, propLine)
+				p.fn.emitOp(OpPop, propLine) // [obj]
 			}
-			p.fn.emitOp(OpSetElem, propLine)
-			p.fn.emitOp(OpPop, propLine) // [obj]
 		} else {
 			var propName string
 			isIdent := false
@@ -1474,7 +1677,23 @@ func (p *parser) parseObjectLiteral() error {
 				return err
 			}
 
-			if isAsyncMethod || isGenMethod || p.cur.Kind == TokLParen || p.cur.Kind == TokLt {
+			if isGetter || isSetter {
+				fnName := "get " + propName
+				if isSetter {
+					fnName = "set " + propName
+				}
+				childIdx, err := p.parseFuncBody(fnName, false, false, false)
+				if err != nil {
+					return err
+				}
+				p.fn.emitU16(OpPushConst, cidx, propLine)
+				p.fn.emitU16(OpNewClosure, childIdx, propLine)
+				var accFlags uint16 = 2 // enumerable=1 in object literal
+				if isSetter {
+					accFlags |= 1
+				}
+				p.fn.emitU16(OpDefineAccessor, accFlags, propLine)
+			} else if isAsyncMethod || isGenMethod || p.cur.Kind == TokLParen || p.cur.Kind == TokLt {
 				// Method shorthand: `foo<T>(a: number) { ... }`
 				childIdx, err := p.parseFuncBody(propName, isAsyncMethod, isGenMethod, false)
 				if err != nil {
@@ -1525,9 +1744,6 @@ func (p *parser) parseFuncExpr(isAsync bool) error {
 	}
 	isGen := false
 	if p.cur.Kind == TokStar {
-		if isAsync {
-			return p.unsupportedErr("'async function*' async generators are not supported")
-		}
 		isGen = true
 		if err := p.advance(); err != nil {
 			return err
@@ -1593,4 +1809,31 @@ func (p *parser) parseNewExpr() error {
 	}
 	p.fn.emitU16(OpNew, argc, line)
 	return nil
+}
+
+func parseBigIntLiteral(raw string) (*big.Int, bool) {
+	clean := strings.ReplaceAll(raw, "_", "")
+	if clean == "" {
+		return nil, false
+	}
+	base := 10
+	digits := clean
+	if len(clean) >= 2 && clean[0] == '0' {
+		switch clean[1] {
+		case 'x', 'X':
+			base = 16
+			digits = clean[2:]
+		case 'b', 'B':
+			base = 2
+			digits = clean[2:]
+		case 'o', 'O':
+			base = 8
+			digits = clean[2:]
+		}
+	}
+	if digits == "" {
+		return nil, false
+	}
+	bi, ok := new(big.Int).SetString(digits, base)
+	return bi, ok
 }

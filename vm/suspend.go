@@ -14,16 +14,18 @@ type SuspendKind uint8
 const (
 	SuspendAsync SuspendKind = iota
 	SuspendGenerator
+	SuspendAsyncGenerator
 )
 
 // SuspendState tracks the lifecycle of a SuspendedFrame.
 type SuspendState uint8
 
 const (
-	SuspendStart     SuspendState = iota // generator created, before first .next()
-	SuspendSuspended                     // suspended at OpAwait / OpYield / OpYieldStar
-	SuspendRunning                       // currently active on vm.frames
-	SuspendCompleted                     // returned or threw uncaught
+	SuspendStart      SuspendState = iota // generator created, before first .next()
+	SuspendSuspended                      // suspended at OpAwait / OpYield / OpYieldStar
+	SuspendRunning                        // currently active on vm.frames
+	SuspendCompleted                      // returned or threw uncaught
+	SuspendDelegating                     // actively executing a yield* delegated iterator (GC-rooted in sf)
 )
 
 // SuspendedFrame captures the complete arena-safe execution state of a suspended
@@ -48,9 +50,14 @@ type SuspendedFrame struct {
 	DelegatedIter value.Value // for SuspendGenerator in yield*: active delegated iterator
 }
 
-// clearState releases slice references once a SuspendedFrame reaches SuspendCompleted.
+// clearState normalizes a completed SuspendedFrame into a reference-free tombstone,
+// releasing all arena handles and slice references so GC compaction can never leave
+// stale offsets behind for subsequent snapshot serialization.
 func (sf *SuspendedFrame) clearState() {
 	sf.State = SuspendCompleted
+	sf.ClosureOff = arena.NullOffset
+	sf.ConstsOff = arena.NullOffset
+	sf.ThisVal = value.Undefined()
 	sf.Locals = nil
 	sf.OperandStack = nil
 	sf.TryStack = nil
@@ -266,7 +273,7 @@ func (vm *VM) execAwait(stopDepth int, awaitedVal value.Value) (bool, value.Valu
 		return false, value.Undefined(), vm.throwNewError("SyntaxError", "await is only valid in async functions")
 	}
 	sf := vm.suspended[f.suspendID]
-	if sf.Kind != SuspendAsync {
+	if sf.Kind != SuspendAsync && sf.Kind != SuspendAsyncGenerator {
 		return false, value.Undefined(), vm.throwNewError("SyntaxError", "await is only valid in async functions")
 	}
 
@@ -305,7 +312,7 @@ func (vm *VM) resumeAsyncFrame(sfID int32, state promiseState, val value.Value) 
 		return nil
 	}
 	sf := vm.suspended[sfID]
-	if sf == nil || sf.State != SuspendSuspended || sf.Kind != SuspendAsync {
+	if sf == nil || sf.State != SuspendSuspended || (sf.Kind != SuspendAsync && sf.Kind != SuspendAsyncGenerator) {
 		return nil
 	}
 
@@ -331,12 +338,31 @@ func (vm *VM) resumeAsyncFrame(sfID int32, state promiseState, val value.Value) 
 		if isFatalVMError(err) {
 			return err
 		}
+		if sf.Kind == SuspendAsyncGenerator {
+			var ysig genYieldSignal
+			if errors.As(err, &ysig) {
+				return vm.handleAsyncGenYield(sf, ysig.val)
+			}
+		}
 		var settled asyncSettledSignal
 		if errors.As(err, &settled) {
 			return nil
 		}
 		var sig jsThrowSignal
 		if errors.As(err, &sig) {
+			if sf.Kind == SuspendAsyncGenerator {
+				reqPID := sf.PromiseID
+				genObj := sf.DelegatedIter
+				sf.PromiseID = -1
+				sf.clearState()
+				uGen := vm.pinVal(&genObj)
+				if reqPID >= 0 {
+					vm.rejectPromise(reqPID, sig.val)
+				}
+				err := vm.drainAsyncGenQueueObj(genObj, sf)
+				uGen()
+				return err
+			}
 			sf.clearState()
 			vm.rejectPromise(sf.PromiseID, sig.val)
 			return nil
@@ -456,7 +482,7 @@ func (vm *VM) execYield(yieldedVal value.Value) error {
 		return vm.throwNewError("SyntaxError", "yield is only valid in generator functions")
 	}
 	sf := vm.suspended[f.suspendID]
-	if sf.Kind != SuspendGenerator {
+	if sf.Kind != SuspendGenerator && sf.Kind != SuspendAsyncGenerator {
 		return vm.throwNewError("SyntaxError", "yield is only valid in generator functions")
 	}
 	vm.captureFrame(frameIdx, sf)
@@ -490,7 +516,7 @@ func (vm *VM) resumeGeneratorStep(sfID int32, mode genResumeMode, arg value.Valu
 	uArg := vm.pinVal(&arg)
 	defer uArg()
 
-	if sf.State == SuspendRunning {
+	if sf.State == SuspendRunning || sf.State == SuspendDelegating {
 		return value.Undefined(), true, vm.throwNewError("TypeError", "Generator is already running")
 	}
 	if sf.State == SuspendCompleted {
@@ -520,7 +546,13 @@ func (vm *VM) resumeGeneratorStep(sfID int32, mode genResumeMode, arg value.Valu
 	// Loop handles immediate completion of yield* delegation without recursion.
 	for {
 		if sf.State == SuspendSuspended && !sf.DelegatedIter.IsUndefined() {
+			// Mark outer generator as actively delegating so reentrant .next()/.throw()/.return()
+			// throws TypeError per ECMAScript, while remaining GC-rooted in vm.suspended.
+			sf.State = SuspendDelegating
 			delVal, delDone, finishedDelegation, nextMode, nextArg, err := vm.stepDelegatedIter(sf, mode, arg)
+			if sf.State == SuspendDelegating {
+				sf.State = SuspendSuspended
+			}
 			if err != nil {
 				if isFatalVMError(err) {
 					return value.Undefined(), true, err
@@ -705,15 +737,22 @@ func (vm *VM) stepDelegatedIter(
 					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 				}
 				if thrFn.IsUndefined() || thrFn.IsNull() {
-					// If inner has no .throw(), call inner.return() if present, then throw TypeError.
+					// Per ECMAScript §15.5.5, perform IteratorClose(inner, NormalCompletion)
+					// propagating any error from getting/calling return(), then throw TypeError.
 					retFn, rErr := vm.getProp(target, "return")
 					if rErr != nil {
-						if isFatalVMError(rErr) {
-							return value.Undefined(), true, false, genResumeNext, value.Undefined(), rErr
+						return value.Undefined(), true, false, genResumeNext, value.Undefined(), rErr
+					}
+					if !retFn.IsUndefined() && !retFn.IsNull() {
+						if !vm.isCallable(retFn) {
+							return value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "Iterator return is not a function")
 						}
-					} else if vm.isCallable(retFn) {
-						if _, cErr := vm.callValue(retFn, target, nil); cErr != nil && isFatalVMError(cErr) {
+						retRes, cErr := vm.callValue(retFn, target, nil)
+						if cErr != nil {
 							return value.Undefined(), true, false, genResumeNext, value.Undefined(), cErr
+						}
+						if !retRes.IsObject() {
+							return value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
 						}
 					}
 					return value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
@@ -754,7 +793,9 @@ func (vm *VM) stepDelegatedIter(
 	case genResumeReturn:
 		return value.Undefined(), true, true, genResumeReturn, arg, nil
 	case genResumeThrow:
-		return value.Undefined(), true, true, genResumeThrow, arg, nil
+		// Built-in iterators do not provide a 'throw' method; per ECMAScript §15.5.5
+		// throw a TypeError into the outer generator.
+		return value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
 	}
 	return value.Undefined(), true, true, genResumeNext, value.Undefined(), nil
 }
@@ -819,5 +860,552 @@ func (vm *VM) initGeneratorStdlib() error {
 		return err
 	}
 
+	return vm.initAsyncGeneratorStdlib()
+}
+
+// ---- Async Generators (async function* / for await..of) ----
+
+func (vm *VM) startAsyncGeneratorCall(
+	proto *compiler.FuncProto,
+	protoID uint16,
+	protoBaseID uint32,
+	closureOff uint32,
+	constsOff uint32,
+	thisVal value.Value,
+	args []value.Value,
+) (value.Value, error) {
+	uCl := vm.pinOff(&closureOff)
+	defer uCl()
+	uCo := vm.pinOff(&constsOff)
+	defer uCo()
+	uTh := vm.pinVal(&thisVal)
+	defer uTh()
+	savedVals := len(vm.pinnedVals)
+	for i := range args {
+		vm.pinnedVals = append(vm.pinnedVals, &args[i])
+	}
+	defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
+
+	frame, err := vm.initFrame(proto, protoBaseID, closureOff, constsOff, thisVal, args, false, value.Undefined())
+	if err != nil {
+		return value.Undefined(), err
+	}
+
+	sfID := int32(len(vm.suspended))
+	sf := &SuspendedFrame{
+		ID:            sfID,
+		Kind:          SuspendAsyncGenerator,
+		State:         SuspendStart,
+		ProtoID:       protoID,
+		ProtoBaseID:   protoBaseID,
+		ClosureOff:    closureOff,
+		ConstsOff:     constsOff,
+		ThisVal:       frame.thisVal,
+		PC:            0,
+		Locals:        frame.locals,
+		PromiseID:     -1,
+		DelegatedIter: value.Undefined(),
+	}
+	vm.suspended = append(vm.suspended, sf)
+
+	agProto := vm.getWellKnown(wkAsyncGeneratorProto)
+	objOff, err := vm.allocObject(agProto)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	vm.arena.SetCellFlags(objOff, objFlagGenerator|objFlagAsyncGen)
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+
+	qOff, err := vm.allocValueArray(6)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	vm.arena.SetValueArrayLen(qOff, 0)
+	uQ := vm.pinOff(&qOff)
+	defer uQ()
+
+	if err := vm.objectSetName(objOff, slotGenID, value.Int32(sfID)); err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(objOff, slotAsyncGenQueue, value.InternalRef(qOff)); err != nil {
+		return value.Undefined(), err
+	}
+	sf.DelegatedIter = value.ObjectRef(objOff)
+	return value.ObjectRef(objOff), nil
+}
+
+func (vm *VM) getAsyncGeneratorID(v value.Value) (int32, bool) {
+	if !v.IsObject() {
+		return -1, false
+	}
+	off := v.RefOffset()
+	if vm.arena.CellKindOf(off) != arena.KindObject || (vm.arena.CellFlagsOf(off)&objFlagAsyncGen) == 0 {
+		return -1, false
+	}
+	gidVal, ok := vm.arena.ObjectGet(off, vm.atoms.slotGenID)
+	if !ok || !gidVal.IsInt32() {
+		return -1, false
+	}
+	gid := gidVal.AsInt32()
+	if int(gid) < 0 || int(gid) >= len(vm.suspended) || vm.suspended[gid] == nil {
+		return -1, false
+	}
+	return gid, true
+}
+
+func (vm *VM) enqueueOrRunAsyncGen(genObj value.Value, sfID int32, mode genResumeMode, arg value.Value) (value.Value, error) {
+	uGen := vm.pinVal(&genObj)
+	defer uGen()
+	uArg := vm.pinVal(&arg)
+	defer uArg()
+
+	reqPID, reqPVal, err := vm.newPromise()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uP := vm.pinVal(&reqPVal)
+	defer uP()
+
+	sf := vm.suspended[sfID]
+	if sf.State == SuspendCompleted {
+		if err := vm.settleCompletedAsyncGen(reqPID, mode, arg); err != nil {
+			return value.Undefined(), err
+		}
+		return reqPVal, nil
+	}
+
+	// If another request is already active (running or awaiting), enqueue FIFO in the arena.
+	if sf.PromiseID >= 0 || sf.State == SuspendRunning {
+		if err := vm.pushAsyncGenQueue(genObj.RefOffset(), mode, arg, reqPID); err != nil {
+			return value.Undefined(), err
+		}
+		return reqPVal, nil
+	}
+
+	sf.PromiseID = reqPID
+	if err := vm.runAsyncGenStep(sfID, mode, arg); err != nil {
+		return value.Undefined(), err
+	}
+	return reqPVal, nil
+}
+
+func (vm *VM) settleCompletedAsyncGen(reqPID int32, mode genResumeMode, arg value.Value) error {
+	switch mode {
+	case genResumeThrow:
+		vm.rejectPromise(reqPID, arg)
+		return nil
+	case genResumeReturn:
+		resObj, err := vm.makeIterResult(arg, true)
+		if err != nil {
+			return err
+		}
+		vm.fulfillPromise(reqPID, resObj)
+		return nil
+	default:
+		resObj, err := vm.makeIterResult(value.Undefined(), true)
+		if err != nil {
+			return err
+		}
+		vm.fulfillPromise(reqPID, resObj)
+		return nil
+	}
+}
+
+func (vm *VM) pushAsyncGenQueue(genOff uint32, mode genResumeMode, arg value.Value, reqPID int32) error {
+	uGen := vm.pinOff(&genOff)
+	defer uGen()
+	uArg := vm.pinVal(&arg)
+	defer uArg()
+
+	qv, ok := vm.objectGetName(genOff, slotAsyncGenQueue)
+	if !ok || !qv.IsInternal() {
+		return nil
+	}
+	qOff := qv.RefOffset()
+	n := vm.arena.ValueArrayLen(qOff)
+	if n+3 > vm.arena.ValueArrayCap(qOff) {
+		newCap := vm.arena.ValueArrayCap(qOff) * 2
+		if newCap < 6 {
+			newCap = 6
+		}
+		uQ := vm.pinOff(&qOff)
+		newQ, err := vm.allocValueArray(newCap)
+		uQ()
+		if err != nil {
+			return err
+		}
+		for i := uint32(0); i < n; i++ {
+			vm.arena.ValueArraySet(newQ, i, vm.arena.ValueArrayGet(qOff, i))
+		}
+		vm.arena.SetValueArrayLen(newQ, n)
+		uNewQ := vm.pinOff(&newQ)
+		err = vm.objectSetName(genOff, slotAsyncGenQueue, value.InternalRef(newQ))
+		uNewQ()
+		if err != nil {
+			return err
+		}
+		qOff = newQ
+	}
+	vm.arena.SetValueArrayLen(qOff, n+3)
+	vm.arena.ValueArraySet(qOff, n, value.Int32(int32(mode)))
+	vm.arena.ValueArraySet(qOff, n+1, arg)
+	vm.arena.ValueArraySet(qOff, n+2, value.Int32(reqPID))
 	return nil
+}
+
+func (vm *VM) popAsyncGenQueue(genOff uint32) (genResumeMode, value.Value, int32, bool) {
+	qv, ok := vm.objectGetName(genOff, slotAsyncGenQueue)
+	if !ok || !qv.IsInternal() {
+		return 0, value.Undefined(), -1, false
+	}
+	qOff := qv.RefOffset()
+	n := vm.arena.ValueArrayLen(qOff)
+	if n < 3 {
+		return 0, value.Undefined(), -1, false
+	}
+	mode := genResumeMode(vm.arena.ValueArrayGet(qOff, 0).AsInt32())
+	arg := vm.arena.ValueArrayGet(qOff, 1)
+	reqPID := vm.arena.ValueArrayGet(qOff, 2).AsInt32()
+	for i := uint32(3); i < n; i++ {
+		vm.arena.ValueArraySet(qOff, i-3, vm.arena.ValueArrayGet(qOff, i))
+	}
+	vm.arena.SetValueArrayLen(qOff, n-3)
+	return mode, arg, reqPID, true
+}
+
+func (vm *VM) drainAsyncGenQueueObj(genObj value.Value, sf *SuspendedFrame) error {
+	if !genObj.IsObject() {
+		return nil
+	}
+	uGen := vm.pinVal(&genObj)
+	defer uGen()
+	for {
+		mode, arg, reqPID, ok := vm.popAsyncGenQueue(genObj.RefOffset())
+		if !ok {
+			return nil
+		}
+		if sf.State == SuspendCompleted {
+			if err := vm.settleCompletedAsyncGen(reqPID, mode, arg); err != nil {
+				return err
+			}
+			continue
+		}
+		sf.PromiseID = reqPID
+		return vm.runAsyncGenStep(sf.ID, mode, arg)
+	}
+}
+
+func (vm *VM) runAsyncGenStep(sfID int32, mode genResumeMode, arg value.Value) error {
+	sf := vm.suspended[sfID]
+	uArg := vm.pinVal(&arg)
+	defer uArg()
+
+	if sf.State == SuspendStart {
+		if mode == genResumeReturn || mode == genResumeThrow {
+			reqPID := sf.PromiseID
+			genObj := sf.DelegatedIter
+			sf.PromiseID = -1
+			sf.clearState()
+			uGen := vm.pinVal(&genObj)
+			if err := vm.settleCompletedAsyncGen(reqPID, mode, arg); err != nil {
+				uGen()
+				return err
+			}
+			err := vm.drainAsyncGenQueueObj(genObj, sf)
+			uGen()
+			return err
+		}
+		stopDepth := len(vm.frames)
+		vm.restoreFrame(sf)
+		return vm.finishAsyncGenRunLoop(sf, stopDepth)
+	}
+
+	// SuspendSuspended (resuming after a yield)
+	stopDepth := len(vm.frames)
+	vm.restoreFrame(sf)
+	switch mode {
+	case genResumeNext:
+		vm.stack = append(vm.stack, arg)
+	case genResumeReturn:
+		done, _, err := vm.handleReturn(stopDepth, arg)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+	case genResumeThrow:
+		caught, settled, _ := vm.handleThrowEx(stopDepth, arg)
+		if settled || !caught {
+			return nil
+		}
+	}
+	return vm.finishAsyncGenRunLoop(sf, stopDepth)
+}
+
+func (vm *VM) finishAsyncGenRunLoop(sf *SuspendedFrame, stopDepth int) error {
+	_, err := vm.runLoop(stopDepth)
+	if err == nil {
+		return nil
+	}
+	if isFatalVMError(err) {
+		return err
+	}
+	var ysig genYieldSignal
+	if errors.As(err, &ysig) {
+		return vm.handleAsyncGenYield(sf, ysig.val)
+	}
+	var settled asyncSettledSignal
+	if errors.As(err, &settled) {
+		return nil
+	}
+	var sig jsThrowSignal
+	if errors.As(err, &sig) {
+		reqPID := sf.PromiseID
+		genObj := sf.DelegatedIter
+		sf.PromiseID = -1
+		sf.clearState()
+		uGen := vm.pinVal(&genObj)
+		if reqPID >= 0 {
+			vm.rejectPromise(reqPID, sig.val)
+		}
+		err := vm.drainAsyncGenQueueObj(genObj, sf)
+		uGen()
+		return err
+	}
+	return err
+}
+
+func (vm *VM) handleAsyncGenYield(sf *SuspendedFrame, yieldVal value.Value) error {
+	uY := vm.pinVal(&yieldVal)
+	defer uY()
+
+	reqPID := sf.PromiseID
+	awaitedPID, _, err := vm.promiseResolveValue(yieldVal)
+	if err != nil {
+		return err
+	}
+	vm.attachReaction(awaitedPID, promiseReaction{
+		kind:         reactAsyncGenYield,
+		asyncFrameID: sf.ID,
+		childPID:     reqPID,
+	})
+	return nil
+}
+
+func (vm *VM) finishAsyncGenYield(sfID int32, reqPID int32, state promiseState, val value.Value) error {
+	if int(sfID) < 0 || int(sfID) >= len(vm.suspended) || vm.suspended[sfID] == nil {
+		return nil
+	}
+	sf := vm.suspended[sfID]
+	if state == promiseRejected {
+		genObj := sf.DelegatedIter
+		sf.PromiseID = -1
+		sf.clearState()
+		uGen := vm.pinVal(&genObj)
+		if reqPID >= 0 {
+			vm.rejectPromise(reqPID, val)
+		}
+		err := vm.drainAsyncGenQueueObj(genObj, sf)
+		uGen()
+		return err
+	}
+	resObj, err := vm.makeIterResult(val, false)
+	if err != nil {
+		return err
+	}
+	if reqPID >= 0 {
+		vm.fulfillPromise(reqPID, resObj)
+	}
+	sf.PromiseID = -1
+	return vm.drainAsyncGenQueueObj(sf.DelegatedIter, sf)
+}
+
+func (vm *VM) initAsyncGeneratorStdlib() error {
+	proto := vm.getWellKnown(wkAsyncGeneratorProto)
+
+	if err := vm.setMethod(proto, "next", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		gid, ok := vm.getAsyncGeneratorID(thisVal)
+		if !ok {
+			return value.Undefined(), vm.throwNewError("TypeError", "AsyncGenerator.prototype.next called on incompatible receiver")
+		}
+		arg := value.Undefined()
+		if len(args) > 0 {
+			arg = args[0]
+		}
+		return vm.enqueueOrRunAsyncGen(thisVal, gid, genResumeNext, arg)
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethod(proto, "return", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		gid, ok := vm.getAsyncGeneratorID(thisVal)
+		if !ok {
+			return value.Undefined(), vm.throwNewError("TypeError", "AsyncGenerator.prototype.return called on incompatible receiver")
+		}
+		arg := value.Undefined()
+		if len(args) > 0 {
+			arg = args[0]
+		}
+		return vm.enqueueOrRunAsyncGen(thisVal, gid, genResumeReturn, arg)
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethod(proto, "throw", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		gid, ok := vm.getAsyncGeneratorID(thisVal)
+		if !ok {
+			return value.Undefined(), vm.throwNewError("TypeError", "AsyncGenerator.prototype.throw called on incompatible receiver")
+		}
+		arg := value.Undefined()
+		if len(args) > 0 {
+			arg = args[0]
+		}
+		return vm.enqueueOrRunAsyncGen(thisVal, gid, genResumeThrow, arg)
+	}); err != nil {
+		return err
+	}
+
+	asyncIterSym := vm.getWellKnown(wkSymAsyncIterator)
+	if asyncIterSym != arena.NullOffset {
+		fnOff, err := vm.registerNative("[Symbol.asyncIterator]", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			return thisVal, nil
+		})
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(proto, asyncIterSym, value.ObjectRef(fnOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ---- for await..of Helpers ----
+
+func (vm *VM) createAsyncIterator(iterable value.Value) (value.Value, error) {
+	uIt := vm.pinVal(&iterable)
+	defer uIt()
+
+	if iterable.IsNull() || iterable.IsUndefined() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Value is not async iterable")
+	}
+
+	// 1. Check [Symbol.asyncIterator] first.
+	asyncIterSym := vm.getWellKnown(wkSymAsyncIterator)
+	if asyncIterSym != arena.NullOffset {
+		method, err := vm.getPropertyAtom(iterable, asyncIterSym)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !method.IsUndefined() && !method.IsNull() {
+			if !vm.isCallable(method) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Symbol.asyncIterator is not a function")
+			}
+			res, err := vm.callValue(method, iterable, nil)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !res.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "Async iterator must be an object")
+			}
+			return res, nil
+		}
+	}
+
+	// 2. Fallback to sync [Symbol.iterator] wrapped as iterKindAsyncFromSync.
+	syncIter, err := vm.createIterator(iterable)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	return vm.newIteratorObject(iterKindAsyncFromSync, syncIter, 0, value.Undefined())
+}
+
+func (vm *VM) asyncIterNext(itVal value.Value) (value.Value, error) {
+	uIt := vm.pinVal(&itVal)
+	defer uIt()
+
+	if !itVal.IsObject() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Async iterator is not an object")
+	}
+	off := itVal.RefOffset()
+	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
+		if kv, ok := vm.objectGetName(off, slotIterKind); ok && kv.AsInt32() == iterKindAsyncFromSync {
+			syncIter, _ := vm.objectGetName(off, slotIterTarget)
+			v, done, err := vm.iterNext(syncIter)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				resObj, err := vm.makeIterResult(value.Undefined(), true)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				_, pVal, err := vm.promiseResolveValue(resObj)
+				return pVal, err
+			}
+			// Await each yielded sync value before producing {value, done: false}.
+			uV := vm.pinVal(&v)
+			outPID, outPVal, err := vm.newPromise()
+			uV()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uOut := vm.pinVal(&outPVal)
+			valPID, _, err := vm.promiseResolveValue(v)
+			uOut()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			vm.attachReaction(valPID, promiseReaction{
+				kind:     reactAsyncFromSync,
+				childPID: outPID,
+			})
+			return outPVal, nil
+		}
+	}
+
+	// Native async generator or custom async iterator: call itVal.next().
+	nextAtom, err := vm.internString("next")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	nextFn, err := vm.getPropertyAtom(itVal, nextAtom)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if !vm.isCallable(nextFn) {
+		return value.Undefined(), vm.throwNewError("TypeError", "Async iterator .next is not a function")
+	}
+	return vm.callValue(nextFn, itVal, nil)
+}
+
+func (vm *VM) unpackIterResult(resObj value.Value) (value.Value, bool, error) {
+	uRes := vm.pinVal(&resObj)
+	defer uRes()
+	if !resObj.IsObject() {
+		return value.Undefined(), true, vm.throwNewError("TypeError", "Iterator result is not an object")
+	}
+	doneAtom, err := vm.internString("done")
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	doneVal, err := vm.getPropertyAtom(resObj, doneAtom)
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if vm.isTruthy(doneVal) {
+		return value.Undefined(), true, nil
+	}
+	valAtom, err := vm.internString("value")
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	val, err := vm.getPropertyAtom(resObj, valAtom)
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	return val, false, nil
 }
