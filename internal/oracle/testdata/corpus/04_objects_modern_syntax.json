@@ -1,0 +1,31 @@
+{
+  "id": "04_objects_modern_syntax",
+  "category": "objects",
+  "description": "Object keys/values/entries/fromEntries/hasOwn, optional chaining, nullish coalescing, and logical assignment",
+  "mode": "js",
+  "source": "(() => {\n  const dynKey = \"region\";\n  const env = \"prod\";\n  const cfg = {\n    env,\n    [dynKey]: \"us-east\",\n    retries: 0,\n    nested: { timeoutMs: 1500 }\n  };\n  const { env: envName, missing = \"fallback\" } = cfg;\n  const zeroKept = cfg.retries ?? 5;\n  const missingDefaulted = cfg.absent ?? \"none\";\n  const optMissing = cfg.other?.deep?.value ?? \"unset\";\n  const optMethod = cfg.nested?.missingFn?.() ?? \"no-fn\";\n\n  const acc = { a: 0, b: null, c: \"init\" };\n  acc.a ||= 42;\n  acc.b ??= \"filled\";\n  acc.c &&= \"updated\";\n\n  const pairs = Object.entries({ x: 1, y: 2 }).map(([k, v]) => [k.toUpperCase(), v * 10]);\n  const rebuilt = Object.fromEntries(pairs);\n  return {\n    keys: Object.keys(cfg),\n    valuesLen: Object.values(cfg).length,\n    hasOwnEnv: Object.hasOwn(cfg, \"env\"),\n    hasOwnToString: Object.hasOwn(cfg, \"toString\"),\n    envName,\n    missing,\n    zeroKept,\n    missingDefaulted,\n    optMissing,\n    optMethod,\n    acc,\n    rebuilt\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "keys": ["env", "region", "retries", "nested"],
+      "valuesLen": 4,
+      "hasOwnEnv": true,
+      "hasOwnToString": false,
+      "envName": "prod",
+      "missing": "fallback",
+      "zeroKept": 0,
+      "missingDefaulted": "none",
+      "optMissing": "unset",
+      "optMethod": "no-fn",
+      "acc": {
+        "a": 42,
+        "b": "filled",
+        "c": "updated"
+      },
+      "rebuilt": {
+        "X": 10,
+        "Y": 20
+      }
+    }
+  }
+}

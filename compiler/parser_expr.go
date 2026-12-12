@@ -1,0 +1,1596 @@
+package compiler
+
+import (
+	"fmt"
+	"math"
+)
+
+type lhsKind uint8
+
+const (
+	lhsNone lhsKind = iota
+	lhsIdent
+	lhsProp
+	lhsElem
+)
+
+type lhsInfo struct {
+	kind        lhsKind
+	codePos     int
+	nameRefsLen int
+	name        string
+	scopeID     int
+	propIdx     uint16
+	line        uint32
+	inOptChain  bool
+}
+
+func (p *parser) rewindLHS(lhs lhsInfo) {
+	p.fn.Code = p.fn.Code[:lhs.codePos]
+	if lhs.kind == lhsIdent && len(p.fn.nameRefs) > lhs.nameRefsLen {
+		p.fn.nameRefs = p.fn.nameRefs[:lhs.nameRefsLen]
+	}
+}
+
+func (p *parser) parseExpr() error {
+	return p.parseCommaExpr(true)
+}
+
+func (p *parser) parseExprNoIn() error {
+	return p.parseCommaExpr(false)
+}
+
+func (p *parser) parseCommaExpr(allowIn bool) error {
+	if err := p.parseAssignExpr(allowIn); err != nil {
+		return err
+	}
+	for p.cur.Kind == TokComma {
+		line := p.cur.Line
+		if err := p.advance(); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPop, line)
+		if err := p.parseAssignExpr(allowIn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *parser) parseAssignExpr(allowIn bool) error {
+	// `yield` / `yield*` inside generator functions
+	if p.cur.Kind == TokYield && p.fn.IsGenerator {
+		return p.parseYieldExpr(allowIn)
+	}
+
+	// Arrow functions: `x => ...`, `(a, b) => ...`, `async (...) => ...`, `<T>(...) => ...`
+	if isArrow, isAsync := p.tryDetectArrow(); isArrow {
+		line := p.cur.Line
+		if isAsync {
+			if err := p.advance(); err != nil { // consume 'async'
+				return err
+			}
+		}
+		childIdx, err := p.parseFuncBody("<arrow>", isAsync, false, true)
+		if err != nil {
+			return err
+		}
+		p.fn.emitU16(OpNewClosure, childIdx, line)
+		return nil
+	}
+
+	// Destructuring assignment: `[a, b] = expr` or `({a, b} = expr)`
+	if p.cur.Kind == TokLBracket || p.cur.Kind == TokLBrace {
+		if handled, err := p.tryParseDestructuringAssign(allowIn); handled || err != nil {
+			return err
+		}
+	}
+
+	lhs, err := p.parseConditionalExpr(allowIn)
+	if err != nil {
+		return err
+	}
+
+	// Assignment operators
+	if isAssignOp(p.cur.Kind) {
+		if lhs.kind == lhsNone || lhs.inOptChain {
+			return p.syntaxErr("invalid left-hand side in assignment")
+		}
+		opKind := p.cur.Kind
+		line := p.cur.Line
+		if err := p.advance(); err != nil {
+			return err
+		}
+		return p.emitAssignment(lhs, opKind, allowIn, line)
+	}
+
+	return nil
+}
+
+func (p *parser) tryParseDestructuringAssign(allowIn bool) (bool, error) {
+	patCP := p.checkpoint()
+	line := p.cur.Line
+	if p.cur.Kind == TokLBracket {
+		if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
+			p.restore(patCP)
+			return false, nil
+		}
+	} else {
+		if err := p.skipBalanced(TokLBrace, TokRBrace); err != nil {
+			p.restore(patCP)
+			return false, nil
+		}
+	}
+	if p.cur.Kind != TokAssign {
+		p.restore(patCP)
+		return false, nil
+	}
+	if err := p.advance(); err != nil { // consume '='
+		return true, err
+	}
+	if err := p.parseAssignExpr(allowIn); err != nil {
+		return true, err
+	}
+	afterRHSCP := p.checkpoint()
+	// Duplicate RHS so assignment expression evaluates to the assigned value.
+	p.fn.emitOp(OpDup, line)
+	p.restore(patCP)
+	if err := p.emitBindPattern(varVar, false, line); err != nil {
+		return true, err
+	}
+	p.restore(afterRHSCP)
+	return true, nil
+}
+
+func isAssignOp(k TokenKind) bool {
+	switch k {
+	case TokAssign, TokPlusAssign, TokMinusAssign, TokStarAssign, TokSlashAssign,
+		TokPercentAssign, TokExpAssign, TokShlAssign, TokShrAssign, TokUShrAssign,
+		TokAndAssign, TokOrAssign, TokXorAssign, TokLogAndAssign, TokLogOrAssign, TokNullishAssign:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *parser) emitAssignment(lhs lhsInfo, opKind TokenKind, allowIn bool, line uint32) error {
+	p.rewindLHS(lhs)
+
+	// Simple assignment `=`
+	if opKind == TokAssign {
+		if err := p.parseAssignExpr(allowIn); err != nil {
+			return err
+		}
+		p.emitLHSStore(lhs, line)
+		return nil
+	}
+
+	// Short-circuiting logical assignments: `&&=`, `||=`, `??=`
+	if opKind == TokLogAndAssign || opKind == TokLogOrAssign || opKind == TokNullishAssign {
+		return p.emitLogicalAssignment(lhs, opKind, allowIn, line)
+	}
+
+	// Compound arithmetic/bitwise assignment: `+=`, `-=`, etc.
+	switch lhs.kind {
+	case lhsIdent:
+		p.emitGetName(lhs.name, lhs.scopeID, line)
+	case lhsProp:
+		p.fn.emitOp(OpDup, line)
+		p.fn.emitU16(OpGetProp, lhs.propIdx, line)
+	case lhsElem:
+		p.fn.emitOp(OpDup2, line)
+		p.fn.emitOp(OpGetElem, line)
+	}
+	if err := p.parseAssignExpr(allowIn); err != nil {
+		return err
+	}
+	p.fn.emitOp(compoundAssignOp(opKind), line)
+	p.emitLHSStore(lhs, line)
+	return nil
+}
+
+func (p *parser) emitLogicalAssignment(lhs lhsInfo, opKind TokenKind, allowIn bool, line uint32) error {
+	var jumpOp Opcode
+	switch opKind {
+	case TokLogAndAssign:
+		jumpOp = OpJumpIfFalse
+	case TokLogOrAssign:
+		jumpOp = OpJumpIfTrue
+	case TokNullishAssign:
+		jumpOp = OpJumpIfNotNullish
+	}
+
+	switch lhs.kind {
+	case lhsIdent:
+		p.emitGetName(lhs.name, lhs.scopeID, line)
+		p.fn.emitOp(OpDup, line)
+		skipJump := p.fn.emitJump(jumpOp, line)
+		p.fn.emitOp(OpPop, line)
+		if err := p.parseAssignExpr(allowIn); err != nil {
+			return err
+		}
+		p.emitSetName(lhs.name, lhs.scopeID, line)
+		p.fn.patchJump(skipJump)
+		return nil
+
+	case lhsProp:
+		// Stack on entry: [obj]
+		p.fn.emitOp(OpDup, line)                  // [obj, obj]
+		p.fn.emitU16(OpGetProp, lhs.propIdx, line) // [obj, oldVal]
+		p.fn.emitOp(OpDup, line)                  // [obj, oldVal, oldVal]
+		skipJump := p.fn.emitJump(jumpOp, line)   // [obj, oldVal]
+		p.fn.emitOp(OpPop, line)                  // [obj]
+		if err := p.parseAssignExpr(allowIn); err != nil {
+			return err
+		}
+		p.fn.emitU16(OpSetProp, lhs.propIdx, line) // [newVal]
+		endJump := p.fn.emitJump(OpJump, line)
+		p.fn.patchJump(skipJump) // [obj, oldVal]
+		p.fn.emitOp(OpSwap, line)
+		p.fn.emitOp(OpPop, line) // [oldVal]
+		p.fn.patchJump(endJump)
+		return nil
+
+	case lhsElem:
+		// Stack on entry: [obj, key]
+		p.fn.emitOp(OpDup2, line)               // [obj, key, obj, key]
+		p.fn.emitOp(OpGetElem, line)            // [obj, key, oldVal]
+		p.fn.emitOp(OpDup, line)                // [obj, key, oldVal, oldVal]
+		skipJump := p.fn.emitJump(jumpOp, line) // [obj, key, oldVal]
+		p.fn.emitOp(OpPop, line)                // [obj, key]
+		if err := p.parseAssignExpr(allowIn); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpSetElem, line) // [newVal]
+		endJump := p.fn.emitJump(OpJump, line)
+		p.fn.patchJump(skipJump) // [obj, key, oldVal]
+		// Remove obj and key underneath oldVal using a temporary local.
+		tmp := p.newTempName()
+		decl, err := p.declareVar(tmp, varLet, p.curScopeID)
+		if err != nil {
+			return err
+		}
+		p.emitInitName(tmp, p.curScopeID, decl, line) // [obj, key]
+		p.fn.emitOp(OpPop, line)                      // [obj]
+		p.fn.emitOp(OpPop, line)                      // []
+		p.emitGetName(tmp, p.curScopeID, line)        // [oldVal]
+		p.fn.patchJump(endJump)
+		return nil
+	}
+	return nil
+}
+
+func (p *parser) emitLHSStore(lhs lhsInfo, line uint32) {
+	switch lhs.kind {
+	case lhsIdent:
+		p.emitSetName(lhs.name, lhs.scopeID, line)
+	case lhsProp:
+		p.fn.emitU16(OpSetProp, lhs.propIdx, line)
+	case lhsElem:
+		p.fn.emitOp(OpSetElem, line)
+	}
+}
+
+func compoundAssignOp(k TokenKind) Opcode {
+	switch k {
+	case TokPlusAssign:
+		return OpAdd
+	case TokMinusAssign:
+		return OpSub
+	case TokStarAssign:
+		return OpMul
+	case TokSlashAssign:
+		return OpDiv
+	case TokPercentAssign:
+		return OpMod
+	case TokExpAssign:
+		return OpExp
+	case TokShlAssign:
+		return OpShl
+	case TokShrAssign:
+		return OpShr
+	case TokUShrAssign:
+		return OpUShr
+	case TokAndAssign:
+		return OpBitAnd
+	case TokOrAssign:
+		return OpBitOr
+	case TokXorAssign:
+		return OpBitXor
+	default:
+		return OpAdd
+	}
+}
+
+func (p *parser) parseYieldExpr(allowIn bool) error {
+	line := p.cur.Line
+	if err := p.advance(); err != nil { // consume 'yield'
+		return err
+	}
+	if p.cur.Kind == TokStar && !p.cur.LineTerminatorBefore {
+		if err := p.advance(); err != nil {
+			return err
+		}
+		if err := p.parseAssignExpr(allowIn); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpYieldStar, line)
+		return nil
+	}
+	if p.cur.LineTerminatorBefore || p.cur.Kind == TokSemi || p.cur.Kind == TokRBrace ||
+		p.cur.Kind == TokRParen || p.cur.Kind == TokRBracket || p.cur.Kind == TokComma ||
+		p.cur.Kind == TokColon || p.cur.Kind == TokEOF {
+		p.fn.emitOp(OpPushUndef, line)
+		p.fn.emitOp(OpYield, line)
+		return nil
+	}
+	if err := p.parseAssignExpr(allowIn); err != nil {
+		return err
+	}
+	p.fn.emitOp(OpYield, line)
+	return nil
+}
+
+func (p *parser) tryDetectArrow() (isArrow bool, isAsync bool) {
+	cp := p.checkpoint()
+	defer p.restore(cp)
+
+	if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+		if err := p.advance(); err != nil {
+			return false, false
+		}
+		if p.cur.LineTerminatorBefore {
+			return false, false
+		}
+		isAsync = true
+	}
+
+	hasTypeParams := false
+	if p.cur.Kind == TokLt {
+		if !p.trySkipTypeParams() {
+			return false, false
+		}
+		hasTypeParams = true
+	}
+
+	if p.cur.Kind == TokIdent && !hasTypeParams {
+		if err := p.advance(); err != nil {
+			return false, false
+		}
+		if p.cur.Kind == TokArrow && !p.cur.LineTerminatorBefore {
+			return true, isAsync
+		}
+		return false, false
+	}
+
+	if p.cur.Kind == TokLParen {
+		if err := p.skipBalanced(TokLParen, TokRParen); err != nil {
+			return false, false
+		}
+		if p.cur.Kind == TokColon {
+			if err := p.skipTypeAnnotation(); err != nil {
+				return false, false
+			}
+		}
+		if p.cur.Kind == TokArrow && !p.cur.LineTerminatorBefore {
+			return true, isAsync
+		}
+	}
+	return false, false
+}
+
+func (p *parser) parseConditionalExpr(allowIn bool) (lhsInfo, error) {
+	lhs, err := p.parseNullishOrLogicalExpr(allowIn)
+	if err != nil {
+		return lhsInfo{}, err
+	}
+	if p.cur.Kind == TokQuestion {
+		line := p.cur.Line
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		elseJump := p.fn.emitJump(OpJumpIfFalse, line)
+		if err := p.parseAssignExpr(true); err != nil {
+			return lhsInfo{}, err
+		}
+		if err := p.expect(TokColon); err != nil {
+			return lhsInfo{}, err
+		}
+		endJump := p.fn.emitJump(OpJump, line)
+		p.fn.patchJump(elseJump)
+		if err := p.parseAssignExpr(allowIn); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.patchJump(endJump)
+		return lhsInfo{kind: lhsNone}, nil
+	}
+	return lhs, nil
+}
+
+func (p *parser) parseNullishOrLogicalExpr(allowIn bool) (lhsInfo, error) {
+	lhs, err := p.parseBinaryExpr(allowIn, 1)
+	if err != nil {
+		return lhsInfo{}, err
+	}
+	sawNullish := false
+	sawLogical := false
+	for p.cur.Kind == TokNullish || p.cur.Kind == TokOr || p.cur.Kind == TokAnd {
+		op := p.cur.Kind
+		if op == TokNullish {
+			if sawLogical {
+				return lhsInfo{}, p.syntaxErr("cannot mix '??' with '&&' or '||' without parentheses")
+			}
+			sawNullish = true
+		} else {
+			if sawNullish {
+				return lhsInfo{}, p.syntaxErr("cannot mix '??' with '&&' or '||' without parentheses")
+			}
+			sawLogical = true
+		}
+		line := p.cur.Line
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpDup, line)
+		var jumpOp Opcode
+		switch op {
+		case TokNullish:
+			jumpOp = OpJumpIfNotNullish
+		case TokOr:
+			jumpOp = OpJumpIfTrue
+		case TokAnd:
+			jumpOp = OpJumpIfFalse
+		}
+		shortJump := p.fn.emitJump(jumpOp, line)
+		p.fn.emitOp(OpPop, line)
+		nextPrec := 1
+		if op == TokAnd {
+			nextPrec = 2
+		}
+		if _, err := p.parseBinaryExpr(allowIn, nextPrec); err != nil {
+			return lhsInfo{}, err
+		}
+		// Handle chained higher-precedence `&&` inside `||`
+		if op == TokOr {
+			for p.cur.Kind == TokAnd {
+				andLine := p.cur.Line
+				if err := p.advance(); err != nil {
+					return lhsInfo{}, err
+				}
+				p.fn.emitOp(OpDup, andLine)
+				andJump := p.fn.emitJump(OpJumpIfFalse, andLine)
+				p.fn.emitOp(OpPop, andLine)
+				if _, err := p.parseBinaryExpr(allowIn, 2); err != nil {
+					return lhsInfo{}, err
+				}
+				p.fn.patchJump(andJump)
+			}
+		}
+		p.fn.patchJump(shortJump)
+		lhs = lhsInfo{kind: lhsNone}
+	}
+	return lhs, nil
+}
+
+func binaryPrec(k TokenKind, allowIn bool) (prec int, op Opcode, rightAssoc bool) {
+	switch k {
+	case TokBitOr:
+		return 3, OpBitOr, false
+	case TokBitXor:
+		return 4, OpBitXor, false
+	case TokBitAnd:
+		return 5, OpBitAnd, false
+	case TokEq:
+		return 6, OpEq, false
+	case TokNeq:
+		return 6, OpNeq, false
+	case TokStrictEq:
+		return 6, OpStrictEq, false
+	case TokStrictNeq:
+		return 6, OpStrictNeq, false
+	case TokLt:
+		return 7, OpLt, false
+	case TokLte:
+		return 7, OpLte, false
+	case TokGt:
+		return 7, OpGt, false
+	case TokGte:
+		return 7, OpGte, false
+	case TokInstanceof:
+		return 7, OpInstanceof, false
+	case TokIn:
+		if allowIn {
+			return 7, OpIn, false
+		}
+		return 0, 0, false
+	case TokShl:
+		return 8, OpShl, false
+	case TokShr:
+		return 8, OpShr, false
+	case TokUShr:
+		return 8, OpUShr, false
+	case TokPlus:
+		return 9, OpAdd, false
+	case TokMinus:
+		return 9, OpSub, false
+	case TokStar:
+		return 10, OpMul, false
+	case TokSlash:
+		return 10, OpDiv, false
+	case TokPercent:
+		return 10, OpMod, false
+	case TokExp:
+		return 11, OpExp, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func (p *parser) parseBinaryExpr(allowIn bool, minPrec int) (lhsInfo, error) {
+	lhs, err := p.parseUnaryExpr()
+	if err != nil {
+		return lhsInfo{}, err
+	}
+
+	for {
+		// Inline TypeScript `expr as Type` and `expr satisfies Type` at relational precedence (7)
+		if minPrec <= 7 && p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore &&
+			(p.cur.Lit == "as" || p.cur.Lit == "satisfies") {
+			if err := p.advance(); err != nil {
+				return lhsInfo{}, err
+			}
+			if err := p.skipType(); err != nil {
+				return lhsInfo{}, err
+			}
+			lhs = lhsInfo{kind: lhsNone}
+			continue
+		}
+
+		prec, op, rightAssoc := binaryPrec(p.cur.Kind, allowIn)
+		if prec < minPrec {
+			break
+		}
+		line := p.cur.Line
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		nextMin := prec + 1
+		if rightAssoc {
+			nextMin = prec
+		}
+		if _, err := p.parseBinaryExpr(allowIn, nextMin); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(op, line)
+		lhs = lhsInfo{kind: lhsNone}
+	}
+	return lhs, nil
+}
+
+func (p *parser) parseUnaryExpr() (lhsInfo, error) {
+	line := p.cur.Line
+	switch p.cur.Kind {
+	case TokAwait:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if _, err := p.parseUnaryExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpAwait, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokPlus:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if _, err := p.parseUnaryExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpPos, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokMinus:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if _, err := p.parseUnaryExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpNeg, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokBang:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if _, err := p.parseUnaryExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpNot, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokBitNot:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if _, err := p.parseUnaryExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpBitNot, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokTypeof:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if _, err := p.parseUnaryExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpTypeof, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokVoid:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if _, err := p.parseUnaryExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpVoid, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokDelete:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		target, err := p.parseUnaryExpr()
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		switch target.kind {
+		case lhsProp:
+			p.rewindLHS(target)
+			p.fn.emitU16(OpDeleteProp, target.propIdx, line)
+		case lhsElem:
+			p.rewindLHS(target)
+			p.fn.emitOp(OpDeleteElem, line)
+		case lhsIdent:
+			return lhsInfo{}, p.syntaxErr("cannot delete unqualified identifier in strict mode")
+		default:
+			p.fn.emitOp(OpPop, line)
+			p.fn.emitOp(OpPushTrue, line)
+		}
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokPlusPlus, TokMinusMinus:
+		isInc := p.cur.Kind == TokPlusPlus
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		target, err := p.parseUnaryExpr()
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		if err := p.emitUpdateExpr(target, isInc, false, line); err != nil {
+			return lhsInfo{}, err
+		}
+		return lhsInfo{kind: lhsNone}, nil
+	}
+
+	return p.parsePostfixExpr()
+}
+
+func (p *parser) emitUpdateExpr(target lhsInfo, isInc bool, isPostfix bool, line uint32) error {
+	if target.kind == lhsNone || target.inOptChain {
+		return p.syntaxErr("invalid left-hand side expression in update operation")
+	}
+	p.rewindLHS(target)
+	op := OpAdd
+	if !isInc {
+		op = OpSub
+	}
+	switch target.kind {
+	case lhsIdent:
+		p.emitGetName(target.name, target.scopeID, line)
+		p.fn.emitOp(OpPos, line)
+		if isPostfix {
+			p.fn.emitOp(OpDup, line)
+			p.fn.emitI32(OpPushInt32, 1, line)
+			p.fn.emitOp(op, line)
+			p.emitSetName(target.name, target.scopeID, line)
+			p.fn.emitOp(OpPop, line)
+		} else {
+			p.fn.emitI32(OpPushInt32, 1, line)
+			p.fn.emitOp(op, line)
+			p.emitSetName(target.name, target.scopeID, line)
+		}
+	case lhsProp:
+		p.fn.emitOp(OpDup, line)
+		p.fn.emitU16(OpGetProp, target.propIdx, line)
+		p.fn.emitOp(OpPos, line)
+		if isPostfix {
+			// [obj, oldNum] -> [oldNum, obj, oldNum] -> [oldNum, obj, newNum] -> [oldNum]
+			p.fn.emitOp(OpDup, line)
+			p.fn.emitOp(OpRot3, line)
+			p.fn.emitI32(OpPushInt32, 1, line)
+			p.fn.emitOp(op, line)
+			p.fn.emitU16(OpSetProp, target.propIdx, line)
+			p.fn.emitOp(OpPop, line)
+		} else {
+			p.fn.emitI32(OpPushInt32, 1, line)
+			p.fn.emitOp(op, line)
+			p.fn.emitU16(OpSetProp, target.propIdx, line)
+		}
+	case lhsElem:
+		p.fn.emitOp(OpDup2, line)
+		p.fn.emitOp(OpGetElem, line)
+		p.fn.emitOp(OpPos, line)
+		if isPostfix {
+			// [obj, key, oldNum] -> [oldNum, obj, key, oldNum] -> [oldNum, obj, key, newNum] -> [oldNum]
+			p.fn.emitOp(OpDup, line)
+			p.fn.emitOp(OpRot4, line)
+			p.fn.emitI32(OpPushInt32, 1, line)
+			p.fn.emitOp(op, line)
+			p.fn.emitOp(OpSetElem, line)
+			p.fn.emitOp(OpPop, line)
+		} else {
+			p.fn.emitI32(OpPushInt32, 1, line)
+			p.fn.emitOp(op, line)
+			p.fn.emitOp(OpSetElem, line)
+		}
+	}
+	return nil
+}
+
+func (p *parser) parsePostfixExpr() (lhsInfo, error) {
+	lhs, err := p.parseMemberAndCallExpr(true)
+	if err != nil {
+		return lhsInfo{}, err
+	}
+	if !p.cur.LineTerminatorBefore && (p.cur.Kind == TokPlusPlus || p.cur.Kind == TokMinusMinus) {
+		isInc := p.cur.Kind == TokPlusPlus
+		line := p.cur.Line
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if err := p.emitUpdateExpr(lhs, isInc, true, line); err != nil {
+			return lhsInfo{}, err
+		}
+		return lhsInfo{kind: lhsNone}, nil
+	}
+	return lhs, nil
+}
+
+func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
+	lhs, err := p.parsePrimaryExpr()
+	if err != nil {
+		return lhsInfo{}, err
+	}
+
+	var optShortJumps []int
+	inOptChain := false
+
+	finishOptChain := func(line uint32) {
+		if len(optShortJumps) == 0 {
+			return
+		}
+		endJump := p.fn.emitJump(OpJump, line)
+		for _, j := range optShortJumps {
+			p.fn.patchJump(j)
+		}
+		p.fn.emitOp(OpPop, line)
+		p.fn.emitOp(OpPushUndef, line)
+		p.fn.patchJump(endJump)
+	}
+
+	for {
+		line := p.cur.Line
+
+		// TypeScript non-null assertion `expr!` (only when not preceded by newline)
+		if p.cur.Kind == TokBang && !p.cur.LineTerminatorBefore {
+			if err := p.advance(); err != nil {
+				return lhsInfo{}, err
+			}
+			continue
+		}
+
+		// TypeScript generic call type arguments `fn<T, U>(args)`
+		if allowCall && p.cur.Kind == TokLt {
+			if p.trySkipTypeArgs() {
+				continue
+			}
+		}
+
+		switch p.cur.Kind {
+		case TokDot:
+			if err := p.advance(); err != nil {
+				return lhsInfo{}, err
+			}
+			if !p.isIdentOrKeyword() {
+				return lhsInfo{}, p.syntaxErr("expected property name after '.'")
+			}
+			propName := p.cur.Lit
+			if err := p.advance(); err != nil {
+				return lhsInfo{}, err
+			}
+			cidx, err := p.fn.addStringConst(propName)
+			if err != nil {
+				return lhsInfo{}, err
+			}
+			codePos := len(p.fn.Code)
+			p.fn.emitU16(OpGetProp, cidx, line)
+			lhs = lhsInfo{kind: lhsProp, codePos: codePos, propIdx: cidx, name: propName, line: line, inOptChain: inOptChain}
+
+		case TokLBracket:
+			if err := p.advance(); err != nil {
+				return lhsInfo{}, err
+			}
+			if err := p.parseExpr(); err != nil {
+				return lhsInfo{}, err
+			}
+			if err := p.expect(TokRBracket); err != nil {
+				return lhsInfo{}, err
+			}
+			codePos := len(p.fn.Code)
+			p.fn.emitOp(OpGetElem, line)
+			lhs = lhsInfo{kind: lhsElem, codePos: codePos, line: line, inOptChain: inOptChain}
+
+		case TokOptChain:
+			inOptChain = true
+			if err := p.advance(); err != nil {
+				return lhsInfo{}, err
+			}
+
+			switch p.cur.Kind {
+			case TokLBracket:
+				p.fn.emitOp(OpDup, line)
+				optShortJumps = append(optShortJumps, p.fn.emitJump(OpJumpIfNullish, line))
+				if err := p.advance(); err != nil {
+					return lhsInfo{}, err
+				}
+				if err := p.parseExpr(); err != nil {
+					return lhsInfo{}, err
+				}
+				if err := p.expect(TokRBracket); err != nil {
+					return lhsInfo{}, err
+				}
+				codePos := len(p.fn.Code)
+				p.fn.emitOp(OpGetElemOpt, line)
+				lhs = lhsInfo{kind: lhsElem, codePos: codePos, line: line, inOptChain: true}
+			case TokLParen:
+				if !allowCall {
+					return lhsInfo{}, p.syntaxErr("optional call not allowed in 'new' expression")
+				}
+				if err := p.checkUnsupportedCallTarget(lhs); err != nil {
+					return lhsInfo{}, err
+				}
+				if lhs.kind == lhsProp || lhs.kind == lhsElem {
+					if err := p.emitOptionalMethodCall(lhs, &optShortJumps, line); err != nil {
+						return lhsInfo{}, err
+					}
+				} else {
+					p.fn.emitOp(OpDup, line)
+					optShortJumps = append(optShortJumps, p.fn.emitJump(OpJumpIfNullish, line))
+					if err := p.parseCallArgs(lhsInfo{kind: lhsNone}, line); err != nil {
+						return lhsInfo{}, err
+					}
+				}
+				lhs = lhsInfo{kind: lhsNone, inOptChain: true}
+			default:
+				p.fn.emitOp(OpDup, line)
+				optShortJumps = append(optShortJumps, p.fn.emitJump(OpJumpIfNullish, line))
+				if !p.isIdentOrKeyword() {
+					return lhsInfo{}, p.syntaxErr("expected property name, '[' or '(' after '?.'")
+				}
+				propName := p.cur.Lit
+				if err := p.advance(); err != nil {
+					return lhsInfo{}, err
+				}
+				cidx, err := p.fn.addStringConst(propName)
+				if err != nil {
+					return lhsInfo{}, err
+				}
+				codePos := len(p.fn.Code)
+				p.fn.emitU16(OpGetPropOpt, cidx, line)
+				lhs = lhsInfo{kind: lhsProp, codePos: codePos, propIdx: cidx, name: propName, line: line, inOptChain: true}
+			}
+
+		case TokLParen:
+			if !allowCall {
+				finishOptChain(line)
+				if inOptChain {
+					return lhsInfo{kind: lhsNone}, nil
+				}
+				return lhs, nil
+			}
+			if err := p.checkUnsupportedCallTarget(lhs); err != nil {
+				return lhsInfo{}, err
+			}
+			if err := p.parseCallArgs(lhs, line); err != nil {
+				return lhsInfo{}, err
+			}
+			lhs = lhsInfo{kind: lhsNone, inOptChain: inOptChain}
+
+		default:
+			finishOptChain(line)
+			if inOptChain {
+				return lhsInfo{kind: lhsNone}, nil
+			}
+			return lhs, nil
+		}
+	}
+}
+
+func (p *parser) checkUnsupportedCallTarget(lhs lhsInfo) error {
+	if lhs.kind == lhsIdent {
+		if lhs.name == "eval" {
+			return p.unsupportedErr("'eval' is not supported")
+		}
+		if lhs.name == "Function" {
+			return p.unsupportedErr("'Function' constructor is not supported")
+		}
+	}
+	return nil
+}
+
+// prepareElemMethodCall rewinds OpGetElem/OpGetElemOpt (leaving [obj, key] on stack),
+// fetches fn once via OpGetElem, and arranges the stack as [obj, fn].
+func (p *parser) prepareElemMethodCall(calleeLHS lhsInfo, line uint32) error {
+	p.rewindLHS(calleeLHS)
+	p.fn.emitOp(OpDup2, line)
+	p.fn.emitOp(OpGetElem, line)
+	tmpFn := p.newTempName()
+	decl, err := p.declareVar(tmpFn, varLet, p.curScopeID)
+	if err != nil {
+		return err
+	}
+	p.emitInitName(tmpFn, p.curScopeID, decl, line)
+	p.fn.emitOp(OpPop, line)
+	p.emitGetName(tmpFn, p.curScopeID, line)
+	return nil
+}
+
+// emitOptionalMethodCall compiles `obj.prop?.(...)` or `obj[key]?.(...)`,
+// short-circuiting to undefined if the resolved method is nullish while
+// preserving obj as `this`.
+func (p *parser) emitOptionalMethodCall(lhs lhsInfo, optShortJumps *[]int, line uint32) error {
+	switch lhs.kind {
+	case lhsProp:
+		p.rewindLHS(lhs)
+		p.fn.emitOp(OpDup, line)
+		p.fn.emitU16(OpGetProp, lhs.propIdx, line)
+	case lhsElem:
+		if err := p.prepareElemMethodCall(lhs, line); err != nil {
+			return err
+		}
+	}
+	// Stack is [obj, fn]; check fn != null && fn != undefined.
+	p.fn.emitOp(OpDup, line)
+	callJump := p.fn.emitJump(OpJumpIfNotNullish, line)
+	p.fn.emitOp(OpPop, line) // pop nullish fn, leaving [obj] for finishOptChain
+	*optShortJumps = append(*optShortJumps, p.fn.emitJump(OpJump, line))
+	p.fn.patchJump(callJump)
+	p.fn.emitOp(OpSwap, line) // [fn, obj]
+	if err := p.expect(TokLParen); err != nil {
+		return err
+	}
+	return p.emitSpreadCallArgs(line)
+}
+
+func (p *parser) emitSpreadCallArgs(line uint32) error {
+	p.fn.emitU16(OpNewArray, 0, line)
+	for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+		argLine := p.cur.Line
+		if p.cur.Kind == TokEllipsis {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			p.fn.emitOp(OpArraySpread, argLine)
+		} else {
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			p.fn.emitOp(OpArrayPush, argLine)
+		}
+		if p.cur.Kind == TokComma {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			continue
+		}
+		break
+	}
+	if err := p.expect(TokRParen); err != nil {
+		return err
+	}
+	p.fn.emitOp(OpCallSpread, line)
+	return nil
+}
+
+func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
+	if err := p.expect(TokLParen); err != nil {
+		return err
+	}
+
+	// Quick lookahead to see if any argument uses spread `...`
+	hasSpread := p.callArgsHaveSpread()
+
+	if !hasSpread && calleeLHS.kind == lhsProp {
+		// Method call optimization: rewind OpGetProp so receiver stays on stack,
+		// push arguments, and emit OpCallMethod(propIdx, argc).
+		p.rewindLHS(calleeLHS)
+		var argc uint16
+		for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			argc++
+			if p.cur.Kind == TokComma {
+				if err := p.advance(); err != nil {
+					return err
+				}
+				continue
+			}
+			break
+		}
+		if err := p.expect(TokRParen); err != nil {
+			return err
+		}
+		p.fn.emitU16U16(OpCallMethod, calleeLHS.propIdx, argc, line)
+		return nil
+	}
+
+	if hasSpread || calleeLHS.kind == lhsElem {
+		// Stack layout for OpCallSpread: [callee, thisVal, argsArr]
+		switch calleeLHS.kind {
+		case lhsProp:
+			p.rewindLHS(calleeLHS)
+			p.fn.emitOp(OpDup, line)
+			p.fn.emitU16(OpGetProp, calleeLHS.propIdx, line)
+			p.fn.emitOp(OpSwap, line)
+		case lhsElem:
+			if err := p.prepareElemMethodCall(calleeLHS, line); err != nil {
+				return err
+			}
+			p.fn.emitOp(OpSwap, line)
+		default:
+			p.fn.emitOp(OpPushUndef, line) // thisVal
+		}
+		return p.emitSpreadCallArgs(line)
+	}
+
+	// Standard call: [callee, arg0..argN-1] -> OpCall(argc)
+	var argc uint16
+	for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+		if err := p.parseAssignExpr(true); err != nil {
+			return err
+		}
+		argc++
+		if p.cur.Kind == TokComma {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			continue
+		}
+		break
+	}
+	if err := p.expect(TokRParen); err != nil {
+		return err
+	}
+	p.fn.emitU16(OpCall, argc, line)
+	return nil
+}
+
+func (p *parser) callArgsHaveSpread() bool {
+	cp := p.checkpoint()
+	defer p.restore(cp)
+	depth := 0
+	for p.cur.Kind != TokEOF {
+		switch p.cur.Kind {
+		case TokLParen, TokLBracket, TokLBrace:
+			depth++
+		case TokRParen:
+			if depth == 0 {
+				return false
+			}
+			depth--
+		case TokRBracket, TokRBrace:
+			if depth > 0 {
+				depth--
+			}
+		case TokEllipsis:
+			if depth == 0 {
+				return true
+			}
+		}
+		if err := p.advance(); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
+	line := p.cur.Line
+	switch p.cur.Kind {
+	case TokNull:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpPushNull, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokTrue:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpPushTrue, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokFalse:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitOp(OpPushFalse, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokThis:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		p.emitGetName("this", p.curScopeID, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokNumber:
+		raw := p.cur.Lit
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		f, err := parseNumberLiteral(raw)
+		if err != nil {
+			return lhsInfo{}, p.syntaxErr(fmt.Sprintf("invalid numeric literal %q", raw))
+		}
+		// Fit exact non-negative-zero int32 inline with OpPushInt32.
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && !(f == 0 && math.Signbit(f)) {
+			if n := int32(f); float64(n) == f {
+				p.fn.emitI32(OpPushInt32, n, line)
+				return lhsInfo{kind: lhsNone}, nil
+			}
+		}
+		cidx, err := p.fn.addFloatConst(f)
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitU16(OpPushConst, cidx, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokString:
+		s := p.cur.Lit
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		cidx, err := p.fn.addStringConst(s)
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitU16(OpPushConst, cidx, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokNoSubTemplate:
+		s := p.cur.Lit
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		cidx, err := p.fn.addStringConst(s)
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitU16(OpPushConst, cidx, line)
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokTemplateHead:
+		return lhsInfo{kind: lhsNone}, p.parseTemplateLiteral()
+
+	case TokSlash, TokSlashAssign:
+		// RegExp literal in expression-start position!
+		reTok, err := p.lex.ScanRegExp(p.cur)
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		if err := validateRegExp(reTok.Lit, reTok.Flags, reTok.Line, reTok.Col); err != nil {
+			return lhsInfo{}, err
+		}
+		patIdx, err := p.fn.addStringConst(reTok.Lit)
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		flagIdx, err := p.fn.addStringConst(reTok.Flags)
+		if err != nil {
+			return lhsInfo{}, err
+		}
+		p.fn.emitU16U16(OpNewRegExp, patIdx, flagIdx, reTok.Line)
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokIdent:
+		// `async function (...) { ... }` expression
+		if p.cur.Lit == "async" {
+			cp := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return lhsInfo{}, err
+			}
+			if p.cur.Kind == TokFunction && !p.cur.LineTerminatorBefore {
+				return lhsInfo{kind: lhsNone}, p.parseFuncExpr(true)
+			}
+			p.restore(cp)
+		}
+		name := p.cur.Lit
+		// Fail-closed rejection of `Proxy`
+		if name == "Proxy" {
+			return lhsInfo{}, p.unsupportedErr("'Proxy' is not supported")
+		}
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		codePos := len(p.fn.Code)
+		refsLen := len(p.fn.nameRefs)
+		p.emitGetName(name, p.curScopeID, line)
+		return lhsInfo{
+			kind:        lhsIdent,
+			codePos:     codePos,
+			nameRefsLen: refsLen,
+			name:        name,
+			scopeID:     p.curScopeID,
+			line:        line,
+		}, nil
+
+	case TokLParen:
+		if err := p.advance(); err != nil {
+			return lhsInfo{}, err
+		}
+		if err := p.parseExpr(); err != nil {
+			return lhsInfo{}, err
+		}
+		if err := p.expect(TokRParen); err != nil {
+			return lhsInfo{}, err
+		}
+		return lhsInfo{kind: lhsNone}, nil
+
+	case TokLBracket:
+		return lhsInfo{kind: lhsNone}, p.parseArrayLiteral()
+
+	case TokLBrace:
+		return lhsInfo{kind: lhsNone}, p.parseObjectLiteral()
+
+	case TokFunction:
+		return lhsInfo{kind: lhsNone}, p.parseFuncExpr(false)
+
+	case TokNew:
+		return lhsInfo{kind: lhsNone}, p.parseNewExpr()
+
+	case TokImport:
+		return lhsInfo{}, p.unsupportedErr("dynamic 'import()' is not supported")
+
+	case TokClass:
+		return lhsInfo{}, p.unsupportedErr("'class' expressions are not supported in v1")
+
+	default:
+		return lhsInfo{}, p.syntaxErr(fmt.Sprintf("unexpected token %q in expression", p.cur.Lit))
+	}
+}
+
+func (p *parser) parseTemplateLiteral() error {
+	line := p.cur.Line
+	cidx, err := p.fn.addStringConst(p.cur.Lit)
+	if err != nil {
+		return err
+	}
+	p.fn.emitU16(OpPushConst, cidx, line)
+	if err := p.advance(); err != nil {
+		return err
+	}
+	for {
+		exprLine := p.cur.Line
+		if err := p.parseExpr(); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpAdd, exprLine)
+		switch p.cur.Kind {
+		case TokTemplateMiddle:
+			segLine := p.cur.Line
+			if p.cur.Lit != "" {
+				sidx, err := p.fn.addStringConst(p.cur.Lit)
+				if err != nil {
+					return err
+				}
+				p.fn.emitU16(OpPushConst, sidx, segLine)
+				p.fn.emitOp(OpAdd, segLine)
+			}
+			if err := p.advance(); err != nil {
+				return err
+			}
+		case TokTemplateTail:
+			segLine := p.cur.Line
+			if p.cur.Lit != "" {
+				sidx, err := p.fn.addStringConst(p.cur.Lit)
+				if err != nil {
+					return err
+				}
+				p.fn.emitU16(OpPushConst, sidx, segLine)
+				p.fn.emitOp(OpAdd, segLine)
+			}
+			return p.advance()
+		default:
+			return p.syntaxErr("unterminated template literal")
+		}
+	}
+}
+
+func (p *parser) parseArrayLiteral() error {
+	line := p.cur.Line
+	if err := p.expect(TokLBracket); err != nil {
+		return err
+	}
+	p.fn.emitU16(OpNewArray, 0, line)
+	for p.cur.Kind != TokRBracket && p.cur.Kind != TokEOF {
+		elemLine := p.cur.Line
+		if p.cur.Kind == TokComma {
+			p.fn.emitOp(OpPushHole, elemLine)
+			p.fn.emitOp(OpArrayPush, elemLine)
+			if err := p.advance(); err != nil {
+				return err
+			}
+			continue
+		}
+		if p.cur.Kind == TokEllipsis {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			p.fn.emitOp(OpArraySpread, elemLine)
+		} else {
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			p.fn.emitOp(OpArrayPush, elemLine)
+		}
+		if p.cur.Kind == TokComma {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			continue
+		}
+		break
+	}
+	return p.expect(TokRBracket)
+}
+
+func (p *parser) parseObjectLiteral() error {
+	line := p.cur.Line
+	if err := p.expect(TokLBrace); err != nil {
+		return err
+	}
+	p.fn.emitOp(OpNewObject, line)
+	for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+		propLine := p.cur.Line
+		if p.cur.Kind == TokEllipsis {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			p.fn.emitOp(OpObjectSpread, propLine)
+			if p.cur.Kind == TokComma {
+				if err := p.advance(); err != nil {
+					return err
+				}
+				continue
+			}
+			break
+		}
+
+		// Check for `async method() {}` or `*genMethod() {}`
+		isAsyncMethod := false
+		isGenMethod := false
+		if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+			cp := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if !p.cur.LineTerminatorBefore && p.cur.Kind != TokColon && p.cur.Kind != TokComma && p.cur.Kind != TokRBrace && p.cur.Kind != TokLParen {
+				isAsyncMethod = true
+			} else {
+				p.restore(cp)
+			}
+		}
+		if p.cur.Kind == TokStar {
+			if isAsyncMethod {
+				return p.unsupportedErr("'async *method()' async generator methods are not supported")
+			}
+			isGenMethod = true
+			if err := p.advance(); err != nil {
+				return err
+			}
+		}
+
+		// Computed property name `[expr]: val` or `[expr]() {}`
+		if p.cur.Kind == TokLBracket {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			p.fn.emitOp(OpDup, propLine) // [obj, obj]
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			if err := p.expect(TokRBracket); err != nil {
+				return err
+			}
+			if p.cur.Kind == TokLParen || p.cur.Kind == TokLt {
+				childIdx, err := p.parseFuncBody("<method>", isAsyncMethod, isGenMethod, false)
+				if err != nil {
+					return err
+				}
+				p.fn.emitU16(OpNewClosure, childIdx, propLine)
+			} else {
+				if err := p.expect(TokColon); err != nil {
+					return err
+				}
+				if err := p.parseAssignExpr(true); err != nil {
+					return err
+				}
+			}
+			p.fn.emitOp(OpSetElem, propLine)
+			p.fn.emitOp(OpPop, propLine) // [obj]
+		} else {
+			var propName string
+			isIdent := false
+			switch p.cur.Kind {
+			case TokIdent:
+				propName = p.cur.Lit
+				isIdent = true
+			case TokString, TokNumber:
+				propName = p.cur.Lit
+			default:
+				if p.cur.Kind.IsKeyword() {
+					propName = p.cur.Lit
+				} else {
+					return p.syntaxErr("expected property name in object literal")
+				}
+			}
+			if err := p.advance(); err != nil {
+				return err
+			}
+			cidx, err := p.fn.addStringConst(propName)
+			if err != nil {
+				return err
+			}
+
+			if isAsyncMethod || isGenMethod || p.cur.Kind == TokLParen || p.cur.Kind == TokLt {
+				// Method shorthand: `foo<T>(a: number) { ... }`
+				childIdx, err := p.parseFuncBody(propName, isAsyncMethod, isGenMethod, false)
+				if err != nil {
+					return err
+				}
+				p.fn.emitU16(OpNewClosure, childIdx, propLine)
+				p.fn.emitU16(OpDefineMethod, cidx, propLine)
+			} else if p.cur.Kind == TokColon {
+				if err := p.advance(); err != nil {
+					return err
+				}
+				p.fn.emitOp(OpDup, propLine)
+				if err := p.parseAssignExpr(true); err != nil {
+					return err
+				}
+				p.fn.emitU16(OpSetProp, cidx, propLine)
+				p.fn.emitOp(OpPop, propLine)
+			} else {
+				// Shorthand property `{ env }`
+				if !isIdent {
+					return p.syntaxErr("expected ':' after non-identifier property name")
+				}
+				if propName == "Proxy" {
+					return p.unsupportedErr("'Proxy' is not supported")
+				}
+				p.fn.emitOp(OpDup, propLine)
+				p.emitGetName(propName, p.curScopeID, propLine)
+				p.fn.emitU16(OpSetProp, cidx, propLine)
+				p.fn.emitOp(OpPop, propLine)
+			}
+		}
+
+		if p.cur.Kind == TokComma {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			continue
+		}
+		break
+	}
+	return p.expect(TokRBrace)
+}
+
+func (p *parser) parseFuncExpr(isAsync bool) error {
+	line := p.cur.Line
+	if err := p.advance(); err != nil { // consume 'function'
+		return err
+	}
+	isGen := false
+	if p.cur.Kind == TokStar {
+		if isAsync {
+			return p.unsupportedErr("'async function*' async generators are not supported")
+		}
+		isGen = true
+		if err := p.advance(); err != nil {
+			return err
+		}
+	}
+	name := ""
+	if p.cur.Kind == TokIdent {
+		name = p.cur.Lit
+		if err := p.advance(); err != nil {
+			return err
+		}
+	}
+	childIdx, err := p.parseFuncBody(name, isAsync, isGen, false)
+	if err != nil {
+		return err
+	}
+	p.fn.emitU16(OpNewClosure, childIdx, line)
+	return nil
+}
+
+func (p *parser) parseNewExpr() error {
+	line := p.cur.Line
+	if err := p.advance(); err != nil { // consume 'new'
+		return err
+	}
+	calleeLHS, err := p.parseMemberAndCallExpr(false)
+	if err != nil {
+		return err
+	}
+	if calleeLHS.kind == lhsIdent {
+		if calleeLHS.name == "Function" {
+			return p.unsupportedErr("'new Function' is not supported")
+		}
+		if calleeLHS.name == "Proxy" {
+			return p.unsupportedErr("'new Proxy' is not supported")
+		}
+	}
+	// Optional TypeScript generic type arguments `new Map<string, number>()`
+	if p.cur.Kind == TokLt {
+		p.trySkipTypeArgs()
+	}
+	var argc uint16
+	if p.cur.Kind == TokLParen {
+		if err := p.advance(); err != nil {
+			return err
+		}
+		for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+			if err := p.parseAssignExpr(true); err != nil {
+				return err
+			}
+			argc++
+			if p.cur.Kind == TokComma {
+				if err := p.advance(); err != nil {
+					return err
+				}
+				continue
+			}
+			break
+		}
+		if err := p.expect(TokRParen); err != nil {
+			return err
+		}
+	}
+	p.fn.emitU16(OpNew, argc, line)
+	return nil
+}

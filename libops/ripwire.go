@@ -1,0 +1,509 @@
+package libops
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mjabbur/libcm/host"
+	"github.com/mjabbur/libcm/value"
+	"github.com/mjabbur/libcm/vm"
+)
+
+type execRipwireRunner struct {
+	timeout        time.Duration
+	maxOutputBytes int
+}
+
+func (rw *execRipwireRunner) RunRipwire(ctx context.Context, dir string, args []string) (string, string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, rw.timeout)
+	defer cancel()
+	fullArgs := make([]string, 0, len(args)+1)
+	fullArgs = append(fullArgs, dir)
+	fullArgs = append(fullArgs, args...)
+	return runBoundedCommand(runCtx, dir, "ripwire", fullArgs, nil, rw.maxOutputBytes)
+}
+
+func (r *Runtime) bindRipwireHelpers(v *vm.VM, libObj value.Value) error {
+	rwObj, err := v.NewObject()
+	if err != nil {
+		return err
+	}
+	uRW := v.PinVal(&rwObj)
+	defer uRW()
+
+	methods := []struct {
+		name string
+		fn   vm.HostFunc
+	}{
+		{"orient", r.opRWOrient},
+		{"locate", r.opRWLocate},
+		{"grep", r.opRWGrep},
+		{"blast", r.opRWBlast},
+		{"check", r.opRWCheck},
+		{"open", r.opRWOpen},
+	}
+	for _, m := range methods {
+		if err := setHostMethod(v, rwObj, m.name, m.fn); err != nil {
+			return err
+		}
+	}
+	return v.ObjectSet(libObj, "rw", rwObj)
+}
+
+func (r *Runtime) requireRipwire() (RipwireRunner, error) {
+	if r.ripwireRunner == nil {
+		return nil, fmt.Errorf("%w: lib.rw is disabled (set Config.AllowRipwire or Config.RipwireRunner)", ErrDisabled)
+	}
+	return r.ripwireRunner, nil
+}
+
+var (
+	reXMLLegendBlock = regexp.MustCompile(`(?is)<(legend|help|key)\b[^>]*>.*?</(?:legend|help|key)>`)
+	reXMLComment     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reMultiBlank     = regexp.MustCompile(`\n{3,}`)
+)
+
+// stripRipwireLegend removes verbose XML legend/help/key blocks and comments
+// emitted by ripwire so agent scripts get compact, token-efficient output.
+func stripRipwireLegend(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = reXMLLegendBlock.ReplaceAllString(s, "")
+	s = reXMLComment.ReplaceAllString(s, "")
+	s = reMultiBlank.ReplaceAllString(s, "\n\n")
+	return strings.TrimSpace(s)
+}
+
+type rwSymbol struct {
+	File    string
+	Name    string
+	Line    int
+	EndLine int
+}
+
+// parseRipwireSymbols extracts file/symbol line ranges from ripwire XML output.
+// Supports both terse (<f p="..."><s n="..." l="10" e="25"/></f>) and verbose
+// (<file path="..."><sym name="..." line="10" endLine="25"/></file>) attributes.
+func parseRipwireSymbols(raw string) []rwSymbol {
+	dec := xml.NewDecoder(strings.NewReader(raw))
+	dec.Strict = false
+	var syms []rwSymbol
+	var curFile string
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF || err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			tag := strings.ToLower(t.Name.Local)
+			attrs := make(map[string]string, len(t.Attr))
+			for _, a := range t.Attr {
+				attrs[strings.ToLower(a.Name.Local)] = a.Value
+			}
+			switch tag {
+			case "f", "file":
+				if p := firstAttr(attrs, "p", "path", "file"); p != "" {
+					curFile = p
+				}
+			case "s", "sym", "symbol", "hit", "match":
+				file := firstAttr(attrs, "file", "path", "p")
+				if file == "" {
+					file = curFile
+				}
+				name := firstAttr(attrs, "n", "name", "sym", "symbol")
+				line, endLine := parseLineAttrs(attrs)
+				if file != "" && (line > 0 || name != "") {
+					syms = append(syms, rwSymbol{
+						File:    file,
+						Name:    name,
+						Line:    line,
+						EndLine: endLine,
+					})
+				}
+			}
+		case xml.EndElement:
+			tag := strings.ToLower(t.Name.Local)
+			if tag == "f" || tag == "file" {
+				curFile = ""
+			}
+		}
+	}
+	return syms
+}
+
+func firstAttr(m map[string]string, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseLineAttrs(attrs map[string]string) (int, int) {
+	if rng := firstAttr(attrs, "lines", "span", "range"); rng != "" {
+		parts := strings.SplitN(rng, "-", 2)
+		if len(parts) == 2 {
+			s, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+			e, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
+			return s, e
+		}
+	}
+	line, _ := strconv.Atoi(firstAttr(attrs, "l", "line", "start", "startline"))
+	endLine, _ := strconv.Atoi(firstAttr(attrs, "e", "end", "endline"))
+	if endLine < line {
+		endLine = line
+	}
+	return line, endLine
+}
+
+// lib.rw.orient(dir = ".", opts?)
+// opts: number (maxTokens) or { maxTokens?: number (default 2000), topK?: number }
+func (r *Runtime) opRWOrient(v *vm.VM, args []value.Value) (value.Value, error) {
+	runner, err := r.requireRipwire()
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	dir := "."
+	maxTokens := 2000
+	topK := 0
+
+	if len(args) >= 1 && args[0].IsString() {
+		dir = v.Arena().ReadString(args[0].RefOffset())
+	}
+	if len(args) >= 2 && !args[1].IsUndefined() && !args[1].IsNull() {
+		if args[1].IsNumber() {
+			if n := int(args[1].AsFloat64()); n > 0 {
+				maxTokens = n
+			}
+		} else if args[1].IsObject() {
+			opts, err := r.toGo(v, args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if m, ok := opts.(map[string]any); ok {
+				if n, ok := optInt(m, "maxTokens"); ok && n > 0 {
+					maxTokens = n
+				}
+				if n, ok := optInt(m, "topK"); ok && n > 0 {
+					topK = n
+				}
+			}
+		}
+	}
+
+	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+
+	rwArgs := []string{fmt.Sprintf("--max-tokens=%d", maxTokens)}
+	if topK > 0 {
+		rwArgs = append(rwArgs, fmt.Sprintf("--top-k=%d", topK))
+	}
+	stdout, stderr, err := runner.RunRipwire(context.Background(), resolved, rwArgs)
+	if err != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("ripwire orient failed: %s", msg))
+	}
+
+	cleaned := r.clampOutput(stripRipwireLegend(stdout))
+	return r.toValue(v, host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolved)},
+		{Key: "output", Value: cleaned},
+	})
+}
+
+// lib.rw.locate(task, dir = ".")
+func (r *Runtime) opRWLocate(v *vm.VM, args []value.Value) (value.Value, error) {
+	if len(args) < 1 || !args[0].IsString() {
+		return value.Undefined(), v.ThrowTypeError("lib.rw.locate(task, dir?) requires a task string")
+	}
+	task := v.Arena().ReadString(args[0].RefOffset())
+	dir := "."
+	if len(args) >= 2 && args[1].IsString() {
+		dir = v.Arena().ReadString(args[1].RefOffset())
+	}
+	res, _, err := r.rwLocateDir(task, dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	return r.toValue(v, res)
+}
+
+func (r *Runtime) rwLocateDir(task, dir string) (host.OrderedObject, []rwSymbol, error) {
+	runner, err := r.requireRipwire()
+	if err != nil {
+		return nil, nil, err
+	}
+	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	stdout, stderr, err := runner.RunRipwire(context.Background(), resolved, []string{"--for=" + task, "--signatures-only"})
+	if err != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, nil, fmt.Errorf("ripwire locate failed: %s", msg)
+	}
+	cleaned := r.clampOutput(stripRipwireLegend(stdout))
+	syms := parseRipwireSymbols(cleaned)
+	symsAny := make([]any, len(syms))
+	for i, s := range syms {
+		symsAny[i] = host.OrderedObject{
+			{Key: "file", Value: s.File},
+			{Key: "name", Value: s.Name},
+			{Key: "line", Value: s.Line},
+			{Key: "endLine", Value: s.EndLine},
+		}
+	}
+	return host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolved)},
+		{Key: "task", Value: task},
+		{Key: "output", Value: cleaned},
+		{Key: "symbols", Value: symsAny},
+	}, syms, nil
+}
+
+// lib.rw.grep(query, dir = ".")
+func (r *Runtime) opRWGrep(v *vm.VM, args []value.Value) (value.Value, error) {
+	runner, err := r.requireRipwire()
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	if len(args) < 1 || !args[0].IsString() {
+		return value.Undefined(), v.ThrowTypeError("lib.rw.grep(query, dir?) requires a query string")
+	}
+	query := v.Arena().ReadString(args[0].RefOffset())
+	dir := "."
+	if len(args) >= 2 && args[1].IsString() {
+		dir = v.Arena().ReadString(args[1].RefOffset())
+	}
+	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	stdout, stderr, err := runner.RunRipwire(context.Background(), resolved, []string{"--grep=" + query})
+	if err != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("ripwire grep failed: %s", msg))
+	}
+	return r.toValue(v, host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolved)},
+		{Key: "query", Value: query},
+		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
+	})
+}
+
+// lib.rw.blast(sym, dir = ".")
+func (r *Runtime) opRWBlast(v *vm.VM, args []value.Value) (value.Value, error) {
+	runner, err := r.requireRipwire()
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	if len(args) < 1 || !args[0].IsString() {
+		return value.Undefined(), v.ThrowTypeError("lib.rw.blast(sym, dir?) requires a symbol string")
+	}
+	sym := v.Arena().ReadString(args[0].RefOffset())
+	dir := "."
+	if len(args) >= 2 && args[1].IsString() {
+		dir = v.Arena().ReadString(args[1].RefOffset())
+	}
+	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	stdout, stderr, err := runner.RunRipwire(context.Background(), resolved, []string{"--impact=" + sym})
+	if err != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("ripwire blast failed: %s", msg))
+	}
+	return r.toValue(v, host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolved)},
+		{Key: "symbol", Value: sym},
+		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
+	})
+}
+
+// lib.rw.check(dir = ".", symbols?)
+func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
+	runner, err := r.requireRipwire()
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	dir := "."
+	if len(args) >= 1 && args[0].IsString() {
+		dir = v.Arena().ReadString(args[0].RefOffset())
+	}
+	var symbols []string
+	truncated := false
+	if len(args) >= 2 && !args[1].IsUndefined() && !args[1].IsNull() {
+		raw, err := r.toGo(v, args[1])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if arr, ok := raw.([]any); ok {
+			if len(arr) > r.cfg.MaxFiles {
+				arr = arr[:r.cfg.MaxFiles]
+				truncated = true
+			}
+			for _, elem := range arr {
+				symbols = append(symbols, fmt.Sprint(elem))
+			}
+		}
+	}
+
+	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+
+	stdout, stderr, runErr := runner.RunRipwire(context.Background(), resolved, []string{"--quality-delta"})
+	okFlag := runErr == nil
+	cleaned := r.clampOutput(stripRipwireLegend(stdout))
+	if cleaned == "" && stderr != "" {
+		cleaned = r.clampOutput(strings.TrimSpace(stderr))
+	}
+
+	checks := make([]any, 0, len(symbols))
+	for _, sym := range symbols {
+		ecOut, ecErrOut, ecErr := runner.RunRipwire(context.Background(), resolved, []string{"--edit-check=" + sym})
+		ecOK := ecErr == nil
+		if !ecOK {
+			okFlag = false
+		}
+		outStr := r.clampOutput(stripRipwireLegend(ecOut))
+		if outStr == "" && ecErrOut != "" {
+			outStr = r.clampOutput(strings.TrimSpace(ecErrOut))
+		}
+		checks = append(checks, host.OrderedObject{
+			{Key: "symbol", Value: sym},
+			{Key: "ok", Value: ecOK},
+			{Key: "output", Value: outStr},
+		})
+	}
+
+	return r.toValue(v, host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolved)},
+		{Key: "ok", Value: okFlag},
+		{Key: "truncated", Value: truncated},
+		{Key: "output", Value: cleaned},
+		{Key: "checks", Value: checks},
+	})
+}
+
+// lib.rw.open(task, dir = ".", opts?)
+// opts: { top?: number (default 3), maxLines?: number (default 80) }
+func (r *Runtime) opRWOpen(v *vm.VM, args []value.Value) (value.Value, error) {
+	if len(args) < 1 || !args[0].IsString() {
+		return value.Undefined(), v.ThrowTypeError("lib.rw.open(task, dir?, opts?) requires a task string")
+	}
+	task := v.Arena().ReadString(args[0].RefOffset())
+	dir := "."
+	top := 3
+	maxLines := 80
+
+	if len(args) >= 2 && args[1].IsString() {
+		dir = v.Arena().ReadString(args[1].RefOffset())
+	}
+	if len(args) >= 3 && args[2].IsObject() {
+		opts, err := r.toGo(v, args[2])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if m, ok := opts.(map[string]any); ok {
+			if n, ok := optInt(m, "top"); ok && n > 0 {
+				top = n
+			}
+			if n, ok := optInt(m, "maxLines"); ok && n > 0 {
+				maxLines = n
+			}
+		}
+	}
+	if top > r.cfg.MaxFiles {
+		top = r.cfg.MaxFiles
+	}
+
+	located, syms, err := r.rwLocateDir(task, dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+
+	resolvedDir, err := r.resolvePath(dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+
+	slices := make([]any, 0, min(top, len(syms)))
+	totalBytes := 0
+	for _, sym := range syms {
+		if len(slices) >= top {
+			break
+		}
+		// Resolve symbol file relative to dir (or workspace root if already workspace-relative).
+		targetPath := sym.File
+		if !filepath.IsAbs(targetPath) && dir != "." && dir != "" {
+			candidate := filepath.Join(resolvedDir, targetPath)
+			if rel, rerr := filepath.Rel(r.resolvedRoot, candidate); rerr == nil {
+				targetPath = rel
+			}
+		}
+		start := sym.Line
+		if start < 1 {
+			start = 1
+		}
+		end := sym.EndLine
+		if end < start {
+			end = start + maxLines - 1
+		}
+		if end-start+1 > maxLines {
+			end = start + maxLines - 1
+		}
+		sl, slErr := r.readLineSlice(targetPath, start, end, true)
+		if slErr != nil {
+			continue
+		}
+		sl["name"] = sym.Name
+		if content, ok := sl["content"].(string); ok {
+			if totalBytes+len(content) > r.cfg.MaxBytes {
+				remain := r.cfg.MaxBytes - totalBytes
+				if remain <= 0 {
+					break
+				}
+				sl["content"] = truncateText(content, remain, remain, "\n... [truncated]")
+				sl["truncated"] = true
+				totalBytes = r.cfg.MaxBytes
+				slices = append(slices, sl)
+				break
+			}
+			totalBytes += len(content)
+		}
+		slices = append(slices, sl)
+	}
+
+	return r.toValue(v, host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolvedDir)},
+		{Key: "task", Value: task},
+		{Key: "located", Value: located},
+		{Key: "slices", Value: slices},
+	})
+}

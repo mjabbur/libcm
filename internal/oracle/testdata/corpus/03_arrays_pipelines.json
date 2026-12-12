@@ -1,0 +1,22 @@
+{
+  "id": "03_arrays_pipelines",
+  "category": "arrays",
+  "description": "array map/filter/reduce/find/sort/flat/flatMap with destructuring and spread",
+  "mode": "js",
+  "source": "(() => {\n  const events = [\n    { id: 1, sev: \"info\", ms: 12, tags: [\"net\"] },\n    { id: 2, sev: \"error\", ms: 45, tags: [\"db\", \"timeout\"] },\n    { id: 3, sev: \"error\", ms: 18, tags: [\"auth\"] },\n    { id: 4, sev: \"warn\", ms: 30, tags: [\"cache\"] }\n  ];\n  const errors = events.filter((e) => e.sev === \"error\");\n  const sortedDesc = [...errors].sort((a, b) => b.ms - a.ms).map((e) => e.id);\n  const totalMs = events.reduce((acc, e) => acc + e.ms, 0);\n  const firstSlow = events.find((e) => e.ms > 20);\n  const nested = [[1, 2], [3, [4, 5]]];\n  const flatOne = nested.flat(1);\n  const allTags = events.flatMap((e) => e.tags);\n  const [head, ...tail] = [10, 20, 30, 40];\n  return {\n    sortedDesc,\n    totalMs,\n    firstSlowId: firstSlow ? firstSlow.id : null,\n    hasWarn: events.some((e) => e.sev === \"warn\"),\n    allPositive: events.every((e) => e.ms > 0),\n    flatLen: flatOne.length,\n    flatLastIsArray: Array.isArray(flatOne[3]),\n    allTags,\n    head,\n    tail\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "sortedDesc": [2, 3],
+      "totalMs": 105,
+      "firstSlowId": 2,
+      "hasWarn": true,
+      "allPositive": true,
+      "flatLen": 4,
+      "flatLastIsArray": true,
+      "allTags": ["net", "db", "timeout", "auth", "cache"],
+      "head": 10,
+      "tail": [20, 30, 40]
+    }
+  }
+}

@@ -1,0 +1,353 @@
+// Package arena implements a contiguous, 8-byte-aligned byte-slice heap with
+// hard memoryLimit enforcement, safepoint-only 4-pass sliding mark-compact GC,
+// and zero Go pointers inside heap cells.
+package arena
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/value"
+)
+
+const (
+	// NullOffset is the sentinel offset representing a null/absent cell handle.
+	// Offset 0 is permanently occupied by the KindRoots cell, so no user cell
+	// ever has offset 0.
+	NullOffset uint32 = 0
+
+	// RootsOffset is the fixed arena offset of the KindRoots cell.
+	RootsOffset uint32 = 0
+
+	// CellHeaderSize is the size in bytes of the 8-byte cell header present
+	// at the start of every heap cell:
+	//   [0]    CellKind (uint8)
+	//   [1]    gcBits   (uint8, bit 0 = marked)
+	//   [2..3] flags    (uint16, little-endian)
+	//   [4..7] size     (uint32, little-endian, 8-byte aligned, >= 8)
+	CellHeaderSize uint32 = 8
+
+	// MinMemoryLimit is the minimum allowed arena memory limit in bytes.
+	MinMemoryLimit uint32 = 4096
+
+	// initialBufSize is the initial backing buffer allocation before lazy growth up to limit.
+	initialBufSize uint32 = 4096
+
+	gcMarkBit byte = 0x01
+
+	// KindRoots layout (64 bytes total):
+	//   [0..7]   header (KindRoots, size=64)
+	//   [8..11]  atomCount (uint32, non-pointer metadata)
+	//   [12..15] reserved  (uint32, non-pointer metadata)
+	//   [16..63] 12 traced uint32 root slots
+	rootsAtomCountOff uint32 = 8
+	rootsSlotsOff     uint32 = 16
+	numRootSlots             = 12
+	rootsCellSize     uint32 = 16 + numRootSlots*4 // 64 bytes
+)
+
+// CellKind identifies the layout and GC tracing rules of a heap cell.
+type CellKind uint8
+
+const (
+	KindInvalid      CellKind = 0
+	KindRoots        CellKind = 1
+	KindFree         CellKind = 2
+	KindString       CellKind = 3
+	KindValueArray   CellKind = 4
+	KindByteArray    CellKind = 5
+	KindPropTable    CellKind = 6
+	KindObject       CellKind = 7
+	KindArray        CellKind = 8
+	KindBoxCell      CellKind = 9
+	KindFuncTemplate CellKind = 10
+	KindClosure      CellKind = 11
+	KindFrameSlice   CellKind = 12
+	KindHostCall     CellKind = 13
+)
+
+// RootSlot identifies a traced root slot inside the fixed KindRoots cell at offset 0.
+type RootSlot uint32
+
+const (
+	RootAtomTable        RootSlot = 0
+	RootGlobalObject     RootSlot = 1
+	RootObjectProto      RootSlot = 2
+	RootArrayProto       RootSlot = 3
+	RootFunctionProto    RootSlot = 4
+	RootStringProto      RootSlot = 5
+	RootErrorProto       RootSlot = 6
+	RootPromiseProto     RootSlot = 7
+	RootMicrotaskQueue   RootSlot = 8
+	RootPendingHostCalls RootSlot = 9
+	RootUser0            RootSlot = 10
+	RootUser1            RootSlot = 11
+)
+
+// Align8 rounds n up to the next multiple of 8 bytes.
+func Align8(n uint32) uint32 {
+	return (n + 7) &^ 7
+}
+
+type fwdEntry struct {
+	oldOff uint32
+	newOff uint32
+	size   uint32
+}
+
+// Arena is a single contiguous byte-slice heap bounded by a hard memory limit.
+// All heap references are 8-byte-aligned uint32 offsets into buf.
+type Arena struct {
+	buf         []byte
+	limit       uint32
+	top         uint32
+	baseEnd     uint32
+	gcThreshold uint32
+	gcPending   bool
+	gcCount     uint64
+
+	// Reusable GC scratch slices to avoid per-collection Go heap churn.
+	gcWork    []uint32
+	gcFwd     []fwdEntry
+	gcPageIdx []uint32
+}
+
+// New creates a new Arena with the given hard memoryLimit (must be >= MinMemoryLimit).
+// The limit is aligned down to a multiple of 8 bytes. Offset 0 is initialized
+// with the permanent KindRoots cell.
+func New(memoryLimit uint32) (*Arena, error) {
+	if memoryLimit < MinMemoryLimit {
+		return nil, fmt.Errorf("arena: memoryLimit %d is below minimum %d", memoryLimit, MinMemoryLimit)
+	}
+	limit := memoryLimit &^ 7
+	initLen := initialBufSize
+	if initLen > limit {
+		initLen = limit
+	}
+
+	a := &Arena{
+		buf:         make([]byte, initLen),
+		limit:       limit,
+		top:         rootsCellSize,
+		baseEnd:     rootsCellSize,
+		gcThreshold: computeInitialThreshold(rootsCellSize, limit),
+	}
+	a.writeHeader(RootsOffset, KindRoots, 0, rootsCellSize)
+	return a, nil
+}
+
+func computeInitialThreshold(top, limit uint32) uint32 {
+	th := top + 4096
+	if th < top || th > limit {
+		return limit
+	}
+	return th
+}
+
+// Clone returns an independent copy of the Arena by copying its live prefix.
+// The backing buffer is right-sized to top + headroom (capped at limit), and
+// collector scratch slices are kept nil/independent between clones.
+func (a *Arena) Clone() *Arena {
+	const cloneHeadroom uint32 = 4096
+	cloneLen := a.top
+	if cloneLen < initialBufSize {
+		cloneLen = initialBufSize
+	}
+	if a.limit-a.top >= cloneHeadroom {
+		if wanted := (a.top + cloneHeadroom + 4095) &^ 4095; wanted > cloneLen {
+			cloneLen = wanted
+		}
+	} else {
+		cloneLen = a.limit
+	}
+	if cloneLen > a.limit {
+		cloneLen = a.limit
+	}
+	if cloneLen < a.top {
+		cloneLen = a.top
+	}
+	cloneBuf := make([]byte, cloneLen)
+	copy(cloneBuf[:a.top], a.buf[:a.top])
+	return &Arena{
+		buf:         cloneBuf,
+		limit:       a.limit,
+		top:         a.top,
+		baseEnd:     a.baseEnd,
+		gcThreshold: a.gcThreshold,
+		gcPending:   a.gcPending,
+		gcCount:     a.gcCount,
+	}
+}
+
+// SealBaseImage marks all currently allocated cells [0, top) as a nonmoving,
+// permanently retained base-image prefix so subsequent mark-compact collections
+// skip sliding them (mutated base-image cells are still scanned and rewritten
+// for outgoing dynamic references).
+func (a *Arena) SealBaseImage() {
+	if a.top > a.baseEnd {
+		a.baseEnd = a.top
+	}
+	a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
+	a.gcPending = a.top >= a.gcThreshold
+}
+
+// UsedBytes returns the number of bytes currently allocated in the arena.
+func (a *Arena) UsedBytes() uint32 { return a.top }
+
+// LimitBytes returns the hard arena memory limit in bytes.
+func (a *Arena) LimitBytes() uint32 { return a.limit }
+
+// GCCount returns the total number of completed garbage collections.
+func (a *Arena) GCCount() uint64 { return a.gcCount }
+
+// BaseEnd returns the end offset of the sealed base-image prefix.
+func (a *Arena) BaseEnd() uint32 { return a.baseEnd }
+
+// GCPending reports whether the arena has reached its GC trigger threshold
+// and should collect at the next VM safepoint.
+func (a *Arena) GCPending() bool { return a.gcPending }
+
+// GetRoot reads a traced uint32 cell handle from the fixed KindRoots cell.
+func (a *Arena) GetRoot(slot RootSlot) uint32 {
+	if slot >= numRootSlots {
+		return NullOffset
+	}
+	return a.getU32(rootsSlotsOff + uint32(slot)*4)
+}
+
+// SetRoot stores a traced uint32 cell handle in the fixed KindRoots cell.
+func (a *Arena) SetRoot(slot RootSlot, off uint32) {
+	if slot >= numRootSlots {
+		return
+	}
+	a.putU32(rootsSlotsOff+uint32(slot)*4, off)
+}
+
+// CellKindOf returns the CellKind recorded in the header of the cell at off.
+func (a *Arena) CellKindOf(off uint32) CellKind {
+	return CellKind(a.buf[off])
+}
+
+// CellSizeOf returns the 8-byte-aligned total size of the cell at off.
+func (a *Arena) CellSizeOf(off uint32) uint32 {
+	return binary.LittleEndian.Uint32(a.buf[off+4 : off+8])
+}
+
+// CellFlagsOf returns the 16-bit header flags of the cell at off.
+func (a *Arena) CellFlagsOf(off uint32) uint16 {
+	return binary.LittleEndian.Uint16(a.buf[off+2 : off+4])
+}
+
+// SetCellFlags updates the 16-bit header flags of the cell at off.
+func (a *Arena) SetCellFlags(off uint32, flags uint16) {
+	binary.LittleEndian.PutUint16(a.buf[off+2:off+4], flags)
+}
+
+func (a *Arena) writeHeader(off uint32, kind CellKind, flags uint16, size uint32) {
+	a.buf[off] = byte(kind)
+	a.buf[off+1] = 0
+	binary.LittleEndian.PutUint16(a.buf[off+2:off+4], flags)
+	binary.LittleEndian.PutUint32(a.buf[off+4:off+8], size)
+}
+
+func (a *Arena) isMarked(off uint32) bool {
+	return (a.buf[off+1] & gcMarkBit) != 0
+}
+
+func (a *Arena) setMarked(off uint32) {
+	a.buf[off+1] |= gcMarkBit
+}
+
+func (a *Arena) clearMarked(off uint32) {
+	a.buf[off+1] &^= gcMarkBit
+}
+
+func (a *Arena) getU16(off uint32) uint16 {
+	return binary.LittleEndian.Uint16(a.buf[off : off+2])
+}
+
+func (a *Arena) putU16(off uint32, v uint16) {
+	binary.LittleEndian.PutUint16(a.buf[off:off+2], v)
+}
+
+func (a *Arena) getU32(off uint32) uint32 {
+	return binary.LittleEndian.Uint32(a.buf[off : off+4])
+}
+
+func (a *Arena) putU32(off uint32, v uint32) {
+	binary.LittleEndian.PutUint32(a.buf[off:off+4], v)
+}
+
+func (a *Arena) getU64(off uint32) uint64 {
+	return binary.LittleEndian.Uint64(a.buf[off : off+8])
+}
+
+func (a *Arena) putU64(off uint32, v uint64) {
+	binary.LittleEndian.PutUint64(a.buf[off:off+8], v)
+}
+
+func (a *Arena) getVal(off uint32) value.Value {
+	return value.Value(a.getU64(off))
+}
+
+func (a *Arena) putVal(off uint32, v value.Value) {
+	a.putU64(off, uint64(v))
+}
+
+// allocRaw bump-allocates a zeroed cell of the given kind and size.
+// It NEVER triggers garbage collection mid-operation; if top+alignedSize > limit,
+// it immediately returns libcm.ErrOutOfMemory.
+func (a *Arena) allocRaw(kind CellKind, rawSize uint32) (uint32, error) {
+	if rawSize < CellHeaderSize || rawSize > math.MaxUint32-7 {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+	size := Align8(rawSize)
+	if a.top > a.limit || size > a.limit-a.top {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+
+	needed := a.top + size
+	if needed > uint32(len(a.buf)) {
+		newLen := uint32(len(a.buf)) * 2
+		if newLen < uint32(len(a.buf)) || newLen > a.limit {
+			newLen = a.limit
+		}
+		if newLen < needed {
+			newLen = needed
+		}
+		if newLen > a.limit {
+			newLen = a.limit
+		}
+		next := make([]byte, newLen)
+		copy(next[:a.top], a.buf[:a.top])
+		a.buf = next
+	}
+
+	off := a.top
+	a.top = needed
+	// Invariant: buf[a.top:] is maintained zeroed by New, Clone, growth, and Collect.
+	a.writeHeader(off, kind, 0, size)
+	if a.top >= a.gcThreshold {
+		a.gcPending = true
+	}
+	return off, nil
+}
+
+// AllocWithGC runs an allocation callback at a safepoint. If the callback fails
+// with libcm.ErrOutOfMemory, AllocWithGC runs one mark-compact Collect cycle
+// and retries the callback once. If it still fails, libcm.ErrOutOfMemory is returned.
+func (a *Arena) AllocWithGC(
+	extraRoots []uint32,
+	updateExtra func(remap func(uint32) uint32),
+	fn func() (uint32, error),
+) (uint32, error) {
+	off, err := fn()
+	if err == nil || !errors.Is(err, libcm.ErrOutOfMemory) {
+		return off, err
+	}
+	a.Collect(extraRoots, updateExtra)
+	return fn()
+}

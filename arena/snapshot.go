@@ -1,0 +1,470 @@
+package arena
+
+import (
+	"encoding/binary"
+	"fmt"
+
+	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/value"
+)
+
+// Snapshot captures the complete serializable state of an Arena.
+// All heap objects, strings, and the interned atom table live inside LiveBytes.
+type Snapshot struct {
+	Limit       uint32
+	Top         uint32
+	BaseEnd     uint32
+	GCThreshold uint32
+	GCPending   bool
+	GCCount     uint64
+	LiveBytes   []byte // exact copy of buf[:top]
+}
+
+// ExportSnapshot returns a self-contained copy of the arena's live state.
+func (a *Arena) ExportSnapshot() Snapshot {
+	live := make([]byte, a.top)
+	copy(live, a.buf[:a.top])
+	return Snapshot{
+		Limit:       a.limit,
+		Top:         a.top,
+		BaseEnd:     a.baseEnd,
+		GCThreshold: a.gcThreshold,
+		GCPending:   a.gcPending,
+		GCCount:     a.gcCount,
+		LiveBytes:   live,
+	}
+}
+
+// RestoreSnapshot validates s and reconstructs an independent Arena from it.
+// Returns libcm.ErrSnapshotCorrupt if any structural or bounds invariant fails.
+func RestoreSnapshot(s Snapshot) (*Arena, error) {
+	if s.Limit < MinMemoryLimit || (s.Limit&7) != 0 {
+		return nil, fmt.Errorf("%w: invalid arena limit %d", libcm.ErrSnapshotCorrupt, s.Limit)
+	}
+	if s.Top < rootsCellSize || s.Top > s.Limit || (s.Top&7) != 0 {
+		return nil, fmt.Errorf("%w: invalid arena top %d (limit %d)", libcm.ErrSnapshotCorrupt, s.Top, s.Limit)
+	}
+	if uint32(len(s.LiveBytes)) != s.Top {
+		return nil, fmt.Errorf("%w: arena live byte length %d != top %d", libcm.ErrSnapshotCorrupt, len(s.LiveBytes), s.Top)
+	}
+	if s.BaseEnd < rootsCellSize || s.BaseEnd > s.Top || (s.BaseEnd&7) != 0 {
+		return nil, fmt.Errorf("%w: invalid arena baseEnd %d (top %d)", libcm.ErrSnapshotCorrupt, s.BaseEnd, s.Top)
+	}
+
+	// Validate the permanent KindRoots cell at offset 0 and walk every cell in [0, top)
+	// enforcing per-kind minimum sizes, internal bounds, cell-start boundaries, and references.
+	starts, err := validateLiveCells(s.LiveBytes, s.Top)
+	if err != nil {
+		return nil, err
+	}
+	if s.BaseEnd != 0 && s.BaseEnd != s.Top {
+		if _, ok := starts[s.BaseEnd]; !ok {
+			return nil, fmt.Errorf("%w: arena baseEnd %d is not a valid cell start", libcm.ErrSnapshotCorrupt, s.BaseEnd)
+		}
+	}
+
+	const restoreHeadroom uint32 = 4096
+	bufLen := s.Top
+	if bufLen < initialBufSize {
+		bufLen = initialBufSize
+	}
+	if s.Limit-s.Top >= restoreHeadroom {
+		if wanted := (s.Top + restoreHeadroom + 4095) &^ 4095; wanted > bufLen {
+			bufLen = wanted
+		}
+	} else {
+		bufLen = s.Limit
+	}
+	if bufLen > s.Limit {
+		bufLen = s.Limit
+	}
+	if bufLen < s.Top {
+		bufLen = s.Top
+	}
+
+	buf := make([]byte, bufLen)
+	copy(buf[:s.Top], s.LiveBytes)
+
+	threshold := s.GCThreshold
+	if threshold < s.Top {
+		threshold = s.Top
+	}
+	if threshold > s.Limit {
+		threshold = s.Limit
+	}
+
+	return &Arena{
+		buf:         buf,
+		limit:       s.Limit,
+		top:         s.Top,
+		baseEnd:     s.BaseEnd,
+		gcThreshold: threshold,
+		gcPending:   s.GCPending,
+		gcCount:     s.GCCount,
+	}, nil
+}
+
+func validateLiveCells(live []byte, top uint32) (map[uint32]struct{}, error) {
+	if len(live) < int(rootsCellSize) {
+		return nil, fmt.Errorf("%w: arena shorter than roots cell", libcm.ErrSnapshotCorrupt)
+	}
+	rootKind := CellKind(live[0])
+	rootSize := binary.LittleEndian.Uint32(live[4:8])
+	if rootKind != KindRoots || rootSize != rootsCellSize {
+		return nil, fmt.Errorf("%w: invalid roots cell header (kind=%d size=%d)", libcm.ErrSnapshotCorrupt, rootKind, rootSize)
+	}
+
+	starts := make(map[uint32]struct{})
+	var off uint32
+	for off < top {
+		if top-off < CellHeaderSize {
+			return nil, fmt.Errorf("%w: truncated cell header at offset %d", libcm.ErrSnapshotCorrupt, off)
+		}
+		kind := CellKind(live[off])
+		gcBits := live[off+1]
+		size := binary.LittleEndian.Uint32(live[off+4 : off+8])
+		if kind == KindInvalid || kind > KindHostCall {
+			return nil, fmt.Errorf("%w: invalid cell kind %d at offset %d", libcm.ErrSnapshotCorrupt, kind, off)
+		}
+		if gcBits != 0 {
+			return nil, fmt.Errorf("%w: non-zero gcBits %d at offset %d", libcm.ErrSnapshotCorrupt, gcBits, off)
+		}
+		if size < CellHeaderSize || (size&7) != 0 || size > top-off {
+			return nil, fmt.Errorf("%w: invalid cell size %d at offset %d (top %d)", libcm.ErrSnapshotCorrupt, size, off, top)
+		}
+		if err := validateCellBounds(live, off, kind, size); err != nil {
+			return nil, err
+		}
+		starts[off] = struct{}{}
+		off += size
+	}
+	if off != top {
+		return nil, fmt.Errorf("%w: cell walk ended at %d != top %d", libcm.ErrSnapshotCorrupt, off, top)
+	}
+
+	// Pass 2: validate KindRoots slots and internal cell references against exact cell starts.
+	for off = 0; off < top; {
+		kind := CellKind(live[off])
+		size := binary.LittleEndian.Uint32(live[off+4 : off+8])
+		if err := validateCellRefs(live, starts, off, kind); err != nil {
+			return nil, err
+		}
+		off += size
+	}
+	return starts, nil
+}
+
+func validateCellBounds(live []byte, off uint32, kind CellKind, size uint32) error {
+	switch kind {
+	case KindRoots:
+		if off != 0 || size != rootsCellSize {
+			return fmt.Errorf("%w: invalid KindRoots at offset %d (size=%d)", libcm.ErrSnapshotCorrupt, off, size)
+		}
+	case KindFree:
+		// CellHeaderSize already enforced.
+	case KindString:
+		if size < strBaseSize {
+			return fmt.Errorf("%w: KindString at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, strBaseSize)
+		}
+		byteLen := binary.LittleEndian.Uint32(live[off+strLenOff : off+strLenOff+4])
+		if uint64(strBaseSize)+uint64(byteLen) > uint64(size) {
+			return fmt.Errorf("%w: KindString at %d byteLen %d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, byteLen, size)
+		}
+	case KindValueArray:
+		if size < vaBaseSize {
+			return fmt.Errorf("%w: KindValueArray at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, vaBaseSize)
+		}
+		vaLen := binary.LittleEndian.Uint32(live[off+vaLenOff : off+vaLenOff+4])
+		vaCap := binary.LittleEndian.Uint32(live[off+vaCapOff : off+vaCapOff+4])
+		if vaLen > vaCap || uint64(vaBaseSize)+uint64(vaCap)*8 > uint64(size) {
+			return fmt.Errorf("%w: KindValueArray at %d len=%d cap=%d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, vaLen, vaCap, size)
+		}
+	case KindByteArray:
+		if size < baBaseSize {
+			return fmt.Errorf("%w: KindByteArray at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, baBaseSize)
+		}
+		byteLen := binary.LittleEndian.Uint32(live[off+baLenOff : off+baLenOff+4])
+		if uint64(baBaseSize)+uint64(byteLen) > uint64(size) {
+			return fmt.Errorf("%w: KindByteArray at %d byteLen %d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, byteLen, size)
+		}
+	case KindPropTable:
+		if size < ptBaseSize {
+			return fmt.Errorf("%w: KindPropTable at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, ptBaseSize)
+		}
+		count := binary.LittleEndian.Uint32(live[off+ptCountOff : off+ptCountOff+4])
+		capVal := binary.LittleEndian.Uint32(live[off+ptCapOff : off+ptCapOff+4])
+		if capVal == 0 || (capVal&(capVal-1)) != 0 || count > capVal || uint64(ptBaseSize)+uint64(capVal)*uint64(ptEntrySize) > uint64(size) {
+			return fmt.Errorf("%w: KindPropTable at %d count=%d cap=%d invalid for cell size %d", libcm.ErrSnapshotCorrupt, off, count, capVal, size)
+		}
+	case KindObject:
+		if size < objCellSize {
+			return fmt.Errorf("%w: KindObject at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, objCellSize)
+		}
+	case KindArray:
+		if size < arrCellSize {
+			return fmt.Errorf("%w: KindArray at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, arrCellSize)
+		}
+	case KindBoxCell:
+		if size < boxCellSize {
+			return fmt.Errorf("%w: KindBoxCell at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, boxCellSize)
+		}
+	case KindFuncTemplate:
+		if size < ftCellSize {
+			return fmt.Errorf("%w: KindFuncTemplate at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, ftCellSize)
+		}
+	case KindClosure:
+		if size < clCellSize {
+			return fmt.Errorf("%w: KindClosure at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, clCellSize)
+		}
+	case KindFrameSlice:
+		if size < fsBaseSize {
+			return fmt.Errorf("%w: KindFrameSlice at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, fsBaseSize)
+		}
+		count := binary.LittleEndian.Uint32(live[off+fsCountOff : off+fsCountOff+4])
+		if uint64(fsBaseSize)+uint64(count)*8 > uint64(size) {
+			return fmt.Errorf("%w: KindFrameSlice at %d count=%d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, count, size)
+		}
+	case KindHostCall:
+		if size < hcCellSize {
+			return fmt.Errorf("%w: KindHostCall at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, hcCellSize)
+		}
+	}
+	return nil
+}
+
+func isCellRefValid(live []byte, starts map[uint32]struct{}, ref uint32, expectedKind CellKind) bool {
+	if ref == NullOffset {
+		return true
+	}
+	if _, ok := starts[ref]; !ok {
+		return false
+	}
+	k := CellKind(live[ref])
+	if k == KindRoots || k == KindFree {
+		return false
+	}
+	if expectedKind != KindInvalid && k != expectedKind {
+		return false
+	}
+	return true
+}
+
+func isValRefValid(live []byte, starts map[uint32]struct{}, raw uint64) bool {
+	v := value.Value(raw)
+	if !v.IsRef() {
+		return true
+	}
+	if v.Tag() > value.TagInternal {
+		return false
+	}
+	ref := v.RefOffset()
+	if ref == NullOffset {
+		return false
+	}
+	if _, ok := starts[ref]; !ok {
+		return false
+	}
+	k := CellKind(live[ref])
+	if k == KindRoots || k == KindFree {
+		return false
+	}
+	if v.IsString() {
+		return k == KindString
+	}
+	if v.IsObject() {
+		return k == KindObject || k == KindArray || k == KindClosure
+	}
+	return true
+}
+
+func validateCellRefs(live []byte, starts map[uint32]struct{}, off uint32, kind CellKind) error {
+	switch kind {
+	case KindRoots:
+		for i := uint32(0); i < numRootSlots; i++ {
+			slotOff := binary.LittleEndian.Uint32(live[rootsSlotsOff+i*4 : rootsSlotsOff+i*4+4])
+			if !isCellRefValid(live, starts, slotOff, KindInvalid) {
+				return fmt.Errorf("%w: invalid root slot[%d] offset %d", libcm.ErrSnapshotCorrupt, i, slotOff)
+			}
+		}
+	case KindValueArray:
+		n := binary.LittleEndian.Uint32(live[off+vaLenOff : off+vaLenOff+4])
+		base := off + vaDataOff
+		for i := uint32(0); i < n; i++ {
+			raw := binary.LittleEndian.Uint64(live[base+i*8 : base+i*8+8])
+			if !isValRefValid(live, starts, raw) {
+				return fmt.Errorf("%w: invalid ref in KindValueArray at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			}
+		}
+	case KindPropTable:
+		capVal := binary.LittleEndian.Uint32(live[off+ptCapOff : off+ptCapOff+4])
+		base := off + ptEntriesOff
+		for i := uint32(0); i < capVal; i++ {
+			eOff := base + i*ptEntrySize
+			k := binary.LittleEndian.Uint32(live[eOff+ptEntryKeyOff : eOff+ptEntryKeyOff+4])
+			if k == NullOffset {
+				continue
+			}
+			if !isCellRefValid(live, starts, k, KindString) {
+				return fmt.Errorf("%w: invalid key atom %d in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, k, off, i)
+			}
+			raw := binary.LittleEndian.Uint64(live[eOff+ptEntryValOff : eOff+ptEntryValOff+8])
+			if !isValRefValid(live, starts, raw) {
+				return fmt.Errorf("%w: invalid value ref in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			}
+		}
+	case KindObject:
+		proto := binary.LittleEndian.Uint32(live[off+objProtoOff : off+objProtoOff+4])
+		pt := binary.LittleEndian.Uint32(live[off+objPropTableOff : off+objPropTableOff+4])
+		if !isCellRefValid(live, starts, proto, KindInvalid) || !isCellRefValid(live, starts, pt, KindPropTable) {
+			return fmt.Errorf("%w: invalid ref in KindObject at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+	case KindArray:
+		proto := binary.LittleEndian.Uint32(live[off+arrProtoOff : off+arrProtoOff+4])
+		elems := binary.LittleEndian.Uint32(live[off+arrElemsOff : off+arrElemsOff+4])
+		if !isCellRefValid(live, starts, proto, KindInvalid) || !isCellRefValid(live, starts, elems, KindValueArray) {
+			return fmt.Errorf("%w: invalid ref in KindArray at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+	case KindBoxCell:
+		raw := binary.LittleEndian.Uint64(live[off+boxValOff : off+boxValOff+8])
+		if !isValRefValid(live, starts, raw) {
+			return fmt.Errorf("%w: invalid value ref in KindBoxCell at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+	case KindFuncTemplate:
+		nameAtom := binary.LittleEndian.Uint32(live[off+ftNameOff : off+ftNameOff+4])
+		bytecode := binary.LittleEndian.Uint32(live[off+ftBytecodeOff : off+ftBytecodeOff+4])
+		consts := binary.LittleEndian.Uint32(live[off+ftConstsOff : off+ftConstsOff+4])
+		lines := binary.LittleEndian.Uint32(live[off+ftLinesOff : off+ftLinesOff+4])
+		if !isCellRefValid(live, starts, nameAtom, KindString) ||
+			!isCellRefValid(live, starts, bytecode, KindByteArray) ||
+			!isCellRefValid(live, starts, consts, KindValueArray) ||
+			(!isCellRefValid(live, starts, lines, KindValueArray) && !isCellRefValid(live, starts, lines, KindByteArray)) {
+			return fmt.Errorf("%w: invalid ref in KindFuncTemplate at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+	case KindClosure:
+		tmpl := binary.LittleEndian.Uint32(live[off+clTemplateOff : off+clTemplateOff+4])
+		upvals := binary.LittleEndian.Uint32(live[off+clUpvaluesOff : off+clUpvaluesOff+4])
+		proto := binary.LittleEndian.Uint32(live[off+clProtoOff : off+clProtoOff+4])
+		if tmpl == NullOffset ||
+			!isCellRefValid(live, starts, tmpl, KindFuncTemplate) ||
+			!isCellRefValid(live, starts, upvals, KindValueArray) ||
+			!isCellRefValid(live, starts, proto, KindInvalid) {
+			return fmt.Errorf("%w: invalid ref in KindClosure at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+	case KindFrameSlice:
+		n := binary.LittleEndian.Uint32(live[off+fsCountOff : off+fsCountOff+4])
+		base := off + fsDataOff
+		for i := uint32(0); i < n; i++ {
+			raw := binary.LittleEndian.Uint64(live[base+i*8 : base+i*8+8])
+			if !isValRefValid(live, starts, raw) {
+				return fmt.Errorf("%w: invalid ref in KindFrameSlice at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			}
+		}
+	case KindHostCall:
+		nameAtom := binary.LittleEndian.Uint32(live[off+hcNameOff : off+hcNameOff+4])
+		args := binary.LittleEndian.Uint32(live[off+hcArgsOff : off+hcArgsOff+4])
+		promise := binary.LittleEndian.Uint32(live[off+hcPromiseOff : off+hcPromiseOff+4])
+		if !isCellRefValid(live, starts, nameAtom, KindString) ||
+			!isCellRefValid(live, starts, args, KindValueArray) ||
+			!isCellRefValid(live, starts, promise, KindObject) {
+			return fmt.Errorf("%w: invalid ref in KindHostCall at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+	}
+	return nil
+}
+
+// SetLimit updates the arena's hard memory limit (aligned down to 8 bytes).
+// Returns libcm.ErrOutOfMemory if the new limit is below MinMemoryLimit or UsedBytes.
+func (a *Arena) SetLimit(memoryLimit uint32) error {
+	limit := memoryLimit &^ 7
+	if limit < MinMemoryLimit || limit < a.top {
+		return libcm.ErrOutOfMemory
+	}
+	a.limit = limit
+	if uint32(len(a.buf)) > limit {
+		shrunk := make([]byte, limit)
+		copy(shrunk[:a.top], a.buf[:a.top])
+		a.buf = shrunk
+	}
+	if a.gcThreshold > limit {
+		a.gcThreshold = limit
+	}
+	if a.gcThreshold < a.top {
+		a.gcThreshold = a.top
+	}
+	a.gcPending = a.top >= a.gcThreshold
+	return nil
+}
+
+// ValidCellStarts walks [0, top) and returns the set of exact cell-start offsets.
+func (a *Arena) ValidCellStarts() map[uint32]struct{} {
+	starts := make(map[uint32]struct{})
+	var off uint32
+	for off < a.top {
+		if a.top-off < CellHeaderSize {
+			break
+		}
+		sz := a.CellSizeOf(off)
+		if sz < CellHeaderSize || (sz&7) != 0 || sz > a.top-off {
+			break
+		}
+		starts[off] = struct{}{}
+		off += sz
+	}
+	return starts
+}
+
+// IsValidCellStart reports whether off is in starts (a true cell-start boundary),
+// is non-null (unless expectedKind == KindRoots), and matches expectedKind
+// (or any non-invalid kind if expectedKind == KindInvalid).
+func (a *Arena) IsValidCellStart(starts map[uint32]struct{}, off uint32, expectedKind CellKind) bool {
+	if expectedKind != KindRoots && off == NullOffset {
+		return false
+	}
+	if _, ok := starts[off]; !ok {
+		return false
+	}
+	if (off&7) != 0 || off+CellHeaderSize > a.top {
+		return false
+	}
+	k := CellKind(a.buf[off])
+	if k == KindInvalid || k > KindHostCall {
+		return false
+	}
+	if expectedKind != KindInvalid && k != expectedKind {
+		return false
+	}
+	return true
+}
+
+// IsValidCell reports whether off points to a valid 8-byte-aligned true cell-start header
+// within [0, top) with the expected CellKind (or any non-invalid kind if expectedKind == KindInvalid).
+func (a *Arena) IsValidCell(off uint32, expectedKind CellKind) bool {
+	if (off&7) != 0 || off+CellHeaderSize > a.top {
+		return false
+	}
+	if expectedKind != KindRoots && off == NullOffset {
+		return false
+	}
+	var cur uint32
+	for cur < off {
+		if a.top-cur < CellHeaderSize {
+			return false
+		}
+		sz := a.CellSizeOf(cur)
+		if sz < CellHeaderSize || (sz&7) != 0 || sz > a.top-cur {
+			return false
+		}
+		cur += sz
+	}
+	if cur != off {
+		return false
+	}
+	k := CellKind(a.buf[off])
+	if k == KindInvalid || k > KindHostCall {
+		return false
+	}
+	if expectedKind != KindInvalid && k != expectedKind {
+		return false
+	}
+	return true
+}

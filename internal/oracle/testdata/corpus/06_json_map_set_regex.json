@@ -1,0 +1,24 @@
+{
+  "id": "06_json_map_set_regex",
+  "category": "stdlib",
+  "description": "JSON parse/stringify, Map/Set operations, and RE2-compatible RegExp matching",
+  "mode": "js",
+  "source": "(() => {\n  const parsed = JSON.parse('{\"service\":\"octod\",\"ports\":[8080,9090]}');\n  let jsonSyntaxErr = false;\n  try {\n    JSON.parse(\"{bad\");\n  } catch (e) {\n    jsonSyntaxErr = e instanceof SyntaxError;\n  }\n  const serialized = JSON.stringify({ b: 2, a: 1 }, [\"a\", \"b\"]);\n\n  const counts = new Map();\n  for (const item of [\"go\", \"ts\", \"go\", \"rust\", \"ts\", \"go\"]) {\n    counts.set(item, (counts.get(item) ?? 0) + 1);\n  }\n  const unique = [...new Set([\"a\", \"b\", \"a\", \"c\", \"b\"])];\n\n  const re = /^(INFO|WARN|ERROR)\\s+\\[([a-z0-9_-]+)\\]\\s+(.+)$/;\n  const m = re.exec(\"ERROR [vm-arena] fuel exhausted\");\n  return {\n    service: parsed.service,\n    portsLen: parsed.ports.length,\n    jsonSyntaxErr,\n    serialized,\n    goCount: counts.get(\"go\"),\n    mapSize: counts.size,\n    unique,\n    regexMatch: m ? { level: m[1], comp: m[2], msg: m[3] } : null\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "service": "octod",
+      "portsLen": 2,
+      "jsonSyntaxErr": true,
+      "serialized": "{\"a\":1,\"b\":2}",
+      "goCount": 3,
+      "mapSize": 3,
+      "unique": ["a", "b", "c"],
+      "regexMatch": {
+        "level": "ERROR",
+        "comp": "vm-arena",
+        "msg": "fuel exhausted"
+      }
+    }
+  }
+}

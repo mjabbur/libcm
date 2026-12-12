@@ -1,0 +1,12 @@
+{
+  "id": "12_fail_closed_new_function",
+  "category": "fail-closed",
+  "description": "new Function() dynamic code generation must fail closed in libcm v1",
+  "mode": "js",
+  "source": "new Function(\"a\", \"b\", \"return a + b\")(1, 2)",
+  "expect": {
+    "kind": "error",
+    "error_kind": "UnsupportedSyntax"
+  },
+  "oracle_skip": ["bun", "node", "qjs"]
+}

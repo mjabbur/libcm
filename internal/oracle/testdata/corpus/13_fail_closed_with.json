@@ -1,0 +1,11 @@
+{
+  "id": "13_fail_closed_with",
+  "category": "fail-closed",
+  "description": "with statement is forbidden in strict mode and must fail closed with SyntaxError",
+  "mode": "js",
+  "source": "with ({ a: 1 }) { a; }",
+  "expect": {
+    "kind": "error",
+    "error_kind": "SyntaxError"
+  }
+}

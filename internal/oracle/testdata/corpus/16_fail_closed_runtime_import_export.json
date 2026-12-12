@@ -1,0 +1,12 @@
+{
+  "id": "16_fail_closed_runtime_import_export",
+  "category": "fail-closed",
+  "description": "runtime ES import/export declarations are excluded from libcm v1 and must fail closed",
+  "mode": "js",
+  "source": "import { readFile } from \"fs\";\nexport const x = readFile;",
+  "expect": {
+    "kind": "error",
+    "error_kind": "UnsupportedSyntax"
+  },
+  "oracle_skip": ["bun", "node", "qjs"]
+}

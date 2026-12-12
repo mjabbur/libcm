@@ -1,0 +1,785 @@
+package vm
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"regexp"
+
+	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/arena"
+	"github.com/mjabbur/libcm/compiler"
+	"github.com/mjabbur/libcm/value"
+)
+
+// HostFuncSnapshot records a registered host native function binding for verification on restore.
+type HostFuncSnapshot struct {
+	NativeID int32
+	Kind     NativeKind
+	Name     string
+}
+
+// CombinatorSnapshot captures a shared Promise.all/allSettled/race combinator record.
+type CombinatorSnapshot struct {
+	TargetPID     int32
+	ResultsArrOff uint32
+	Remaining     int32
+	Settled       bool
+}
+
+// ReactionSnapshot captures a single promiseReaction attached to a pending promise.
+type ReactionSnapshot struct {
+	Kind              uint8
+	ChildPID          int32
+	AsyncFrameID      int32
+	OnFulfilled       value.Value
+	OnRejected        value.Value
+	OnFinally         value.Value
+	CombinatorRef     int32 // -1 if nil, else index into SnapshotState.Combinators
+	CombinatorElemIdx uint32
+}
+
+// PromiseSnapshot captures a single promiseRecord entry.
+type PromiseSnapshot struct {
+	Present   bool
+	ID        int32
+	ObjOff    uint32
+	State     uint8
+	Result    value.Value
+	Handled   bool
+	Resolved  bool
+	Reactions []ReactionSnapshot
+}
+
+// TryHandlerSnapshot captures a tryHandler saved inside a SuspendedFrame.
+type TryHandlerSnapshot struct {
+	FrameIdx  int32
+	SP        int32
+	CatchPC   int32
+	FinallyPC int32
+}
+
+// PendingCompletionSnapshot captures a pendingCompletion saved inside a SuspendedFrame.
+type PendingCompletionSnapshot struct {
+	FrameIdx       int32
+	FinallyPC      int32
+	Kind           uint8
+	Val            value.Value
+	TargetPC       int32
+	RemainingTries int32
+	StackPops      int32
+}
+
+// SuspendedFrameSnapshot captures a SuspendedFrame (async function or generator).
+type SuspendedFrameSnapshot struct {
+	Present       bool
+	ID            int32
+	Kind          uint8
+	State         uint8
+	ProtoID       uint16
+	ProtoBaseID   uint32
+	ClosureOff    uint32
+	ConstsOff     uint32
+	ThisVal       value.Value
+	PC            int32
+	Locals        []value.Value
+	OperandStack  []value.Value
+	TryStack      []TryHandlerSnapshot
+	Pending       []PendingCompletionSnapshot
+	PromiseID     int32
+	InitialCall   bool
+	DelegatedIter value.Value
+}
+
+// PendingHostCallSnapshot captures an in-flight async host call awaiting host resolution.
+type PendingHostCallSnapshot struct {
+	ID        uint32
+	Name      string
+	Args      []value.Value
+	PromiseID int32
+}
+
+// SnapshotState holds the complete serializable state of a VM paused at StatusIdle.
+type SnapshotState struct {
+	ScriptHash        [32]byte
+	ScriptMode        compiler.CompileMode
+	ProtoCount        uint32
+	ScriptProtoBase   uint32
+	StdlibNativeCount uint32
+	HostFuncs         []HostFuncSnapshot
+
+	Arena arena.Snapshot
+
+	HotAtoms       [29]uint32
+	Combinators    []CombinatorSnapshot
+	Promises       []PromiseSnapshot
+	Suspended      []SuspendedFrameSnapshot
+	PendingCalls   []PendingHostCallSnapshot
+	NextHostCallID uint32
+	TopPromiseID   int32
+	LastResult     value.Value
+	Exited         bool
+	ExitCode       int32
+	FuelUsed       uint64
+	FuelLimit      uint64
+	StepCount      uint32
+}
+
+// ExportIdleState captures a deterministic, self-contained SnapshotState from a VM
+// paused at StatusIdle. Returns libcm.ErrNotIdle if any active execution state remains.
+func (vm *VM) ExportIdleState() (*SnapshotState, error) {
+	if vm.status != StatusIdle ||
+		!vm.hasScript ||
+		len(vm.frames) != 0 ||
+		len(vm.stack) != 0 ||
+		len(vm.tryStack) != 0 ||
+		len(vm.pending) != 0 ||
+		len(vm.microtasks) != 0 ||
+		len(vm.pinnedVals) != 0 ||
+		len(vm.pinnedOffs) != 0 ||
+		vm.nestingDepth != 0 {
+		return nil, fmt.Errorf("%w: status=%s frames=%d stack=%d microtasks=%d pins=%d/%d depth=%d",
+			libcm.ErrNotIdle, vm.status, len(vm.frames), len(vm.stack), len(vm.microtasks),
+			len(vm.pinnedVals), len(vm.pinnedOffs), vm.nestingDepth)
+	}
+
+	// Capture registered host functions (everything after stdlib natives).
+	hostCount := len(vm.natives) - int(vm.stdlibNativeCount)
+	if hostCount < 0 {
+		hostCount = 0
+	}
+	hostFuncs := make([]HostFuncSnapshot, 0, hostCount)
+	for i := int(vm.stdlibNativeCount); i < len(vm.natives); i++ {
+		ne := vm.natives[i]
+		hostFuncs = append(hostFuncs, HostFuncSnapshot{
+			NativeID: int32(i),
+			Kind:     ne.kind,
+			Name:     ne.name,
+		})
+	}
+
+	// Capture hot atom offsets in fixed order.
+	var hotAtoms [29]uint32
+	for i, p := range vm.hotAtomPtrs() {
+		hotAtoms[i] = *p
+	}
+
+	// Capture promises and deduplicate shared *promiseCombinator pointers deterministically.
+	var combinators []CombinatorSnapshot
+	combIndex := make(map[*promiseCombinator]int32)
+	promises := make([]PromiseSnapshot, len(vm.promises))
+	for i, pr := range vm.promises {
+		if pr == nil {
+			continue
+		}
+		ps := PromiseSnapshot{
+			Present:  true,
+			ID:       pr.id,
+			ObjOff:   pr.objOff,
+			State:    uint8(pr.state),
+			Result:   pr.result,
+			Handled:  pr.handled,
+			Resolved: pr.resolved,
+		}
+		if len(pr.reactions) > 0 {
+			ps.Reactions = make([]ReactionSnapshot, len(pr.reactions))
+			for j, r := range pr.reactions {
+				combRef := int32(-1)
+				if r.combinator != nil {
+					idx, exists := combIndex[r.combinator]
+					if !exists {
+						idx = int32(len(combinators))
+						combIndex[r.combinator] = idx
+						combinators = append(combinators, CombinatorSnapshot{
+							TargetPID:     r.combinator.targetPID,
+							ResultsArrOff: r.combinator.resultsArrOff,
+							Remaining:     int32(r.combinator.remaining),
+							Settled:       r.combinator.settled,
+						})
+					}
+					combRef = idx
+				}
+				ps.Reactions[j] = ReactionSnapshot{
+					Kind:              uint8(r.kind),
+					ChildPID:          r.childPID,
+					AsyncFrameID:      r.asyncFrameID,
+					OnFulfilled:       r.onFulfilled,
+					OnRejected:        r.onRejected,
+					OnFinally:         r.onFinally,
+					CombinatorRef:     combRef,
+					CombinatorElemIdx: r.combinatorIdx,
+				}
+			}
+		}
+		promises[i] = ps
+	}
+
+	// Capture suspended frames.
+	suspended := make([]SuspendedFrameSnapshot, len(vm.suspended))
+	for i, sf := range vm.suspended {
+		if sf == nil {
+			continue
+		}
+		sfs := SuspendedFrameSnapshot{
+			Present:       true,
+			ID:            sf.ID,
+			Kind:          uint8(sf.Kind),
+			State:         uint8(sf.State),
+			ProtoID:       sf.ProtoID,
+			ProtoBaseID:   sf.ProtoBaseID,
+			ClosureOff:    sf.ClosureOff,
+			ConstsOff:     sf.ConstsOff,
+			ThisVal:       sf.ThisVal,
+			PC:            int32(sf.PC),
+			PromiseID:     sf.PromiseID,
+			InitialCall:   sf.InitialCall,
+			DelegatedIter: sf.DelegatedIter,
+		}
+		if len(sf.Locals) > 0 {
+			sfs.Locals = make([]value.Value, len(sf.Locals))
+			copy(sfs.Locals, sf.Locals)
+		}
+		if len(sf.OperandStack) > 0 {
+			sfs.OperandStack = make([]value.Value, len(sf.OperandStack))
+			copy(sfs.OperandStack, sf.OperandStack)
+		}
+		if len(sf.TryStack) > 0 {
+			sfs.TryStack = make([]TryHandlerSnapshot, len(sf.TryStack))
+			for j, th := range sf.TryStack {
+				sfs.TryStack[j] = TryHandlerSnapshot{
+					FrameIdx:  int32(th.frameIdx),
+					SP:        int32(th.sp),
+					CatchPC:   int32(th.catchPC),
+					FinallyPC: int32(th.finallyPC),
+				}
+			}
+		}
+		if len(sf.Pending) > 0 {
+			sfs.Pending = make([]PendingCompletionSnapshot, len(sf.Pending))
+			for j, pc := range sf.Pending {
+				sfs.Pending[j] = PendingCompletionSnapshot{
+					FrameIdx:       int32(pc.frameIdx),
+					FinallyPC:      int32(pc.finallyPC),
+					Kind:           uint8(pc.kind),
+					Val:            pc.val,
+					TargetPC:       int32(pc.targetPC),
+					RemainingTries: int32(pc.remainingTries),
+					StackPops:      int32(pc.stackPops),
+				}
+			}
+		}
+		suspended[i] = sfs
+	}
+
+	// Capture pending async host calls.
+	pendingCalls := make([]PendingHostCallSnapshot, len(vm.pendingHostCalls))
+	for i, c := range vm.pendingHostCalls {
+		var argsCopy []value.Value
+		if len(c.Args) > 0 {
+			argsCopy = make([]value.Value, len(c.Args))
+			copy(argsCopy, c.Args)
+		}
+		pendingCalls[i] = PendingHostCallSnapshot{
+			ID:        c.ID,
+			Name:      c.Name,
+			Args:      argsCopy,
+			PromiseID: c.PromiseID,
+		}
+	}
+
+	return &SnapshotState{
+		ScriptHash:        vm.scriptHash,
+		ScriptMode:        vm.scriptMode,
+		ProtoCount:        uint32(len(vm.protos)),
+		ScriptProtoBase:   vm.scriptProtoBase,
+		StdlibNativeCount: vm.stdlibNativeCount,
+		HostFuncs:         hostFuncs,
+		Arena:             vm.arena.ExportSnapshot(),
+		HotAtoms:          hotAtoms,
+		Combinators:       combinators,
+		Promises:          promises,
+		Suspended:         suspended,
+		PendingCalls:      pendingCalls,
+		NextHostCallID:    vm.nextHostCallID,
+		TopPromiseID:      vm.topPromiseID,
+		LastResult:        vm.lastResult,
+		Exited:            vm.exited,
+		ExitCode:          int32(vm.exitCode),
+		FuelUsed:          vm.fuelUsed,
+		FuelLimit:         vm.fuelLimit,
+		StepCount:         vm.stepCount,
+	}, nil
+}
+
+// RestoreIdleState validates state against scriptSource and the host functions
+// already registered on vm, then restores the arena and VM execution state to StatusIdle.
+func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compileOpts *compiler.CompileOptions) error {
+	if state == nil {
+		return fmt.Errorf("%w: nil snapshot state", libcm.ErrSnapshotCorrupt)
+	}
+	if state.ScriptMode > compiler.ModeAsyncFunction {
+		return fmt.Errorf("%w: invalid script mode %d", libcm.ErrSnapshotCorrupt, state.ScriptMode)
+	}
+	if state.ScriptProtoBase > state.ProtoCount {
+		return fmt.Errorf("%w: scriptProtoBase %d > protoCount %d",
+			libcm.ErrSnapshotCorrupt, state.ScriptProtoBase, state.ProtoCount)
+	}
+
+	// 1. Verify script source SHA-256 hash.
+	gotHash := sha256.Sum256([]byte(scriptSource))
+	if gotHash != state.ScriptHash {
+		return fmt.Errorf("%w: script source hash does not match snapshot", libcm.ErrSnapshotMismatch)
+	}
+
+	// 2. Verify stdlib native ABI count and pre-bound prelude proto count match.
+	if state.StdlibNativeCount != vm.stdlibNativeCount {
+		return fmt.Errorf("%w: stdlib native count %d != expected %d",
+			libcm.ErrSnapshotMismatch, state.StdlibNativeCount, vm.stdlibNativeCount)
+	}
+	if uint32(len(vm.protos)) != state.ScriptProtoBase {
+		return fmt.Errorf("%w: pre-existing proto count %d != snapshot scriptProtoBase %d",
+			libcm.ErrSnapshotMismatch, len(vm.protos), state.ScriptProtoBase)
+	}
+
+	// 3. Recompile scriptSource to rebuild user script protos in identical DFS order without touching the arena.
+	opts := compiler.CompileOptions{Mode: state.ScriptMode}
+	if compileOpts != nil {
+		opts = *compileOpts
+	}
+	unit, err := compiler.Compile(scriptSource, opts)
+	if err != nil {
+		return fmt.Errorf("%w: compile script for restore: %v", libcm.ErrSnapshotMismatch, err)
+	}
+	var rebuiltProtos []*compiler.FuncProto
+	if unit != nil && unit.Main != nil {
+		flattenProtos(unit.Main, &rebuiltProtos)
+	}
+	if uint32(len(vm.protos))+uint32(len(rebuiltProtos)) != state.ProtoCount {
+		return fmt.Errorf("%w: total proto count %d != snapshot proto count %d",
+			libcm.ErrSnapshotMismatch, len(vm.protos)+len(rebuiltProtos), state.ProtoCount)
+	}
+	allProtos := make([]*compiler.FuncProto, 0, len(vm.protos)+len(rebuiltProtos))
+	allProtos = append(allProtos, vm.protos...)
+	allProtos = append(allProtos, rebuiltProtos...)
+
+	// 4. Match & remap host functions by (name, kind) into their exact snapshot NativeID slots.
+	type hostKey struct {
+		name string
+		kind NativeKind
+	}
+	available := make(map[hostKey][]nativeEntry)
+	for i := int(vm.stdlibNativeCount); i < len(vm.natives); i++ {
+		ne := vm.natives[i]
+		k := hostKey{name: ne.name, kind: ne.kind}
+		available[k] = append(available[k], ne)
+	}
+	newNatives := make([]nativeEntry, int(vm.stdlibNativeCount), int(vm.stdlibNativeCount)+len(state.HostFuncs))
+	copy(newNatives, vm.natives[:vm.stdlibNativeCount])
+	for _, hf := range state.HostFuncs {
+		if hf.Kind != NativeHostSync && hf.Kind != NativeHostAsync {
+			return fmt.Errorf("%w: invalid host function kind %d for %q", libcm.ErrSnapshotCorrupt, hf.Kind, hf.Name)
+		}
+		if hf.NativeID != int32(len(newNatives)) {
+			return fmt.Errorf("%w: non-contiguous host native ID %d (expected %d)",
+				libcm.ErrSnapshotCorrupt, hf.NativeID, len(newNatives))
+		}
+		k := hostKey{name: hf.Name, kind: hf.Kind}
+		queue := available[k]
+		if len(queue) == 0 {
+			return fmt.Errorf("%w: missing host function %q (kind=%d)", libcm.ErrSnapshotMismatch, hf.Name, hf.Kind)
+		}
+		matched := queue[0]
+		available[k] = queue[1:]
+		newNatives = append(newNatives, matched)
+	}
+
+	// 5. Restore & structurally validate arena, then apply caller memory limit if configured.
+	newArena, err := arena.RestoreSnapshot(state.Arena)
+	if err != nil {
+		return err
+	}
+	if vm.cfg.MemoryLimitBytes != 0 {
+		targetLimit := vm.cfg.MemoryLimitBytes &^ 7
+		if targetLimit < arena.MinMemoryLimit || targetLimit < newArena.UsedBytes() {
+			return fmt.Errorf("%w: configured memory limit %d < snapshot arena top %d",
+				libcm.ErrOutOfMemory, vm.cfg.MemoryLimitBytes, newArena.UsedBytes())
+		}
+		if targetLimit != newArena.LimitBytes() {
+			if err := newArena.SetLimit(targetLimit); err != nil {
+				return err
+			}
+		}
+	}
+
+	cellStarts := newArena.ValidCellStarts()
+	validCell := func(off uint32, expectedKind arena.CellKind) bool {
+		return newArena.IsValidCellStart(cellStarts, off, expectedKind)
+	}
+	validValRef := func(v value.Value) bool {
+		if !v.IsRef() {
+			return true
+		}
+		if v.Tag() > value.TagInternal {
+			return false
+		}
+		off := v.RefOffset()
+		if !validCell(off, arena.KindInvalid) {
+			return false
+		}
+		k := newArena.CellKindOf(off)
+		if k == arena.KindRoots || k == arena.KindFree {
+			return false
+		}
+		if v.IsString() {
+			return k == arena.KindString
+		}
+		if v.IsObject() {
+			return k == arena.KindObject || k == arena.KindArray || k == arena.KindClosure
+		}
+		return true
+	}
+
+	// 5b. Validate every KindFuncTemplate cell in the arena references a valid proto and handles.
+	for off := uint32(0); off < newArena.UsedBytes(); {
+		sz := newArena.CellSizeOf(off)
+		if newArena.CellKindOf(off) == arena.KindFuncTemplate {
+			pid := newArena.CellFlagsOf(off)
+			if int(pid) >= len(allProtos) {
+				return fmt.Errorf("%w: FuncTemplate at %d protoID %d out of range (%d)",
+					libcm.ErrSnapshotCorrupt, off, pid, len(allProtos))
+			}
+			nameAtom, bytecode, constsOff, linesOff := newArena.FuncTemplateHandles(off)
+			if (nameAtom != arena.NullOffset && !validCell(nameAtom, arena.KindString)) ||
+				(bytecode != arena.NullOffset && !validCell(bytecode, arena.KindByteArray)) ||
+				(constsOff != arena.NullOffset && !validCell(constsOff, arena.KindValueArray)) ||
+				(linesOff != arena.NullOffset && !validCell(linesOff, arena.KindValueArray) && !validCell(linesOff, arena.KindByteArray)) {
+				return fmt.Errorf("%w: FuncTemplate at %d has invalid handle", libcm.ErrSnapshotCorrupt, off)
+			}
+		}
+		off += sz
+	}
+
+	// 6. Validate hot atom offsets point to KindString cells and LastResult is a valid ref.
+	for i, off := range state.HotAtoms {
+		if !validCell(off, arena.KindString) {
+			return fmt.Errorf("%w: invalid hotAtom[%d] offset %d", libcm.ErrSnapshotCorrupt, i, off)
+		}
+	}
+	if !validValRef(state.LastResult) {
+		return fmt.Errorf("%w: invalid lastResult value reference", libcm.ErrSnapshotCorrupt)
+	}
+
+	// 7. Reconstruct shared combinators.
+	combs := make([]*promiseCombinator, len(state.Combinators))
+	for i, cs := range state.Combinators {
+		if cs.TargetPID < 0 || int(cs.TargetPID) >= len(state.Promises) || !state.Promises[cs.TargetPID].Present {
+			return fmt.Errorf("%w: combinator[%d] invalid targetPID %d", libcm.ErrSnapshotCorrupt, i, cs.TargetPID)
+		}
+		if cs.ResultsArrOff != arena.NullOffset && !validCell(cs.ResultsArrOff, arena.KindArray) {
+			return fmt.Errorf("%w: combinator[%d] invalid resultsArrOff %d", libcm.ErrSnapshotCorrupt, i, cs.ResultsArrOff)
+		}
+		combs[i] = &promiseCombinator{
+			targetPID:     cs.TargetPID,
+			resultsArrOff: cs.ResultsArrOff,
+			remaining:     int(cs.Remaining),
+			settled:       cs.Settled,
+		}
+	}
+
+	// 8. Reconstruct promises.
+	promises := make([]*promiseRecord, len(state.Promises))
+	for i, ps := range state.Promises {
+		if !ps.Present {
+			continue
+		}
+		if ps.State > uint8(promiseRejected) {
+			return fmt.Errorf("%w: promise[%d] invalid state %d", libcm.ErrSnapshotCorrupt, i, ps.State)
+		}
+		if ps.ObjOff != arena.NullOffset && !validCell(ps.ObjOff, arena.KindObject) {
+			return fmt.Errorf("%w: promise[%d] invalid objOff %d", libcm.ErrSnapshotCorrupt, i, ps.ObjOff)
+		}
+		if !validValRef(ps.Result) {
+			return fmt.Errorf("%w: promise[%d] invalid result value reference", libcm.ErrSnapshotCorrupt, i)
+		}
+		pr := &promiseRecord{
+			id:       ps.ID,
+			objOff:   ps.ObjOff,
+			state:    promiseState(ps.State),
+			result:   ps.Result,
+			handled:  ps.Handled,
+			resolved: ps.Resolved,
+		}
+		if len(ps.Reactions) > 0 {
+			pr.reactions = make([]promiseReaction, len(ps.Reactions))
+			for j, rs := range ps.Reactions {
+				if rs.Kind > uint8(reactRace) {
+					return fmt.Errorf("%w: promise[%d].reaction[%d] invalid kind %d", libcm.ErrSnapshotCorrupt, i, j, rs.Kind)
+				}
+				if !validValRef(rs.OnFulfilled) || !validValRef(rs.OnRejected) || !validValRef(rs.OnFinally) {
+					return fmt.Errorf("%w: promise[%d].reaction[%d] invalid handler reference", libcm.ErrSnapshotCorrupt, i, j)
+				}
+				var comb *promiseCombinator
+				switch reactionKind(rs.Kind) {
+				case reactAll, reactAllSettled, reactRace:
+					if rs.CombinatorRef < 0 || int(rs.CombinatorRef) >= len(combs) {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] missing/invalid combinator ref %d",
+							libcm.ErrSnapshotCorrupt, i, j, rs.CombinatorRef)
+					}
+					comb = combs[rs.CombinatorRef]
+					if (reactionKind(rs.Kind) == reactAll || reactionKind(rs.Kind) == reactAllSettled) && comb.resultsArrOff == arena.NullOffset {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] combinator missing results array",
+							libcm.ErrSnapshotCorrupt, i, j)
+					}
+				case reactAsyncResume:
+					if rs.CombinatorRef >= 0 {
+						if int(rs.CombinatorRef) >= len(combs) {
+							return fmt.Errorf("%w: promise[%d].reaction[%d] combinator ref %d out of range",
+								libcm.ErrSnapshotCorrupt, i, j, rs.CombinatorRef)
+						}
+						comb = combs[rs.CombinatorRef]
+					}
+					if rs.AsyncFrameID < 0 || int(rs.AsyncFrameID) >= len(state.Suspended) || !state.Suspended[rs.AsyncFrameID].Present {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid asyncFrameID %d",
+							libcm.ErrSnapshotCorrupt, i, j, rs.AsyncFrameID)
+					}
+				default:
+					if rs.CombinatorRef >= 0 {
+						if int(rs.CombinatorRef) >= len(combs) {
+							return fmt.Errorf("%w: promise[%d].reaction[%d] combinator ref %d out of range",
+								libcm.ErrSnapshotCorrupt, i, j, rs.CombinatorRef)
+						}
+						comb = combs[rs.CombinatorRef]
+					}
+					if rs.ChildPID < 0 || int(rs.ChildPID) >= len(state.Promises) || !state.Promises[rs.ChildPID].Present {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid childPID %d",
+							libcm.ErrSnapshotCorrupt, i, j, rs.ChildPID)
+					}
+				}
+				pr.reactions[j] = promiseReaction{
+					kind:          reactionKind(rs.Kind),
+					childPID:      rs.ChildPID,
+					asyncFrameID:  rs.AsyncFrameID,
+					onFulfilled:   rs.OnFulfilled,
+					onRejected:    rs.OnRejected,
+					onFinally:     rs.OnFinally,
+					combinator:    comb,
+					combinatorIdx: rs.CombinatorElemIdx,
+				}
+			}
+		}
+		promises[i] = pr
+	}
+
+	// 9. Reconstruct suspended frames.
+	suspended := make([]*SuspendedFrame, len(state.Suspended))
+	for i, sfs := range state.Suspended {
+		if !sfs.Present {
+			continue
+		}
+		if sfs.Kind > uint8(SuspendGenerator) || sfs.State > uint8(SuspendCompleted) {
+			return fmt.Errorf("%w: suspended[%d] invalid kind/state (%d/%d)", libcm.ErrSnapshotCorrupt, i, sfs.Kind, sfs.State)
+		}
+		if sfs.State == uint8(SuspendRunning) {
+			return fmt.Errorf("%w: suspended[%d] cannot have SuspendRunning state at StatusIdle", libcm.ErrSnapshotCorrupt, i)
+		}
+		if int(sfs.ProtoID) >= len(allProtos) {
+			return fmt.Errorf("%w: suspended[%d] protoID %d out of range (%d)",
+				libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, len(allProtos))
+		}
+		proto := allProtos[sfs.ProtoID]
+		if int(sfs.ProtoBaseID) >= len(allProtos) || sfs.ProtoBaseID+proto.ProtoID != uint32(sfs.ProtoID) {
+			return fmt.Errorf("%w: suspended[%d] protoBaseID %d inconsistent with protoID %d",
+				libcm.ErrSnapshotCorrupt, i, sfs.ProtoBaseID, sfs.ProtoID)
+		}
+		if !validValRef(sfs.ThisVal) || !validValRef(sfs.DelegatedIter) {
+			return fmt.Errorf("%w: suspended[%d] invalid ThisVal/DelegatedIter reference", libcm.ErrSnapshotCorrupt, i)
+		}
+		if sfs.State != uint8(SuspendCompleted) {
+			if sfs.PC < 0 || int(sfs.PC) > len(proto.Code) {
+				return fmt.Errorf("%w: suspended[%d] PC %d out of range", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+			}
+			if len(sfs.Locals) < int(proto.LocalCount) {
+				return fmt.Errorf("%w: suspended[%d] locals length %d < required %d",
+					libcm.ErrSnapshotCorrupt, i, len(sfs.Locals), proto.LocalCount)
+			}
+			if sfs.ClosureOff != arena.NullOffset && !validCell(sfs.ClosureOff, arena.KindClosure) {
+				return fmt.Errorf("%w: suspended[%d] invalid closureOff %d", libcm.ErrSnapshotCorrupt, i, sfs.ClosureOff)
+			}
+			if sfs.ConstsOff != arena.NullOffset && !validCell(sfs.ConstsOff, arena.KindValueArray) {
+				return fmt.Errorf("%w: suspended[%d] invalid constsOff %d", libcm.ErrSnapshotCorrupt, i, sfs.ConstsOff)
+			}
+			if sfs.Kind == uint8(SuspendAsync) {
+				if sfs.PromiseID < 0 || int(sfs.PromiseID) >= len(promises) || promises[sfs.PromiseID] == nil {
+					return fmt.Errorf("%w: suspended[%d] invalid promiseID %d", libcm.ErrSnapshotCorrupt, i, sfs.PromiseID)
+				}
+			}
+			for j, lv := range sfs.Locals {
+				if !validValRef(lv) {
+					return fmt.Errorf("%w: suspended[%d].locals[%d] invalid reference", libcm.ErrSnapshotCorrupt, i, j)
+				}
+			}
+			for j, sv := range sfs.OperandStack {
+				if !validValRef(sv) {
+					return fmt.Errorf("%w: suspended[%d].stack[%d] invalid reference", libcm.ErrSnapshotCorrupt, i, j)
+				}
+			}
+		}
+		sf := &SuspendedFrame{
+			ID:            sfs.ID,
+			Kind:          SuspendKind(sfs.Kind),
+			State:         SuspendState(sfs.State),
+			ProtoID:       sfs.ProtoID,
+			ProtoBaseID:   sfs.ProtoBaseID,
+			ClosureOff:    sfs.ClosureOff,
+			ConstsOff:     sfs.ConstsOff,
+			ThisVal:       sfs.ThisVal,
+			PC:            int(sfs.PC),
+			PromiseID:     sfs.PromiseID,
+			InitialCall:   sfs.InitialCall,
+			DelegatedIter: sfs.DelegatedIter,
+		}
+		if len(sfs.Locals) > 0 {
+			sf.Locals = make([]value.Value, len(sfs.Locals))
+			copy(sf.Locals, sfs.Locals)
+		}
+		if len(sfs.OperandStack) > 0 {
+			sf.OperandStack = make([]value.Value, len(sfs.OperandStack))
+			copy(sf.OperandStack, sfs.OperandStack)
+		}
+		if len(sfs.TryStack) > 0 {
+			sf.TryStack = make([]tryHandler, len(sfs.TryStack))
+			for j, th := range sfs.TryStack {
+				if th.SP < 0 || int(th.SP) > len(sfs.OperandStack) {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] SP %d out of range [0,%d]",
+						libcm.ErrSnapshotCorrupt, i, j, th.SP, len(sfs.OperandStack))
+				}
+				if th.CatchPC < -1 || int(th.CatchPC) > len(proto.Code) {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] CatchPC %d out of range",
+						libcm.ErrSnapshotCorrupt, i, j, th.CatchPC)
+				}
+				if th.FinallyPC < -1 || int(th.FinallyPC) > len(proto.Code) {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] FinallyPC %d out of range",
+						libcm.ErrSnapshotCorrupt, i, j, th.FinallyPC)
+				}
+				sf.TryStack[j] = tryHandler{
+					frameIdx:  int(th.FrameIdx),
+					sp:        int(th.SP),
+					catchPC:   int(th.CatchPC),
+					finallyPC: int(th.FinallyPC),
+				}
+			}
+		}
+		if len(sfs.Pending) > 0 {
+			sf.Pending = make([]pendingCompletion, len(sfs.Pending))
+			for j, pc := range sfs.Pending {
+				if pc.Kind > uint8(compJump) {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] invalid kind %d", libcm.ErrSnapshotCorrupt, i, j, pc.Kind)
+				}
+				if !validValRef(pc.Val) {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] invalid Val reference", libcm.ErrSnapshotCorrupt, i, j)
+				}
+				if pc.FinallyPC < 0 || int(pc.FinallyPC) > len(proto.Code) {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] FinallyPC %d out of range",
+						libcm.ErrSnapshotCorrupt, i, j, pc.FinallyPC)
+				}
+				if pc.TargetPC < 0 || int(pc.TargetPC) > len(proto.Code) {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] TargetPC %d out of range",
+						libcm.ErrSnapshotCorrupt, i, j, pc.TargetPC)
+				}
+				if pc.RemainingTries < 0 || pc.StackPops < 0 {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] negative unwind counts", libcm.ErrSnapshotCorrupt, i, j)
+				}
+				sf.Pending[j] = pendingCompletion{
+					frameIdx:       int(pc.FrameIdx),
+					finallyPC:      int(pc.FinallyPC),
+					kind:           compKind(pc.Kind),
+					val:            pc.Val,
+					targetPC:       int(pc.TargetPC),
+					remainingTries: int(pc.RemainingTries),
+					stackPops:      int(pc.StackPops),
+				}
+			}
+		}
+		suspended[i] = sf
+	}
+
+	// 10. Reconstruct pending host calls.
+	pendingCalls := make([]PendingHostCall, len(state.PendingCalls))
+	for i, pc := range state.PendingCalls {
+		if pc.PromiseID < 0 || int(pc.PromiseID) >= len(promises) || promises[pc.PromiseID] == nil {
+			return fmt.Errorf("%w: pendingCall[%d] invalid promiseID %d", libcm.ErrSnapshotCorrupt, i, pc.PromiseID)
+		}
+		for j, av := range pc.Args {
+			if !validValRef(av) {
+				return fmt.Errorf("%w: pendingCall[%d].args[%d] invalid reference", libcm.ErrSnapshotCorrupt, i, j)
+			}
+		}
+		var argsCopy []value.Value
+		if len(pc.Args) > 0 {
+			argsCopy = make([]value.Value, len(pc.Args))
+			copy(argsCopy, pc.Args)
+		}
+		pendingCalls[i] = PendingHostCall{
+			ID:        pc.ID,
+			Name:      pc.Name,
+			Args:      argsCopy,
+			PromiseID: pc.PromiseID,
+		}
+	}
+
+	if state.TopPromiseID >= 0 && (int(state.TopPromiseID) >= len(promises) || promises[state.TopPromiseID] == nil) {
+		return fmt.Errorf("%w: topPromiseID %d out of range", libcm.ErrSnapshotCorrupt, state.TopPromiseID)
+	}
+
+	// 11. Commit validated state atomically onto vm.
+	vm.arena = newArena
+	vm.natives = newNatives
+	vm.protos = allProtos
+	vm.scriptHash = state.ScriptHash
+	vm.scriptMode = opts.Mode
+	vm.scriptProtoBase = state.ScriptProtoBase
+	vm.hasScript = true
+
+	atomPtrs := vm.hotAtomPtrs()
+	for i, p := range atomPtrs {
+		*p = state.HotAtoms[i]
+	}
+
+	vm.frames = vm.frames[:0]
+	vm.stack = vm.stack[:0]
+	vm.tryStack = vm.tryStack[:0]
+	vm.pending = vm.pending[:0]
+	vm.microtasks = vm.microtasks[:0]
+	vm.pinnedVals = vm.pinnedVals[:0]
+	vm.pinnedOffs = vm.pinnedOffs[:0]
+	vm.nestingDepth = 0
+
+	vm.promises = promises
+	vm.suspended = suspended
+	vm.pendingHostCalls = pendingCalls
+	vm.nextHostCallID = state.NextHostCallID
+	vm.topPromiseID = state.TopPromiseID
+	vm.lastResult = state.LastResult
+	vm.exited = state.Exited
+	vm.exitCode = int(state.ExitCode)
+	vm.fuelUsed = state.FuelUsed
+	if vm.cfg.FuelLimit > 0 {
+		vm.fuelLimit = vm.cfg.FuelLimit
+	} else {
+		vm.fuelLimit = state.FuelLimit
+	}
+	vm.stepCount = state.StepCount
+
+	vm.unitCache = make(map[string]*compiler.CompiledUnit)
+	vm.regexCache = make(map[string]*regexp.Regexp)
+	vm.regexOrder = nil
+
+	vm.status = StatusIdle
+	return vm.assertIdleInvariant()
+}
+
+func flattenProtos(fn *compiler.FuncProto, dst *[]*compiler.FuncProto) {
+	*dst = append(*dst, fn)
+	for _, child := range fn.ChildFuncs {
+		flattenProtos(child, dst)
+	}
+}

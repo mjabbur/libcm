@@ -1,0 +1,18 @@
+{
+  "id": "08_ts_generics_codemode_workflow",
+  "category": "typescript",
+  "description": "realistic TypeScript codemode filtering and aggregating tool call records using as const and satisfies",
+  "mode": "ts",
+  "source": "interface ToolCallRecord {\n  tool: string;\n  ok: boolean;\n  durationMs: number;\n  payload?: { bytes?: number };\n}\n\ntype ReportRow = {\n  tool: string;\n  bytes: number;\n};\n\n(() => {\n  const records = [\n    { tool: \"rg\", ok: true, durationMs: 12, payload: { bytes: 1024 } },\n    { tool: \"git_diff\", ok: false, durationMs: 40 },\n    { tool: \"read_slice\", ok: true, durationMs: 5, payload: { bytes: 512 } }\n  ] as const;\n\n  const okRows: ReportRow[] = records\n    .filter((r): boolean => r.ok)\n    .map((r): ReportRow => ({\n      tool: r.tool,\n      bytes: r.payload?.bytes ?? 0\n    }));\n\n  const byTool = Object.fromEntries(\n    okRows.map((row: ReportRow): [string, number] => [row.tool, row.bytes])\n  ) satisfies Record<string, number>;\n\n  return {\n    okCount: okRows.length,\n    failedCount: records.length - okRows.length,\n    byTool\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "okCount": 2,
+      "failedCount": 1,
+      "byTool": {
+        "rg": 1024,
+        "read_slice": 512
+      }
+    }
+  }
+}

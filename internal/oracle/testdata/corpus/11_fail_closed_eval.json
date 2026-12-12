@@ -1,0 +1,12 @@
+{
+  "id": "11_fail_closed_eval",
+  "category": "fail-closed",
+  "description": "eval() must fail closed in libcm v1",
+  "mode": "js",
+  "source": "eval(\"1 + 1\")",
+  "expect": {
+    "kind": "error",
+    "error_kind": "UnsupportedSyntax"
+  },
+  "oracle_skip": ["bun", "node", "qjs"]
+}

@@ -1,0 +1,20 @@
+{
+  "id": "10_agent_codemode_diff_summary",
+  "category": "agent-codemode",
+  "description": "agent codemode script summarizing per-file additions and deletions from a unified diff",
+  "mode": "js",
+  "source": "(() => {\n  const diff = [\n    \"+++ b/arena/alloc.go\",\n    \"@@ -10,3 +10,4 @@\",\n    \" func alloc() {\",\n    \"-  return oldAlloc()\",\n    \"+  if limitHit() {\",\n    \"+    return ErrOutOfMemory\",\n    \"+  }\",\n    \"+++ b/vm/step.go\",\n    \"@@ -42,2 +42,1 @@\",\n    \"-  debugTrace()\",\n    \"   fuel--\"\n  ].join(\"\\n\");\n  const files = [];\n  let cur = null;\n  for (const line of diff.split(\"\\n\")) {\n    if (line.startsWith(\"+++ b/\")) {\n      cur = { file: line.slice(6), added: 0, removed: 0 };\n      files.push(cur);\n    } else if (cur && line.startsWith(\"+\") && !line.startsWith(\"+++\")) {\n      cur.added++;\n    } else if (cur && line.startsWith(\"-\") && !line.startsWith(\"---\")) {\n      cur.removed++;\n    }\n  }\n  const totals = files.reduce(\n    (acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }),\n    { added: 0, removed: 0 }\n  );\n  return { files, totals };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "files": [
+        { "file": "arena/alloc.go", "added": 3, "removed": 1 },
+        { "file": "vm/step.go", "added": 0, "removed": 1 }
+      ],
+      "totals": {
+        "added": 3,
+        "removed": 2
+      }
+    }
+  }
+}

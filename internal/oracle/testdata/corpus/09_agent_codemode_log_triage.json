@@ -1,0 +1,21 @@
+{
+  "id": "09_agent_codemode_log_triage",
+  "category": "agent-codemode",
+  "description": "agent codemode script triaging multi-line logs with regex, Set dedupe, and level counts",
+  "mode": "js",
+  "source": "(() => {\n  const raw = [\n    \"2026-12-12T10:00:01Z INFO  octod session started\",\n    \"2026-12-12T10:00:02Z ERROR libagent tool timeout: rg\",\n    \"2026-12-12T10:00:03Z WARN  octod slow response 820ms\",\n    \"2026-12-12T10:00:04Z ERROR libagent tool timeout: rg\",\n    \"2026-12-12T10:00:05Z ERROR mcp connection reset\"\n  ].join(\"\\n\");\n  const lineRe = /^\\S+\\s+(INFO|WARN|ERROR)\\s+(\\S+)\\s+(.+)$/;\n  const byLevel = { INFO: 0, WARN: 0, ERROR: 0 };\n  const uniqueErrors = new Set();\n  for (const line of raw.split(\"\\n\")) {\n    const m = lineRe.exec(line);\n    if (!m) continue;\n    byLevel[m[1]] = (byLevel[m[1]] ?? 0) + 1;\n    if (m[1] === \"ERROR\") {\n      uniqueErrors.add(`${m[2]}: ${m[3]}`);\n    }\n  }\n  return {\n    byLevel,\n    uniqueErrors: [...uniqueErrors].sort()\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "byLevel": {
+        "INFO": 1,
+        "WARN": 1,
+        "ERROR": 3
+      },
+      "uniqueErrors": [
+        "libagent: tool timeout: rg",
+        "mcp: connection reset"
+      ]
+    }
+  }
+}

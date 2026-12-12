@@ -1,0 +1,578 @@
+package arena
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/value"
+)
+
+func TestNewAndAlignment(t *testing.T) {
+	if _, err := New(1024); err == nil {
+		t.Fatalf("expected error for memoryLimit below MinMemoryLimit")
+	}
+
+	a, err := New(8195) // rounds down to 8192
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	if a.LimitBytes() != 8192 {
+		t.Fatalf("LimitBytes = %d, want 8192", a.LimitBytes())
+	}
+	if a.CellKindOf(RootsOffset) != KindRoots {
+		t.Fatalf("offset 0 kind = %d, want KindRoots", a.CellKindOf(RootsOffset))
+	}
+	if a.UsedBytes() != rootsCellSize || a.BaseEnd() != rootsCellSize {
+		t.Fatalf("initial top=%d baseEnd=%d, want %d", a.UsedBytes(), a.BaseEnd(), rootsCellSize)
+	}
+	if Align8(0) != 0 || Align8(1) != 8 || Align8(8) != 8 || Align8(9) != 16 {
+		t.Fatalf("Align8 failed")
+	}
+}
+
+func TestStringsAndAtomInterning(t *testing.T) {
+	a, err := New(64 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	s1, err := a.AllocString("hello, libcm!")
+	if err != nil {
+		t.Fatalf("AllocString: %v", err)
+	}
+	if s1 == NullOffset || s1%8 != 0 {
+		t.Fatalf("invalid offset %d", s1)
+	}
+	if got := a.ReadString(s1); got != "hello, libcm!" {
+		t.Fatalf("ReadString = %q", got)
+	}
+	if a.StringLen(s1) != uint32(len("hello, libcm!")) {
+		t.Fatalf("StringLen mismatch")
+	}
+
+	// Interning deduplicates and grows the atom table across multiple rehashes.
+	offsets := make(map[string]uint32)
+	for i := 0; i < 120; i++ {
+		k := fmt.Sprintf("prop_key_%03d", i)
+		off, err := a.InternString(k)
+		if err != nil {
+			t.Fatalf("InternString(%q): %v", k, err)
+		}
+		offsets[k] = off
+	}
+	if a.AtomCount() != 120 {
+		t.Fatalf("AtomCount = %d, want 120", a.AtomCount())
+	}
+	for k, wantOff := range offsets {
+		gotOff, err := a.InternString(k)
+		if err != nil {
+			t.Fatalf("re-InternString(%q): %v", k, err)
+		}
+		if gotOff != wantOff {
+			t.Fatalf("InternString(%q) returned %d, want deduplicated %d", k, gotOff, wantOff)
+		}
+		if a.ReadString(gotOff) != k {
+			t.Fatalf("ReadString mismatch for %q", k)
+		}
+	}
+}
+
+func TestValueArrayAndByteArray(t *testing.T) {
+	a, err := New(64 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	va, err := a.AllocValueArray(4)
+	if err != nil {
+		t.Fatalf("AllocValueArray: %v", err)
+	}
+	if a.ValueArrayLen(va) != 4 || a.ValueArrayCap(va) != 4 {
+		t.Fatalf("unexpected ValueArray len/cap")
+	}
+	a.ValueArraySet(va, 0, value.Int32(10))
+	a.ValueArraySet(va, 1, value.Number(3.5))
+	a.ValueArraySet(va, 2, value.Bool(true))
+	a.ValueArraySet(va, 3, value.Null())
+	if a.ValueArrayGet(va, 0).AsInt32() != 10 || a.ValueArrayGet(va, 1).AsFloat64() != 3.5 ||
+		!a.ValueArrayGet(va, 2).AsBool() || !a.ValueArrayGet(va, 3).IsNull() {
+		t.Fatalf("ValueArray get/set mismatch")
+	}
+
+	raw := []byte{0x01, 0x02, 0xFE, 0xFF, 0x42}
+	ba, err := a.AllocByteArray(raw)
+	if err != nil {
+		t.Fatalf("AllocByteArray: %v", err)
+	}
+	if a.ByteArrayLen(ba) != uint32(len(raw)) || !bytes.Equal(a.ReadByteArray(ba), raw) {
+		t.Fatalf("ByteArray round-trip mismatch")
+	}
+}
+
+func TestDenseArrayGrowthAndHoles(t *testing.T) {
+	a, err := New(64 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	arr, err := a.AllocArray(0)
+	if err != nil {
+		t.Fatalf("AllocArray: %v", err)
+	}
+	for i := int32(0); i < 50; i++ {
+		n, err := a.ArrayPush(arr, value.Int32(i*2))
+		if err != nil {
+			t.Fatalf("ArrayPush(%d): %v", i, err)
+		}
+		if n != uint32(i+1) {
+			t.Fatalf("ArrayPush len = %d, want %d", n, i+1)
+		}
+	}
+	if a.ArrayLen(arr) != 50 {
+		t.Fatalf("ArrayLen = %d, want 50", a.ArrayLen(arr))
+	}
+	for i := uint32(0); i < 50; i++ {
+		if got := a.ArrayGet(arr, i).AsInt32(); got != int32(i*2) {
+			t.Fatalf("ArrayGet(%d) = %d, want %d", i, got, i*2)
+		}
+	}
+
+	// Sparse set creates holes that read back as undefined.
+	if err := a.ArraySet(arr, 60, value.Int32(999)); err != nil {
+		t.Fatalf("ArraySet(60): %v", err)
+	}
+	if a.ArrayLen(arr) != 61 {
+		t.Fatalf("ArrayLen = %d, want 61", a.ArrayLen(arr))
+	}
+	if !a.ArrayGet(arr, 55).IsUndefined() {
+		t.Fatalf("hole at index 55 must read as Undefined")
+	}
+	if a.ArrayGet(arr, 60).AsInt32() != 999 {
+		t.Fatalf("ArrayGet(60) = %d, want 999", a.ArrayGet(arr, 60).AsInt32())
+	}
+	if !a.ArrayGet(arr, 100).IsUndefined() {
+		t.Fatalf("out-of-bounds ArrayGet must return Undefined")
+	}
+}
+
+func TestObjectCRUDRehashDeleteAndOrder(t *testing.T) {
+	a, err := New(128 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	proto, err := a.AllocObject(NullOffset)
+	if err != nil {
+		t.Fatalf("AllocObject proto: %v", err)
+	}
+	obj, err := a.AllocObject(proto)
+	if err != nil {
+		t.Fatalf("AllocObject: %v", err)
+	}
+	if a.ObjectProto(obj) != proto {
+		t.Fatalf("ObjectProto mismatch")
+	}
+
+	// Insert 40 keys (triggers multiple PropTable rehashes).
+	var wantKeys []string
+	for i := 0; i < 40; i++ {
+		name := fmt.Sprintf("k_%02d", i)
+		atom, err := a.InternString(name)
+		if err != nil {
+			t.Fatalf("InternString: %v", err)
+		}
+		if err := a.ObjectSet(obj, atom, value.Int32(int32(i))); err != nil {
+			t.Fatalf("ObjectSet(%s): %v", name, err)
+		}
+		wantKeys = append(wantKeys, name)
+	}
+
+	// Update an existing key; insertion order must NOT change.
+	k5, _ := a.InternString("k_05")
+	if err := a.ObjectSet(obj, k5, value.Int32(555)); err != nil {
+		t.Fatalf("ObjectSet update: %v", err)
+	}
+	if v, ok := a.ObjectGet(obj, k5); !ok || v.AsInt32() != 555 {
+		t.Fatalf("ObjectGet(k_05) = (%v, %v), want 555", v, ok)
+	}
+
+	// Delete every even key and verify remaining keys stay intact and ordered.
+	var remaining []string
+	for i := 0; i < 40; i++ {
+		name := fmt.Sprintf("k_%02d", i)
+		atom, _ := a.InternString(name)
+		if i%2 == 0 {
+			if !a.ObjectDelete(obj, atom) {
+				t.Fatalf("ObjectDelete(%s) returned false", name)
+			}
+			if a.ObjectHas(obj, atom) {
+				t.Fatalf("ObjectHas(%s) still true after delete", name)
+			}
+		} else {
+			remaining = append(remaining, name)
+		}
+	}
+	if a.ObjectDelete(obj, k5) {
+		// Delete k_05 too to verify re-insertion moves it to the end.
+		if a.ObjectHas(obj, k5) {
+			t.Fatalf("k_05 still present")
+		}
+		if err := a.ObjectSet(obj, k5, value.Int32(777)); err != nil {
+			t.Fatalf("re-insert k_05: %v", err)
+		}
+		// Remove k_05 from middle of remaining and append to end.
+		filtered := remaining[:0]
+		for _, r := range remaining {
+			if r != "k_05" {
+				filtered = append(filtered, r)
+			}
+		}
+		remaining = append(filtered, "k_05")
+	}
+
+	gotKeyAtoms := a.ObjectKeys(obj)
+	if len(gotKeyAtoms) != len(remaining) {
+		t.Fatalf("ObjectKeys len = %d, want %d", len(gotKeyAtoms), len(remaining))
+	}
+	for i, kOff := range gotKeyAtoms {
+		if got := a.ReadString(kOff); got != remaining[i] {
+			t.Fatalf("ObjectKeys[%d] = %q, want %q", i, got, remaining[i])
+		}
+	}
+}
+
+func TestBoxCellAndVMCellsAcrossGC(t *testing.T) {
+	a, err := New(64 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Allocate garbage first so live cells MUST slide downward on GC.
+	for i := 0; i < 50; i++ {
+		if _, err := a.AllocString("dead_garbage_string_before_live_cells"); err != nil {
+			t.Fatalf("AllocString garbage: %v", err)
+		}
+	}
+
+	payloadStr, _ := a.AllocString("captured_value")
+	box, _ := a.AllocBoxCell(value.StringRef(payloadStr))
+	if a.BoxGet(box).RefOffset() != payloadStr {
+		t.Fatalf("BoxGet mismatch")
+	}
+
+	fnName, _ := a.InternString("myFunc")
+	bc, _ := a.AllocByteArray([]byte{0x10, 0x20, 0x30})
+	consts, _ := a.AllocValueArray(1)
+	a.ValueArraySet(consts, 0, value.StringRef(payloadStr))
+	lines, _ := a.AllocByteArray([]byte{1, 2, 3})
+	ft, _ := a.AllocFuncTemplate(fnName, bc, consts, lines, 2, 4, 1, 0)
+
+	upvals, _ := a.AllocValueArray(1)
+	a.ValueArraySet(upvals, 0, value.InternalRef(box))
+	cl, _ := a.AllocClosure(ft, upvals, NullOffset)
+
+	frame, _ := a.AllocFrameSlice(2)
+	a.FrameSliceSet(frame, 0, value.ObjectRef(cl))
+	a.FrameSliceSet(frame, 1, value.InternalRef(box))
+
+	hcArgs, _ := a.AllocValueArray(1)
+	a.ValueArraySet(hcArgs, 0, value.Int32(42))
+	hcPromise, _ := a.AllocObject(NullOffset)
+	hc, _ := a.AllocHostCall(7, fnName, hcArgs, hcPromise, 1)
+
+	usedBefore := a.UsedBytes()
+	a.Collect([]uint32{frame, hc}, func(remap func(uint32) uint32) {
+		frame = remap(frame)
+		hc = remap(hc)
+	})
+	if a.UsedBytes() >= usedBefore {
+		t.Fatalf("expected GC to reclaim garbage: before=%d after=%d", usedBefore, a.UsedBytes())
+	}
+
+	// Verify all remapped handles and payloads remain intact.
+	cl2 := a.FrameSliceGet(frame, 0).RefOffset()
+	box2 := a.FrameSliceGet(frame, 1).RefOffset()
+	if a.ReadString(a.BoxGet(box2).RefOffset()) != "captured_value" {
+		t.Fatalf("BoxCell string corrupted after GC")
+	}
+	ft2, up2, _ := a.ClosureHandles(cl2)
+	if a.ValueArrayGet(up2, 0).RefOffset() != box2 {
+		t.Fatalf("Closure upvalue remap mismatch")
+	}
+	name2, bc2, consts2, _ := a.FuncTemplateHandles(ft2)
+	if a.ReadString(name2) != "myFunc" {
+		t.Fatalf("FuncTemplate name corrupted: %q", a.ReadString(name2))
+	}
+	if !bytes.Equal(a.ReadByteArray(bc2), []byte{0x10, 0x20, 0x30}) {
+		t.Fatalf("FuncTemplate bytecode corrupted")
+	}
+	if a.ReadString(a.ValueArrayGet(consts2, 0).RefOffset()) != "captured_value" {
+		t.Fatalf("FuncTemplate constant corrupted")
+	}
+	hcName2, hcArgs2, _ := a.HostCallHandles(hc)
+	if a.ReadString(hcName2) != "myFunc" || a.ValueArrayGet(hcArgs2, 0).AsInt32() != 42 {
+		t.Fatalf("HostCall corrupted after GC")
+	}
+}
+
+func TestSealBaseImageAndCloneIsolation(t *testing.T) {
+	base, err := New(64 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	globalObj, err := base.AllocObject(NullOffset)
+	if err != nil {
+		t.Fatalf("AllocObject: %v", err)
+	}
+	base.SetRoot(RootGlobalObject, globalObj)
+	versionKey, _ := base.InternString("version")
+	versionVal, _ := base.AllocString("1.0.0")
+	if err := base.ObjectSet(globalObj, versionKey, value.StringRef(versionVal)); err != nil {
+		t.Fatalf("ObjectSet: %v", err)
+	}
+	base.SealBaseImage()
+	sealedEnd := base.BaseEnd()
+
+	c1 := base.Clone()
+	c2 := base.Clone()
+
+	// Allocate garbage and dynamic data in c1, mutate sealed globalObj to point to dynamic cell.
+	for i := 0; i < 40; i++ {
+		_, _ = c1.AllocString("clone1_garbage_padding_bytes")
+	}
+	dynKey, _ := c1.InternString("dynamic")
+	dynVal, _ := c1.AllocString("hello_from_c1")
+	if err := c1.ObjectSet(c1.GetRoot(RootGlobalObject), dynKey, value.StringRef(dynVal)); err != nil {
+		t.Fatalf("c1 ObjectSet: %v", err)
+	}
+	c1.Collect(nil, nil)
+
+	// Sealed globalObj must not have moved.
+	if c1.GetRoot(RootGlobalObject) != globalObj || c1.BaseEnd() != sealedEnd {
+		t.Fatalf("sealed base image moved during GC")
+	}
+	// Dynamic reference stored on sealed globalObj must survive compaction intact!
+	dynKeyAfter, _ := c1.InternString("dynamic")
+	gotDyn, ok := c1.ObjectGet(globalObj, dynKeyAfter)
+	if !ok || c1.ReadString(gotDyn.RefOffset()) != "hello_from_c1" {
+		t.Fatalf("dynamic prop on sealed object lost after GC: ok=%v", ok)
+	}
+
+	// c2 must remain completely isolated from c1's mutations.
+	dynKeyC2, _ := c2.InternString("dynamic")
+	if c2.ObjectHas(c2.GetRoot(RootGlobalObject), dynKeyC2) {
+		t.Fatalf("c2 observed mutation from c1")
+	}
+	vC2, ok := c2.ObjectGet(c2.GetRoot(RootGlobalObject), versionKey)
+	if !ok || c2.ReadString(vC2.RefOffset()) != "1.0.0" {
+		t.Fatalf("c2 base image property corrupted")
+	}
+}
+
+func TestGCStressSmallLimit(t *testing.T) {
+	// 64 KiB arena allocating far more than 64 KiB of temporary objects/strings/arrays.
+	const limit = 64 * 1024
+	a, err := New(limit)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Rooted live graph with cyclic reference + array + interned keys.
+	rootObj, err := a.AllocObject(NullOffset)
+	if err != nil {
+		t.Fatalf("AllocObject: %v", err)
+	}
+	a.SetRoot(RootGlobalObject, rootObj)
+
+	selfKey, err := a.InternString("self")
+	if err != nil {
+		t.Fatalf("InternString(self): %v", err)
+	}
+	arrKey, err := a.InternString("items")
+	if err != nil {
+		t.Fatalf("InternString(items): %v", err)
+	}
+	tagKey, err := a.InternString("tag")
+	if err != nil {
+		t.Fatalf("InternString(tag): %v", err)
+	}
+
+	// Cycle: rootObj.self = rootObj
+	if err := a.ObjectSet(rootObj, selfKey, value.ObjectRef(rootObj)); err != nil {
+		t.Fatalf("ObjectSet(self): %v", err)
+	}
+	liveArr, err := a.AllocArray(8)
+	if err != nil {
+		t.Fatalf("AllocArray: %v", err)
+	}
+	for i := 0; i < 16; i++ {
+		s, err := a.AllocString(fmt.Sprintf("live_item_%02d", i))
+		if err != nil {
+			t.Fatalf("AllocString live: %v", err)
+		}
+		if _, err := a.ArrayPush(liveArr, value.StringRef(s)); err != nil {
+			t.Fatalf("ArrayPush live: %v", err)
+		}
+	}
+	if err := a.ObjectSet(rootObj, arrKey, value.ObjectRef(liveArr)); err != nil {
+		t.Fatalf("ObjectSet(items): %v", err)
+	}
+	tagStr, err := a.AllocString("persistent_marker")
+	if err != nil {
+		t.Fatalf("AllocString tag: %v", err)
+	}
+	if err := a.ObjectSet(rootObj, tagKey, value.StringRef(tagStr)); err != nil {
+		t.Fatalf("ObjectSet(tag): %v", err)
+	}
+
+	// Allocate ~2 MiB of transient garbage inside a 64 KiB arena, collecting at safepoints.
+	const iterations = 2000
+	for i := 0; i < iterations; i++ {
+		if a.GCPending() {
+			a.Collect(nil, nil)
+		}
+		// Allocate temporary string, object, and array via safepoint AllocWithGC.
+		_, err := a.AllocWithGC(nil, nil, func() (uint32, error) {
+			s, err := a.AllocString(fmt.Sprintf("transient_payload_%06d_padding_0123456789abcdef", i))
+			if err != nil {
+				return NullOffset, err
+			}
+			tmpObj, err := a.AllocObject(NullOffset)
+			if err != nil {
+				return NullOffset, err
+			}
+			tmpKey, err := a.InternString("tag") // already interned -> 0 alloc
+			if err != nil {
+				return NullOffset, err
+			}
+			if err := a.ObjectSet(tmpObj, tmpKey, value.StringRef(s)); err != nil {
+				return NullOffset, err
+			}
+			tmpArr, err := a.AllocArray(4)
+			if err != nil {
+				return NullOffset, err
+			}
+			if _, err := a.ArrayPush(tmpArr, value.ObjectRef(tmpObj)); err != nil {
+				return NullOffset, err
+			}
+			return tmpArr, nil
+		})
+		if err != nil {
+			t.Fatalf("iteration %d failed unexpectedly: %v (used=%d/%d, gc=%d)",
+				i, err, a.UsedBytes(), a.LimitBytes(), a.GCCount())
+		}
+	}
+
+	if a.GCCount() == 0 {
+		t.Fatalf("expected multiple GC cycles during stress test")
+	}
+
+	// Force one final collection and verify entire live graph & atom table are 100% intact.
+	a.Collect(nil, nil)
+	if a.UsedBytes() > limit/4 {
+		t.Fatalf("dead memory not reclaimed: used=%d, limit=%d", a.UsedBytes(), limit)
+	}
+
+	liveRoot := a.GetRoot(RootGlobalObject)
+	selfKeyNow, err := a.InternString("self")
+	if err != nil {
+		t.Fatalf("InternString(self) after GC: %v", err)
+	}
+	arrKeyNow, _ := a.InternString("items")
+	tagKeyNow, _ := a.InternString("tag")
+
+	if a.AtomCount() != 3 {
+		t.Fatalf("AtomCount = %d, want 3", a.AtomCount())
+	}
+
+	vSelf, ok := a.ObjectGet(liveRoot, selfKeyNow)
+	if !ok || !vSelf.IsObject() || vSelf.RefOffset() != liveRoot {
+		t.Fatalf("cyclic self reference corrupted after GC")
+	}
+	vTag, ok := a.ObjectGet(liveRoot, tagKeyNow)
+	if !ok || a.ReadString(vTag.RefOffset()) != "persistent_marker" {
+		t.Fatalf("tag property corrupted after GC")
+	}
+	vArr, ok := a.ObjectGet(liveRoot, arrKeyNow)
+	if !ok || !vArr.IsObject() {
+		t.Fatalf("items array reference corrupted after GC")
+	}
+	arrOff := vArr.RefOffset()
+	if a.ArrayLen(arrOff) != 16 {
+		t.Fatalf("ArrayLen = %d, want 16", a.ArrayLen(arrOff))
+	}
+	for i := uint32(0); i < 16; i++ {
+		elem := a.ArrayGet(arrOff, i)
+		want := fmt.Sprintf("live_item_%02d", i)
+		if !elem.IsString() || a.ReadString(elem.RefOffset()) != want {
+			t.Fatalf("ArrayGet(%d) = %q, want %q", i, a.ReadString(elem.RefOffset()), want)
+		}
+	}
+}
+
+func TestHardMemoryLimitOOM(t *testing.T) {
+	const limit = 16 * 1024
+	a, err := New(limit)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	liveArr, err := a.AllocArray(16)
+	if err != nil {
+		t.Fatalf("AllocArray: %v", err)
+	}
+	a.SetRoot(RootUser0, liveArr)
+
+	// Retain every allocated 256-byte string inside liveArr until hard OOM is hit.
+	payload := string(bytes.Repeat([]byte("A"), 256))
+	var hitOOM bool
+	for i := 0; i < 500; i++ {
+		_, err := a.AllocWithGC(nil, nil, func() (uint32, error) {
+			s, err := a.AllocString(payload)
+			if err != nil {
+				return NullOffset, err
+			}
+			if _, err := a.ArrayPush(a.GetRoot(RootUser0), value.StringRef(s)); err != nil {
+				return NullOffset, err
+			}
+			return s, nil
+		})
+		if err != nil {
+			if !errors.Is(err, libcm.ErrOutOfMemory) {
+				t.Fatalf("expected libcm.ErrOutOfMemory, got %v", err)
+			}
+			hitOOM = true
+			break
+		}
+	}
+
+	if !hitOOM {
+		t.Fatalf("expected hard memoryLimit OOM, but loop completed without error")
+	}
+	if a.GCCount() == 0 {
+		t.Fatalf("expected AllocWithGC to run at least one GC before returning ErrOutOfMemory")
+	}
+	if a.UsedBytes() > limit {
+		t.Fatalf("UsedBytes %d exceeded hard limit %d", a.UsedBytes(), limit)
+	}
+	if len(a.buf) > limit {
+		t.Fatalf("backing buffer len %d exceeded hard limit %d", len(a.buf), limit)
+	}
+
+	// Verify previously retained items remain completely intact after OOM.
+	arrOff := a.GetRoot(RootUser0)
+	n := a.ArrayLen(arrOff)
+	if n == 0 {
+		t.Fatalf("expected non-empty retained array before OOM")
+	}
+	for i := uint32(0); i < n; i++ {
+		v := a.ArrayGet(arrOff, i)
+		if !v.IsString() || a.ReadString(v.RefOffset()) != payload {
+			t.Fatalf("retained element %d corrupted after OOM", i)
+		}
+	}
+}

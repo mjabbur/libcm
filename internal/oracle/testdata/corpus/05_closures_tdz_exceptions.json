@@ -1,0 +1,17 @@
+{
+  "id": "05_closures_tdz_exceptions",
+  "category": "control-flow",
+  "description": "per-iteration let loop closures, TDZ ReferenceError, and try/catch/finally semantics",
+  "mode": "js",
+  "source": "(() => {\n  const fns = [];\n  for (let i = 0; i < 3; i++) {\n    fns.push(() => i * 2);\n  }\n  const loopCaptures = fns.map((fn) => fn());\n\n  let tdzRefError = false;\n  try {\n    const peek = () => declaredLater;\n    peek();\n    let declaredLater = 99;\n  } catch (err) {\n    tdzRefError = err instanceof ReferenceError;\n  }\n\n  const trace = [];\n  function runTry(shouldThrow) {\n    try {\n      trace.push(\"try\");\n      if (shouldThrow) {\n        throw new Error(\"boom\");\n      }\n      return \"ok\";\n    } catch (e) {\n      trace.push(\"catch:\" + e.message);\n      return \"recovered\";\n    } finally {\n      trace.push(\"finally\");\n    }\n  }\n  const r1 = runTry(false);\n  const r2 = runTry(true);\n  return { loopCaptures, tdzRefError, r1, r2, trace };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "loopCaptures": [0, 2, 4],
+      "tdzRefError": true,
+      "r1": "ok",
+      "r2": "recovered",
+      "trace": ["try", "finally", "try", "catch:boom", "finally"]
+    }
+  }
+}

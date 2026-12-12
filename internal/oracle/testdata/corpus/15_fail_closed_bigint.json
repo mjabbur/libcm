@@ -1,0 +1,12 @@
+{
+  "id": "15_fail_closed_bigint",
+  "category": "fail-closed",
+  "description": "BigInt literals (1n) are excluded from libcm v1 and must fail closed",
+  "mode": "js",
+  "source": "1n + 2n",
+  "expect": {
+    "kind": "error",
+    "error_kind": "UnsupportedSyntax"
+  },
+  "oracle_skip": ["bun", "node", "qjs"]
+}

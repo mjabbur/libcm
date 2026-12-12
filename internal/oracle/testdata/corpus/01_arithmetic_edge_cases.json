@@ -1,0 +1,23 @@
+{
+  "id": "01_arithmetic_edge_cases",
+  "category": "arithmetic",
+  "description": "int32 bitwise ops, float64 arithmetic, NaN, +/-Infinity, -0 identity, and Math helpers",
+  "mode": "js",
+  "source": "(() => {\n  const negZero = -0;\n  const nanVal = 0 / 0;\n  const posInf = 1 / 0;\n  const negInf = -1 / 0;\n  return {\n    int32Or: (3.9 | 0),\n    u32Shift: ((-1) >>> 0),\n    bitAnd: (0xff & 0x0f),\n    floatMul: 1.5 * 4,\n    isNegZero: Object.is(negZero, -0) && !Object.is(negZero, 0) && (1 / negZero === -Infinity),\n    isNaN: Number.isNaN(nanVal) && (nanVal !== nanVal),\n    posInf: posInf === Infinity && !Number.isFinite(posInf),\n    negInf: negInf === -Infinity && !Number.isFinite(negInf),\n    truncNeg: Math.trunc(-3.9),\n    floorNeg: Math.floor(-3.1),\n    safeInt: Number.isSafeInteger(9007199254740991) && !Number.isSafeInteger(9007199254740992)\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "int32Or": 3,
+      "u32Shift": 4294967295,
+      "bitAnd": 15,
+      "floatMul": 6,
+      "isNegZero": true,
+      "isNaN": true,
+      "posInf": true,
+      "negInf": true,
+      "truncNeg": -3,
+      "floorNeg": -4,
+      "safeInt": true
+    }
+  }
+}

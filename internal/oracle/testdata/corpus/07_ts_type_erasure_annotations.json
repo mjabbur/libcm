@@ -1,0 +1,18 @@
+{
+  "id": "07_ts_type_erasure_annotations",
+  "category": "typescript",
+  "description": "TypeScript erasure for import type, interface, type alias, generics, parameter/return annotations, as, non-null !, and satisfies",
+  "mode": "ts",
+  "source": "import type { ToolResult, Diagnostic } from \"./types\";\n\ninterface FileStat {\n  path: string;\n  lines: number;\n  status: \"added\" | \"modified\";\n}\n\ntype Summary<T> = {\n  count: number;\n  items: T[];\n};\n\n(() => {\n  function pickField<T, K extends keyof T>(items: T[], key: K): Array<T[K]> {\n    return items.map((item: T): T[K] => item[key]);\n  }\n\n  const stats: FileStat[] = [\n    { path: \"arena/gc.go\", lines: 120, status: \"added\" },\n    { path: \"vm/step.go\", lines: 85, status: \"modified\" }\n  ];\n\n  const paths = pickField<FileStat, \"path\">(stats, \"path\");\n  const totalLines = stats.reduce((acc: number, s: FileStat): number => acc + s.lines, 0 as number);\n  const firstPath: string = stats[0]!.path;\n  const summary = {\n    count: stats.length,\n    items: paths\n  } satisfies Summary<string>;\n\n  return {\n    summary,\n    totalLines,\n    firstPath\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "summary": {
+        "count": 2,
+        "items": ["arena/gc.go", "vm/step.go"]
+      },
+      "totalLines": 205,
+      "firstPath": "arena/gc.go"
+    }
+  }
+}

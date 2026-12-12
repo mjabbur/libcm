@@ -1,0 +1,1233 @@
+// Package vm implements the stackless arena-backed JavaScript/TypeScript VM,
+// deterministic fuel metering, safepoint GC rooting, exception handling,
+// closures, and core JS standard library for libcm.
+package vm
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/arena"
+	"github.com/mjabbur/libcm/compiler"
+	"github.com/mjabbur/libcm/value"
+)
+
+// RuntimeError represents an uncaught guest JavaScript runtime exception.
+// It wraps libcm.ErrRuntime so errors.Is(err, libcm.ErrRuntime) is true.
+type RuntimeError struct {
+	Name    string
+	Message string
+	Stack   string
+	Thrown  value.Value
+}
+
+func (e *RuntimeError) Error() string {
+	if e.Message == "" {
+		return fmt.Sprintf("%s: %s", libcm.ErrRuntime.Error(), e.Name)
+	}
+	return fmt.Sprintf("%s: %s: %s", libcm.ErrRuntime.Error(), e.Name, e.Message)
+}
+
+func (e *RuntimeError) Unwrap() error {
+	return libcm.ErrRuntime
+}
+
+// Option configures optional VM behavior.
+type Option func(*VM)
+
+// WithNowFn injects a deterministic clock function used by Date.now() and new Date().
+func WithNowFn(fn func() time.Time) Option {
+	return func(v *VM) {
+		if fn != nil {
+			v.nowFn = fn
+		}
+	}
+}
+
+// Object cell header flags (stored in the 16-bit CellHeader flags field of KindObject / KindArray).
+const (
+	objFlagFrozen   uint16 = 1 << 0
+	objFlagNativeFn uint16 = 1 << 1
+	objFlagMap      uint16 = 1 << 2
+	objFlagSet      uint16 = 1 << 3
+	objFlagRegExp   uint16 = 1 << 4
+	objFlagDate     uint16 = 1 << 5
+	objFlagError     uint16 = 1 << 6
+	objFlagIter      uint16 = 1 << 7
+	objFlagPromise   uint16 = 1 << 8
+	objFlagGenerator uint16 = 1 << 9
+)
+
+// Well-known prototype & constructor slots stored inside the KindValueArray rooted at arena.RootUser0.
+const (
+	wkNumberProto uint32 = iota
+	wkBooleanProto
+	wkTypeErrorProto
+	wkRangeErrorProto
+	wkSyntaxErrorProto
+	wkReferenceErrorProto
+	wkMapProto
+	wkSetProto
+	wkRegExpProto
+	wkDateProto
+	wkObjectCtor
+	wkArrayCtor
+	wkFunctionCtor
+	wkStringCtor
+	wkNumberCtor
+	wkBooleanCtor
+	wkErrorCtor
+	wkTypeErrorCtor
+	wkRangeErrorCtor
+	wkSyntaxErrorCtor
+	wkReferenceErrorCtor
+	wkMapCtor
+	wkSetCtor
+	wkRegExpCtor
+	wkDateCtor
+	wkJSONObj
+	wkMathObj
+	wkConsoleObj
+	wkPromiseProto
+	wkPromiseCtor
+	wkGeneratorProto
+	wkCount
+)
+
+// Internal hidden property keys (prefixed with NUL byte so they are never enumerable or JSON-visible).
+const (
+	slotNativeID     = "\x00nid"
+	slotMapEntries   = "\x00entries"
+	slotSetEntries   = "\x00entries"
+	slotRegexSource  = "\x00source"
+	slotRegexFlags   = "\x00flags"
+	slotDateMs       = "\x00ms"
+	slotIterKind     = "\x00ikind"
+	slotIterTarget   = "\x00itarget"
+	slotIterIndex    = "\x00iidx"
+	slotIterExtra    = "\x00iextra"
+	slotFuncName     = "\x00fname"
+	slotFuncLength   = "\x00flen"
+	slotBoundTarget = "\x00btarget"
+	slotBoundThis   = "\x00bthis"
+	slotBoundArgs   = "\x00bargs"
+	slotPromiseID   = "\x00pid"
+	slotGenID       = "\x00gid"
+)
+
+// Iterator kinds stored in slotIterKind.
+const (
+	iterKindArray int32 = iota + 1
+	iterKindString
+	iterKindMapEntries
+	iterKindMapKeys
+	iterKindMapValues
+	iterKindSetValues
+	iterKindKeysArray
+	iterKindMatchAll
+	iterKindGenerator
+	iterKindCustom
+)
+
+const (
+	maxRegexCacheEntries = 256
+	maxRepeatBytes       = 64 * 1024
+)
+
+// NativeKind classifies a registered native function for snapshot binding verification.
+type NativeKind uint8
+
+const (
+	NativeStdlib NativeKind = iota
+	NativeHostSync
+	NativeHostAsync
+)
+
+type nativeFn func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error)
+
+type nativeEntry struct {
+	name string
+	kind NativeKind
+	fn   nativeFn
+}
+
+type callFrame struct {
+	proto       *compiler.FuncProto
+	protoBaseID uint32 // base offset in vm.protos for this unit (childID = protoBaseID + child.ProtoID)
+	closureOff  uint32 // KindClosure arena offset (NullOffset for top-level script)
+	constsOff   uint32 // KindValueArray of materialized constants for proto
+	pc          int
+	baseSP      int           // operand stack height on frame entry
+	thisVal     value.Value   // bound `this`
+	locals      []value.Value // local slots (captured slots hold InternalRef(KindBoxCell))
+	isNew       bool
+	newObj      value.Value // newly allocated object for `new fn(...)`
+	suspendID   int32       // >= 0 if running an async or generator SuspendedFrame, -1 otherwise
+}
+
+type tryHandler struct {
+	frameIdx  int
+	sp        int
+	catchPC   int // -1 if absent or already entered catch
+	finallyPC int // -1 if absent
+}
+
+type compKind uint8
+
+const (
+	compNone compKind = iota
+	compReturn
+	compThrow
+	compJump
+)
+
+type pendingCompletion struct {
+	frameIdx       int
+	finallyPC      int // identifies the exact finally block activation in frameIdx
+	kind           compKind
+	val            value.Value
+	targetPC       int // destination PC for compJump (break/continue)
+	remainingTries int // remaining outer tryHandlers to unwind for compJump
+	stackPops      int // extra operand stack slots to pop after unwinding for compJump
+}
+
+// hotAtoms stores pre-interned arena offsets for frequently accessed property
+// names and internal slots, eliminating per-op string allocation and interning.
+type hotAtoms struct {
+	empty           uint32
+	length          uint32
+	size            uint32
+	source          uint32
+	flags           uint32
+	global          uint32
+	ignoreCase      uint32
+	multiline       uint32
+	sticky          uint32
+	lastIndex       uint32
+	name            uint32
+	message         uint32
+	stack           uint32
+	prototype       uint32
+	constructor     uint32
+	slotNativeID    uint32
+	slotBoundTarget uint32
+	slotBoundThis   uint32
+	slotBoundArgs   uint32
+	slotRegexSource uint32
+	slotRegexFlags  uint32
+	slotMapEntries  uint32
+	slotSetEntries  uint32
+	slotDateMs      uint32
+	slotIterKind    uint32
+	slotIterTarget  uint32
+	slotIterIndex   uint32
+	slotPromiseID   uint32
+	slotGenID       uint32
+}
+
+// jsThrowSignal is an internal Go error sentinel indicating a guest JS exception was thrown.
+type jsThrowSignal struct {
+	val value.Value
+}
+
+func (s jsThrowSignal) Error() string { return "js throw" }
+
+// VM is a stackless, arena-bounded JavaScript/TypeScript virtual machine.
+type VM struct {
+	arena     *arena.Arena
+	cfg       libcm.Config
+	fuelUsed  uint64
+	fuelLimit uint64
+	nowFn     func() time.Time
+
+	frames   []callFrame
+	stack    []value.Value
+	tryStack []tryHandler
+	pending  []pendingCompletion
+
+	natives []nativeEntry
+	protos  []*compiler.FuncProto
+	atoms   hotAtoms
+
+	unitCache  map[string]*compiler.CompiledUnit
+	regexCache map[string]*regexp.Regexp
+	regexOrder []string
+
+	// Temporary GC root pins held by Go native helpers across multi-step allocations.
+	pinnedVals []*value.Value
+	pinnedOffs []*uint32
+
+	// Reusable GC root scratch buffer.
+	gcRootsBuf []uint32
+
+	// Instruction counter for periodic safepoint GC checks.
+	stepCount uint32
+
+	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
+	promises         []*promiseRecord
+	microtasks       []microtask
+	suspended        []*SuspendedFrame
+	pendingHostCalls []PendingHostCall
+	nextHostCallID   uint32
+	topPromiseID     int32
+	lastResult       value.Value
+	exited           bool
+	exitCode         int
+	nestingDepth     int
+
+	// Phase 5: Idle-point snapshot metadata & static internal native IDs.
+	status              Status
+	stdlibNativeCount   uint32
+	boundNativeID       int32
+	resolveNativeID     int32
+	rejectNativeID      int32
+	finallyPassNativeID int32
+	scriptHash          [32]byte
+	scriptMode          compiler.CompileMode
+	scriptProtoBase     uint32
+	hasScript           bool
+}
+
+// New creates a new VM instance with the given Config and initializes the core JS stdlib.
+func New(cfg libcm.Config, opts ...Option) (*VM, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	a, err := arena.New(cfg.MemoryLimitBytes)
+	if err != nil {
+		return nil, err
+	}
+	v := &VM{
+		arena:        a,
+		cfg:          cfg,
+		fuelLimit:    math.MaxUint64,
+		nowFn:        func() time.Time { return time.Unix(0, 0).UTC() },
+		frames:       make([]callFrame, 0, 16),
+		stack:        make([]value.Value, 0, 128),
+		tryStack:     make([]tryHandler, 0, 8),
+		pending:      make([]pendingCompletion, 0, 4),
+		unitCache:    make(map[string]*compiler.CompiledUnit),
+		regexCache:   make(map[string]*regexp.Regexp),
+		topPromiseID: -1,
+		lastResult:   value.Undefined(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(v)
+		}
+	}
+	if err := v.initHotAtoms(); err != nil {
+		return nil, err
+	}
+	if err := v.initStdlib(); err != nil {
+		return nil, err
+	}
+	v.fuelLimit = cfg.FuelLimit
+	return v, nil
+}
+
+func (vm *VM) initHotAtoms() error {
+	intern := func(dst *uint32, s string) error {
+		off, err := vm.internString(s)
+		if err != nil {
+			return err
+		}
+		*dst = off
+		return nil
+	}
+	pairs := []struct {
+		dst *uint32
+		s   string
+	}{
+		{&vm.atoms.empty, ""},
+		{&vm.atoms.length, "length"},
+		{&vm.atoms.size, "size"},
+		{&vm.atoms.source, "source"},
+		{&vm.atoms.flags, "flags"},
+		{&vm.atoms.global, "global"},
+		{&vm.atoms.ignoreCase, "ignoreCase"},
+		{&vm.atoms.multiline, "multiline"},
+		{&vm.atoms.sticky, "sticky"},
+		{&vm.atoms.lastIndex, "lastIndex"},
+		{&vm.atoms.name, "name"},
+		{&vm.atoms.message, "message"},
+		{&vm.atoms.stack, "stack"},
+		{&vm.atoms.prototype, "prototype"},
+		{&vm.atoms.constructor, "constructor"},
+		{&vm.atoms.slotNativeID, slotNativeID},
+		{&vm.atoms.slotBoundTarget, slotBoundTarget},
+		{&vm.atoms.slotBoundThis, slotBoundThis},
+		{&vm.atoms.slotBoundArgs, slotBoundArgs},
+		{&vm.atoms.slotRegexSource, slotRegexSource},
+		{&vm.atoms.slotRegexFlags, slotRegexFlags},
+		{&vm.atoms.slotMapEntries, slotMapEntries},
+		{&vm.atoms.slotSetEntries, slotSetEntries},
+		{&vm.atoms.slotDateMs, slotDateMs},
+		{&vm.atoms.slotIterKind, slotIterKind},
+		{&vm.atoms.slotIterTarget, slotIterTarget},
+		{&vm.atoms.slotIterIndex, slotIterIndex},
+		{&vm.atoms.slotPromiseID, slotPromiseID},
+		{&vm.atoms.slotGenID, slotGenID},
+	}
+	for _, p := range pairs {
+		if err := intern(p.dst, p.s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (vm *VM) hotAtomPtrs() [29]*uint32 {
+	return [29]*uint32{
+		&vm.atoms.empty,
+		&vm.atoms.length,
+		&vm.atoms.size,
+		&vm.atoms.source,
+		&vm.atoms.flags,
+		&vm.atoms.global,
+		&vm.atoms.ignoreCase,
+		&vm.atoms.multiline,
+		&vm.atoms.sticky,
+		&vm.atoms.lastIndex,
+		&vm.atoms.name,
+		&vm.atoms.message,
+		&vm.atoms.stack,
+		&vm.atoms.prototype,
+		&vm.atoms.constructor,
+		&vm.atoms.slotNativeID,
+		&vm.atoms.slotBoundTarget,
+		&vm.atoms.slotBoundThis,
+		&vm.atoms.slotBoundArgs,
+		&vm.atoms.slotRegexSource,
+		&vm.atoms.slotRegexFlags,
+		&vm.atoms.slotMapEntries,
+		&vm.atoms.slotSetEntries,
+		&vm.atoms.slotDateMs,
+		&vm.atoms.slotIterKind,
+		&vm.atoms.slotIterTarget,
+		&vm.atoms.slotIterIndex,
+		&vm.atoms.slotPromiseID,
+		&vm.atoms.slotGenID,
+	}
+}
+
+func (vm *VM) lookupHotAtom(name string) (uint32, bool) {
+	switch name {
+	case "":
+		return vm.atoms.empty, true
+	case "length":
+		return vm.atoms.length, true
+	case "size":
+		return vm.atoms.size, true
+	case "source":
+		return vm.atoms.source, true
+	case "flags":
+		return vm.atoms.flags, true
+	case "global":
+		return vm.atoms.global, true
+	case "ignoreCase":
+		return vm.atoms.ignoreCase, true
+	case "multiline":
+		return vm.atoms.multiline, true
+	case "sticky":
+		return vm.atoms.sticky, true
+	case "lastIndex":
+		return vm.atoms.lastIndex, true
+	case "name":
+		return vm.atoms.name, true
+	case "message":
+		return vm.atoms.message, true
+	case "stack":
+		return vm.atoms.stack, true
+	case "prototype":
+		return vm.atoms.prototype, true
+	case "constructor":
+		return vm.atoms.constructor, true
+	case slotNativeID:
+		return vm.atoms.slotNativeID, true
+	case slotBoundTarget:
+		return vm.atoms.slotBoundTarget, true
+	case slotBoundThis:
+		return vm.atoms.slotBoundThis, true
+	case slotBoundArgs:
+		return vm.atoms.slotBoundArgs, true
+	case slotRegexSource:
+		return vm.atoms.slotRegexSource, true
+	case slotRegexFlags:
+		return vm.atoms.slotRegexFlags, true
+	case slotMapEntries:
+		return vm.atoms.slotMapEntries, true
+	case slotDateMs:
+		return vm.atoms.slotDateMs, true
+	case slotIterKind:
+		return vm.atoms.slotIterKind, true
+	case slotIterTarget:
+		return vm.atoms.slotIterTarget, true
+	case slotIterIndex:
+		return vm.atoms.slotIterIndex, true
+	case slotPromiseID:
+		return vm.atoms.slotPromiseID, true
+	case slotGenID:
+		return vm.atoms.slotGenID, true
+	default:
+		return arena.NullOffset, false
+	}
+}
+
+// Arena returns the underlying bounded arena.
+func (vm *VM) Arena() *arena.Arena { return vm.arena }
+
+// FuelUsed returns the cumulative fuel consumed by this VM.
+func (vm *VM) FuelUsed() uint64 { return vm.fuelUsed }
+
+// FuelLimit returns the configured fuel limit.
+func (vm *VM) FuelLimit() uint64 { return vm.fuelLimit }
+
+// ResetFuel resets fuelUsed to 0 and sets a new fuelLimit (if > 0).
+func (vm *VM) ResetFuel(limit uint64) {
+	vm.fuelUsed = 0
+	if limit > 0 {
+		vm.fuelLimit = limit
+	}
+}
+
+// Eval compiles and executes src under opts and returns the resulting arena Value.
+func (vm *VM) Eval(src string, opts compiler.CompileOptions) (value.Value, error) {
+	if err := vm.Start(src, opts); err != nil {
+		return value.Undefined(), err
+	}
+	status, val, err := vm.Step()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if status == StatusIdle {
+		return value.Undefined(), libcm.ErrDeadlock
+	}
+	return val, nil
+}
+
+// EvalJSON compiles and executes src and converts the resulting arena Value
+// into a standard Go JSON value (nil, bool, float64, string, []any, map[string]any),
+// enforcing Config.MaxJSONDepth and Config.MaxOutputBytes.
+func (vm *VM) EvalJSON(src string, opts compiler.CompileOptions) (any, error) {
+	val, err := vm.Eval(src, opts)
+	if err != nil {
+		return nil, err
+	}
+	return vm.ValueToGo(val)
+}
+
+func (vm *VM) execUnit(unit *compiler.CompiledUnit) (value.Value, error) {
+	if unit == nil || unit.Main == nil {
+		return value.Undefined(), nil
+	}
+	protoID, err := vm.registerProtoTree(unit.Main)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	tmplOff := vm.getTemplateOff(protoID)
+	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+
+	vm.frames = vm.frames[:0]
+	vm.stack = vm.stack[:0]
+	vm.tryStack = vm.tryStack[:0]
+	vm.pending = vm.pending[:0]
+
+	frame, err := vm.initFrame(unit.Main, uint32(protoID)-unit.Main.ProtoID, arena.NullOffset, constsOff, value.Undefined(), nil, false, value.Undefined())
+	if err != nil {
+		return value.Undefined(), err
+	}
+	vm.frames = append(vm.frames, frame)
+
+	res, err := vm.runLoop(0)
+	if err != nil {
+		var sig jsThrowSignal
+		if errors.As(err, &sig) {
+			return value.Undefined(), vm.makeRuntimeError(sig.val)
+		}
+		return value.Undefined(), err
+	}
+	return res, nil
+}
+
+// ---- Template Registration & Well-Known Roots ----
+
+func (vm *VM) getWellKnown(idx uint32) uint32 {
+	arr := vm.arena.GetRoot(arena.RootUser0)
+	if arr == arena.NullOffset {
+		return arena.NullOffset
+	}
+	v := vm.arena.ValueArrayGet(arr, idx)
+	if !v.IsRef() {
+		return arena.NullOffset
+	}
+	return v.RefOffset()
+}
+
+func (vm *VM) setWellKnown(idx uint32, off uint32) {
+	arr := vm.arena.GetRoot(arena.RootUser0)
+	if arr == arena.NullOffset {
+		return
+	}
+	vm.arena.ValueArraySet(arr, idx, value.ObjectRef(off))
+}
+
+func (vm *VM) getTemplateOff(protoID uint16) uint32 {
+	arr := vm.arena.GetRoot(arena.RootUser1)
+	if arr == arena.NullOffset {
+		return arena.NullOffset
+	}
+	v := vm.arena.ValueArrayGet(arr, uint32(protoID))
+	if !v.IsRef() {
+		return arena.NullOffset
+	}
+	return v.RefOffset()
+}
+
+func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
+	if len(vm.protos) >= 65535 {
+		return 0, libcm.ErrOutOfMemory
+	}
+	id := uint16(len(vm.protos))
+	vm.protos = append(vm.protos, fn)
+
+	// Materialize constants into a KindValueArray so OpPushConst is O(1) and GC-traced.
+	var constsOff uint32
+	if len(fn.Consts) > 0 {
+		var err error
+		constsOff, err = vm.allocValueArray(uint32(len(fn.Consts)))
+		if err != nil {
+			return 0, err
+		}
+		unpinC := vm.pinOff(&constsOff)
+		defer unpinC()
+		for i, c := range fn.Consts {
+			switch c.Kind {
+			case compiler.ConstString:
+				sOff, err := vm.internString(c.Str)
+				if err != nil {
+					return 0, err
+				}
+				vm.arena.ValueArraySet(constsOff, uint32(i), value.StringRef(sOff))
+			case compiler.ConstFloat64:
+				vm.arena.ValueArraySet(constsOff, uint32(i), value.NumberOrInt32(c.Float64))
+			}
+		}
+	}
+
+	var nameAtom uint32
+	if fn.Name != "" {
+		var err error
+		nameAtom, err = vm.internString(fn.Name)
+		if err != nil {
+			return 0, err
+		}
+	}
+	unpinN := vm.pinOff(&nameAtom)
+	defer unpinN()
+
+	// Store child proto IDs in a KindValueArray at ftLinesOff (Int32 values) so OpNewClosure is O(1).
+	var childIDsOff uint32
+	if len(fn.ChildFuncs) > 0 {
+		var err error
+		childIDsOff, err = vm.allocValueArray(uint32(len(fn.ChildFuncs)))
+		if err != nil {
+			return 0, err
+		}
+		unpinCh := vm.pinOff(&childIDsOff)
+		defer unpinCh()
+		for i, child := range fn.ChildFuncs {
+			cid, err := vm.registerProtoTree(child)
+			if err != nil {
+				return 0, err
+			}
+			vm.arena.ValueArraySet(childIDsOff, uint32(i), value.Int32(int32(cid)))
+		}
+	}
+
+	tmplOff, err := vm.allocFuncTemplate(nameAtom, arena.NullOffset, constsOff, childIDsOff, fn.ParamCount, fn.LocalCount, uint16(len(fn.Upvalues)), 0)
+	if err != nil {
+		return 0, err
+	}
+	vm.arena.SetCellFlags(tmplOff, id)
+	unpinT := vm.pinOff(&tmplOff)
+	defer unpinT()
+
+	// Store tmplOff in RootUser1 table (growing if needed).
+	tbl := vm.arena.GetRoot(arena.RootUser1)
+	if tbl == arena.NullOffset || uint32(id) >= vm.arena.ValueArrayCap(tbl) {
+		newCap := uint32(32)
+		if tbl != arena.NullOffset {
+			newCap = vm.arena.ValueArrayCap(tbl) * 2
+		}
+		for newCap <= uint32(id) {
+			newCap *= 2
+		}
+		newTbl, err := vm.allocValueArrayCap(uint32(id)+1, newCap)
+		if err != nil {
+			return 0, err
+		}
+		oldTbl := vm.arena.GetRoot(arena.RootUser1)
+		if oldTbl != arena.NullOffset {
+			oldLen := vm.arena.ValueArrayLen(oldTbl)
+			for i := uint32(0); i < oldLen; i++ {
+				vm.arena.ValueArraySet(newTbl, i, vm.arena.ValueArrayGet(oldTbl, i))
+			}
+		}
+		vm.arena.SetRoot(arena.RootUser1, newTbl)
+		tbl = newTbl
+	}
+	if uint32(id)+1 > vm.arena.ValueArrayLen(tbl) {
+		vm.arena.SetValueArrayLen(tbl, uint32(id)+1)
+	}
+	vm.arena.ValueArraySet(tbl, uint32(id), value.InternalRef(tmplOff))
+	return id, nil
+}
+
+// ---- Safepoint GC & Root Pinning ----
+
+func (vm *VM) pinVal(p *value.Value) func() {
+	vm.pinnedVals = append(vm.pinnedVals, p)
+	return func() {
+		vm.pinnedVals = vm.pinnedVals[:len(vm.pinnedVals)-1]
+	}
+}
+
+func (vm *VM) pinOff(p *uint32) func() {
+	vm.pinnedOffs = append(vm.pinnedOffs, p)
+	return func() {
+		vm.pinnedOffs = vm.pinnedOffs[:len(vm.pinnedOffs)-1]
+	}
+}
+
+// collectGC runs a safepoint mark-compact collection over the arena, rooting
+// all live VM operand stack slots, call frames, pending completions, and pinned handles.
+func (vm *VM) collectGC() {
+	roots := vm.gcRootsBuf[:0]
+	addVal := func(v value.Value) {
+		if v.IsRef() {
+			roots = append(roots, v.RefOffset())
+		}
+	}
+	addOff := func(off uint32) {
+		if off != arena.NullOffset {
+			roots = append(roots, off)
+		}
+	}
+
+	for _, v := range vm.stack {
+		addVal(v)
+	}
+	for i := range vm.frames {
+		f := &vm.frames[i]
+		addOff(f.closureOff)
+		addOff(f.constsOff)
+		addVal(f.thisVal)
+		addVal(f.newObj)
+		for _, lv := range f.locals {
+			addVal(lv)
+		}
+	}
+	for i := range vm.pending {
+		addVal(vm.pending[i].val)
+	}
+	for _, p := range vm.pinnedVals {
+		addVal(*p)
+	}
+	for _, p := range vm.pinnedOffs {
+		addOff(*p)
+	}
+	atomPtrs := vm.hotAtomPtrs()
+	for _, p := range atomPtrs {
+		addOff(*p)
+	}
+	// Phase 4A roots: promises, microtasks, suspended frames, pending host calls, lastResult.
+	addVal(vm.lastResult)
+	for _, pr := range vm.promises {
+		if pr == nil {
+			continue
+		}
+		if pr.state == promisePending {
+			addOff(pr.objOff)
+		}
+		addVal(pr.result)
+		for i := range pr.reactions {
+			r := &pr.reactions[i]
+			addVal(r.onFulfilled)
+			addVal(r.onRejected)
+			addVal(r.onFinally)
+			if r.combinator != nil {
+				addOff(r.combinator.resultsArrOff)
+			}
+		}
+	}
+	for i := range vm.microtasks {
+		mt := &vm.microtasks[i]
+		addVal(mt.val)
+		addVal(mt.thenable)
+		addVal(mt.thenFn)
+		addVal(mt.reaction.onFulfilled)
+		addVal(mt.reaction.onRejected)
+		addVal(mt.reaction.onFinally)
+		if mt.reaction.combinator != nil {
+			addOff(mt.reaction.combinator.resultsArrOff)
+		}
+	}
+	for _, sf := range vm.suspended {
+		if sf == nil || sf.State == SuspendCompleted || sf.State == SuspendRunning {
+			continue
+		}
+		addOff(sf.ClosureOff)
+		addOff(sf.ConstsOff)
+		addVal(sf.ThisVal)
+		addVal(sf.DelegatedIter)
+		for _, lv := range sf.Locals {
+			addVal(lv)
+		}
+		for _, sv := range sf.OperandStack {
+			addVal(sv)
+		}
+		for i := range sf.Pending {
+			addVal(sf.Pending[i].val)
+		}
+	}
+	for i := range vm.pendingHostCalls {
+		for _, av := range vm.pendingHostCalls[i].Args {
+			addVal(av)
+		}
+	}
+	vm.gcRootsBuf = roots
+
+	vm.arena.Collect(roots, func(remap func(uint32) uint32) {
+		remapVal := func(v value.Value) value.Value {
+			if !v.IsRef() {
+				return v
+			}
+			return v.WithRefOffset(remap(v.RefOffset()))
+		}
+		for i := range vm.stack {
+			vm.stack[i] = remapVal(vm.stack[i])
+		}
+		for i := range vm.frames {
+			f := &vm.frames[i]
+			if f.closureOff != arena.NullOffset {
+				f.closureOff = remap(f.closureOff)
+			}
+			if f.constsOff != arena.NullOffset {
+				f.constsOff = remap(f.constsOff)
+			}
+			f.thisVal = remapVal(f.thisVal)
+			f.newObj = remapVal(f.newObj)
+			for j := range f.locals {
+				f.locals[j] = remapVal(f.locals[j])
+			}
+		}
+		for i := range vm.pending {
+			vm.pending[i].val = remapVal(vm.pending[i].val)
+		}
+		for _, p := range vm.pinnedVals {
+			*p = remapVal(*p)
+		}
+		for _, p := range vm.pinnedOffs {
+			if *p != arena.NullOffset {
+				*p = remap(*p)
+			}
+		}
+		for _, p := range atomPtrs {
+			if *p != arena.NullOffset {
+				*p = remap(*p)
+			}
+		}
+		// Remap Phase 4A roots.
+		vm.lastResult = remapVal(vm.lastResult)
+		remappedCombinators := make(map[*promiseCombinator]bool)
+		remapReaction := func(r *promiseReaction) {
+			r.onFulfilled = remapVal(r.onFulfilled)
+			r.onRejected = remapVal(r.onRejected)
+			r.onFinally = remapVal(r.onFinally)
+			if r.combinator != nil && !remappedCombinators[r.combinator] {
+				remappedCombinators[r.combinator] = true
+				if r.combinator.resultsArrOff != arena.NullOffset {
+					r.combinator.resultsArrOff = remap(r.combinator.resultsArrOff)
+				}
+			}
+		}
+		for _, pr := range vm.promises {
+			if pr == nil {
+				continue
+			}
+			if pr.objOff != arena.NullOffset {
+				pr.objOff = remap(pr.objOff)
+			}
+			pr.result = remapVal(pr.result)
+			for i := range pr.reactions {
+				remapReaction(&pr.reactions[i])
+			}
+		}
+		for i := range vm.microtasks {
+			mt := &vm.microtasks[i]
+			mt.val = remapVal(mt.val)
+			mt.thenable = remapVal(mt.thenable)
+			mt.thenFn = remapVal(mt.thenFn)
+			remapReaction(&mt.reaction)
+		}
+		for _, sf := range vm.suspended {
+			if sf == nil || sf.State == SuspendCompleted || sf.State == SuspendRunning {
+				continue
+			}
+			if sf.ClosureOff != arena.NullOffset {
+				sf.ClosureOff = remap(sf.ClosureOff)
+			}
+			if sf.ConstsOff != arena.NullOffset {
+				sf.ConstsOff = remap(sf.ConstsOff)
+			}
+			sf.ThisVal = remapVal(sf.ThisVal)
+			sf.DelegatedIter = remapVal(sf.DelegatedIter)
+			for j := range sf.Locals {
+				sf.Locals[j] = remapVal(sf.Locals[j])
+			}
+			for j := range sf.OperandStack {
+				sf.OperandStack[j] = remapVal(sf.OperandStack[j])
+			}
+			for j := range sf.Pending {
+				sf.Pending[j].val = remapVal(sf.Pending[j].val)
+			}
+		}
+		for i := range vm.pendingHostCalls {
+			for j := range vm.pendingHostCalls[i].Args {
+				vm.pendingHostCalls[i].Args[j] = remapVal(vm.pendingHostCalls[i].Args[j])
+			}
+		}
+	})
+}
+
+// ---- Fuel Metering & GC-Retrying Arena Wrappers ----
+
+func (vm *VM) chargeFuel(cost uint64) error {
+	vm.fuelUsed += cost
+	if vm.fuelUsed > vm.fuelLimit {
+		return libcm.ErrOutOfFuel
+	}
+	return nil
+}
+
+func (vm *VM) allocString(s string) (uint32, error) {
+	if err := vm.chargeFuel(1 + uint64(len(s))/32); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocString(s)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocString(s)
+	}
+	return off, err
+}
+
+func (vm *VM) internString(s string) (uint32, error) {
+	if err := vm.chargeFuel(1 + uint64(len(s))/32); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.InternString(s)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.InternString(s)
+	}
+	return off, err
+}
+
+func (vm *VM) allocObject(proto uint32) (uint32, error) {
+	if err := vm.chargeFuel(2); err != nil {
+		return arena.NullOffset, err
+	}
+	unpin := vm.pinOff(&proto)
+	defer unpin()
+	off, err := vm.arena.AllocObject(proto)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocObject(proto)
+	}
+	return off, err
+}
+
+func (vm *VM) allocArray(initialCap uint32) (uint32, error) {
+	if err := vm.chargeFuel(2 + uint64(initialCap)/8); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocArray(initialCap)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocArray(initialCap)
+	}
+	return off, err
+}
+
+func (vm *VM) allocValueArray(length uint32) (uint32, error) {
+	if err := vm.chargeFuel(1 + uint64(length)/8); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocValueArray(length)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocValueArray(length)
+	}
+	return off, err
+}
+
+func (vm *VM) allocValueArrayCap(length, capacity uint32) (uint32, error) {
+	if err := vm.chargeFuel(1 + uint64(capacity)/8); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocValueArrayCap(length, capacity)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocValueArrayCap(length, capacity)
+	}
+	return off, err
+}
+
+func (vm *VM) allocBoxCell(val value.Value) (uint32, error) {
+	if err := vm.chargeFuel(1); err != nil {
+		return arena.NullOffset, err
+	}
+	unpin := vm.pinVal(&val)
+	defer unpin()
+	off, err := vm.arena.AllocBoxCell(val)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocBoxCell(val)
+	}
+	return off, err
+}
+
+func (vm *VM) allocClosure(template, upvalues, proto uint32) (uint32, error) {
+	if err := vm.chargeFuel(2); err != nil {
+		return arena.NullOffset, err
+	}
+	u1 := vm.pinOff(&template)
+	defer u1()
+	u2 := vm.pinOff(&upvalues)
+	defer u2()
+	u3 := vm.pinOff(&proto)
+	defer u3()
+	off, err := vm.arena.AllocClosure(template, upvalues, proto)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocClosure(template, upvalues, proto)
+	}
+	return off, err
+}
+
+func (vm *VM) allocFuncTemplate(nameAtom, bytecode, constants, lineTable uint32, params, locals, upvals, flags uint16) (uint32, error) {
+	if err := vm.chargeFuel(2); err != nil {
+		return arena.NullOffset, err
+	}
+	u1 := vm.pinOff(&nameAtom)
+	defer u1()
+	u2 := vm.pinOff(&bytecode)
+	defer u2()
+	u3 := vm.pinOff(&constants)
+	defer u3()
+	u4 := vm.pinOff(&lineTable)
+	defer u4()
+	off, err := vm.arena.AllocFuncTemplate(nameAtom, bytecode, constants, lineTable, params, locals, upvals, flags)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocFuncTemplate(nameAtom, bytecode, constants, lineTable, params, locals, upvals, flags)
+	}
+	return off, err
+}
+
+func (vm *VM) objectSet(objOff, keyAtom uint32, val value.Value) error {
+	if err := vm.chargeFuel(1); err != nil {
+		return err
+	}
+	u1 := vm.pinOff(&objOff)
+	defer u1()
+	u2 := vm.pinOff(&keyAtom)
+	defer u2()
+	u3 := vm.pinVal(&val)
+	defer u3()
+	err := vm.arena.ObjectSet(objOff, keyAtom, val)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		err = vm.arena.ObjectSet(objOff, keyAtom, val)
+	}
+	return err
+}
+
+func (vm *VM) objectSetName(objOff uint32, name string, val value.Value) error {
+	u1 := vm.pinOff(&objOff)
+	defer u1()
+	u2 := vm.pinVal(&val)
+	defer u2()
+	keyAtom, err := vm.internString(name)
+	if err != nil {
+		return err
+	}
+	return vm.objectSet(objOff, keyAtom, val)
+}
+
+func (vm *VM) objectGetName(objOff uint32, name string) (value.Value, bool) {
+	if atom, ok := vm.lookupHotAtom(name); ok && atom != arena.NullOffset {
+		return vm.arena.ObjectGet(objOff, atom)
+	}
+	keyAtom, err := vm.internString(name)
+	if err != nil {
+		return value.Undefined(), false
+	}
+	return vm.arena.ObjectGet(objOff, keyAtom)
+}
+
+func (vm *VM) arrayPush(arrOff uint32, val value.Value) (uint32, error) {
+	if err := vm.chargeFuel(1); err != nil {
+		return 0, err
+	}
+	u1 := vm.pinOff(&arrOff)
+	defer u1()
+	u2 := vm.pinVal(&val)
+	defer u2()
+	n, err := vm.arena.ArrayPush(arrOff, val)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		n, err = vm.arena.ArrayPush(arrOff, val)
+	}
+	return n, err
+}
+
+func (vm *VM) arraySet(arrOff, idx uint32, val value.Value) error {
+	if err := vm.chargeFuel(1); err != nil {
+		return err
+	}
+	u1 := vm.pinOff(&arrOff)
+	defer u1()
+	u2 := vm.pinVal(&val)
+	defer u2()
+	err := vm.arena.ArraySet(arrOff, idx, val)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		err = vm.arena.ArraySet(arrOff, idx, val)
+	}
+	return err
+}
+
+// ---- Error Creation Helpers ----
+
+func (vm *VM) newErrorObject(kind string, msg string) (value.Value, error) {
+	var proto uint32
+	switch kind {
+	case "TypeError":
+		proto = vm.getWellKnown(wkTypeErrorProto)
+	case "RangeError":
+		proto = vm.getWellKnown(wkRangeErrorProto)
+	case "SyntaxError":
+		proto = vm.getWellKnown(wkSyntaxErrorProto)
+	case "ReferenceError":
+		proto = vm.getWellKnown(wkReferenceErrorProto)
+	default:
+		kind = "Error"
+		proto = vm.arena.GetRoot(arena.RootErrorProto)
+	}
+	objOff, err := vm.allocObject(proto)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	vm.arena.SetCellFlags(objOff, objFlagError)
+	unpin := vm.pinOff(&objOff)
+	defer unpin()
+
+	nameOff, err := vm.internString(kind)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(objOff, "name", value.StringRef(nameOff)); err != nil {
+		return value.Undefined(), err
+	}
+	msgOff, err := vm.allocString(msg)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(objOff, "message", value.StringRef(msgOff)); err != nil {
+		return value.Undefined(), err
+	}
+	stackStr := vm.formatStackTrace(kind, msg)
+	stackOff, err := vm.allocString(stackStr)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(objOff, "stack", value.StringRef(stackOff)); err != nil {
+		return value.Undefined(), err
+	}
+	return value.ObjectRef(objOff), nil
+}
+
+func (vm *VM) formatStackTrace(name, msg string) string {
+	var sb strings.Builder
+	sb.WriteString(name)
+	if msg != "" {
+		sb.WriteString(": ")
+		sb.WriteString(msg)
+	}
+	for i := len(vm.frames) - 1; i >= 0; i-- {
+		f := &vm.frames[i]
+		fnName := "<anonymous>"
+		if f.proto != nil && f.proto.Name != "" {
+			fnName = f.proto.Name
+		}
+		line := vm.lookupLine(f.proto, f.pc)
+		fmt.Fprintf(&sb, "\n    at %s (line %d)", fnName, line)
+	}
+	return sb.String()
+}
+
+func (vm *VM) lookupLine(proto *compiler.FuncProto, pc int) uint32 {
+	if proto == nil || len(proto.LineTable) == 0 {
+		return 0
+	}
+	var line uint32
+	for _, entry := range proto.LineTable {
+		if int(entry.PC) > pc {
+			break
+		}
+		line = entry.Line
+	}
+	return line
+}
+
+func (vm *VM) throwNewError(kind, msg string) error {
+	errVal, err := vm.newErrorObject(kind, msg)
+	if err != nil {
+		return err
+	}
+	return jsThrowSignal{val: errVal}
+}
+
+func (vm *VM) makeRuntimeError(thrown value.Value) *RuntimeError {
+	re := &RuntimeError{
+		Name:   "Error",
+		Thrown: thrown,
+	}
+	if thrown.IsObject() && vm.arena.CellKindOf(thrown.RefOffset()) == arena.KindObject {
+		off := thrown.RefOffset()
+		if nv, ok := vm.objectGetName(off, "name"); ok && !nv.IsUndefined() {
+			re.Name = vm.toStringNoAlloc(nv)
+		}
+		if mv, ok := vm.objectGetName(off, "message"); ok && !mv.IsUndefined() {
+			re.Message = vm.toStringNoAlloc(mv)
+		}
+		if sv, ok := vm.objectGetName(off, "stack"); ok && !sv.IsUndefined() {
+			re.Stack = vm.toStringNoAlloc(sv)
+		}
+	} else {
+		re.Message = vm.toStringNoAlloc(thrown)
+	}
+	return re
+}
+
+func isInternalKey(k string) bool {
+	return len(k) > 0 && k[0] == 0
+}
