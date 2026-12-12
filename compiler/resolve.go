@@ -75,7 +75,74 @@ func resolveUnit(unit *CompiledUnit) error {
 	if err := assignSlotsTree(unit.Main, &nextProtoID); err != nil {
 		return err
 	}
+	if unit.Module != nil {
+		if err := resolveModuleMeta(unit.Main, unit.Module); err != nil {
+			return err
+		}
+	}
 	return resolveFuncTree(unit.Main)
+}
+
+func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
+	if len(mainFn.scopes) == 0 {
+		return nil
+	}
+	root := mainFn.scopes[0]
+	for i := range mod.Imports {
+		imp := &mod.Imports[i]
+		if imp.Kind == ImportSideEffect {
+			continue
+		}
+		d, ok := root.decls[imp.LocalName]
+		if !ok {
+			return fmt.Errorf("%w: unresolved import binding %q", libcm.ErrSyntax, imp.LocalName)
+		}
+		imp.LocalSlot = d.slot
+		d.captured = true
+		if int(d.slot) < len(mainFn.CapturedLocals) {
+			mainFn.CapturedLocals[d.slot] = true
+		}
+		if int(d.slot) < len(mainFn.LocalTDZ) {
+			// Imported bindings inherit the target module's live BoxCell (which carries its own TDZ state).
+			mainFn.LocalTDZ[d.slot] = false
+		}
+	}
+
+	seenExports := make(map[string]struct{}, len(mod.Exports))
+	for i := range mod.Exports {
+		exp := &mod.Exports[i]
+		if exp.Kind != ExportStar {
+			if _, dup := seenExports[exp.ExportName]; dup {
+				return fmt.Errorf("%w: duplicate export %q", libcm.ErrSyntax, exp.ExportName)
+			}
+			seenExports[exp.ExportName] = struct{}{}
+		}
+		if exp.Kind == ExportLocal {
+			d, ok := root.decls[exp.LocalName]
+			if !ok {
+				return fmt.Errorf("%w: export %q is not defined", libcm.ErrSyntax, exp.LocalName)
+			}
+			exp.LocalSlot = d.slot
+			d.captured = true
+			if int(d.slot) < len(mainFn.CapturedLocals) {
+				mainFn.CapturedLocals[d.slot] = true
+			}
+		}
+	}
+
+	for _, hf := range mainFn.hoistedFuncs {
+		if hf.scopeID != 0 {
+			continue
+		}
+		if d, ok := root.decls[hf.name]; ok {
+			mod.HoistedFuncs = append(mod.HoistedFuncs, HoistedFuncExport{
+				LocalName: hf.name,
+				LocalSlot: d.slot,
+				ChildIdx:  hf.childIdx,
+			})
+		}
+	}
+	return nil
 }
 
 func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
@@ -154,6 +221,30 @@ func lookupInFuncScopes(fn *FuncProto, scopeID int, name string) *varDecl {
 func resolveName(fn *FuncProto, scopeID int, name string) (resolveKind, uint16, *varDecl, error) {
 	if d := lookupInFuncScopes(fn, scopeID, name); d != nil {
 		return resLocal, d.slot, d, nil
+	}
+	// Lazily materialize `arguments` binding on the nearest enclosing non-arrow function.
+	if name == "arguments" && fn.parent != nil && !fn.IsArrow {
+		if fn.ArgumentsSlot < 0 {
+			if int(fn.LocalCount) >= math.MaxUint16 {
+				return 0, 0, nil, fmt.Errorf("%w: too many local variables in %q", libcm.ErrSyntax, fn.Name)
+			}
+			slot := fn.LocalCount
+			fn.LocalCount++
+			fn.CapturedLocals = append(fn.CapturedLocals, false)
+			fn.LocalTDZ = append(fn.LocalTDZ, false)
+			fn.ArgumentsSlot = int32(slot)
+			decl := &varDecl{
+				name:    "arguments",
+				kind:    varVar,
+				scopeID: 0,
+				slot:    slot,
+				initPC:  -1,
+			}
+			fn.scopes[0].decls["arguments"] = decl
+			fn.scopes[0].declOrder = append(fn.scopes[0].declOrder, decl)
+		}
+		d := fn.scopes[0].decls["arguments"]
+		return resLocal, uint16(fn.ArgumentsSlot), d, nil
 	}
 	if fn.parent == nil {
 		return resGlobal, 0, nil, nil

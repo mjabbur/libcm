@@ -1399,10 +1399,6 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 			p.restore(cp)
 		}
 		name := p.cur.Lit
-		// Fail-closed rejection of `Proxy`
-		if name == "Proxy" {
-			return lhsInfo{}, p.unsupportedErr("'Proxy' is not supported")
-		}
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
 		}
@@ -1443,7 +1439,7 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		return lhsInfo{kind: lhsNone}, p.parseNewExpr()
 
 	case TokImport:
-		return lhsInfo{}, p.unsupportedErr("dynamic 'import()' is not supported")
+		return lhsInfo{kind: lhsNone}, p.parseDynamicImportExpr()
 
 	case TokClass:
 		return lhsInfo{kind: lhsNone}, p.parseClassExpr()
@@ -1468,6 +1464,7 @@ func (p *parser) parseTemplateLiteral() error {
 		if err := p.parseExpr(); err != nil {
 			return err
 		}
+		p.fn.emitOp(OpToString, exprLine)
 		p.fn.emitOp(OpAdd, exprLine)
 		switch p.cur.Kind {
 		case TokTemplateMiddle:
@@ -1716,9 +1713,6 @@ func (p *parser) parseObjectLiteral() error {
 				if !isIdent {
 					return p.syntaxErr("expected ':' after non-identifier property name")
 				}
-				if propName == "Proxy" {
-					return p.unsupportedErr("'Proxy' is not supported")
-				}
 				p.fn.emitOp(OpDup, propLine)
 				p.emitGetName(propName, p.curScopeID, propLine)
 				p.fn.emitU16(OpSetProp, cidx, propLine)
@@ -1776,9 +1770,6 @@ func (p *parser) parseNewExpr() error {
 	if calleeLHS.kind == lhsIdent {
 		if calleeLHS.name == "Function" {
 			return p.unsupportedErr("'new Function' is not supported")
-		}
-		if calleeLHS.name == "Proxy" {
-			return p.unsupportedErr("'new Proxy' is not supported")
 		}
 	}
 	// Optional TypeScript generic type arguments `new Map<string, number>()`

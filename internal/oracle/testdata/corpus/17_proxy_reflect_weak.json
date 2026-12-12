@@ -1,0 +1,36 @@
+{
+  "id": "17_proxy_reflect_weak",
+  "category": "stdlib",
+  "description": "Proxy traps, Proxy.revocable, Reflect.*, WeakMap/WeakSet, and Proxy with spread, Object.assign, Array.isArray, and for..of",
+  "mode": "js",
+  "source": "(() => {\n  const log = [];\n  const target = { a: 1, b: 2 };\n  const p = new Proxy(target, {\n    get(t, k, r) {\n      log.push(\"get:\" + String(k));\n      return Reflect.get(t, k, r);\n    },\n    set(t, k, v, r) {\n      log.push(\"set:\" + String(k));\n      return Reflect.set(t, k, v * 10, r);\n    },\n    has(t, k) {\n      return k === \"virtual\" || Reflect.has(t, k);\n    },\n    deleteProperty(t, k) {\n      log.push(\"del:\" + String(k));\n      return Reflect.deleteProperty(t, k);\n    }\n  });\n  p.c = 3;\n  const gotA = p.a;\n  const hasVirtual = \"virtual\" in p;\n  const delOk = delete p.b;\n\n  const { proxy: rev, revoke } = Proxy.revocable({ x: 7 }, {});\n  const beforeRevoke = rev.x;\n  revoke();\n  let revokedErr = false;\n  try {\n    void rev.x;\n  } catch (e) {\n    revokedErr = e instanceof TypeError;\n  }\n\n  const arrProxy = new Proxy([10, 20, 30], {\n    get(t, k, r) {\n      const v = Reflect.get(t, k, r);\n      return k !== \"length\" && typeof v === \"number\" ? v + 1 : v;\n    }\n  });\n  const isArr = Array.isArray(arrProxy);\n  const spreadArr = [...arrProxy];\n  const forOfArr = [];\n  for (const x of arrProxy) forOfArr.push(x);\n\n  const objProxy = new Proxy({ k1: \"v1\", k2: \"v2\" }, {\n    ownKeys() {\n      return [\"k1\", \"k2\", \"hidden\"];\n    },\n    getOwnPropertyDescriptor(t, k) {\n      if (k === \"hidden\") return { value: 0, enumerable: false, configurable: true };\n      return Reflect.getOwnPropertyDescriptor(t, k);\n    }\n  });\n  const spreadObj = { ...objProxy };\n  const assignedObj = Object.assign({ base: true }, objProxy);\n\n  const wm = new WeakMap();\n  const ws = new WeakSet();\n  const keyObj = { id: 1 };\n  const keySym = Symbol(\"weak\");\n  wm.set(keyObj, \"objVal\");\n  wm.set(keySym, \"symVal\");\n  ws.add(keyObj);\n  ws.add(keySym);\n\n  const refTarget = { n: 1 };\n  Object.preventExtensions(refTarget);\n  const refDefRejected = Reflect.defineProperty(refTarget, \"extra\", { value: 2 });\n  let refDefInvalidThrew = false;\n  try {\n    Reflect.defineProperty(refTarget, \"bad\", { get: 123 });\n  } catch (e) {\n    refDefInvalidThrew = e instanceof TypeError;\n  }\n\n  return {\n    gotA,\n    cVal: target.c,\n    hasVirtual,\n    delOk,\n    log,\n    beforeRevoke,\n    revokedErr,\n    isArr,\n    spreadArr,\n    forOfArr,\n    spreadObj,\n    assignedObj,\n    wmObj: wm.get(keyObj),\n    wmSym: wm.get(keySym),\n    wsHas: ws.has(keyObj) && ws.has(keySym),\n    refDefRejected,\n    refDefInvalidThrew\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "assignedObj": {
+        "base": true,
+        "k1": "v1",
+        "k2": "v2"
+      },
+      "beforeRevoke": 7,
+      "cVal": 30,
+      "delOk": true,
+      "forOfArr": [11, 21, 31],
+      "gotA": 1,
+      "hasVirtual": true,
+      "isArr": true,
+      "log": ["set:c", "get:a", "del:b"],
+      "refDefInvalidThrew": true,
+      "refDefRejected": false,
+      "revokedErr": true,
+      "spreadArr": [11, 21, 31],
+      "spreadObj": {
+        "k1": "v1",
+        "k2": "v2"
+      },
+      "wmObj": "objVal",
+      "wmSym": "symVal",
+      "wsHas": true
+    }
+  }
+}

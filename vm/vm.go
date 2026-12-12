@@ -49,6 +49,22 @@ func WithNowFn(fn func() time.Time) Option {
 	}
 }
 
+// ModuleResolver is an alias for libcm.ModuleResolver.
+type ModuleResolver = libcm.ModuleResolver
+
+// WithModuleResolver configures a host-injected ES module resolver on the VM.
+func WithModuleResolver(fn ModuleResolver) Option {
+	return func(v *VM) {
+		v.moduleResolver = fn
+	}
+}
+
+// SetModuleResolver sets or clears the host-injected ES module resolver on the VM.
+// Passing nil restores fail-closed behavior for ES modules.
+func (vm *VM) SetModuleResolver(fn ModuleResolver) {
+	vm.moduleResolver = fn
+}
+
 // WithUnhandledRejectionHandler registers a callback invoked at microtask
 // checkpoints whenever a rejected Promise has no rejection handler attached.
 // Each rejected Promise is reported at most once (preserved across snapshots).
@@ -76,6 +92,15 @@ const (
 	objFlagURL         uint16 = 1 << 13
 	objFlagURLParams   uint16 = 1 << 14
 	objFlagAsyncGen    uint16 = 1 << 15
+
+	// Array-only cell flags (KindArray only uses objFlagFrozen on bit 0).
+	arrFlagNonExtensible       uint16 = 1 << 1
+	arrFlagConcatSpreadableSet uint16 = 1 << 2
+	arrFlagConcatSpreadableVal uint16 = 1 << 3
+
+	// Proxy-only cell flags (stored in KindProxy CellHeader flags; bit 0 kept 0 so objFlagFrozen never collides).
+	proxyFlagCallable    uint16 = 1 << 1
+	proxyFlagConstructor uint16 = 1 << 2
 )
 
 // Well-known prototype & constructor slots stored inside the KindValueArray rooted at arena.RootUser0.
@@ -119,6 +144,8 @@ const (
 	wkSymToStringTag
 	wkSymToPrimitive
 	wkSymHasInstance
+	wkSymIsConcatSpreadable
+	wkArgumentsIterFn
 	// Phase A2: BigInt, AggregateError, AsyncGenerator, Binary Data, Web APIs
 	wkBigIntProto
 	wkBigIntCtor
@@ -147,6 +174,17 @@ const (
 	wkURLCtor
 	wkURLSearchParamsProto
 	wkURLSearchParamsCtor
+	// Phase A3.1: WeakMap, WeakSet, WeakRef, FinalizationRegistry, Proxy, Reflect
+	wkWeakMapProto
+	wkWeakMapCtor
+	wkWeakSetProto
+	wkWeakSetCtor
+	wkWeakRefProto
+	wkWeakRefCtor
+	wkFinalizationRegistryProto
+	wkFinalizationRegistryCtor
+	wkProxyCtor
+	wkReflectObj
 	wkCount
 )
 
@@ -179,6 +217,9 @@ const (
 	slotURLHref         = "\x00uhref"
 	slotURLParams       = "\x00uparams"
 	slotURLParamsOwner  = "\x00uowner"
+	slotWeakData        = "\x00wdata"
+	slotRevokeProxy     = "\x00rproxy"
+	slotNonExtensible   = "\x00noext"
 )
 
 // Iterator kinds stored in slotIterKind.
@@ -198,6 +239,7 @@ const (
 	iterKindURLParamsEntries
 	iterKindURLParamsKeys
 	iterKindURLParamsValues
+	iterKindArrayLike
 )
 
 const (
@@ -354,6 +396,7 @@ type VM struct {
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
 	promises             []*promiseRecord
 	microtasks           []microtask
+	pendingFinalizers    []arena.FinalizerEntry
 	suspended            []*SuspendedFrame
 	pendingHostCalls     []PendingHostCall
 	pendingRejectCheck   []int32
@@ -372,10 +415,17 @@ type VM struct {
 	resolveNativeID     int32
 	rejectNativeID      int32
 	finallyPassNativeID int32
+	revokeProxyNativeID int32
 	scriptHash          [32]byte
 	scriptMode          compiler.CompileMode
 	scriptProtoBase     uint32
 	hasScript           bool
+
+	// Phase A3.2: ES Module loader, cache & live bindings.
+	moduleResolver ModuleResolver
+	modules        map[string]*moduleRecord
+	modList        []*moduleRecord // insertion order for deterministic GC rooting
+	modBoxGetters  []uint32        // module namespace live-binding KindBoxCell offsets indexed by getter slot
 }
 
 // New creates a new VM instance with the given Config and initializes the core JS stdlib.
@@ -396,10 +446,12 @@ func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 		stack:        make([]value.Value, 0, 128),
 		tryStack:     make([]tryHandler, 0, 8),
 		pending:      make([]pendingCompletion, 0, 4),
-		unitCache:    make(map[string]cachedUnit),
-		regexCache:   make(map[string]*regexp.Regexp),
-		topPromiseID: -1,
-		lastResult:   value.Undefined(),
+		unitCache:      make(map[string]cachedUnit),
+		regexCache:     make(map[string]*regexp.Regexp),
+		moduleResolver: cfg.ModuleResolver,
+		modules:        make(map[string]*moduleRecord),
+		topPromiseID:   -1,
+		lastResult:     value.Undefined(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -985,6 +1037,27 @@ func (vm *VM) collectGC() {
 			addVal(av)
 		}
 	}
+	for i := range vm.pendingFinalizers {
+		addVal(vm.pendingFinalizers[i].Callback)
+		addVal(vm.pendingFinalizers[i].HeldValue)
+	}
+	for _, m := range vm.modList {
+		if m == nil {
+			continue
+		}
+		addOff(m.nsObjOff)
+		addOff(m.constsOff)
+		addVal(m.evalErrVal)
+		for _, lv := range m.locals {
+			addVal(lv)
+		}
+		for _, bOff := range m.exportBoxList {
+			addOff(bOff)
+		}
+	}
+	for _, bOff := range vm.modBoxGetters {
+		addOff(bOff)
+	}
 	vm.gcRootsBuf = roots
 
 	vm.arena.Collect(roots, func(remap func(uint32) uint32) {
@@ -1102,7 +1175,42 @@ func (vm *VM) collectGC() {
 				vm.pendingHostCalls[i].Args[j] = remapVal(vm.pendingHostCalls[i].Args[j])
 			}
 		}
+		for i := range vm.pendingFinalizers {
+			vm.pendingFinalizers[i].Callback = remapVal(vm.pendingFinalizers[i].Callback)
+			vm.pendingFinalizers[i].HeldValue = remapVal(vm.pendingFinalizers[i].HeldValue)
+		}
+		for _, m := range vm.modList {
+			if m == nil {
+				continue
+			}
+			if m.nsObjOff != arena.NullOffset {
+				m.nsObjOff = remap(m.nsObjOff)
+			}
+			if m.constsOff != arena.NullOffset {
+				m.constsOff = remap(m.constsOff)
+			}
+			m.evalErrVal = remapVal(m.evalErrVal)
+			for j := range m.locals {
+				m.locals[j] = remapVal(m.locals[j])
+			}
+			for j, bOff := range m.exportBoxList {
+				if bOff != arena.NullOffset {
+					m.exportBoxList[j] = remap(bOff)
+				}
+			}
+			for k, idx := range m.exportBoxIdx {
+				m.exportBoxes[k] = m.exportBoxList[idx]
+			}
+		}
+		for i, bOff := range vm.modBoxGetters {
+			if bOff != arena.NullOffset {
+				vm.modBoxGetters[i] = remap(bOff)
+			}
+		}
 	})
+	if drained := vm.arena.DrainFinalizers(); len(drained) > 0 {
+		vm.pendingFinalizers = append(vm.pendingFinalizers, drained...)
+	}
 }
 
 // ---- Fuel Metering & GC-Retrying Arena Wrappers ----

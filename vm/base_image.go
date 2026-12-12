@@ -25,6 +25,7 @@ type BaseImage struct {
 	resolveNativeID     int32
 	rejectNativeID      int32
 	finallyPassNativeID int32
+	revokeProxyNativeID int32
 }
 
 // ArenaBytes returns the size in bytes of the sealed base-image arena prefix.
@@ -57,6 +58,7 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 		resolveNativeID:     v.resolveNativeID,
 		rejectNativeID:      v.rejectNativeID,
 		finallyPassNativeID: v.finallyPassNativeID,
+		revokeProxyNativeID: v.revokeProxyNativeID,
 	}, nil
 }
 
@@ -98,6 +100,8 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 		atoms:               img.atoms,
 		unitCache:           make(map[string]cachedUnit),
 		regexCache:          make(map[string]*regexp.Regexp),
+		moduleResolver:      cfg.ModuleResolver,
+		modules:             make(map[string]*moduleRecord),
 		topPromiseID:        -1,
 		lastResult:          value.Undefined(),
 		stdlibNativeCount:   img.stdlibNativeCount,
@@ -105,6 +109,7 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 		resolveNativeID:     img.resolveNativeID,
 		rejectNativeID:      img.rejectNativeID,
 		finallyPassNativeID: img.finallyPassNativeID,
+		revokeProxyNativeID: img.revokeProxyNativeID,
 	}
 	for _, opt := range opts {
 		if opt != nil {

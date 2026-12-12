@@ -242,8 +242,8 @@ func (vm *VM) initArrayStdlib() error {
 	}
 
 	if err := vm.setMethod(ap, "concat", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "concat"); err != nil {
-			return value.Undefined(), err
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Array.prototype.concat called on null or undefined")
 		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
@@ -251,30 +251,67 @@ func (vm *VM) initArrayStdlib() error {
 			uA := vm.pinVal(&args[i])
 			defer uA()
 		}
-		resOff, err := vm.allocArray(vm.arena.ArrayLen(thisVal.RefOffset()))
+		resOff, err := vm.allocArray(4)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		uR := vm.pinOff(&resOff)
 		defer uR()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
-		for i := uint32(0); i < n; i++ {
-			if _, err := vm.arrayPush(resOff, vm.arena.ArrayGet(thisVal.RefOffset(), i)); err != nil {
-				return value.Undefined(), err
+
+		appendConcatItem := func(item value.Value) error {
+			uItem := vm.pinVal(&item)
+			defer uItem()
+			spreadable, err := vm.isConcatSpreadable(item)
+			if err != nil {
+				return err
 			}
-		}
-		for _, a := range args {
-			if a.IsObject() && vm.arena.CellKindOf(a.RefOffset()) == arena.KindArray {
-				an := vm.arena.ArrayLen(a.RefOffset())
+			if !spreadable {
+				_, err := vm.arrayPush(resOff, item)
+				return err
+			}
+			if item.IsObject() && vm.arena.CellKindOf(item.RefOffset()) == arena.KindArray {
+				an := vm.arena.ArrayLen(item.RefOffset())
 				for i := uint32(0); i < an; i++ {
-					if _, err := vm.arrayPush(resOff, vm.arena.ArrayGet(a.RefOffset(), i)); err != nil {
-						return value.Undefined(), err
+					if _, err := vm.arrayPush(resOff, vm.arena.ArrayGet(item.RefOffset(), i)); err != nil {
+						return err
 					}
 				}
-			} else {
-				if _, err := vm.arrayPush(resOff, a); err != nil {
-					return value.Undefined(), err
+				return nil
+			}
+			lenVal, err := vm.getPropertyAtom(item, vm.atoms.length)
+			if err != nil {
+				return err
+			}
+			lf, err := vm.toNumberVal(lenVal)
+			if err != nil {
+				return err
+			}
+			if math.IsNaN(lf) || lf <= 0 {
+				return nil
+			}
+			const maxConcatLen = 1 << 24
+			if math.IsInf(lf, 1) || lf > float64(maxConcatLen) {
+				return vm.throwNewError("RangeError", "Invalid array length")
+			}
+			n := uint32(math.Trunc(lf))
+			for i := uint32(0); i < n; i++ {
+				el, err := vm.getElem(item, value.Int32(int32(i)))
+				if err != nil {
+					return err
 				}
+				if _, err := vm.arrayPush(resOff, el); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		if err := appendConcatItem(thisVal); err != nil {
+			return value.Undefined(), err
+		}
+		for i := range args {
+			if err := appendConcatItem(args[i]); err != nil {
+				return value.Undefined(), err
 			}
 		}
 		return value.ObjectRef(resOff), nil
@@ -941,7 +978,15 @@ func (vm *VM) initArrayStdlib() error {
 		if len(args) == 0 || !args[0].IsObject() {
 			return value.Bool(false), nil
 		}
-		return value.Bool(vm.arena.CellKindOf(args[0].RefOffset()) == arena.KindArray), nil
+		cur := args[0].RefOffset()
+		for vm.arena.CellKindOf(cur) == arena.KindProxy {
+			targetOff, _, err := vm.proxyParts(cur, "Array.isArray")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			cur = targetOff
+		}
+		return value.Bool(vm.arena.CellKindOf(cur) == arena.KindArray), nil
 	}); err != nil {
 		return err
 	}
@@ -1041,8 +1086,39 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
+	// Register shared array-like values iterator used by `arguments[Symbol.iterator]`.
+	argsIterFn, err := vm.registerNative("values", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		return vm.newIteratorObject(iterKindArrayLike, thisVal, 0, value.Undefined())
+	})
+	if err != nil {
+		return err
+	}
+	vm.setWellKnown(wkArgumentsIterFn, argsIterFn)
+
 	g := vm.arena.GetRoot(arena.RootGlobalObject)
 	return vm.objectSetName(g, "Array", value.ObjectRef(ctorOff))
+}
+
+func (vm *VM) isConcatSpreadable(v value.Value) (bool, error) {
+	if !v.IsObject() {
+		return false, nil
+	}
+	uV := vm.pinVal(&v)
+	defer uV()
+	sym := vm.getWellKnown(wkSymIsConcatSpreadable)
+	if sym != arena.NullOffset {
+		spreadable, err := vm.getPropertyAtom(v, sym)
+		if err != nil {
+			return false, err
+		}
+		if !spreadable.IsUndefined() {
+			return vm.isTruthy(spreadable), nil
+		}
+	}
+	return vm.arena.CellKindOf(v.RefOffset()) == arena.KindArray, nil
 }
 
 func (vm *VM) flattenInto(resOff *uint32, src value.Value, depth int) error {

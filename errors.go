@@ -39,4 +39,7 @@ var (
 
 	// ErrSnapshotMismatch is returned when restoring a snapshot against a mismatched script source or missing host binding.
 	ErrSnapshotMismatch = errors.New("libcm: snapshot mismatch")
+
+	// ErrSnapshotUnsupported is returned when attempting to snapshot VM state that is not supported (e.g., loaded ES modules).
+	ErrSnapshotUnsupported = errors.New("libcm: snapshot unsupported")
 )

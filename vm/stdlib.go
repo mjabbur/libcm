@@ -70,6 +70,7 @@ func (vm *VM) initStdlib() error {
 		slotPromiseID, slotAlreadyResolved, slotGenID,
 		slotAsyncGenQueue, slotBufData, slotViewBuf, slotViewOff, slotViewLen, slotViewKind,
 		slotURLHref, slotURLParams, slotURLParamsOwner,
+		slotWeakData, slotRevokeProxy, slotNonExtensible,
 		"name", "message", "stack", "prototype", "length", "lastIndex", "size",
 		"value", "writable", "enumerable", "configurable", "constructor", "index", "input",
 	}
@@ -210,6 +211,18 @@ func (vm *VM) initStdlib() error {
 	if err := allocProto(wkURLSearchParamsProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
 		return err
 	}
+	if err := allocProto(wkWeakMapProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkWeakSetProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkWeakRefProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkFinalizationRegistryProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
 
 	// Global object.
 	globalObj, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
@@ -258,6 +271,12 @@ func (vm *VM) initStdlib() error {
 		return err
 	}
 	if err := vm.initWebStdlib(); err != nil {
+		return err
+	}
+	if err := vm.initWeakStdlib(); err != nil {
+		return err
+	}
+	if err := vm.initProxyReflectStdlib(); err != nil {
 		return err
 	}
 
@@ -320,6 +339,11 @@ func (vm *VM) initStdlib() error {
 		vm.getWellKnown(wkTextDecoderProto),
 		vm.getWellKnown(wkURLProto),
 		vm.getWellKnown(wkURLSearchParamsProto),
+		vm.getWellKnown(wkWeakMapProto),
+		vm.getWellKnown(wkWeakSetProto),
+		vm.getWellKnown(wkWeakRefProto),
+		vm.getWellKnown(wkFinalizationRegistryProto),
+		vm.getWellKnown(wkReflectObj),
 	}
 	for _, p := range protosToFreeze {
 		if p != arena.NullOffset {
@@ -334,6 +358,7 @@ func (vm *VM) initStdlib() error {
 	vm.resolveNativeID = vm.registerInternalNativeID("resolve")
 	vm.rejectNativeID = vm.registerInternalNativeID("reject")
 	vm.finallyPassNativeID = vm.registerInternalNativeID("finallyPass")
+	vm.revokeProxyNativeID = vm.registerInternalNativeID("revokeProxy")
 	vm.stdlibNativeCount = uint32(len(vm.natives))
 
 	// Reset fuel counter after stdlib bootstrap so user script gets its full FuelLimit.

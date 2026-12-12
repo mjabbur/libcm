@@ -1,0 +1,19 @@
+{
+  "id": "18_arguments_labels_symbols",
+  "category": "control-flow",
+  "description": "arguments in functions/arrows/rest, labeled break/continue with try/finally, and Symbol.toPrimitive/hasInstance/isConcatSpreadable",
+  "mode": "js",
+  "source": "(() => {\n  function sumArgs(a) {\n    const inner = () => arguments.length;\n    let total = 0;\n    for (let i = 0; i < arguments.length; i++) total += arguments[i];\n    return [total, inner(), a];\n  }\n  function withRest(first, ...rest) {\n    return [arguments.length, first, rest.length];\n  }\n\n  const trace = [];\n  outer: for (let i = 0; i < 3; i++) {\n    try {\n      for (let j = 0; j < 3; j++) {\n        if (i === 1 && j === 1) continue outer;\n        if (i === 2 && j === 0) break outer;\n        trace.push(i + \":\" + j);\n      }\n    } finally {\n      trace.push(\"fin:\" + i);\n    }\n  }\n\n  const primKey = {\n    [Symbol.toPrimitive](hint) {\n      return hint === \"string\" ? \"dynKey\" : 42;\n    }\n  };\n  const bag = { dynKey: \"hit\" };\n  const computedHit = bag[primKey];\n  const numericPrim = +primKey;\n\n  class Even {\n    static [Symbol.hasInstance](x) {\n      return typeof x === \"number\" && x % 2 === 0;\n    }\n  }\n  const instEven = (4 instanceof Even) && !(5 instanceof Even);\n\n  const nonSpread = [1, 2];\n  nonSpread[Symbol.isConcatSpreadable] = false;\n  const spreadLike = { 0: \"x\", 1: \"y\", length: 2, [Symbol.isConcatSpreadable]: true };\n  const concatted = [0].concat(nonSpread, spreadLike);\n\n  return {\n    sumRes: sumArgs(10, 20, 30),\n    restRes: withRest(1, 2, 3, 4),\n    trace,\n    computedHit,\n    numericPrim,\n    instEven,\n    concatted\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "computedHit": "hit",
+      "concatted": [0, [1, 2], "x", "y"],
+      "instEven": true,
+      "numericPrim": 42,
+      "restRes": [4, 1, 3],
+      "sumRes": [60, 3, 10],
+      "trace": ["0:0", "0:1", "0:2", "fin:0", "1:0", "fin:1", "fin:2"]
+    }
+  }
+}

@@ -178,12 +178,17 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 		len(vm.tryStack) != 0 ||
 		len(vm.pending) != 0 ||
 		len(vm.microtasks) != 0 ||
+		len(vm.pendingFinalizers) != 0 ||
 		len(vm.pinnedVals) != 0 ||
 		len(vm.pinnedOffs) != 0 ||
 		vm.nestingDepth != 0 {
 		return nil, fmt.Errorf("%w: status=%s frames=%d stack=%d microtasks=%d pins=%d/%d depth=%d",
 			libcm.ErrNotIdle, vm.status, len(vm.frames), len(vm.stack), len(vm.microtasks),
 			len(vm.pinnedVals), len(vm.pinnedOffs), vm.nestingDepth)
+	}
+
+	if len(vm.modules) > 0 || len(vm.modBoxGetters) > 0 {
+		return nil, fmt.Errorf("%w: snapshots are not supported when ES modules are loaded", libcm.ErrSnapshotUnsupported)
 	}
 
 	// Capture registered host functions (everything after stdlib natives).
@@ -493,12 +498,13 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			return k == arena.KindBigInt
 		}
 		if v.IsObject() {
-			return k == arena.KindObject || k == arena.KindArray || k == arena.KindClosure
+			return k == arena.KindObject || k == arena.KindArray || k == arena.KindClosure || k == arena.KindProxy
 		}
 		if v.IsInternal() {
 			switch k {
 			case arena.KindValueArray, arena.KindByteArray, arena.KindPropTable, arena.KindBoxCell,
-				arena.KindFuncTemplate, arena.KindFrameSlice, arena.KindHostCall, arena.KindAccessor:
+				arena.KindFuncTemplate, arena.KindFrameSlice, arena.KindHostCall, arena.KindAccessor,
+				arena.KindWeakMap, arena.KindWeakSet, arena.KindWeakRef, arena.KindFinalizationRegistry:
 				return true
 			default:
 				return false

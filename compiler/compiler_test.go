@@ -68,7 +68,7 @@ func TestCorpusCompilation(t *testing.T) {
 				Filename: tc.ID,
 			}
 			unit, err := compiler.Compile(tc.Source, opts)
-			if tc.Expect.Kind == oracle.ExpectValue {
+			if tc.Expect.Kind == oracle.ExpectValue || tc.Expect.ErrorKind == oracle.ErrorRuntime {
 				positiveCount++
 				if err != nil {
 					t.Fatalf("expected clean compile for %s, got error: %v", tc.ID, err)
@@ -118,11 +118,6 @@ func TestFailClosedRejections(t *testing.T) {
 		{"function_call", `Function("return 1")()`},
 		{"function_opt_call", `Function?.("return 1")()`},
 		{"with_stmt", `with ({ a: 1 }) { a; }`},
-		{"new_proxy", `new Proxy({}, {})`},
-		{"proxy_ident", `const p = Proxy;`},
-		{"runtime_import", `import { x } from "mod";`},
-		{"runtime_export", `export const x = 1;`},
-		{"dynamic_import", `const m = import("./mod.js");`},
 		{"using_decl", `using res = getResource();`},
 		{"await_using_decl", `async function f() { await using res = getResource(); }`},
 		{"decorator", `@sealed const x = 1;`},

@@ -52,7 +52,11 @@ func TestCorpusEndToEnd(t *testing.T) {
 			})
 
 			if tc.Category == "fail-closed" {
-				if !errors.Is(err, libcm.ErrUnsupportedSyntax) {
+				if tc.Expect.ErrorKind == oracle.ErrorRuntime {
+					if !errors.Is(err, libcm.ErrRuntime) {
+						t.Fatalf("expected ErrRuntime for fail-closed case %s, got err=%v val=%v", tc.ID, err, val)
+					}
+				} else if !errors.Is(err, libcm.ErrUnsupportedSyntax) {
 					t.Fatalf("expected ErrUnsupportedSyntax for fail-closed case %s, got err=%v val=%v", tc.ID, err, val)
 				}
 				negPassed++
@@ -80,8 +84,8 @@ func TestCorpusEndToEnd(t *testing.T) {
 		})
 	}
 
-	if posPassed != 11 || negPassed != 5 {
-		t.Fatalf("expected 11 positive + 5 negative corpus cases, got %d pos + %d neg", posPassed, negPassed)
+	if posPassed != 15 || negPassed != 4 {
+		t.Fatalf("expected 15 positive + 4 negative corpus cases, got %d pos + %d neg", posPassed, negPassed)
 	}
 }
 

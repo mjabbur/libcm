@@ -68,9 +68,14 @@ const (
 	KindClosure      CellKind = 11
 	KindFrameSlice   CellKind = 12
 	KindHostCall     CellKind = 13
-	KindSymbol       CellKind = 14
-	KindAccessor     CellKind = 15
-	KindBigInt       CellKind = 16
+	KindSymbol               CellKind = 14
+	KindAccessor             CellKind = 15
+	KindBigInt               CellKind = 16
+	KindWeakMap              CellKind = 17
+	KindWeakSet              CellKind = 18
+	KindWeakRef              CellKind = 19
+	KindFinalizationRegistry CellKind = 20
+	KindProxy                CellKind = 21
 )
 
 // RootSlot identifies a traced root slot inside the fixed KindRoots cell at offset 0.
@@ -102,6 +107,12 @@ type fwdEntry struct {
 	size   uint32
 }
 
+// FinalizerEntry holds a collected FinalizationRegistry callback and its held value.
+type FinalizerEntry struct {
+	Callback  value.Value
+	HeldValue value.Value
+}
+
 // Arena is a single contiguous byte-slice heap bounded by a hard memory limit.
 // All heap references are 8-byte-aligned uint32 offsets into buf.
 type Arena struct {
@@ -114,9 +125,14 @@ type Arena struct {
 	gcCount     uint64
 
 	// Reusable GC scratch slices to avoid per-collection Go heap churn.
-	gcWork    []uint32
-	gcFwd     []fwdEntry
-	gcPageIdx []uint32
+	gcWork       []uint32
+	gcFwd        []fwdEntry
+	gcPageIdx    []uint32
+	gcWeakMaps   []uint32
+	gcWeakSets   []uint32
+	gcWeakRefs   []uint32
+	gcFinRegs    []uint32
+	gcFinalizers []FinalizerEntry
 }
 
 // New creates a new Arena with the given hard memoryLimit (must be >= MinMemoryLimit).

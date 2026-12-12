@@ -626,7 +626,18 @@ func (vm *VM) initStringStdlib() error {
 			}
 			return value.StringRef(off), nil
 		}
-		off, err := vm.allocString(vm.toStringNoAlloc(args[0]))
+		if args[0].IsSymbol() {
+			off, err := vm.allocString(vm.symbolToString(args[0].RefOffset()))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		s, err := vm.toStringVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		off, err := vm.allocString(s)
 		if err != nil {
 			return value.Undefined(), err
 		}

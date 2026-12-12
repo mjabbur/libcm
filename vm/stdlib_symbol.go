@@ -65,11 +65,16 @@ func (vm *VM) initSymbolStdlib() error {
 	if err != nil {
 		return err
 	}
+	symIsConcatSpreadable, err := vm.allocWellKnownSymbol(wkSymIsConcatSpreadable, "Symbol.isConcatSpreadable")
+	if err != nil {
+		return err
+	}
 	_ = symIter
 	_ = symAsyncIter
 	_ = symToStringTag
 	_ = symToPrimitive
 	_ = symHasInstance
+	_ = symIsConcatSpreadable
 
 	sp := vm.getWellKnown(wkSymbolProto)
 	uSp := vm.pinOff(&sp)
@@ -187,6 +192,7 @@ func (vm *VM) initSymbolStdlib() error {
 		{"toStringTag", wkSymToStringTag},
 		{"toPrimitive", wkSymToPrimitive},
 		{"hasInstance", wkSymHasInstance},
+		{"isConcatSpreadable", wkSymIsConcatSpreadable},
 	}
 	for _, ws := range wkSyms {
 		ka, err := vm.internString(ws.name)
@@ -302,7 +308,11 @@ func (vm *VM) initBuiltinIterators() error {
 
 	// Array.prototype[Symbol.iterator]
 	arrIterFn, err := vm.registerNative("[Symbol.iterator]", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		it, err := vm.newIteratorObject(iterKindArray, thisVal, 0, value.Undefined())
+		kind := iterKindArrayLike
+		if thisVal.IsObject() && vm.arena.CellKindOf(thisVal.RefOffset()) == arena.KindArray {
+			kind = iterKindArray
+		}
+		it, err := vm.newIteratorObject(kind, thisVal, 0, value.Undefined())
 		if err != nil {
 			return value.Undefined(), err
 		}

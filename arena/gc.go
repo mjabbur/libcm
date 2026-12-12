@@ -49,6 +49,11 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 
 	// ---- Pass 1: Iterative Mark ----
 	work := a.gcWork[:0]
+	a.gcWeakMaps = a.gcWeakMaps[:0]
+	a.gcWeakSets = a.gcWeakSets[:0]
+	a.gcWeakRefs = a.gcWeakRefs[:0]
+	a.gcFinRegs = a.gcFinRegs[:0]
+
 	markOff := func(off uint32) {
 		if off < compactStart || off >= a.top {
 			return
@@ -63,6 +68,15 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		if v.IsRef() {
 			markOff(v.RefOffset())
 		}
+	}
+	isLiveRef := func(off uint32) bool {
+		if off == NullOffset {
+			return false
+		}
+		if off < compactStart {
+			return true
+		}
+		return off < a.top && a.isMarked(off)
 	}
 
 	// Seed from KindRoots at offset 0.
@@ -79,19 +93,145 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		cur += sz
 	}
 
+	// Seed from any already-queued finalizers not yet drained.
+	for i := range a.gcFinalizers {
+		markVal(a.gcFinalizers[i].Callback)
+		markVal(a.gcFinalizers[i].HeldValue)
+	}
+
 	// Seed from caller-supplied extraRoots.
 	for _, off := range extraRoots {
 		markOff(off)
 	}
 
+	drainWork := func() {
+		for len(work) > 0 {
+			last := len(work) - 1
+			off := work[last]
+			work = work[:last]
+			a.traceCell(off, markOff, markVal)
+		}
+	}
+
 	// Drain worklist iteratively (zero recursion).
-	for len(work) > 0 {
-		last := len(work) - 1
-		off := work[last]
-		work = work[:last]
-		a.traceCell(off, markOff, markVal)
+	drainWork()
+
+	// Ephemeron fixed-point loop for WeakMap:
+	// If a live WeakMap contains a key that is live, mark its associated value
+	// and drain the worklist (which may mark further keys or WeakMaps).
+	for len(a.gcWeakMaps) > 0 {
+		changed := false
+		for i := 0; i < len(a.gcWeakMaps); i++ {
+			wmOff := a.gcWeakMaps[i]
+			n := a.getU32(wmOff + wmCountOff)
+			base := wmOff + wmDataOff
+			for j := uint32(0); j < n; j++ {
+				eOff := base + j*wmEntrySize
+				k := a.getVal(eOff)
+				if !k.IsRef() || !isLiveRef(k.RefOffset()) {
+					continue
+				}
+				v := a.getVal(eOff + 8)
+				if v.IsRef() && !isLiveRef(v.RefOffset()) {
+					markVal(v)
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+		drainWork()
 	}
 	a.gcWork = work[:0]
+
+	// ---- Post-Mark Weak Reference Processing ----
+	// Drop dead entries from WeakMaps, WeakSets, clear dead WeakRefs, and enqueue
+	// FinalizationRegistry callbacks for collected targets.
+	for _, wmOff := range a.gcWeakMaps {
+		n := a.getU32(wmOff + wmCountOff)
+		base := wmOff + wmDataOff
+		var writeIdx uint32
+		for i := uint32(0); i < n; i++ {
+			eOff := base + i*wmEntrySize
+			k := a.getVal(eOff)
+			if k.IsRef() && isLiveRef(k.RefOffset()) {
+				if writeIdx != i {
+					dstOff := base + writeIdx*wmEntrySize
+					a.putVal(dstOff, k)
+					a.putVal(dstOff+8, a.getVal(eOff+8))
+				}
+				writeIdx++
+			}
+		}
+		if writeIdx < n {
+			clear(a.buf[base+writeIdx*wmEntrySize : base+n*wmEntrySize])
+			a.putU32(wmOff+wmCountOff, writeIdx)
+		}
+	}
+	for _, wsOff := range a.gcWeakSets {
+		n := a.getU32(wsOff + wsCountOff)
+		base := wsOff + wsDataOff
+		var writeIdx uint32
+		for i := uint32(0); i < n; i++ {
+			eOff := base + i*wsEntrySize
+			k := a.getVal(eOff)
+			if k.IsRef() && isLiveRef(k.RefOffset()) {
+				if writeIdx != i {
+					a.putVal(base+writeIdx*wsEntrySize, k)
+				}
+				writeIdx++
+			}
+		}
+		if writeIdx < n {
+			clear(a.buf[base+writeIdx*wsEntrySize : base+n*wsEntrySize])
+			a.putU32(wsOff+wsCountOff, writeIdx)
+		}
+	}
+	for _, wrOff := range a.gcWeakRefs {
+		t := a.getVal(wrOff + wrTargetOff)
+		if t.IsRef() && !isLiveRef(t.RefOffset()) {
+			a.putVal(wrOff+wrTargetOff, value.Undefined())
+		}
+	}
+	for _, frOff := range a.gcFinRegs {
+		cb := a.getVal(frOff + frCallbackOff)
+		n := a.getU32(frOff + frCountOff)
+		base := frOff + frDataOff
+		var writeIdx uint32
+		for i := uint32(0); i < n; i++ {
+			eOff := base + i*frEntrySize
+			t := a.getVal(eOff)
+			if t.IsRef() && !isLiveRef(t.RefOffset()) {
+				// Target was collected: enqueue (callback, heldValue) and drop entry.
+				hv := a.getVal(eOff + 8)
+				a.gcFinalizers = append(a.gcFinalizers, FinalizerEntry{
+					Callback:  cb,
+					HeldValue: hv,
+				})
+				continue
+			}
+			// Target survived; clear unregisterToken if it was collected.
+			tok := a.getVal(eOff + 16)
+			if tok.IsRef() && !isLiveRef(tok.RefOffset()) {
+				tok = value.Undefined()
+				a.putVal(eOff+16, tok)
+			}
+			if writeIdx != i {
+				dstOff := base + writeIdx*frEntrySize
+				copy(a.buf[dstOff:dstOff+frEntrySize], a.buf[eOff:eOff+frEntrySize])
+			}
+			writeIdx++
+		}
+		if writeIdx < n {
+			clear(a.buf[base+writeIdx*frEntrySize : base+n*frEntrySize])
+			a.putU32(frOff+frCountOff, writeIdx)
+		}
+	}
+	a.gcWeakMaps = a.gcWeakMaps[:0]
+	a.gcWeakSets = a.gcWeakSets[:0]
+	a.gcWeakRefs = a.gcWeakRefs[:0]
+	a.gcFinRegs = a.gcFinRegs[:0]
 
 	// ---- Pass 2: Compute Forwarding Offsets ----
 	fwd := a.gcFwd[:0]
@@ -195,6 +335,12 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		a.updateCell(fwd[i].oldOff, remap, remapVal)
 	}
 
+	// Rewrite pending FinalizationRegistry entries.
+	for i := range a.gcFinalizers {
+		a.gcFinalizers[i].Callback = remapVal(a.gcFinalizers[i].Callback)
+		a.gcFinalizers[i].HeldValue = remapVal(a.gcFinalizers[i].HeldValue)
+	}
+
 	// Rewrite caller-held roots.
 	if updateExtra != nil {
 		updateExtra(remap)
@@ -277,6 +423,24 @@ func (a *Arena) traceCell(off uint32, markOff func(uint32), markVal func(value.V
 	case KindAccessor:
 		markOff(a.getU32(off + accGetterOff))
 		markOff(a.getU32(off + accSetterOff))
+	case KindWeakMap:
+		a.gcWeakMaps = append(a.gcWeakMaps, off)
+	case KindWeakSet:
+		a.gcWeakSets = append(a.gcWeakSets, off)
+	case KindWeakRef:
+		a.gcWeakRefs = append(a.gcWeakRefs, off)
+	case KindFinalizationRegistry:
+		a.gcFinRegs = append(a.gcFinRegs, off)
+		markVal(a.getVal(off + frCallbackOff))
+		n := a.getU32(off + frCountOff)
+		base := off + frDataOff
+		for i := uint32(0); i < n; i++ {
+			// heldValue is strongly referenced; target and token are weak.
+			markVal(a.getVal(base + i*frEntrySize + 8))
+		}
+	case KindProxy:
+		markOff(a.getU32(off + proxyTargetOff))
+		markOff(a.getU32(off + proxyHandlerOff))
 	case KindFree, KindString, KindByteArray, KindBigInt:
 		// Leaf cells: no outgoing references.
 	}
@@ -342,6 +506,36 @@ func (a *Arena) updateCell(off uint32, remap func(uint32) uint32, remapVal func(
 	case KindAccessor:
 		a.putU32(off+accGetterOff, remap(a.getU32(off+accGetterOff)))
 		a.putU32(off+accSetterOff, remap(a.getU32(off+accSetterOff)))
+	case KindWeakMap:
+		n := a.getU32(off + wmCountOff)
+		base := off + wmDataOff
+		for i := uint32(0); i < n; i++ {
+			eOff := base + i*wmEntrySize
+			a.putVal(eOff, remapVal(a.getVal(eOff)))
+			a.putVal(eOff+8, remapVal(a.getVal(eOff+8)))
+		}
+	case KindWeakSet:
+		n := a.getU32(off + wsCountOff)
+		base := off + wsDataOff
+		for i := uint32(0); i < n; i++ {
+			eOff := base + i*wsEntrySize
+			a.putVal(eOff, remapVal(a.getVal(eOff)))
+		}
+	case KindWeakRef:
+		a.putVal(off+wrTargetOff, remapVal(a.getVal(off+wrTargetOff)))
+	case KindFinalizationRegistry:
+		a.putVal(off+frCallbackOff, remapVal(a.getVal(off+frCallbackOff)))
+		n := a.getU32(off + frCountOff)
+		base := off + frDataOff
+		for i := uint32(0); i < n; i++ {
+			eOff := base + i*frEntrySize
+			a.putVal(eOff, remapVal(a.getVal(eOff)))
+			a.putVal(eOff+8, remapVal(a.getVal(eOff+8)))
+			a.putVal(eOff+16, remapVal(a.getVal(eOff+16)))
+		}
+	case KindProxy:
+		a.putU32(off+proxyTargetOff, remap(a.getU32(off+proxyTargetOff)))
+		a.putU32(off+proxyHandlerOff, remap(a.getU32(off+proxyHandlerOff)))
 	case KindFree, KindString, KindByteArray, KindBigInt:
 		// Leaf cells: no outgoing references.
 	}

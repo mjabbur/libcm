@@ -178,6 +178,10 @@ const (
 	OpAsyncIterNext // (asyncIter) -> nextPromise
 	OpIterResult    // (resultObj) -> (val, done)
 
+	// Phase A3.2: Well-known Symbol conversions & Dynamic ES import()
+	OpToString      // (val) -> string (invokes ToPrimitive("string"), throws on Symbol)
+	OpImportDynamic // (specifier) -> promise
+
 	opMax
 )
 
@@ -315,6 +319,8 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpGetAsyncIter:       {"GET_ASYNC_ITER", FmtNone},
 	OpAsyncIterNext:      {"ASYNC_ITER_NEXT", FmtNone},
 	OpIterResult:         {"ITER_RESULT", FmtNone},
+	OpToString:           {"TO_STRING", FmtNone},
+	OpImportDynamic:      {"IMPORT_DYNAMIC", FmtNone},
 }
 
 // Info returns the static metadata for op.
@@ -413,6 +419,8 @@ type FuncProto struct {
 	IsArrow        bool
 	IsClassCtor    bool
 	IsDerivedCtor  bool
+	ArgumentsSlot  int32  // local slot for `arguments` object, or -1 if unused
+	ModuleID       string // logical referrer ID for modules (used by dynamic import())
 	Code           []byte
 	Consts         []ConstValue
 	Upvalues       []UpvalueDesc
@@ -433,18 +441,74 @@ type FuncProto struct {
 	parentScopeID int
 }
 
+// ImportKind classifies a static ES import binding.
+type ImportKind uint8
+
+const (
+	ImportNamed     ImportKind = iota // import { imported as local } from "spec" (or default)
+	ImportNamespace                   // import * as local from "spec"
+	ImportSideEffect                  // import "spec"
+)
+
+// ImportEntry describes a single static ES import binding or side-effect dependency.
+type ImportEntry struct {
+	Specifier  string     // module specifier string
+	Kind       ImportKind // named, namespace, or side-effect
+	ImportName string     // exported name in target ("default" for default import; "" for namespace/side-effect)
+	LocalName  string     // local binding name in this module ("" for side-effect)
+	LocalSlot  uint16     // resolved local slot in Main FuncProto (populated by resolve.go)
+}
+
+// ExportKind classifies a static ES export entry.
+type ExportKind uint8
+
+const (
+	ExportLocal     ExportKind = iota // export const/let/var/function/class/default/{ local as export }
+	ExportReexport                    // export { importName as exportName } from "spec"
+	ExportStar                        // export * from "spec"
+	ExportStarAs                      // export * as exportName from "spec"
+)
+
+// ExportEntry describes a single static ES export or re-export entry.
+type ExportEntry struct {
+	Kind       ExportKind
+	ExportName string // exported name ("default" for default export; "" for ExportStar)
+	LocalName  string // local binding name in this module (for ExportLocal)
+	LocalSlot  uint16 // resolved local slot in Main FuncProto (populated by resolve.go)
+	Specifier  string // target module specifier (for re-exports)
+	ImportName string // exported name in target module (for ExportReexport)
+}
+
+// HoistedFuncExport records a top-level function declaration in a module so the
+// VM can pre-instantiate its closure during module instantiation (supporting cyclic calls).
+type HoistedFuncExport struct {
+	LocalName string
+	LocalSlot uint16
+	ChildIdx  uint16
+}
+
+// ModuleMeta holds static ES module dependency and binding metadata for a CompiledUnit.
+type ModuleMeta struct {
+	Dependencies []string            // unique static module specifiers in source order
+	Imports      []ImportEntry       // static import bindings
+	Exports      []ExportEntry       // static export & re-export entries
+	HoistedFuncs []HoistedFuncExport // top-level function declarations for instantiation-time hoisting
+}
+
 // CompiledUnit is the top-level output of Compile.
 type CompiledUnit struct {
 	Mode     CompileMode
 	Filename string
 	Main     *FuncProto
+	Module   *ModuleMeta // non-nil when top-level source uses static import/export
 }
 
 // newFuncProto creates an initialized FuncProto.
 func newFuncProto(name string, parent *FuncProto) *FuncProto {
 	fn := &FuncProto{
-		Name:          name,
-		parent:        parent,
+		Name:           name,
+		ArgumentsSlot:  -1,
+		parent:         parent,
 		constStrMap:    make(map[string]uint16),
 		constFloatMap:  make(map[uint64]uint16),
 		constBigIntMap: make(map[string]uint16),
@@ -653,7 +717,8 @@ func HashFuncProto(h hash.Hash, fn *FuncProto) {
 		flags |= 1 << 5
 	}
 	buf[8] = flags
-	h.Write(buf[:9])
+	binary.LittleEndian.PutUint32(buf[9:13], uint32(fn.ArgumentsSlot))
+	h.Write(buf[:13])
 
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.Name)))
 	h.Write(buf[:4])

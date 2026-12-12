@@ -13,6 +13,12 @@ const (
 	defaultMaxOutputBytes   int    = 256 * 1024 // 256 KiB
 )
 
+// ModuleResolver resolves an ES module specifier relative to a referrer ID
+// (empty string for the top-level entry script) and returns a canonical
+// resolvedID (used as the VM module cache key) and the module's JS/TS source.
+// Returning a non-nil error fails closed.
+type ModuleResolver func(specifier, referrer string) (resolvedID string, source string, err error)
+
 // Config defines execution budgets and safety bounds for a libcm VM instance.
 type Config struct {
 	// MemoryLimitBytes caps the contiguous VM arena size in bytes.
@@ -29,6 +35,11 @@ type Config struct {
 
 	// MaxOutputBytes caps accumulated guest output payloads (text/image/return JSON).
 	MaxOutputBytes int
+
+	// ModuleResolver is an optional host-injected resolver for static ES
+	// import/export declarations and dynamic import() calls. When nil, any
+	// runtime ES module usage fails closed without ambient filesystem/network access.
+	ModuleResolver ModuleResolver
 }
 
 // DefaultConfig returns a conservative default Config calibrated for agent-codemode scripts.

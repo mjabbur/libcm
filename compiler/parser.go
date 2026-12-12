@@ -61,6 +61,7 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 		Mode:     opts.Mode,
 		Filename: opts.Filename,
 		Main:     mainFn,
+		Module:   p.module,
 	}
 	if err := resolveUnit(unit); err != nil {
 		return nil, err
@@ -75,17 +76,27 @@ const (
 	cfSwitch
 	cfTry
 	cfFinally
+	cfLabel
 )
 
 type cfEntry struct {
 	kind          cfKind
-	label         string
+	labels        []string
 	stackSlots    int   // 1 for switch (discriminant) and for..of/for..in (iterator); 0 otherwise
 	continuePC    int   // >= 0 when continue jumps backward (e.g. while, for..of/in); -1 when patched forward
-	breakJumps    []int // patch positions for OpJump to loop/switch end
+	breakJumps    []int // patch positions for OpJump to loop/switch/label end
 	continueJumps []int // patch positions for OpJump to continue target
 	hasFinally    bool  // true when try block has a finally clause
 	finallyPC     int   // bytecode offset of finally block (-1 if absent)
+}
+
+func (e *cfEntry) hasLabel(name string) bool {
+	for _, l := range e.labels {
+		if l == name {
+			return true
+		}
+	}
+	return false
 }
 
 type parser struct {
@@ -98,6 +109,7 @@ type parser struct {
 	tempSeq    int
 	classStack []*classContext
 	superStack []superContext
+	module     *ModuleMeta
 }
 
 func (p *parser) pushCF(e *cfEntry) {
@@ -293,13 +305,13 @@ func (p *parser) parseStmt(captureResult bool) error {
 	case TokIf:
 		return p.parseIfStmt()
 	case TokWhile:
-		return p.parseWhileStmt("")
+		return p.parseWhileStmt(nil)
 	case TokDo:
-		return p.parseDoWhileStmt("")
+		return p.parseDoWhileStmt(nil)
 	case TokFor:
-		return p.parseForStmt("")
+		return p.parseForStmt(nil)
 	case TokSwitch:
-		return p.parseSwitchStmt("")
+		return p.parseSwitchStmt(nil)
 	case TokBreak:
 		return p.parseBreakStmt()
 	case TokContinue:
@@ -315,9 +327,9 @@ func (p *parser) parseStmt(captureResult bool) error {
 	case TokWith:
 		return p.unsupportedErr("'with' statement is not supported")
 	case TokImport:
-		return p.skipImportDecl()
+		return p.parseImportDecl()
 	case TokExport:
-		return p.skipExportDecl()
+		return p.parseExportDecl()
 	case TokEnum:
 		return p.unsupportedErr("TypeScript 'enum' is not supported")
 	case TokClass:
@@ -420,7 +432,7 @@ func (p *parser) parseStmt(captureResult bool) error {
 			}
 			p.restore(cp)
 		}
-		// Check for labeled statement: `ident: stmt`
+		// Check for labeled statement: `ident: stmt` (supports stacked labels `a: b: stmt`)
 		cp := p.checkpoint()
 		label := p.cur.Lit
 		if err := p.advance(); err != nil {
@@ -430,17 +442,60 @@ func (p *parser) parseStmt(captureResult bool) error {
 			if err := p.advance(); err != nil {
 				return err
 			}
+			labels := []string{label}
+			for _, e := range p.cfStack {
+				if e.hasLabel(label) {
+					return p.syntaxErr(fmt.Sprintf("duplicate label %q", label))
+				}
+			}
+			// Collect any immediately stacked labels (`a: b: for (...)` or `a: b: { ... }`)
+			for p.cur.Kind == TokIdent {
+				cp2 := p.checkpoint()
+				nextLabel := p.cur.Lit
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokColon {
+					if err := p.advance(); err != nil {
+						return err
+					}
+					for _, prev := range labels {
+						if prev == nextLabel {
+							return p.syntaxErr(fmt.Sprintf("duplicate label %q", nextLabel))
+						}
+					}
+					for _, e := range p.cfStack {
+						if e.hasLabel(nextLabel) {
+							return p.syntaxErr(fmt.Sprintf("duplicate label %q", nextLabel))
+						}
+					}
+					labels = append(labels, nextLabel)
+					continue
+				}
+				p.restore(cp2)
+				break
+			}
 			switch p.cur.Kind {
 			case TokWhile:
-				return p.parseWhileStmt(label)
+				return p.parseWhileStmt(labels)
 			case TokDo:
-				return p.parseDoWhileStmt(label)
+				return p.parseDoWhileStmt(labels)
 			case TokFor:
-				return p.parseForStmt(label)
+				return p.parseForStmt(labels)
 			case TokSwitch:
-				return p.parseSwitchStmt(label)
+				return p.parseSwitchStmt(labels)
 			default:
-				return p.parseStmt(captureResult)
+				ctx := &cfEntry{kind: cfLabel, labels: labels, continuePC: -1, finallyPC: -1}
+				p.pushCF(ctx)
+				err := p.parseStmt(captureResult)
+				p.popCF()
+				if err != nil {
+					return err
+				}
+				for _, j := range ctx.breakJumps {
+					p.fn.patchJump(j)
+				}
+				return nil
 			}
 		}
 		p.restore(cp)
@@ -901,13 +956,13 @@ func (p *parser) parseIfStmt() error {
 	return nil
 }
 
-func (p *parser) parseWhileStmt(label string) error {
+func (p *parser) parseWhileStmt(labels []string) error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'while'
 		return err
 	}
 	loopPC := len(p.fn.Code)
-	ctx := &cfEntry{kind: cfLoop, label: label, continuePC: loopPC, finallyPC: -1}
+	ctx := &cfEntry{kind: cfLoop, labels: labels, continuePC: loopPC, finallyPC: -1}
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -933,13 +988,13 @@ func (p *parser) parseWhileStmt(label string) error {
 	return nil
 }
 
-func (p *parser) parseDoWhileStmt(label string) error {
+func (p *parser) parseDoWhileStmt(labels []string) error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'do'
 		return err
 	}
 	bodyPC := len(p.fn.Code)
-	ctx := &cfEntry{kind: cfLoop, label: label, continuePC: -1, finallyPC: -1}
+	ctx := &cfEntry{kind: cfLoop, labels: labels, continuePC: -1, finallyPC: -1}
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -969,7 +1024,7 @@ func (p *parser) parseDoWhileStmt(label string) error {
 	return p.consumeOptionalSemi()
 }
 
-func (p *parser) parseForStmt(label string) error {
+func (p *parser) parseForStmt(labels []string) error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'for'
 		return err
@@ -1032,7 +1087,7 @@ func (p *parser) parseForStmt(label string) error {
 			if err := p.advance(); err != nil {
 				return err
 			}
-			return p.parseForEachLoop(label, patCP, declKind, true, isForIn, isForAwait, line)
+			return p.parseForEachLoop(labels, patCP, declKind, true, isForIn, isForAwait, line)
 		}
 		if isForAwait {
 			return p.syntaxErr("expected 'of' in 'for await' loop")
@@ -1051,7 +1106,7 @@ func (p *parser) parseForStmt(label string) error {
 	if err := p.expect(TokSemi); err != nil {
 			return err
 		}
-		return p.parseClassicForTail(label, line, declKind == varLet)
+		return p.parseClassicForTail(labels, line, declKind == varLet)
 	}
 
 	// Non-declaration `for` init: check for `for (lhs of/in expr)` vs `for (expr; cond; post)`
@@ -1080,7 +1135,7 @@ func (p *parser) parseForStmt(label string) error {
 				if err := p.advance(); err != nil {
 					return err
 				}
-				return p.parseForEachLoop(label, patCP, varVar, false, isForIn, isForAwait, line)
+				return p.parseForEachLoop(labels, patCP, varVar, false, isForIn, isForAwait, line)
 			}
 			if isForAwait {
 				return p.syntaxErr("expected 'of' in 'for await' loop")
@@ -1098,10 +1153,10 @@ func (p *parser) parseForStmt(label string) error {
 	if err := p.expect(TokSemi); err != nil {
 		return err
 	}
-	return p.parseClassicForTail(label, line, false)
+	return p.parseClassicForTail(labels, line, false)
 }
 
-func (p *parser) parseForEachLoop(label string, patCP parserCheckpoint, declKind varKind, isDecl bool, isForIn bool, isForAwait bool, line uint32) error {
+func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declKind varKind, isDecl bool, isForIn bool, isForAwait bool, line uint32) error {
 	if isForIn {
 		if err := p.parseExpr(); err != nil {
 			return err
@@ -1125,7 +1180,7 @@ func (p *parser) parseForEachLoop(label string, patCP parserCheckpoint, declKind
 	}
 
 	loopPC := len(p.fn.Code)
-	ctx := &cfEntry{kind: cfLoop, label: label, stackSlots: 1, continuePC: loopPC, finallyPC: -1}
+	ctx := &cfEntry{kind: cfLoop, labels: labels, stackSlots: 1, continuePC: loopPC, finallyPC: -1}
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -1165,7 +1220,7 @@ func (p *parser) parseForEachLoop(label string, patCP parserCheckpoint, declKind
 	return nil
 }
 
-func (p *parser) parseClassicForTail(label string, line uint32, reboxLet bool) error {
+func (p *parser) parseClassicForTail(labels []string, line uint32, reboxLet bool) error {
 	condPC := len(p.fn.Code)
 	exitJump := -1
 	if p.cur.Kind != TokSemi {
@@ -1204,7 +1259,7 @@ func (p *parser) parseClassicForTail(label string, line uint32, reboxLet bool) e
 	}
 	afterRParenCP = p.checkpoint()
 
-	ctx := &cfEntry{kind: cfLoop, label: label, continuePC: -1, finallyPC: -1}
+	ctx := &cfEntry{kind: cfLoop, labels: labels, continuePC: -1, finallyPC: -1}
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -1243,7 +1298,7 @@ func (p *parser) parseClassicForTail(label string, line uint32, reboxLet bool) e
 	return nil
 }
 
-func (p *parser) parseSwitchStmt(label string) error {
+func (p *parser) parseSwitchStmt(labels []string) error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'switch'
 		return err
@@ -1264,7 +1319,7 @@ func (p *parser) parseSwitchStmt(label string) error {
 	p.pushScope(false)
 	defer p.popScope()
 
-	ctx := &cfEntry{kind: cfSwitch, label: label, stackSlots: 1, continuePC: -1, finallyPC: -1}
+	ctx := &cfEntry{kind: cfSwitch, labels: labels, stackSlots: 1, continuePC: -1, finallyPC: -1}
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -1362,10 +1417,14 @@ func (p *parser) parseBreakStmt() error {
 	targetIdx := -1
 	for i := len(p.cfStack) - 1; i >= 0; i-- {
 		entry := p.cfStack[i]
-		if entry.kind != cfLoop && entry.kind != cfSwitch {
-			continue
+		if label == "" {
+			if entry.kind != cfLoop && entry.kind != cfSwitch {
+				continue
+			}
+			targetIdx = i
+			break
 		}
-		if label == "" || entry.label == label {
+		if (entry.kind == cfLoop || entry.kind == cfSwitch || entry.kind == cfLabel) && entry.hasLabel(label) {
 			targetIdx = i
 			break
 		}
@@ -1403,7 +1462,7 @@ func (p *parser) parseContinueStmt() error {
 		if entry.kind != cfLoop {
 			continue
 		}
-		if label == "" || entry.label == label {
+		if label == "" || entry.hasLabel(label) {
 			targetIdx = i
 			break
 		}

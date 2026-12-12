@@ -238,6 +238,18 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 			return bp.result, true, nil
 		}
 		return value.Undefined(), true, jsThrowSignal{val: bp.result}
+	case vm.revokeProxyNativeID:
+		uCallee := vm.pinOff(&calleeOff)
+		defer uCallee()
+		slotAtom, err := vm.internString(slotRevokeProxy)
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		if pv, ok := vm.arena.ObjectGet(calleeOff, slotAtom); ok && pv.IsObject() && vm.arena.CellKindOf(pv.RefOffset()) == arena.KindProxy {
+			vm.arena.RevokeProxy(pv.RefOffset())
+			vm.arena.ObjectDelete(calleeOff, slotAtom)
+		}
+		return value.Undefined(), true, nil
 	default:
 		return value.Undefined(), false, nil
 	}
@@ -391,23 +403,57 @@ func (vm *VM) isCallable(v value.Value) bool {
 	}
 	off := v.RefOffset()
 	k := vm.arena.CellKindOf(off)
-	return k == arena.KindClosure || (k == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0)
+	return k == arena.KindClosure ||
+		(k == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) ||
+		(k == arena.KindProxy && (vm.arena.CellFlagsOf(off)&proxyFlagCallable) != 0)
 }
 
-// drainMicrotasks executes queued microtasks in FIFO order until the queue is empty
-// or a fatal budget/exit error occurs.
+// DrainFinalizers runs any pending FinalizationRegistry cleanup callbacks and
+// any microtasks they enqueue.
+func (vm *VM) DrainFinalizers() error {
+	return vm.drainMicrotasks()
+}
+
+// drainMicrotasks executes queued microtasks and pending FinalizationRegistry
+// callbacks in FIFO order until both queues are empty or a fatal error occurs.
 func (vm *VM) drainMicrotasks() error {
-	for len(vm.microtasks) > 0 {
+	for len(vm.microtasks) > 0 || len(vm.pendingFinalizers) > 0 {
+		if len(vm.microtasks) > 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return err
+			}
+			mt := vm.microtasks[0]
+			copy(vm.microtasks, vm.microtasks[1:])
+			vm.microtasks[len(vm.microtasks)-1] = microtask{}
+			vm.microtasks = vm.microtasks[:len(vm.microtasks)-1]
+
+			if err := vm.executeMicrotask(mt); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := vm.chargeFuel(1); err != nil {
 			return err
 		}
-		mt := vm.microtasks[0]
-		copy(vm.microtasks, vm.microtasks[1:])
-		vm.microtasks[len(vm.microtasks)-1] = microtask{}
-		vm.microtasks = vm.microtasks[:len(vm.microtasks)-1]
+		fe := vm.pendingFinalizers[0]
+		copy(vm.pendingFinalizers, vm.pendingFinalizers[1:])
+		vm.pendingFinalizers[len(vm.pendingFinalizers)-1] = arena.FinalizerEntry{}
+		vm.pendingFinalizers = vm.pendingFinalizers[:len(vm.pendingFinalizers)-1]
 
-		if err := vm.executeMicrotask(mt); err != nil {
-			return err
+		uCb := vm.pinVal(&fe.Callback)
+		uHv := vm.pinVal(&fe.HeldValue)
+		_, err := vm.callValue(fe.Callback, value.Undefined(), []value.Value{fe.HeldValue})
+		uHv()
+		uCb()
+		if err != nil {
+			var es exitSignal
+			if errors.As(err, &es) || errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) {
+				return err
+			}
+			var sig jsThrowSignal
+			if !errors.As(err, &sig) {
+				return err
+			}
 		}
 	}
 	vm.checkUnhandledRejections()

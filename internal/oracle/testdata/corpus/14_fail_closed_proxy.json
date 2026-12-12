@@ -1,12 +1,11 @@
 {
   "id": "14_fail_closed_proxy",
-  "category": "fail-closed",
-  "description": "Proxy traps are excluded from libcm v1 and must fail closed",
+  "category": "proxy",
+  "description": "Proxy get trap intercepts property access (enabled in Phase A3.1)",
   "mode": "js",
   "source": "new Proxy({}, { get: () => 42 }).x",
   "expect": {
-    "kind": "error",
-    "error_kind": "UnsupportedSyntax"
-  },
-  "oracle_skip": ["bun", "node", "qjs"]
+    "kind": "value",
+    "value": 42
+  }
 }

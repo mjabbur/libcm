@@ -51,6 +51,10 @@ func (vm *VM) initObjectStdlib() error {
 				tag = "Array"
 			case arena.KindClosure:
 				tag = "Function"
+			case arena.KindProxy:
+				if (vm.arena.CellFlagsOf(thisVal.RefOffset()) & proxyFlagCallable) != 0 {
+					tag = "Function"
+				}
 			case arena.KindObject:
 				fl := vm.arena.CellFlagsOf(thisVal.RefOffset())
 				switch {
@@ -225,7 +229,51 @@ func (vm *VM) initObjectStdlib() error {
 			}
 			uS := vm.pinVal(&src)
 			ck := vm.arena.CellKindOf(src.RefOffset())
-			if ck == arena.KindObject || ck == arena.KindClosure {
+			if ck == arena.KindProxy {
+				keys, err := vm.proxyOwnKeys(src.RefOffset())
+				if err != nil {
+					uS()
+					return value.Undefined(), err
+				}
+				savedPins := len(vm.pinnedVals)
+				for j := range keys {
+					vm.pinnedVals = append(vm.pinnedVals, &keys[j])
+				}
+				for j := range keys {
+					desc, err := vm.proxyGetOwnPropertyDescriptor(src.RefOffset(), keys[j])
+					if err != nil {
+						vm.pinnedVals = vm.pinnedVals[:savedPins]
+						uS()
+						return value.Undefined(), err
+					}
+					if desc.IsUndefined() {
+						continue
+					}
+					uDesc := vm.pinVal(&desc)
+					enumVal, err := vm.getProp(desc, "enumerable")
+					uDesc()
+					if err != nil {
+						vm.pinnedVals = vm.pinnedVals[:savedPins]
+						uS()
+						return value.Undefined(), err
+					}
+					if !vm.isTruthy(enumVal) {
+						continue
+					}
+					v, err := vm.getElem(src, keys[j])
+					if err != nil {
+						vm.pinnedVals = vm.pinnedVals[:savedPins]
+						uS()
+						return value.Undefined(), err
+					}
+					if err := vm.setElem(target, keys[j], v); err != nil {
+						vm.pinnedVals = vm.pinnedVals[:savedPins]
+						uS()
+						return value.Undefined(), err
+					}
+				}
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
+			} else if ck == arena.KindObject || ck == arena.KindClosure {
 				keys := vm.arena.ObjectKeysEnumerable(src.RefOffset())
 				names := make([]string, 0, len(keys))
 				for _, k := range keys {
@@ -312,6 +360,39 @@ func (vm *VM) initObjectStdlib() error {
 	}); err != nil {
 		return err
 	}
+	if err := vm.setMethod(ctorOff, "isExtensible", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) == 0 || !args[0].IsObject() {
+			return value.Bool(false), nil
+		}
+		ok, err := vm.isExtensibleVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.Bool(ok), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethod(ctorOff, "preventExtensions", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) == 0 || !args[0].IsObject() {
+			if len(args) == 0 {
+				return value.Undefined(), nil
+			}
+			return args[0], nil
+		}
+		obj := args[0]
+		uObj := vm.pinVal(&obj)
+		defer uObj()
+		ok, err := vm.preventExtensionsVal(obj)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !ok {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot prevent extensions")
+		}
+		return obj, nil
+	}); err != nil {
+		return err
+	}
 	if err := vm.setMethod(ctorOff, "defineProperty", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) < 1 || !args[0].IsObject() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Object.defineProperty called on non-object")
@@ -375,30 +456,7 @@ func (vm *VM) initObjectStdlib() error {
 		if len(args) == 0 || args[0].IsNull() || args[0].IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
 		}
-		v := args[0]
-		if v.IsString() {
-			return value.ObjectRef(vm.arena.GetRoot(arena.RootStringProto)), nil
-		}
-		if v.IsNumber() {
-			return value.ObjectRef(vm.getWellKnown(wkNumberProto)), nil
-		}
-		if v.IsBool() {
-			return value.ObjectRef(vm.getWellKnown(wkBooleanProto)), nil
-		}
-		if v.IsSymbol() {
-			return value.ObjectRef(vm.getWellKnown(wkSymbolProto)), nil
-		}
-		if v.IsBigInt() {
-			return value.ObjectRef(vm.getWellKnown(wkBigIntProto)), nil
-		}
-		if v.IsObject() {
-			p := vm.protoOf(v.RefOffset())
-			if p == arena.NullOffset {
-				return value.Null(), nil
-			}
-			return value.ObjectRef(p), nil
-		}
-		return value.Null(), nil
+		return vm.getPrototypeOfVal(args[0])
 	}); err != nil {
 		return err
 	}
@@ -413,27 +471,14 @@ func (vm *VM) initObjectStdlib() error {
 		if !obj.IsObject() {
 			return obj, nil
 		}
-		objOff := obj.RefOffset()
-		if (vm.arena.CellFlagsOf(objOff) & objFlagFrozen) != 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "Cannot set prototype of frozen object")
+		uObj := vm.pinVal(&obj)
+		defer uObj()
+		ok, err := vm.setPrototypeOfBool(obj, args[1])
+		if err != nil {
+			return value.Undefined(), err
 		}
-		var newProto uint32 = arena.NullOffset
-		if args[1].IsObject() {
-			newProto = args[1].RefOffset()
-			// Cycle check.
-			for cur := newProto; cur != arena.NullOffset; cur = vm.protoOf(cur) {
-				if cur == objOff {
-					return value.Undefined(), vm.throwNewError("TypeError", "Cyclic __proto__ value")
-				}
-			}
-		}
-		switch vm.arena.CellKindOf(objOff) {
-		case arena.KindObject:
-			vm.arena.SetObjectProto(objOff, newProto)
-		case arena.KindArray:
-			vm.arena.SetArrayProto(objOff, newProto)
-		case arena.KindClosure:
-			vm.arena.SetClosureProto(objOff, newProto)
+		if !ok {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot set prototype of object")
 		}
 		return obj, nil
 	}); err != nil {
@@ -491,6 +536,21 @@ func (vm *VM) initObjectStdlib() error {
 }
 
 func (vm *VM) objectHasOwn(obj, key value.Value) (value.Value, error) {
+	if obj.IsObject() && vm.arena.CellKindOf(obj.RefOffset()) == arena.KindProxy {
+		uO := vm.pinVal(&obj)
+		defer uO()
+		uK := vm.pinVal(&key)
+		defer uK()
+		ka, err := vm.propKeyAtom(key)
+		if err != nil {
+			return value.Bool(false), err
+		}
+		desc, err := vm.proxyGetOwnPropertyDescriptor(obj.RefOffset(), vm.keyAtomToValue(ka))
+		if err != nil {
+			return value.Bool(false), err
+		}
+		return value.Bool(!desc.IsUndefined()), nil
+	}
 	if key.IsSymbol() {
 		if !obj.IsObject() {
 			return value.Bool(false), nil
@@ -568,6 +628,43 @@ func (vm *VM) objectOwnKeysArray(obj value.Value) (value.Value, error) {
 		return value.ObjectRef(arrOff), nil
 	}
 	switch vm.arena.CellKindOf(obj.RefOffset()) {
+	case arena.KindProxy:
+		keys, err := vm.proxyOwnKeys(obj.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		savedPins := len(vm.pinnedVals)
+		for i := range keys {
+			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
+		}
+		for i := range keys {
+			k := keys[i]
+			if !k.IsString() {
+				continue
+			}
+			desc, err := vm.proxyGetOwnPropertyDescriptor(obj.RefOffset(), k)
+			if err != nil {
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
+				return value.Undefined(), err
+			}
+			if !desc.IsObject() {
+				continue
+			}
+			uD := vm.pinVal(&desc)
+			enumVal, err := vm.getProp(desc, "enumerable")
+			uD()
+			if err != nil {
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
+				return value.Undefined(), err
+			}
+			if vm.isTruthy(enumVal) {
+				if _, err := vm.arrayPush(arrOff, keys[i]); err != nil {
+					vm.pinnedVals = vm.pinnedVals[:savedPins]
+					return value.Undefined(), err
+				}
+			}
+		}
+		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
 		n := vm.arena.ArrayLen(obj.RefOffset())
 		for i := uint32(0); i < n; i++ {
@@ -614,6 +711,26 @@ func (vm *VM) objectOwnValuesArray(obj value.Value) (value.Value, error) {
 		return value.ObjectRef(arrOff), nil
 	}
 	switch vm.arena.CellKindOf(obj.RefOffset()) {
+	case arena.KindProxy:
+		keysArr, err := vm.objectOwnKeysArray(obj)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uKA := vm.pinVal(&keysArr)
+		n := vm.arena.ArrayLen(keysArr.RefOffset())
+		for i := uint32(0); i < n; i++ {
+			k := vm.arena.ArrayGet(keysArr.RefOffset(), i)
+			v, err := vm.getElem(obj, k)
+			if err != nil {
+				uKA()
+				return value.Undefined(), err
+			}
+			if _, err := vm.arrayPush(arrOff, v); err != nil {
+				uKA()
+				return value.Undefined(), err
+			}
+		}
+		uKA()
 	case arena.KindArray:
 		n := vm.arena.ArrayLen(obj.RefOffset())
 		for i := uint32(0); i < n; i++ {
@@ -661,6 +778,43 @@ func (vm *VM) objectOwnEntriesArray(obj value.Value) (value.Value, error) {
 		return value.ObjectRef(arrOff), nil
 	}
 	switch vm.arena.CellKindOf(obj.RefOffset()) {
+	case arena.KindProxy:
+		keysArr, err := vm.objectOwnKeysArray(obj)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uKA := vm.pinVal(&keysArr)
+		n := vm.arena.ArrayLen(keysArr.RefOffset())
+		for i := uint32(0); i < n; i++ {
+			k := vm.arena.ArrayGet(keysArr.RefOffset(), i)
+			uK := vm.pinVal(&k)
+			v, err := vm.getElem(obj, k)
+			if err != nil {
+				uK()
+				uKA()
+				return value.Undefined(), err
+			}
+			uV := vm.pinVal(&v)
+			pairOff, err := vm.allocArray(2)
+			if err != nil {
+				uV()
+				uK()
+				uKA()
+				return value.Undefined(), err
+			}
+			uP := vm.pinOff(&pairOff)
+			_ = vm.arraySet(pairOff, 0, k)
+			_ = vm.arraySet(pairOff, 1, v)
+			_, err = vm.arrayPush(arrOff, value.ObjectRef(pairOff))
+			uP()
+			uV()
+			uK()
+			if err != nil {
+				uKA()
+				return value.Undefined(), err
+			}
+		}
+		uKA()
 	case arena.KindArray:
 		n := vm.arena.ArrayLen(obj.RefOffset())
 		for i := uint32(0); i < n; i++ {
@@ -760,6 +914,24 @@ func (vm *VM) objectOwnPropNamesArray(obj value.Value) (value.Value, error) {
 		return value.ObjectRef(arrOff), nil
 	}
 	switch vm.arena.CellKindOf(obj.RefOffset()) {
+	case arena.KindProxy:
+		keys, err := vm.proxyOwnKeys(obj.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		savedPins := len(vm.pinnedVals)
+		for i := range keys {
+			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
+		}
+		for i := range keys {
+			if keys[i].IsString() {
+				if _, err := vm.arrayPush(arrOff, keys[i]); err != nil {
+					vm.pinnedVals = vm.pinnedVals[:savedPins]
+					return value.Undefined(), err
+				}
+			}
+		}
+		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
 		n := vm.arena.ArrayLen(obj.RefOffset())
 		for i := uint32(0); i < n; i++ {
@@ -809,6 +981,26 @@ func (vm *VM) objectOwnPropSymbolsArray(obj value.Value) (value.Value, error) {
 		return value.ObjectRef(arrOff), nil
 	}
 	ck := vm.arena.CellKindOf(obj.RefOffset())
+	if ck == arena.KindProxy {
+		keys, err := vm.proxyOwnKeys(obj.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		savedPins := len(vm.pinnedVals)
+		for i := range keys {
+			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
+		}
+		for i := range keys {
+			if keys[i].IsSymbol() {
+				if _, err := vm.arrayPush(arrOff, keys[i]); err != nil {
+					vm.pinnedVals = vm.pinnedVals[:savedPins]
+					return value.Undefined(), err
+				}
+			}
+		}
+		vm.pinnedVals = vm.pinnedVals[:savedPins]
+		return value.ObjectRef(arrOff), nil
+	}
 	if ck != arena.KindObject && ck != arena.KindClosure {
 		return value.ObjectRef(arrOff), nil
 	}
@@ -839,6 +1031,13 @@ func (vm *VM) getOwnPropertyDescriptorObj(obj, key value.Value) (value.Value, er
 
 	if obj.IsObject() {
 		ck := vm.arena.CellKindOf(obj.RefOffset())
+		if ck == arena.KindProxy {
+			keyAtom, err := vm.propKeyAtom(key)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return vm.proxyGetOwnPropertyDescriptor(obj.RefOffset(), vm.keyAtomToValue(keyAtom))
+		}
 		if ck == arena.KindObject || ck == arena.KindClosure {
 			keyAtom, err := vm.propKeyAtom(key)
 			if err != nil {
@@ -871,7 +1070,9 @@ func (vm *VM) getOwnPropertyDescriptorObj(obj, key value.Value) (value.Value, er
 						sVal = value.ObjectRef(sOff)
 					}
 				}
+				uS := vm.pinVal(&sVal)
 				_ = vm.objectSetName(descOff, "get", gVal)
+				uS()
 				_ = vm.objectSetName(descOff, "set", sVal)
 				_ = vm.objectSetName(descOff, "enumerable", value.Bool((fl&arena.PropFlagEnumerable) != 0))
 				_ = vm.objectSetName(descOff, "configurable", value.Bool(!frozen && (fl&arena.PropFlagConfigurable) != 0))
@@ -912,8 +1113,13 @@ func (vm *VM) getOwnPropertyDescriptorObj(obj, key value.Value) (value.Value, er
 }
 
 func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
+	_, err := vm.definePropertyFromDescCore(obj, key, desc, true)
+	return err
+}
+
+func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReject bool) (bool, error) {
 	if !desc.IsObject() {
-		return vm.throwNewError("TypeError", "Property description must be an object")
+		return false, vm.throwNewError("TypeError", "Property description must be an object")
 	}
 	uObj := vm.pinVal(&obj)
 	defer uObj()
@@ -922,20 +1128,32 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 	uDesc := vm.pinVal(&desc)
 	defer uDesc()
 
-	if (vm.arena.CellFlagsOf(obj.RefOffset()) & objFlagFrozen) != 0 {
-		return vm.throwNewError("TypeError", "Cannot define property on frozen object")
+	reject := func(msg string) (bool, error) {
+		if throwOnReject {
+			return false, vm.throwNewError("TypeError", msg)
+		}
+		return false, nil
 	}
+
 	ck := vm.arena.CellKindOf(obj.RefOffset())
-	if ck != arena.KindObject && ck != arena.KindClosure {
-		return nil
+	if ck == arena.KindProxy {
+		keyAtom, err := vm.propKeyAtom(key)
+		if err != nil {
+			return false, err
+		}
+		ok, err := vm.proxyDefineProperty(obj.RefOffset(), vm.keyAtomToValue(keyAtom), desc)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return reject("'defineProperty' on proxy: trap returned falsish")
+		}
+		return true, nil
 	}
 
 	keyAtom, err := vm.propKeyAtom(key)
 	if err != nil {
-		return err
-	}
-	if vm.isInternalKeyAtom(keyAtom) {
-		return nil
+		return false, err
 	}
 	uKeyAtom := vm.pinOff(&keyAtom)
 	defer uKeyAtom()
@@ -954,56 +1172,78 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 		return true, v, err
 	}
 
+	// ToPropertyDescriptor: evaluate boolean flags immediately so no unpinned Value
+	// is held across subsequent descHas calls.
 	hasEnum, enumVal, err := descHas("enumerable")
 	if err != nil {
-		return err
+		return false, err
 	}
+	enumBool := hasEnum && vm.isTruthy(enumVal)
 	hasConf, confVal, err := descHas("configurable")
 	if err != nil {
-		return err
+		return false, err
 	}
+	confBool := hasConf && vm.isTruthy(confVal)
 	hasVal, valField, err := descHas("value")
 	if err != nil {
-		return err
+		return false, err
 	}
 	uValField := vm.pinVal(&valField)
 	defer uValField()
 	hasWrit, writVal, err := descHas("writable")
 	if err != nil {
-		return err
+		return false, err
 	}
+	writBool := hasWrit && vm.isTruthy(writVal)
 	hasGet, getField, err := descHas("get")
 	if err != nil {
-		return err
+		return false, err
 	}
 	uGetField := vm.pinVal(&getField)
 	defer uGetField()
 	hasSet, setField, err := descHas("set")
 	if err != nil {
-		return err
+		return false, err
 	}
 	uSetField := vm.pinVal(&setField)
 	defer uSetField()
 
 	if hasGet && !getField.IsUndefined() && !vm.isCallable(getField) {
-		return vm.throwNewError("TypeError", "Getter must be a function")
+		return false, vm.throwNewError("TypeError", "Getter must be a function")
 	}
 	if hasSet && !setField.IsUndefined() && !vm.isCallable(setField) {
-		return vm.throwNewError("TypeError", "Setter must be a function")
+		return false, vm.throwNewError("TypeError", "Setter must be a function")
 	}
 	isAccessorDesc := hasGet || hasSet
 	isDataDesc := hasVal || hasWrit
 	if isAccessorDesc && isDataDesc {
-		return vm.throwNewError("TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+		return false, vm.throwNewError("TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+	}
+
+	if (vm.arena.CellFlagsOf(obj.RefOffset()) & objFlagFrozen) != 0 {
+		return reject("Cannot define property on frozen object")
+	}
+	if ck != arena.KindObject && ck != arena.KindClosure {
+		return true, nil
+	}
+	if vm.isInternalKeyAtom(keyAtom) {
+		return true, nil
 	}
 
 	curVal, curFlags, exists := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom)
 	if !exists {
+		ext, err := vm.isExtensibleVal(obj)
+		if err != nil {
+			return false, err
+		}
+		if !ext {
+			return reject("Cannot define property on non-extensible object")
+		}
 		flags := arena.PropFlagLive
-		if hasEnum && vm.isTruthy(enumVal) {
+		if enumBool {
 			flags |= arena.PropFlagEnumerable
 		}
-		if hasConf && vm.isTruthy(confVal) {
+		if confBool {
 			flags |= arena.PropFlagConfigurable
 		}
 		if isAccessorDesc {
@@ -1017,17 +1257,23 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 			}
 			accOff, err := vm.allocAccessor(gOff, sOff)
 			if err != nil {
-				return err
+				return false, err
 			}
-			return vm.objectDefineProp(obj.RefOffset(), keyAtom, value.InternalRef(accOff), flags)
+			if err := vm.objectDefineProp(obj.RefOffset(), keyAtom, value.InternalRef(accOff), flags); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
-		if hasWrit && vm.isTruthy(writVal) {
+		if writBool {
 			flags |= arena.PropFlagWritable
 		}
 		if !hasVal {
 			valField = value.Undefined()
 		}
-		return vm.objectDefineProp(obj.RefOffset(), keyAtom, valField, flags)
+		if err := vm.objectDefineProp(obj.RefOffset(), keyAtom, valField, flags); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 
 	// Existing property: validate configurability & mutability rules.
@@ -1037,25 +1283,25 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 	curWrit := (curFlags & arena.PropFlagWritable) != 0
 
 	if !curConf {
-		if hasConf && vm.isTruthy(confVal) {
-			return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
+		if hasConf && confBool {
+			return reject("Cannot redefine non-configurable property")
 		}
-		if hasEnum && vm.isTruthy(enumVal) != curEnum {
-			return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
+		if hasEnum && enumBool != curEnum {
+			return reject("Cannot redefine non-configurable property")
 		}
 		if isAccessorDesc && !curAcc {
-			return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
+			return reject("Cannot redefine non-configurable property")
 		}
 		if isDataDesc && curAcc {
-			return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
+			return reject("Cannot redefine non-configurable property")
 		}
 		if !curAcc {
 			if !curWrit {
-				if hasWrit && vm.isTruthy(writVal) {
-					return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
+				if hasWrit && writBool {
+					return reject("Cannot redefine non-configurable property")
 				}
 				if hasVal && !vm.sameValue(valField, curVal) {
-					return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
+					return reject("Cannot redefine non-configurable property")
 				}
 			}
 		} else {
@@ -1069,7 +1315,7 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 					newG = getField.RefOffset()
 				}
 				if newG != curG {
-					return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
+					return reject("Cannot redefine non-configurable property")
 				}
 			}
 			if hasSet {
@@ -1078,7 +1324,7 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 					newS = setField.RefOffset()
 				}
 				if newS != curS {
-					return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
+					return reject("Cannot redefine non-configurable property")
 				}
 			}
 		}
@@ -1086,14 +1332,14 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 
 	newFlags := curFlags
 	if hasEnum {
-		if vm.isTruthy(enumVal) {
+		if enumBool {
 			newFlags |= arena.PropFlagEnumerable
 		} else {
 			newFlags &^= arena.PropFlagEnumerable
 		}
 	}
 	if hasConf {
-		if vm.isTruthy(confVal) {
+		if confBool {
 			newFlags |= arena.PropFlagConfigurable
 		} else {
 			newFlags &^= arena.PropFlagConfigurable
@@ -1123,15 +1369,18 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 		}
 		accOff, err := vm.allocAccessor(gOff, sOff)
 		if err != nil {
-			return err
+			return false, err
 		}
-		return vm.objectDefineProp(obj.RefOffset(), keyAtom, value.InternalRef(accOff), newFlags)
+		if err := vm.objectDefineProp(obj.RefOffset(), keyAtom, value.InternalRef(accOff), newFlags); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 
 	if isDataDesc {
 		newFlags &^= arena.PropFlagAccessor
 		if hasWrit {
-			if vm.isTruthy(writVal) {
+			if writBool {
 				newFlags |= arena.PropFlagWritable
 			} else {
 				newFlags &^= arena.PropFlagWritable
@@ -1146,11 +1395,17 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 		if hasVal {
 			newVal = valField
 		}
-		return vm.objectDefineProp(obj.RefOffset(), keyAtom, newVal, newFlags)
+		if err := vm.objectDefineProp(obj.RefOffset(), keyAtom, newVal, newFlags); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 
 	// Generic descriptor (only enumerable/configurable updated).
-	return vm.objectDefineProp(obj.RefOffset(), keyAtom, curVal, newFlags)
+	if err := vm.objectDefineProp(obj.RefOffset(), keyAtom, curVal, newFlags); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (vm *VM) definePropertiesObject(obj, props value.Value) error {
@@ -1179,11 +1434,15 @@ func (vm *VM) definePropertiesObject(obj, props value.Value) error {
 		if err != nil {
 			return err
 		}
+		uK := vm.pinOff(&ka)
 		desc, err := vm.getPropertyAtom(props, ka)
 		if err != nil {
+			uK()
 			return err
 		}
-		if err := vm.definePropertyFromDesc(obj, value.StringRef(ka), desc); err != nil {
+		err = vm.definePropertyFromDesc(obj, value.StringRef(ka), desc)
+		uK()
+		if err != nil {
 			return err
 		}
 	}

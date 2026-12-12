@@ -76,7 +76,16 @@ func (vm *VM) initMathNumStdlib() error {
 		if len(args) == 0 {
 			return value.Int32(0), nil
 		}
-		return value.NumberOrInt32(vm.toNumber(args[0])), nil
+		v := args[0]
+		if v.IsBigInt() {
+			f, _ := vm.valueToBigInt(v).Float64()
+			return value.NumberOrInt32(f), nil
+		}
+		f, err := vm.toNumberVal(v)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.NumberOrInt32(f), nil
 	})
 	if err != nil {
 		return err

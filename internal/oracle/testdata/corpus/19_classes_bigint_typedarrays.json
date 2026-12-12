@@ -1,0 +1,23 @@
+{
+  "id": "19_classes_bigint_typedarrays",
+  "category": "stdlib",
+  "description": "Classes with inheritance/super/private fields, BigInt arithmetic/comparisons, TypedArrays/DataView, generators, and async function promises",
+  "mode": "js",
+  "source": "(() => {\n  class Animal {\n    #secret = 10;\n    constructor(name) {\n      this.name = name;\n    }\n    describe() {\n      return this.name + \":\" + this.#secret;\n    }\n    static kind() {\n      return \"animal\";\n    }\n  }\n  class Dog extends Animal {\n    #barks = 0;\n    constructor(name, breed) {\n      super(name);\n      this.breed = breed;\n    }\n    bark() {\n      this.#barks++;\n      return super.describe() + \"/\" + this.breed + \"#\" + this.#barks;\n    }\n  }\n  const d = new Dog(\"Rex\", \"Lab\");\n  const bark1 = d.bark();\n  const bark2 = d.bark();\n  const staticKind = Dog.kind();\n\n  const bigA = 9007199254740993n;\n  const bigB = 1000000000000000000n;\n  const bigSum = (bigA + bigB).toString();\n  const bigMul = (bigA * 2n).toString();\n  const bigCmp = (bigB > bigA) && (10n == 10) && !(10n === 10);\n\n  const buf = new ArrayBuffer(8);\n  const dv = new DataView(buf);\n  dv.setUint32(0, 0x01020304, false);\n  dv.setInt16(4, -42, true);\n  const u8 = new Uint8Array(buf, 0, 4);\n  const bytes = [u8[0], u8[1], u8[2], u8[3]];\n  const readI16 = dv.getInt16(4, true);\n\n  function* range(n) {\n    for (let i = 0; i < n; i++) yield i * i;\n  }\n  const genVals = [...range(4)];\n\n  async function computeAsync(x) {\n    return (await Promise.resolve(x)) + 1;\n  }\n  const isPromise = computeAsync(5) instanceof Promise;\n\n  return {\n    bark1,\n    bark2,\n    staticKind,\n    isAnimal: d instanceof Animal,\n    bigSum,\n    bigMul,\n    bigCmp,\n    bytes,\n    readI16,\n    genVals,\n    isPromise\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "bark1": "Rex:10/Lab#1",
+      "bark2": "Rex:10/Lab#2",
+      "bigCmp": true,
+      "bigMul": "18014398509481986",
+      "bigSum": "1009007199254740993",
+      "bytes": [1, 2, 3, 4],
+      "genVals": [0, 1, 4, 9],
+      "isAnimal": true,
+      "isPromise": true,
+      "readI16": -42,
+      "staticKind": "animal"
+    }
+  }
+}

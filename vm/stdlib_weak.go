@@ -1,0 +1,626 @@
+package vm
+
+import (
+	"errors"
+
+	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/arena"
+	"github.com/mjabbur/libcm/value"
+)
+
+// isValidWeakKey reports whether v can be held weakly (ECMAScript CanBeHeldWeakly):
+// non-null objects/functions/proxies, or non-registered Symbols.
+func (vm *VM) isValidWeakKey(v value.Value) bool {
+	if v.IsObject() {
+		return true
+	}
+	if v.IsSymbol() {
+		return (vm.arena.CellFlagsOf(v.RefOffset()) & arena.SymFlagRegistered) == 0
+	}
+	return false
+}
+
+func (vm *VM) allocWeakMapCell(capacity uint32) (uint32, error) {
+	if err := vm.chargeFuel(2 + uint64(capacity)/4); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocWeakMap(capacity)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocWeakMap(capacity)
+	}
+	return off, err
+}
+
+func (vm *VM) weakMapGrow(oldOff uint32) (uint32, error) {
+	if err := vm.chargeFuel(4); err != nil {
+		return arena.NullOffset, err
+	}
+	u := vm.pinOff(&oldOff)
+	defer u()
+	off, err := vm.arena.WeakMapGrow(oldOff)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.WeakMapGrow(oldOff)
+	}
+	return off, err
+}
+
+func (vm *VM) allocWeakSetCell(capacity uint32) (uint32, error) {
+	if err := vm.chargeFuel(2 + uint64(capacity)/4); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocWeakSet(capacity)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocWeakSet(capacity)
+	}
+	return off, err
+}
+
+func (vm *VM) weakSetGrow(oldOff uint32) (uint32, error) {
+	if err := vm.chargeFuel(4); err != nil {
+		return arena.NullOffset, err
+	}
+	u := vm.pinOff(&oldOff)
+	defer u()
+	off, err := vm.arena.WeakSetGrow(oldOff)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.WeakSetGrow(oldOff)
+	}
+	return off, err
+}
+
+func (vm *VM) allocWeakRefCell(target value.Value) (uint32, error) {
+	if err := vm.chargeFuel(2); err != nil {
+		return arena.NullOffset, err
+	}
+	u := vm.pinVal(&target)
+	defer u()
+	off, err := vm.arena.AllocWeakRef(target)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocWeakRef(target)
+	}
+	return off, err
+}
+
+func (vm *VM) allocFinRegCell(callback value.Value, capacity uint32) (uint32, error) {
+	if err := vm.chargeFuel(2 + uint64(capacity)/4); err != nil {
+		return arena.NullOffset, err
+	}
+	u := vm.pinVal(&callback)
+	defer u()
+	off, err := vm.arena.AllocFinalizationRegistry(callback, capacity)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.AllocFinalizationRegistry(callback, capacity)
+	}
+	return off, err
+}
+
+func (vm *VM) finRegGrow(oldOff uint32) (uint32, error) {
+	if err := vm.chargeFuel(4); err != nil {
+		return arena.NullOffset, err
+	}
+	u := vm.pinOff(&oldOff)
+	defer u()
+	off, err := vm.arena.FinRegGrow(oldOff)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		off, err = vm.arena.FinRegGrow(oldOff)
+	}
+	return off, err
+}
+
+func (vm *VM) getWeakCell(thisVal value.Value, wantKind arena.CellKind, typeName string) (uint32, error) {
+	if !thisVal.IsObject() || vm.arena.CellKindOf(thisVal.RefOffset()) != arena.KindObject {
+		return arena.NullOffset, vm.throwNewError("TypeError", "Method "+typeName+" called on incompatible receiver")
+	}
+	slotAtom, err := vm.internString(slotWeakData)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	v, ok := vm.arena.ObjectGet(thisVal.RefOffset(), slotAtom)
+	if !ok || !v.IsInternal() || vm.arena.CellKindOf(v.RefOffset()) != wantKind {
+		return arena.NullOffset, vm.throwNewError("TypeError", "Method "+typeName+" called on incompatible receiver")
+	}
+	return v.RefOffset(), nil
+}
+
+func (vm *VM) weakMapSetEntry(objOff uint32, key, val value.Value) error {
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+	uK := vm.pinVal(&key)
+	defer uK()
+	uV := vm.pinVal(&val)
+	defer uV()
+
+	cellOff, err := vm.getWeakCell(value.ObjectRef(objOff), arena.KindWeakMap, "WeakMap.prototype.set")
+	if err != nil {
+		return err
+	}
+	if vm.arena.WeakMapSet(cellOff, key, val) {
+		return nil
+	}
+	newCell, err := vm.weakMapGrow(cellOff)
+	if err != nil {
+		return err
+	}
+	uNew := vm.pinOff(&newCell)
+	defer uNew()
+	if err := vm.objectSetName(objOff, slotWeakData, value.InternalRef(newCell)); err != nil {
+		return err
+	}
+	vm.arena.WeakMapSet(newCell, key, val)
+	return nil
+}
+
+func (vm *VM) weakSetAddEntry(objOff uint32, key value.Value) error {
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+	uK := vm.pinVal(&key)
+	defer uK()
+
+	cellOff, err := vm.getWeakCell(value.ObjectRef(objOff), arena.KindWeakSet, "WeakSet.prototype.add")
+	if err != nil {
+		return err
+	}
+	if vm.arena.WeakSetAdd(cellOff, key) {
+		return nil
+	}
+	newCell, err := vm.weakSetGrow(cellOff)
+	if err != nil {
+		return err
+	}
+	uNew := vm.pinOff(&newCell)
+	defer uNew()
+	if err := vm.objectSetName(objOff, slotWeakData, value.InternalRef(newCell)); err != nil {
+		return err
+	}
+	vm.arena.WeakSetAdd(newCell, key)
+	return nil
+}
+
+func (vm *VM) initWeakStdlib() error {
+	symTag := vm.getWellKnown(wkSymToStringTag)
+	setToStringTag := func(protoOff uint32, tag string) error {
+		if symTag == arena.NullOffset {
+			return nil
+		}
+		uP := vm.pinOff(&protoOff)
+		defer uP()
+		tagOff, err := vm.allocString(tag)
+		if err != nil {
+			return err
+		}
+		return vm.objectDefineProp(protoOff, symTag, value.StringRef(tagOff), arena.PropFlagConfigurable)
+	}
+
+	// ---- WeakMap ----
+	wmProto := vm.getWellKnown(wkWeakMapProto)
+	if err := setToStringTag(wmProto, "WeakMap"); err != nil {
+		return err
+	}
+	if err := vm.setMethod(wmProto, "get", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.get")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) == 0 || !vm.isValidWeakKey(args[0]) {
+			return value.Undefined(), nil
+		}
+		v, ok := vm.arena.WeakMapGet(cellOff, args[0])
+		if !ok {
+			return value.Undefined(), nil
+		}
+		return v, nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethod(wmProto, "set", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		if _, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.set"); err != nil {
+			return value.Undefined(), err
+		}
+		var k, v value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			k = args[0]
+		}
+		if len(args) > 1 {
+			v = args[1]
+		}
+		if !vm.isValidWeakKey(k) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Invalid value used as weak map key")
+		}
+		if err := vm.weakMapSetEntry(thisVal.RefOffset(), k, v); err != nil {
+			return value.Undefined(), err
+		}
+		return thisVal, nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethod(wmProto, "has", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.has")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) == 0 || !vm.isValidWeakKey(args[0]) {
+			return value.Bool(false), nil
+		}
+		_, ok := vm.arena.WeakMapGet(cellOff, args[0])
+		return value.Bool(ok), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethod(wmProto, "delete", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.delete")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) == 0 || !vm.isValidWeakKey(args[0]) {
+			return value.Bool(false), nil
+		}
+		return value.Bool(vm.arena.WeakMapDelete(cellOff, args[0])), nil
+	}); err != nil {
+		return err
+	}
+
+	wmCtor, err := vm.registerNative("WeakMap", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		if !isNew {
+			return value.Undefined(), vm.throwNewError("TypeError", "Constructor WeakMap requires 'new'")
+		}
+		objOff, err := vm.allocObject(vm.getWellKnown(wkWeakMapProto))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinOff(&objOff)
+		defer uObj()
+		cellOff, err := vm.allocWeakMapCell(4)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uCell := vm.pinOff(&cellOff)
+		defer uCell()
+		if err := vm.objectSetName(objOff, slotWeakData, value.InternalRef(cellOff)); err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
+			it, err := vm.createIterator(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uIt := vm.pinVal(&it)
+			defer uIt()
+			for {
+				entry, done, err := vm.iterNext(it)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if done {
+					break
+				}
+				if !entry.IsObject() {
+					return value.Undefined(), vm.throwNewError("TypeError", "Iterator value is not an entry object")
+				}
+				uE := vm.pinVal(&entry)
+				k, err := vm.getElem(entry, value.Int32(0))
+				if err != nil {
+					uE()
+					return value.Undefined(), err
+				}
+				uK := vm.pinVal(&k)
+				v, err := vm.getElem(entry, value.Int32(1))
+				if err != nil {
+					uK()
+					uE()
+					return value.Undefined(), err
+				}
+				uV := vm.pinVal(&v)
+				if !vm.isValidWeakKey(k) {
+					uV()
+					uK()
+					uE()
+					return value.Undefined(), vm.throwNewError("TypeError", "Invalid value used as weak map key")
+				}
+				err = vm.weakMapSetEntry(objOff, k, v)
+				uV()
+				uK()
+				uE()
+				if err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+		return value.ObjectRef(objOff), nil
+	})
+	if err != nil {
+		return err
+	}
+	vm.setWellKnown(wkWeakMapCtor, wmCtor)
+	if err := vm.objectSetName(wmCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkWeakMapProto))); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(vm.getWellKnown(wkWeakMapProto), "constructor", value.ObjectRef(wmCtor)); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "WeakMap", value.ObjectRef(wmCtor)); err != nil {
+		return err
+	}
+
+	// ---- WeakSet ----
+	wsProto := vm.getWellKnown(wkWeakSetProto)
+	if err := setToStringTag(wsProto, "WeakSet"); err != nil {
+		return err
+	}
+	if err := vm.setMethod(wsProto, "add", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		if _, err := vm.getWeakCell(thisVal, arena.KindWeakSet, "WeakSet.prototype.add"); err != nil {
+			return value.Undefined(), err
+		}
+		var k value.Value = value.Undefined()
+		if len(args) > 0 {
+			k = args[0]
+		}
+		if !vm.isValidWeakKey(k) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Invalid value used in weak set")
+		}
+		if err := vm.weakSetAddEntry(thisVal.RefOffset(), k); err != nil {
+			return value.Undefined(), err
+		}
+		return thisVal, nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethod(wsProto, "has", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakSet, "WeakSet.prototype.has")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) == 0 || !vm.isValidWeakKey(args[0]) {
+			return value.Bool(false), nil
+		}
+		return value.Bool(vm.arena.WeakSetHas(cellOff, args[0])), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethod(wsProto, "delete", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakSet, "WeakSet.prototype.delete")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) == 0 || !vm.isValidWeakKey(args[0]) {
+			return value.Bool(false), nil
+		}
+		return value.Bool(vm.arena.WeakSetDelete(cellOff, args[0])), nil
+	}); err != nil {
+		return err
+	}
+
+	wsCtor, err := vm.registerNative("WeakSet", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		if !isNew {
+			return value.Undefined(), vm.throwNewError("TypeError", "Constructor WeakSet requires 'new'")
+		}
+		objOff, err := vm.allocObject(vm.getWellKnown(wkWeakSetProto))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinOff(&objOff)
+		defer uObj()
+		cellOff, err := vm.allocWeakSetCell(4)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uCell := vm.pinOff(&cellOff)
+		defer uCell()
+		if err := vm.objectSetName(objOff, slotWeakData, value.InternalRef(cellOff)); err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
+			it, err := vm.createIterator(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uIt := vm.pinVal(&it)
+			defer uIt()
+			for {
+				item, done, err := vm.iterNext(it)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if done {
+					break
+				}
+				if !vm.isValidWeakKey(item) {
+					return value.Undefined(), vm.throwNewError("TypeError", "Invalid value used in weak set")
+				}
+				if err := vm.weakSetAddEntry(objOff, item); err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+		return value.ObjectRef(objOff), nil
+	})
+	if err != nil {
+		return err
+	}
+	vm.setWellKnown(wkWeakSetCtor, wsCtor)
+	if err := vm.objectSetName(wsCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkWeakSetProto))); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(vm.getWellKnown(wkWeakSetProto), "constructor", value.ObjectRef(wsCtor)); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "WeakSet", value.ObjectRef(wsCtor)); err != nil {
+		return err
+	}
+
+	// ---- WeakRef ----
+	wrProto := vm.getWellKnown(wkWeakRefProto)
+	if err := setToStringTag(wrProto, "WeakRef"); err != nil {
+		return err
+	}
+	if err := vm.setMethod(wrProto, "deref", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakRef, "WeakRef.prototype.deref")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return vm.arena.WeakRefTarget(cellOff), nil
+	}); err != nil {
+		return err
+	}
+
+	wrCtor, err := vm.registerNative("WeakRef", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		if !isNew {
+			return value.Undefined(), vm.throwNewError("TypeError", "Constructor WeakRef requires 'new'")
+		}
+		if len(args) == 0 || !vm.isValidWeakKey(args[0]) {
+			return value.Undefined(), vm.throwNewError("TypeError", "WeakRef: target must be an object or non-registered symbol")
+		}
+		target := args[0]
+		uT := vm.pinVal(&target)
+		defer uT()
+		objOff, err := vm.allocObject(vm.getWellKnown(wkWeakRefProto))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinOff(&objOff)
+		defer uObj()
+		cellOff, err := vm.allocWeakRefCell(target)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uCell := vm.pinOff(&cellOff)
+		defer uCell()
+		if err := vm.objectSetName(objOff, slotWeakData, value.InternalRef(cellOff)); err != nil {
+			return value.Undefined(), err
+		}
+		return value.ObjectRef(objOff), nil
+	})
+	if err != nil {
+		return err
+	}
+	vm.setWellKnown(wkWeakRefCtor, wrCtor)
+	if err := vm.objectSetName(wrCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkWeakRefProto))); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(vm.getWellKnown(wkWeakRefProto), "constructor", value.ObjectRef(wrCtor)); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "WeakRef", value.ObjectRef(wrCtor)); err != nil {
+		return err
+	}
+
+	// ---- FinalizationRegistry ----
+	frProto := vm.getWellKnown(wkFinalizationRegistryProto)
+	if err := setToStringTag(frProto, "FinalizationRegistry"); err != nil {
+		return err
+	}
+	if err := vm.setMethod(frProto, "register", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindFinalizationRegistry, "FinalizationRegistry.prototype.register")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		var target, heldVal, token value.Value = value.Undefined(), value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			target = args[0]
+		}
+		if len(args) > 1 {
+			heldVal = args[1]
+		}
+		if len(args) > 2 {
+			token = args[2]
+		}
+		if !vm.isValidWeakKey(target) {
+			return value.Undefined(), vm.throwNewError("TypeError", "FinalizationRegistry.prototype.register: target must be an object or non-registered symbol")
+		}
+		if vm.sameValue(target, heldVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "FinalizationRegistry.prototype.register: target and holdings must not be same")
+		}
+		if !token.IsUndefined() && !vm.isValidWeakKey(token) {
+			return value.Undefined(), vm.throwNewError("TypeError", "FinalizationRegistry.prototype.register: unregisterToken must be an object or non-registered symbol")
+		}
+		uT := vm.pinVal(&target)
+		defer uT()
+		uH := vm.pinVal(&heldVal)
+		defer uH()
+		uTok := vm.pinVal(&token)
+		defer uTok()
+
+		if vm.arena.FinRegRegister(cellOff, target, heldVal, token) {
+			return value.Undefined(), nil
+		}
+		newCell, err := vm.finRegGrow(cellOff)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNew := vm.pinOff(&newCell)
+		defer uNew()
+		if err := vm.objectSetName(thisVal.RefOffset(), slotWeakData, value.InternalRef(newCell)); err != nil {
+			return value.Undefined(), err
+		}
+		vm.arena.FinRegRegister(newCell, target, heldVal, token)
+		return value.Undefined(), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethod(frProto, "unregister", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindFinalizationRegistry, "FinalizationRegistry.prototype.unregister")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) == 0 || !vm.isValidWeakKey(args[0]) {
+			return value.Undefined(), vm.throwNewError("TypeError", "FinalizationRegistry.prototype.unregister: unregisterToken must be an object or non-registered symbol")
+		}
+		return value.Bool(vm.arena.FinRegUnregister(cellOff, args[0])), nil
+	}); err != nil {
+		return err
+	}
+
+	frCtor, err := vm.registerNative("FinalizationRegistry", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		if !isNew {
+			return value.Undefined(), vm.throwNewError("TypeError", "Constructor FinalizationRegistry requires 'new'")
+		}
+		if len(args) == 0 || !vm.isCallable(args[0]) {
+			return value.Undefined(), vm.throwNewError("TypeError", "FinalizationRegistry: cleanupCallback must be a function")
+		}
+		cb := args[0]
+		uCb := vm.pinVal(&cb)
+		defer uCb()
+		objOff, err := vm.allocObject(vm.getWellKnown(wkFinalizationRegistryProto))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinOff(&objOff)
+		defer uObj()
+		cellOff, err := vm.allocFinRegCell(cb, 4)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uCell := vm.pinOff(&cellOff)
+		defer uCell()
+		if err := vm.objectSetName(objOff, slotWeakData, value.InternalRef(cellOff)); err != nil {
+			return value.Undefined(), err
+		}
+		return value.ObjectRef(objOff), nil
+	})
+	if err != nil {
+		return err
+	}
+	vm.setWellKnown(wkFinalizationRegistryCtor, frCtor)
+	if err := vm.objectSetName(frCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkFinalizationRegistryProto))); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(vm.getWellKnown(wkFinalizationRegistryProto), "constructor", value.ObjectRef(frCtor)); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "FinalizationRegistry", value.ObjectRef(frCtor)); err != nil {
+		return err
+	}
+	return nil
+}

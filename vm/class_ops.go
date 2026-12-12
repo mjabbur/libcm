@@ -161,6 +161,10 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 	off := callee.RefOffset()
 	kind := vm.arena.CellKindOf(off)
 
+	if kind == arena.KindProxy {
+		return vm.proxyConstruct(off, args, newTarget)
+	}
+
 	if kind == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
 		// Native super constructor (e.g. `class MyError extends Error` or `class MyArray extends Array`).
 		nidVal, ok := vm.arena.ObjectGet(off, vm.atoms.slotNativeID)
@@ -180,7 +184,10 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 			uRes := vm.pinVal(&res)
 			pv, err := vm.getPropertyAtom(newTarget, vm.atoms.prototype)
 			uRes()
-			if err == nil && pv.IsObject() {
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if pv.IsObject() {
 				switch vm.arena.CellKindOf(res.RefOffset()) {
 				case arena.KindObject:
 					vm.arena.SetObjectProto(res.RefOffset(), pv.RefOffset())

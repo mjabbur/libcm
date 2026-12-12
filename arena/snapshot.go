@@ -123,7 +123,7 @@ func validateLiveCells(live []byte, top uint32) (map[uint32]struct{}, error) {
 		kind := CellKind(live[off])
 		gcBits := live[off+1]
 		size := binary.LittleEndian.Uint32(live[off+4 : off+8])
-		if kind == KindInvalid || kind > KindBigInt {
+		if kind == KindInvalid || kind > KindProxy {
 			return nil, fmt.Errorf("%w: invalid cell kind %d at offset %d", libcm.ErrSnapshotCorrupt, kind, off)
 		}
 		if gcBits != 0 {
@@ -251,6 +251,41 @@ func validateCellBounds(live []byte, off uint32, kind CellKind, size uint32) err
 		if byteLen > 0 && live[off+biDataOff] == 0 {
 			return fmt.Errorf("%w: KindBigInt at %d non-canonical leading zero byte", libcm.ErrSnapshotCorrupt, off)
 		}
+	case KindWeakMap:
+		if size < wmBaseSize {
+			return fmt.Errorf("%w: KindWeakMap at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, wmBaseSize)
+		}
+		count := binary.LittleEndian.Uint32(live[off+wmCountOff : off+wmCountOff+4])
+		capVal := binary.LittleEndian.Uint32(live[off+wmCapOff : off+wmCapOff+4])
+		if count > capVal || uint64(wmBaseSize)+uint64(capVal)*uint64(wmEntrySize) > uint64(size) {
+			return fmt.Errorf("%w: KindWeakMap at %d count=%d cap=%d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, count, capVal, size)
+		}
+	case KindWeakSet:
+		if size < wsBaseSize {
+			return fmt.Errorf("%w: KindWeakSet at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, wsBaseSize)
+		}
+		count := binary.LittleEndian.Uint32(live[off+wsCountOff : off+wsCountOff+4])
+		capVal := binary.LittleEndian.Uint32(live[off+wsCapOff : off+wsCapOff+4])
+		if count > capVal || uint64(wsBaseSize)+uint64(capVal)*uint64(wsEntrySize) > uint64(size) {
+			return fmt.Errorf("%w: KindWeakSet at %d count=%d cap=%d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, count, capVal, size)
+		}
+	case KindWeakRef:
+		if size < wrCellSize {
+			return fmt.Errorf("%w: KindWeakRef at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, wrCellSize)
+		}
+	case KindFinalizationRegistry:
+		if size < frBaseSize {
+			return fmt.Errorf("%w: KindFinalizationRegistry at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, frBaseSize)
+		}
+		count := binary.LittleEndian.Uint32(live[off+frCountOff : off+frCountOff+4])
+		capVal := binary.LittleEndian.Uint32(live[off+frCapOff : off+frCapOff+4])
+		if count > capVal || uint64(frBaseSize)+uint64(capVal)*uint64(frEntrySize) > uint64(size) {
+			return fmt.Errorf("%w: KindFinalizationRegistry at %d count=%d cap=%d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, count, capVal, size)
+		}
+	case KindProxy:
+		if size < proxyCellSize {
+			return fmt.Errorf("%w: KindProxy at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, proxyCellSize)
+		}
 	}
 	return nil
 }
@@ -301,18 +336,40 @@ func isValRefValid(live []byte, starts map[uint32]struct{}, raw uint64) bool {
 		return k == KindBigInt
 	}
 	if v.IsObject() {
-		return k == KindObject || k == KindArray || k == KindClosure
+		return k == KindObject || k == KindArray || k == KindClosure || k == KindProxy
 	}
 	if v.IsInternal() {
 		switch k {
 		case KindValueArray, KindByteArray, KindPropTable, KindBoxCell,
-			KindFuncTemplate, KindFrameSlice, KindHostCall, KindAccessor:
+			KindFuncTemplate, KindFrameSlice, KindHostCall, KindAccessor,
+			KindWeakMap, KindWeakSet, KindWeakRef, KindFinalizationRegistry:
 			return true
 		default:
 			return false
 		}
 	}
 	return false
+}
+
+func isWeakKeyValValid(live []byte, starts map[uint32]struct{}, raw uint64, allowUndefined bool) bool {
+	v := value.Value(raw)
+	if v.IsUndefined() {
+		return allowUndefined
+	}
+	if !v.IsObject() && !v.IsSymbol() {
+		return false
+	}
+	if !isValRefValid(live, starts, raw) {
+		return false
+	}
+	if v.IsSymbol() {
+		ref := v.RefOffset()
+		flags := binary.LittleEndian.Uint16(live[ref+2 : ref+4])
+		if (flags & SymFlagRegistered) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func validateCellRefs(live []byte, starts map[uint32]struct{}, off uint32, kind CellKind) error {
@@ -419,6 +476,64 @@ func validateCellRefs(live []byte, starts map[uint32]struct{}, off uint32, kind 
 		if !isCellRefValid(live, starts, g, KindInvalid) || !isCellRefValid(live, starts, s, KindInvalid) {
 			return fmt.Errorf("%w: invalid ref in KindAccessor at %d", libcm.ErrSnapshotCorrupt, off)
 		}
+	case KindWeakMap:
+		n := binary.LittleEndian.Uint32(live[off+wmCountOff : off+wmCountOff+4])
+		base := off + wmDataOff
+		for i := uint32(0); i < n; i++ {
+			eOff := base + i*wmEntrySize
+			kRaw := binary.LittleEndian.Uint64(live[eOff : eOff+8])
+			vRaw := binary.LittleEndian.Uint64(live[eOff+8 : eOff+16])
+			if !isWeakKeyValValid(live, starts, kRaw, false) || !isValRefValid(live, starts, vRaw) {
+				return fmt.Errorf("%w: invalid ref in KindWeakMap at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			}
+		}
+	case KindWeakSet:
+		n := binary.LittleEndian.Uint32(live[off+wsCountOff : off+wsCountOff+4])
+		base := off + wsDataOff
+		for i := uint32(0); i < n; i++ {
+			kRaw := binary.LittleEndian.Uint64(live[base+i*wsEntrySize : base+i*wsEntrySize+8])
+			if !isWeakKeyValValid(live, starts, kRaw, false) {
+				return fmt.Errorf("%w: invalid ref in KindWeakSet at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			}
+		}
+	case KindWeakRef:
+		tRaw := binary.LittleEndian.Uint64(live[off+wrTargetOff : off+wrTargetOff+8])
+		if !isWeakKeyValValid(live, starts, tRaw, true) {
+			return fmt.Errorf("%w: invalid target ref in KindWeakRef at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+	case KindFinalizationRegistry:
+		cbRaw := binary.LittleEndian.Uint64(live[off+frCallbackOff : off+frCallbackOff+8])
+		cbVal := value.Value(cbRaw)
+		if !cbVal.IsUndefined() && (!cbVal.IsObject() || !isValRefValid(live, starts, cbRaw)) {
+			return fmt.Errorf("%w: invalid callback ref in KindFinalizationRegistry at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+		n := binary.LittleEndian.Uint32(live[off+frCountOff : off+frCountOff+4])
+		base := off + frDataOff
+		for i := uint32(0); i < n; i++ {
+			eOff := base + i*frEntrySize
+			tRaw := binary.LittleEndian.Uint64(live[eOff : eOff+8])
+			hvRaw := binary.LittleEndian.Uint64(live[eOff+8 : eOff+16])
+			tokRaw := binary.LittleEndian.Uint64(live[eOff+16 : eOff+24])
+			if !isWeakKeyValValid(live, starts, tRaw, false) || !isValRefValid(live, starts, hvRaw) || !isWeakKeyValValid(live, starts, tokRaw, true) {
+				return fmt.Errorf("%w: invalid entry ref in KindFinalizationRegistry at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			}
+		}
+	case KindProxy:
+		target := binary.LittleEndian.Uint32(live[off+proxyTargetOff : off+proxyTargetOff+4])
+		handler := binary.LittleEndian.Uint32(live[off+proxyHandlerOff : off+proxyHandlerOff+4])
+		isObjCell := func(ref uint32) bool {
+			if ref == NullOffset {
+				return true
+			}
+			if !isCellRefValid(live, starts, ref, KindInvalid) {
+				return false
+			}
+			k := CellKind(live[ref])
+			return k == KindObject || k == KindArray || k == KindClosure || k == KindProxy
+		}
+		if (target == NullOffset) != (handler == NullOffset) || !isObjCell(target) || !isObjCell(handler) {
+			return fmt.Errorf("%w: invalid ref in KindProxy at %d (target=%d handler=%d)", libcm.ErrSnapshotCorrupt, off, target, handler)
+		}
 	}
 	return nil
 }
@@ -478,7 +593,7 @@ func (a *Arena) IsValidCellStart(starts map[uint32]struct{}, off uint32, expecte
 		return false
 	}
 	k := CellKind(a.buf[off])
-	if k == KindInvalid || k > KindBigInt {
+	if k == KindInvalid || k > KindProxy {
 		return false
 	}
 	if expectedKind != KindInvalid && k != expectedKind {
@@ -511,7 +626,7 @@ func (a *Arena) IsValidCell(off uint32, expectedKind CellKind) bool {
 		return false
 	}
 	k := CellKind(a.buf[off])
-	if k == KindInvalid || k > KindBigInt {
+	if k == KindInvalid || k > KindProxy {
 		return false
 	}
 	if expectedKind != KindInvalid && k != expectedKind {
