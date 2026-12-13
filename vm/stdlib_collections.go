@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -741,7 +742,180 @@ func (vm *VM) setSize(setOff uint32) int32 {
 	return count
 }
 
+func (vm *VM) normalizeSetKey(val value.Value) value.Value {
+	if val.IsNumber() && val.AsFloat64() == 0 {
+		return value.Int32(0)
+	}
+	return val
+}
+
+func (vm *VM) newEmptySet() (value.Value, error) {
+	objOff, err := vm.allocObject(vm.getWellKnown(wkSetProto))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	vm.arena.SetCellFlags(objOff, objFlagSet)
+	return value.ObjectRef(objOff), nil
+}
+
+func (vm *VM) setHasValue(setOff uint32, val value.Value) bool {
+	ev, ok := vm.objectGetName(setOff, slotSetEntries)
+	if !ok || !ev.IsInternal() {
+		return false
+	}
+	va := ev.RefOffset()
+	n := vm.arena.ValueArrayLen(va)
+	for i := uint32(0); i < n; i++ {
+		existing := vm.arena.ValueArrayGet(va, i)
+		if !existing.IsHole() && vm.sameValueZero(existing, val) {
+			return true
+		}
+	}
+	return false
+}
+
+func (vm *VM) setRemoveValue(setOff uint32, val value.Value) bool {
+	ev, ok := vm.objectGetName(setOff, slotSetEntries)
+	if !ok || !ev.IsInternal() {
+		return false
+	}
+	va := ev.RefOffset()
+	n := vm.arena.ValueArrayLen(va)
+	for i := uint32(0); i < n; i++ {
+		existing := vm.arena.ValueArrayGet(va, i)
+		if !existing.IsHole() && vm.sameValueZero(existing, val) {
+			vm.arena.ValueArraySet(va, i, value.Hole())
+			return true
+		}
+	}
+	return false
+}
+
+func (vm *VM) copySetEntriesTo(srcOff uint32, dst *value.Value) error {
+	ev, ok := vm.objectGetName(srcOff, slotSetEntries)
+	if !ok || !ev.IsInternal() {
+		return nil
+	}
+	n := vm.arena.ValueArrayLen(ev.RefOffset())
+	for i := uint32(0); i < n; i++ {
+		ev, ok = vm.objectGetName(srcOff, slotSetEntries)
+		if !ok || !ev.IsInternal() || i >= vm.arena.ValueArrayLen(ev.RefOffset()) {
+			break
+		}
+		v := vm.arena.ValueArrayGet(ev.RefOffset(), i)
+		if v.IsHole() {
+			continue
+		}
+		if err := vm.setAddEntry(dst, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type setRecord struct {
+	obj  value.Value
+	size float64
+	has  value.Value
+	keys value.Value
+}
+
+func (vm *VM) getSetRecord(obj value.Value) (setRecord, error) {
+	if !obj.IsObject() {
+		return setRecord{}, vm.throwNewError("TypeError", "Set operation argument must be an object")
+	}
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	rawSize, err := vm.getProp(obj, "size")
+	if err != nil {
+		return setRecord{}, err
+	}
+	numSize, err := vm.toNumberVal(rawSize)
+	if err != nil {
+		return setRecord{}, err
+	}
+	if math.IsNaN(numSize) {
+		return setRecord{}, vm.throwNewError("TypeError", "Set-like size is NaN")
+	}
+	intSize := numSize
+	if !math.IsInf(numSize, 0) {
+		if numSize == 0 {
+			intSize = 0
+		} else {
+			intSize = math.Trunc(numSize)
+		}
+	}
+	if intSize < 0 {
+		return setRecord{}, vm.throwNewError("RangeError", "Set-like size must be non-negative")
+	}
+	hasFn, err := vm.getProp(obj, "has")
+	if err != nil {
+		return setRecord{}, err
+	}
+	if !vm.isCallable(hasFn) {
+		return setRecord{}, vm.throwNewError("TypeError", "Set-like object must have a callable 'has' method")
+	}
+	uHas := vm.pinVal(&hasFn)
+	defer uHas()
+	keysFn, err := vm.getProp(obj, "keys")
+	if err != nil {
+		return setRecord{}, err
+	}
+	if !vm.isCallable(keysFn) {
+		return setRecord{}, vm.throwNewError("TypeError", "Set-like object must have a callable 'keys' method")
+	}
+	return setRecord{obj: obj, size: intSize, has: hasFn, keys: keysFn}, nil
+}
+
+func (vm *VM) getSetIteratorFromMethod(obj, method value.Value) (value.Value, value.Value, error) {
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	uMethod := vm.pinVal(&method)
+	defer uMethod()
+	iterVal, err := vm.callValue(method, obj, nil)
+	if err != nil {
+		return value.Undefined(), value.Undefined(), err
+	}
+	if !iterVal.IsObject() {
+		return value.Undefined(), value.Undefined(), vm.throwNewError("TypeError", "Iterator is not an object")
+	}
+	uIter := vm.pinVal(&iterVal)
+	defer uIter()
+	nextFn, err := vm.getProp(iterVal, "next")
+	if err != nil {
+		return value.Undefined(), value.Undefined(), err
+	}
+	return iterVal, nextFn, nil
+}
+
+func (vm *VM) iteratorCloseNormal(iterVal value.Value) error {
+	if !iterVal.IsObject() {
+		return nil
+	}
+	uIt := vm.pinVal(&iterVal)
+	defer uIt()
+	retFn, err := vm.getProp(iterVal, "return")
+	if err != nil {
+		return err
+	}
+	if retFn.IsUndefined() || retFn.IsNull() {
+		return nil
+	}
+	if !vm.isCallable(retFn) {
+		return vm.throwNewError("TypeError", "Iterator .return is not a function")
+	}
+	res, err := vm.callValue(retFn, iterVal, nil)
+	if err != nil {
+		return err
+	}
+	if !res.IsObject() {
+		return vm.throwNewError("TypeError", "Iterator .return() did not return an object")
+	}
+	return nil
+}
+
 func (vm *VM) setAddEntry(setVal *value.Value, val value.Value) error {
+	val = vm.normalizeSetKey(val)
 	uV := vm.pinVal(&val)
 	defer uV()
 	ev, ok := vm.objectGetName(setVal.RefOffset(), slotSetEntries)
@@ -784,6 +958,30 @@ func (vm *VM) setAddEntry(setVal *value.Value, val value.Value) error {
 	vm.arena.SetValueArrayLen(va, n+1)
 	vm.arena.ValueArraySet(va, n, val)
 	return nil
+}
+
+func (vm *VM) forEachSetLive(thisSet *value.Value, fn func(v value.Value) (bool, error)) error {
+	for idx := uint32(0); ; idx++ {
+		ev, ok := vm.objectGetName(thisSet.RefOffset(), slotSetEntries)
+		if !ok || !ev.IsInternal() {
+			return nil
+		}
+		va := ev.RefOffset()
+		if idx >= vm.arena.ValueArrayLen(va) {
+			return nil
+		}
+		v := vm.arena.ValueArrayGet(va, idx)
+		if v.IsHole() {
+			continue
+		}
+		stop, err := fn(v)
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
+		}
+	}
 }
 
 func (vm *VM) initSetStdlib() error {
@@ -868,6 +1066,21 @@ func (vm *VM) initSetStdlib() error {
 		}
 		return vm.newIteratorObject(iterKindSetValues, thisVal, 0, value.Undefined())
 	})
+	if valsFn, ok := vm.objectGetName(sp, "values"); ok {
+		keysAtom, err := vm.internString("keys")
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(sp, keysAtom, valsFn, arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
+	}
+	_ = vm.setMethod(sp, "entries", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if _, err := vm.requireSet(thisVal, "entries"); err != nil {
+			return value.Undefined(), err
+		}
+		return vm.newIteratorObject(iterKindSetEntries, thisVal, 0, value.Undefined())
+	})
 	_ = vm.setMethodLen(sp, "forEach", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireSet(thisVal, "forEach"); err != nil {
 			return value.Undefined(), err
@@ -904,6 +1117,384 @@ func (vm *VM) initSetStdlib() error {
 			}
 		}
 		return value.Undefined(), nil
+	})
+
+	getArg0 := func(args []value.Value) value.Value {
+		if len(args) > 0 {
+			return args[0]
+		}
+		return value.Undefined()
+	}
+
+	_ = vm.setMethodLen(sp, "union", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if _, err := vm.requireSet(thisVal, "union"); err != nil {
+			return value.Undefined(), err
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		rec, err := vm.getSetRecord(getArg0(args))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRecObj := vm.pinVal(&rec.obj)
+		defer uRecObj()
+		uRecKeys := vm.pinVal(&rec.keys)
+		defer uRecKeys()
+		keysIter, nextFn, err := vm.getSetIteratorFromMethod(rec.obj, rec.keys)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uIt := vm.pinVal(&keysIter)
+		defer uIt()
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		resSet, err := vm.newEmptySet()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRes := vm.pinVal(&resSet)
+		defer uRes()
+		if err := vm.copySetEntriesTo(thisVal.RefOffset(), &resSet); err != nil {
+			return value.Undefined(), err
+		}
+		for {
+			nextVal, done, err := vm.iterStepWithNext(keysIter, nextFn)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				break
+			}
+			if err := vm.setAddEntry(&resSet, nextVal); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return resSet, nil
+	})
+
+	_ = vm.setMethodLen(sp, "intersection", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if _, err := vm.requireSet(thisVal, "intersection"); err != nil {
+			return value.Undefined(), err
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		rec, err := vm.getSetRecord(getArg0(args))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRecObj := vm.pinVal(&rec.obj)
+		defer uRecObj()
+		uRecHas := vm.pinVal(&rec.has)
+		defer uRecHas()
+		uRecKeys := vm.pinVal(&rec.keys)
+		defer uRecKeys()
+		resSet, err := vm.newEmptySet()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRes := vm.pinVal(&resSet)
+		defer uRes()
+		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		if thisSize <= rec.size {
+			if err := vm.forEachSetLive(&thisVal, func(e value.Value) (bool, error) {
+				uE := vm.pinVal(&e)
+				inOther, err := vm.callValue(rec.has, rec.obj, []value.Value{e})
+				uE()
+				if err != nil {
+					return false, err
+				}
+				if vm.isTruthy(inOther) {
+					if err := vm.setAddEntry(&resSet, e); err != nil {
+						return false, err
+					}
+				}
+				return false, nil
+			}); err != nil {
+				return value.Undefined(), err
+			}
+		} else {
+			keysIter, nextFn, err := vm.getSetIteratorFromMethod(rec.obj, rec.keys)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uIt := vm.pinVal(&keysIter)
+			defer uIt()
+			uNext := vm.pinVal(&nextFn)
+			defer uNext()
+			for {
+				nextVal, done, err := vm.iterStepWithNext(keysIter, nextFn)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if done {
+					break
+				}
+				nextVal = vm.normalizeSetKey(nextVal)
+				if vm.setHasValue(thisVal.RefOffset(), nextVal) {
+					if err := vm.setAddEntry(&resSet, nextVal); err != nil {
+						return value.Undefined(), err
+					}
+				}
+			}
+		}
+		return resSet, nil
+	})
+
+	_ = vm.setMethodLen(sp, "difference", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if _, err := vm.requireSet(thisVal, "difference"); err != nil {
+			return value.Undefined(), err
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		rec, err := vm.getSetRecord(getArg0(args))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRecObj := vm.pinVal(&rec.obj)
+		defer uRecObj()
+		uRecHas := vm.pinVal(&rec.has)
+		defer uRecHas()
+		uRecKeys := vm.pinVal(&rec.keys)
+		defer uRecKeys()
+		resSet, err := vm.newEmptySet()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRes := vm.pinVal(&resSet)
+		defer uRes()
+		if err := vm.copySetEntriesTo(thisVal.RefOffset(), &resSet); err != nil {
+			return value.Undefined(), err
+		}
+		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		if thisSize <= rec.size {
+			if err := vm.forEachSetLive(&resSet, func(e value.Value) (bool, error) {
+				uE := vm.pinVal(&e)
+				inOther, err := vm.callValue(rec.has, rec.obj, []value.Value{e})
+				uE()
+				if err != nil {
+					return false, err
+				}
+				if vm.isTruthy(inOther) {
+					vm.setRemoveValue(resSet.RefOffset(), e)
+				}
+				return false, nil
+			}); err != nil {
+				return value.Undefined(), err
+			}
+		} else {
+			keysIter, nextFn, err := vm.getSetIteratorFromMethod(rec.obj, rec.keys)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uIt := vm.pinVal(&keysIter)
+			defer uIt()
+			uNext := vm.pinVal(&nextFn)
+			defer uNext()
+			for {
+				nextVal, done, err := vm.iterStepWithNext(keysIter, nextFn)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if done {
+					break
+				}
+				vm.setRemoveValue(resSet.RefOffset(), vm.normalizeSetKey(nextVal))
+			}
+		}
+		return resSet, nil
+	})
+
+	_ = vm.setMethodLen(sp, "symmetricDifference", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if _, err := vm.requireSet(thisVal, "symmetricDifference"); err != nil {
+			return value.Undefined(), err
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		rec, err := vm.getSetRecord(getArg0(args))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRecObj := vm.pinVal(&rec.obj)
+		defer uRecObj()
+		uRecKeys := vm.pinVal(&rec.keys)
+		defer uRecKeys()
+		keysIter, nextFn, err := vm.getSetIteratorFromMethod(rec.obj, rec.keys)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uIt := vm.pinVal(&keysIter)
+		defer uIt()
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		resSet, err := vm.newEmptySet()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRes := vm.pinVal(&resSet)
+		defer uRes()
+		if err := vm.copySetEntriesTo(thisVal.RefOffset(), &resSet); err != nil {
+			return value.Undefined(), err
+		}
+		for {
+			nextVal, done, err := vm.iterStepWithNext(keysIter, nextFn)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				break
+			}
+			nextVal = vm.normalizeSetKey(nextVal)
+			inResult := vm.setHasValue(resSet.RefOffset(), nextVal)
+			if vm.setHasValue(thisVal.RefOffset(), nextVal) {
+				if inResult {
+					vm.setRemoveValue(resSet.RefOffset(), nextVal)
+				}
+			} else if !inResult {
+				if err := vm.setAddEntry(&resSet, nextVal); err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+		return resSet, nil
+	})
+
+	_ = vm.setMethodLen(sp, "isSubsetOf", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if _, err := vm.requireSet(thisVal, "isSubsetOf"); err != nil {
+			return value.Undefined(), err
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		rec, err := vm.getSetRecord(getArg0(args))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRecObj := vm.pinVal(&rec.obj)
+		defer uRecObj()
+		uRecHas := vm.pinVal(&rec.has)
+		defer uRecHas()
+		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		if thisSize > rec.size {
+			return value.Bool(false), nil
+		}
+		isSub := true
+		if err := vm.forEachSetLive(&thisVal, func(e value.Value) (bool, error) {
+			inOther, err := vm.callValue(rec.has, rec.obj, []value.Value{e})
+			if err != nil {
+				return false, err
+			}
+			if !vm.isTruthy(inOther) {
+				isSub = false
+				return true, nil
+			}
+			return false, nil
+		}); err != nil {
+			return value.Undefined(), err
+		}
+		return value.Bool(isSub), nil
+	})
+
+	_ = vm.setMethodLen(sp, "isSupersetOf", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if _, err := vm.requireSet(thisVal, "isSupersetOf"); err != nil {
+			return value.Undefined(), err
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		rec, err := vm.getSetRecord(getArg0(args))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRecObj := vm.pinVal(&rec.obj)
+		defer uRecObj()
+		uRecKeys := vm.pinVal(&rec.keys)
+		defer uRecKeys()
+		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		if thisSize < rec.size {
+			return value.Bool(false), nil
+		}
+		keysIter, nextFn, err := vm.getSetIteratorFromMethod(rec.obj, rec.keys)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uIt := vm.pinVal(&keysIter)
+		defer uIt()
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		for {
+			nextVal, done, err := vm.iterStepWithNext(keysIter, nextFn)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				break
+			}
+			if !vm.setHasValue(thisVal.RefOffset(), vm.normalizeSetKey(nextVal)) {
+				if closeErr := vm.iteratorCloseNormal(keysIter); closeErr != nil {
+					return value.Undefined(), closeErr
+				}
+				return value.Bool(false), nil
+			}
+		}
+		return value.Bool(true), nil
+	})
+
+	_ = vm.setMethodLen(sp, "isDisjointFrom", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if _, err := vm.requireSet(thisVal, "isDisjointFrom"); err != nil {
+			return value.Undefined(), err
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		rec, err := vm.getSetRecord(getArg0(args))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRecObj := vm.pinVal(&rec.obj)
+		defer uRecObj()
+		uRecHas := vm.pinVal(&rec.has)
+		defer uRecHas()
+		uRecKeys := vm.pinVal(&rec.keys)
+		defer uRecKeys()
+		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		if thisSize <= rec.size {
+			disjoint := true
+			if err := vm.forEachSetLive(&thisVal, func(e value.Value) (bool, error) {
+				inOther, err := vm.callValue(rec.has, rec.obj, []value.Value{e})
+				if err != nil {
+					return false, err
+				}
+				if vm.isTruthy(inOther) {
+					disjoint = false
+					return true, nil
+				}
+				return false, nil
+			}); err != nil {
+				return value.Undefined(), err
+			}
+			return value.Bool(disjoint), nil
+		}
+		keysIter, nextFn, err := vm.getSetIteratorFromMethod(rec.obj, rec.keys)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uIt := vm.pinVal(&keysIter)
+		defer uIt()
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		for {
+			nextVal, done, err := vm.iterStepWithNext(keysIter, nextFn)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				break
+			}
+			if vm.setHasValue(thisVal.RefOffset(), vm.normalizeSetKey(nextVal)) {
+				if closeErr := vm.iteratorCloseNormal(keysIter); closeErr != nil {
+					return value.Undefined(), closeErr
+				}
+				return value.Bool(false), nil
+			}
+		}
+		return value.Bool(true), nil
 	})
 
 	ctorOff, err := vm.registerNativeCtor("Set", 0, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
@@ -1320,6 +1911,73 @@ func (vm *VM) initRegExpStdlib() error {
 	if err := vm.defineSpeciesGetter(ctorOff); err != nil {
 		return err
 	}
+	if err := vm.setMethodLen(ctorOff, "escape", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) == 0 || !args[0].IsString() {
+			return value.Undefined(), vm.throwNewError("TypeError", "RegExp.escape requires a string argument")
+		}
+		s := vm.arena.ReadString(args[0].RefOffset())
+		var sb strings.Builder
+		sb.Grow(len(s))
+		const hexDigits = "0123456789abcdef"
+		writeHex2 := func(b byte) {
+			sb.WriteString(`\x`)
+			sb.WriteByte(hexDigits[b>>4])
+			sb.WriteByte(hexDigits[b&0x0f])
+		}
+		writeUnicode4 := func(u uint16) {
+			sb.WriteString(`\u`)
+			sb.WriteByte(hexDigits[(u>>12)&0x0f])
+			sb.WriteByte(hexDigits[(u>>8)&0x0f])
+			sb.WriteByte(hexDigits[(u>>4)&0x0f])
+			sb.WriteByte(hexDigits[u&0x0f])
+		}
+		for i, r := range s {
+			if i == 0 && ((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')) {
+				writeHex2(byte(r))
+				continue
+			}
+			switch r {
+			case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/':
+				sb.WriteByte('\\')
+				sb.WriteByte(byte(r))
+			case '\t':
+				sb.WriteString(`\t`)
+			case '\n':
+				sb.WriteString(`\n`)
+			case '\v':
+				sb.WriteString(`\v`)
+			case '\f':
+				sb.WriteString(`\f`)
+			case '\r':
+				sb.WriteString(`\r`)
+			case ',', '-', '=', '<', '>', '#', '&', '!', '%', ':', ';', '@', '~', '\'', '`', '"', 0x0020, 0x00A0:
+				writeHex2(byte(r))
+			case 0xFEFF, 0x2028, 0x2029:
+				writeUnicode4(uint16(r))
+			default:
+				if (r >= 0xD800 && r <= 0xDFFF) || unicode.Is(unicode.Zs, r) {
+					if r <= 0xFF {
+						writeHex2(byte(r))
+					} else if r <= 0xFFFF {
+						writeUnicode4(uint16(r))
+					} else {
+						r1, r2 := utf16.EncodeRune(r)
+						writeUnicode4(uint16(r1))
+						writeUnicode4(uint16(r2))
+					}
+				} else {
+					sb.WriteRune(r)
+				}
+			}
+		}
+		sOff, err := vm.allocString(sb.String())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(sOff), nil
+	}); err != nil {
+		return err
+	}
 	return vm.defineGlobal("RegExp", value.ObjectRef(ctorOff))
 }
 
@@ -1402,15 +2060,42 @@ func (vm *VM) initDateStdlib() error {
 		}
 		return msVal.AsFloat64(), nil
 	}
-	setDateMs := func(vm *VM, thisVal value.Value, ms float64) (value.Value, error) {
+	timeClip := func(ms float64) float64 {
 		if math.IsNaN(ms) || math.IsInf(ms, 0) || math.Abs(ms) > 8.64e15 {
-			ms = math.NaN()
-		} else {
-			ms = math.Trunc(ms)
-			if ms == 0 {
-				ms = 0
-			}
+			return math.NaN()
 		}
+		ms = math.Trunc(ms)
+		if ms == 0 {
+			return 0
+		}
+		return ms
+	}
+	makeDateMs := func(y, m, d, h, min, sec, ms float64, loc *time.Location) float64 {
+		if math.IsNaN(y) || math.IsInf(y, 0) ||
+			math.IsNaN(m) || math.IsInf(m, 0) ||
+			math.IsNaN(d) || math.IsInf(d, 0) ||
+			math.IsNaN(h) || math.IsInf(h, 0) ||
+			math.IsNaN(min) || math.IsInf(min, 0) ||
+			math.IsNaN(sec) || math.IsInf(sec, 0) ||
+			math.IsNaN(ms) || math.IsInf(ms, 0) {
+			return math.NaN()
+		}
+		y = math.Trunc(y)
+		m = math.Trunc(m)
+		d = math.Trunc(d)
+		h = math.Trunc(h)
+		min = math.Trunc(min)
+		sec = math.Trunc(sec)
+		ms = math.Trunc(ms)
+		if math.Abs(y) > 1e8 || math.Abs(m) > 1e9 || math.Abs(d) > 1e10 ||
+			math.Abs(h) > 1e12 || math.Abs(min) > 1e14 || math.Abs(sec) > 1e15 || math.Abs(ms) > 1e17 {
+			return math.NaN()
+		}
+		t := time.Date(int(y), time.Month(int(m)+1), int(d), int(h), int(min), int(sec), 0, loc)
+		return timeClip(float64(t.UnixMilli()) + ms)
+	}
+	setDateMs := func(vm *VM, thisVal value.Value, ms float64) (value.Value, error) {
+		ms = timeClip(ms)
 		if err := vm.objectSetName(thisVal.RefOffset(), slotDateMs, value.Number(ms)); err != nil {
 			return value.Undefined(), err
 		}
@@ -1463,6 +2148,8 @@ func (vm *VM) initDateStdlib() error {
 		if _, err := getDateMs(vm, thisVal, "setTime"); err != nil {
 			return value.Undefined(), err
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		ms := math.NaN()
 		if len(args) > 0 {
 			var err error
@@ -1473,12 +2160,14 @@ func (vm *VM) initDateStdlib() error {
 		}
 		return setDateMs(vm, thisVal, ms)
 	})
-	dateSetter := func(name string, length int32, utc bool, apply func(t time.Time, nums []float64) time.Time) {
+	dateSetter := func(name string, length int32, utc bool, resetNaN bool, apply func(t time.Time, nums []float64) float64) {
 		_ = vm.setMethodLen(dp, name, length, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 			ms, err := getDateMs(vm, thisVal, name)
 			if err != nil {
 				return value.Undefined(), err
 			}
+			uThis := vm.pinVal(&thisVal)
+			defer uThis()
 			maxArgs := int(length)
 			if len(args) < maxArgs {
 				maxArgs = len(args)
@@ -1491,7 +2180,11 @@ func (vm *VM) initDateStdlib() error {
 				}
 				nums[i] = f
 			}
-			if math.IsNaN(ms) || math.IsInf(ms, 0) || len(nums) == 0 {
+			wasInvalid := math.IsNaN(ms) || math.IsInf(ms, 0)
+			if wasInvalid && !resetNaN {
+				return value.Number(math.NaN()), nil
+			}
+			if len(nums) == 0 {
 				return setDateMs(vm, thisVal, math.NaN())
 			}
 			for _, f := range nums {
@@ -1499,119 +2192,127 @@ func (vm *VM) initDateStdlib() error {
 					return setDateMs(vm, thisVal, math.NaN())
 				}
 			}
-			t := time.UnixMilli(int64(ms))
+			loc := time.Local
 			if utc {
-				t = t.UTC()
+				loc = time.UTC
 			}
-			nt := apply(t, nums)
-			return setDateMs(vm, thisVal, float64(nt.UnixMilli()))
+			var t time.Time
+			if wasInvalid && resetNaN {
+				t = time.Date(1970, time.January, 1, 0, 0, 0, 0, loc)
+			} else {
+				t = time.UnixMilli(int64(ms))
+				if utc {
+					t = t.UTC()
+				}
+			}
+			return setDateMs(vm, thisVal, apply(t, nums))
 		})
 	}
-	dateSetter("setMilliseconds", 1, false, func(t time.Time, a []float64) time.Time {
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), int(a[0])*1e6, t.Location())
+	dateSetter("setMilliseconds", 1, false, false, func(t time.Time, a []float64) float64 {
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), float64(t.Day()), float64(t.Hour()), float64(t.Minute()), float64(t.Second()), a[0], t.Location())
 	})
-	dateSetter("setUTCMilliseconds", 1, true, func(t time.Time, a []float64) time.Time {
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), int(a[0])*1e6, time.UTC)
+	dateSetter("setUTCMilliseconds", 1, true, false, func(t time.Time, a []float64) float64 {
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), float64(t.Day()), float64(t.Hour()), float64(t.Minute()), float64(t.Second()), a[0], time.UTC)
 	})
-	dateSetter("setSeconds", 2, false, func(t time.Time, a []float64) time.Time {
-		ms := t.Nanosecond() / 1e6
+	dateSetter("setSeconds", 2, false, false, func(t time.Time, a []float64) float64 {
+		ms := float64(t.Nanosecond() / 1e6)
 		if len(a) > 1 {
-			ms = int(a[1])
+			ms = a[1]
 		}
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), int(a[0]), ms*1e6, t.Location())
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), float64(t.Day()), float64(t.Hour()), float64(t.Minute()), a[0], ms, t.Location())
 	})
-	dateSetter("setUTCSeconds", 2, true, func(t time.Time, a []float64) time.Time {
-		ms := t.Nanosecond() / 1e6
+	dateSetter("setUTCSeconds", 2, true, false, func(t time.Time, a []float64) float64 {
+		ms := float64(t.Nanosecond() / 1e6)
 		if len(a) > 1 {
-			ms = int(a[1])
+			ms = a[1]
 		}
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), int(a[0]), ms*1e6, time.UTC)
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), float64(t.Day()), float64(t.Hour()), float64(t.Minute()), a[0], ms, time.UTC)
 	})
-	dateSetter("setMinutes", 3, false, func(t time.Time, a []float64) time.Time {
-		s, ms := t.Second(), t.Nanosecond()/1e6
+	dateSetter("setMinutes", 3, false, false, func(t time.Time, a []float64) float64 {
+		s, ms := float64(t.Second()), float64(t.Nanosecond()/1e6)
 		if len(a) > 1 {
-			s = int(a[1])
+			s = a[1]
 		}
 		if len(a) > 2 {
-			ms = int(a[2])
+			ms = a[2]
 		}
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), int(a[0]), s, ms*1e6, t.Location())
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), float64(t.Day()), float64(t.Hour()), a[0], s, ms, t.Location())
 	})
-	dateSetter("setUTCMinutes", 3, true, func(t time.Time, a []float64) time.Time {
-		s, ms := t.Second(), t.Nanosecond()/1e6
+	dateSetter("setUTCMinutes", 3, true, false, func(t time.Time, a []float64) float64 {
+		s, ms := float64(t.Second()), float64(t.Nanosecond()/1e6)
 		if len(a) > 1 {
-			s = int(a[1])
+			s = a[1]
 		}
 		if len(a) > 2 {
-			ms = int(a[2])
+			ms = a[2]
 		}
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), int(a[0]), s, ms*1e6, time.UTC)
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), float64(t.Day()), float64(t.Hour()), a[0], s, ms, time.UTC)
 	})
-	dateSetter("setHours", 4, false, func(t time.Time, a []float64) time.Time {
-		m, s, ms := t.Minute(), t.Second(), t.Nanosecond()/1e6
+	dateSetter("setHours", 4, false, false, func(t time.Time, a []float64) float64 {
+		m, s, ms := float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond()/1e6)
 		if len(a) > 1 {
-			m = int(a[1])
+			m = a[1]
 		}
 		if len(a) > 2 {
-			s = int(a[2])
+			s = a[2]
 		}
 		if len(a) > 3 {
-			ms = int(a[3])
+			ms = a[3]
 		}
-		return time.Date(t.Year(), t.Month(), t.Day(), int(a[0]), m, s, ms*1e6, t.Location())
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), float64(t.Day()), a[0], m, s, ms, t.Location())
 	})
-	dateSetter("setUTCHours", 4, true, func(t time.Time, a []float64) time.Time {
-		m, s, ms := t.Minute(), t.Second(), t.Nanosecond()/1e6
+	dateSetter("setUTCHours", 4, true, false, func(t time.Time, a []float64) float64 {
+		m, s, ms := float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond()/1e6)
 		if len(a) > 1 {
-			m = int(a[1])
+			m = a[1]
 		}
 		if len(a) > 2 {
-			s = int(a[2])
+			s = a[2]
 		}
 		if len(a) > 3 {
-			ms = int(a[3])
+			ms = a[3]
 		}
-		return time.Date(t.Year(), t.Month(), t.Day(), int(a[0]), m, s, ms*1e6, time.UTC)
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), float64(t.Day()), a[0], m, s, ms, time.UTC)
 	})
-	dateSetter("setDate", 1, false, func(t time.Time, a []float64) time.Time {
-		return time.Date(t.Year(), t.Month(), int(a[0]), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	dateSetter("setDate", 1, false, false, func(t time.Time, a []float64) float64 {
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), a[0], float64(t.Hour()), float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond()/1e6), t.Location())
 	})
-	dateSetter("setUTCDate", 1, true, func(t time.Time, a []float64) time.Time {
-		return time.Date(t.Year(), t.Month(), int(a[0]), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+	dateSetter("setUTCDate", 1, true, false, func(t time.Time, a []float64) float64 {
+		return makeDateMs(float64(t.Year()), float64(t.Month()-1), a[0], float64(t.Hour()), float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond()/1e6), time.UTC)
 	})
-	dateSetter("setMonth", 2, false, func(t time.Time, a []float64) time.Time {
-		d := t.Day()
+	dateSetter("setMonth", 2, false, false, func(t time.Time, a []float64) float64 {
+		d := float64(t.Day())
 		if len(a) > 1 {
-			d = int(a[1])
+			d = a[1]
 		}
-		return time.Date(t.Year(), time.Month(int(a[0])+1), d, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+		return makeDateMs(float64(t.Year()), a[0], d, float64(t.Hour()), float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond()/1e6), t.Location())
 	})
-	dateSetter("setUTCMonth", 2, true, func(t time.Time, a []float64) time.Time {
-		d := t.Day()
+	dateSetter("setUTCMonth", 2, true, false, func(t time.Time, a []float64) float64 {
+		d := float64(t.Day())
 		if len(a) > 1 {
-			d = int(a[1])
+			d = a[1]
 		}
-		return time.Date(t.Year(), time.Month(int(a[0])+1), d, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+		return makeDateMs(float64(t.Year()), a[0], d, float64(t.Hour()), float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond()/1e6), time.UTC)
 	})
-	dateSetter("setFullYear", 3, false, func(t time.Time, a []float64) time.Time {
-		m, d := t.Month(), t.Day()
+	dateSetter("setFullYear", 3, false, true, func(t time.Time, a []float64) float64 {
+		m, d := float64(t.Month()-1), float64(t.Day())
 		if len(a) > 1 {
-			m = time.Month(int(a[1]) + 1)
+			m = a[1]
 		}
 		if len(a) > 2 {
-			d = int(a[2])
+			d = a[2]
 		}
-		return time.Date(int(a[0]), m, d, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+		return makeDateMs(a[0], m, d, float64(t.Hour()), float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond()/1e6), t.Location())
 	})
-	dateSetter("setUTCFullYear", 3, true, func(t time.Time, a []float64) time.Time {
-		m, d := t.Month(), t.Day()
+	dateSetter("setUTCFullYear", 3, true, true, func(t time.Time, a []float64) float64 {
+		m, d := float64(t.Month()-1), float64(t.Day())
 		if len(a) > 1 {
-			m = time.Month(int(a[1]) + 1)
+			m = a[1]
 		}
 		if len(a) > 2 {
-			d = int(a[2])
+			d = a[2]
 		}
-		return time.Date(int(a[0]), m, d, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+		return makeDateMs(a[0], m, d, float64(t.Hour()), float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond()/1e6), time.UTC)
 	})
 	dateFormatMethod := func(name string, format func(time.Time) string) {
 		_ = vm.setMethodLen(dp, name, 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
@@ -1703,28 +2404,87 @@ func (vm *VM) initDateStdlib() error {
 		_ = vm.objectDefineProp(vm.getWellKnown(wkDateProto), primSym, value.ObjectRef(primFn), arena.PropFlagConfigurable)
 	}
 
-	ctorOff, err := vm.registerNativeCtor("Date", 7, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
-		var ms float64
-		if len(args) == 0 {
-			ms = float64(vm.nowFn().UnixMilli())
-		} else if args[0].IsString() {
-			s := vm.arena.ReadString(args[0].RefOffset())
-			t, err := time.Parse(time.RFC3339Nano, s)
-			if err != nil {
-				ms = math.NaN()
-			} else {
-				ms = float64(t.UnixMilli())
-			}
-		} else {
-			ms = vm.toNumber(args[0])
+	parseDateString := func(s string) float64 {
+		t, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return math.NaN()
 		}
+		return timeClip(float64(t.UnixMilli()))
+	}
+	ctorOff, err := vm.registerNativeCtor("Date", 7, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
-			t := time.UnixMilli(int64(ms)).UTC()
+			t := vm.nowFn().UTC()
 			off, err := vm.allocString(t.Format(time.RFC3339))
 			if err != nil {
 				return value.Undefined(), err
 			}
 			return value.StringRef(off), nil
+		}
+		var ms float64
+		switch len(args) {
+		case 0:
+			ms = timeClip(float64(vm.nowFn().UnixMilli()))
+		case 1:
+			arg := args[0]
+			if arg.IsObject() && (vm.arena.CellFlagsOf(arg.RefOffset())&objFlagDate) != 0 {
+				if msVal, ok := vm.objectGetName(arg.RefOffset(), slotDateMs); ok {
+					ms = timeClip(msVal.AsFloat64())
+				} else {
+					ms = math.NaN()
+				}
+			} else {
+				v, err := vm.toPrimitive(arg, "default")
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if v.IsString() {
+					ms = parseDateString(vm.arena.ReadString(v.RefOffset()))
+				} else {
+					tv, err := vm.toNumberVal(v)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					ms = timeClip(tv)
+				}
+			}
+		default:
+			maxArgs := len(args)
+			if maxArgs > 7 {
+				maxArgs = 7
+			}
+			vals := make([]float64, maxArgs)
+			for i := 0; i < maxArgs; i++ {
+				f, err := vm.toNumberVal(args[i])
+				if err != nil {
+					return value.Undefined(), err
+				}
+				vals[i] = f
+			}
+			y := vals[0]
+			if !math.IsNaN(y) && !math.IsInf(y, 0) {
+				yi := math.Trunc(y)
+				if yi >= 0 && yi <= 99 {
+					y = 1900 + yi
+				}
+			}
+			m := vals[1]
+			d, h, min, sec, milli := 1.0, 0.0, 0.0, 0.0, 0.0
+			if len(vals) > 2 {
+				d = vals[2]
+			}
+			if len(vals) > 3 {
+				h = vals[3]
+			}
+			if len(vals) > 4 {
+				min = vals[4]
+			}
+			if len(vals) > 5 {
+				sec = vals[5]
+			}
+			if len(vals) > 6 {
+				milli = vals[6]
+			}
+			ms = makeDateMs(y, m, d, h, min, sec, milli, time.Local)
 		}
 		objOff, err := vm.allocObject(vm.getWellKnown(wkDateProto))
 		if err != nil {
@@ -1761,58 +2521,51 @@ func (vm *VM) initDateStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		t, err := time.Parse(time.RFC3339Nano, s)
-		if err != nil {
-			return value.Number(math.NaN()), nil
-		}
-		return value.Number(float64(t.UnixMilli())), nil
+		return value.Number(parseDateString(s)), nil
 	})
 	_ = vm.setMethodLen(ctorOff, "UTC", 7, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Number(math.NaN()), nil
 		}
-		vals := make([]float64, len(args))
-		for i, a := range args {
-			f, err := vm.toNumberVal(a)
+		maxArgs := len(args)
+		if maxArgs > 7 {
+			maxArgs = 7
+		}
+		vals := make([]float64, maxArgs)
+		for i := 0; i < maxArgs; i++ {
+			f, err := vm.toNumberVal(args[i])
 			if err != nil {
 				return value.Undefined(), err
 			}
 			vals[i] = f
 		}
-		for i := 0; i < len(vals) && i < 7; i++ {
-			if math.IsNaN(vals[i]) || math.IsInf(vals[i], 0) {
-				return value.Number(math.NaN()), nil
+		y := vals[0]
+		if !math.IsNaN(y) && !math.IsInf(y, 0) {
+			yi := math.Trunc(y)
+			if yi >= 0 && yi <= 99 {
+				y = 1900 + yi
 			}
 		}
-		y := int(math.Trunc(vals[0]))
-		if y >= 0 && y <= 99 {
-			y += 1900
-		}
-		m, d, h, min, sec, ms := 0, 1, 0, 0, 0, 0
+		m, d, h, min, sec, milli := 0.0, 1.0, 0.0, 0.0, 0.0, 0.0
 		if len(vals) > 1 {
-			m = int(math.Trunc(vals[1]))
+			m = vals[1]
 		}
 		if len(vals) > 2 {
-			d = int(math.Trunc(vals[2]))
+			d = vals[2]
 		}
 		if len(vals) > 3 {
-			h = int(math.Trunc(vals[3]))
+			h = vals[3]
 		}
 		if len(vals) > 4 {
-			min = int(math.Trunc(vals[4]))
+			min = vals[4]
 		}
 		if len(vals) > 5 {
-			sec = int(math.Trunc(vals[5]))
+			sec = vals[5]
 		}
 		if len(vals) > 6 {
-			ms = int(math.Trunc(vals[6]))
+			milli = vals[6]
 		}
-		t := time.Date(y, time.Month(m+1), d, h, min, sec, ms*1e6, time.UTC)
-		res := float64(t.UnixMilli())
-		if math.Abs(res) > 8.64e15 {
-			return value.Number(math.NaN()), nil
-		}
-		return value.Number(res), nil
+		return value.Number(makeDateMs(y, m, d, h, min, sec, milli, time.UTC)), nil
 	})
 	return vm.defineGlobal("Date", value.ObjectRef(ctorOff))
 }

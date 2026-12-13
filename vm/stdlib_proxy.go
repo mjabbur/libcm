@@ -948,17 +948,23 @@ func (vm *VM) ownKeysList(obj value.Value) ([]value.Value, error) {
 				return nil, err
 			}
 		}
-		strKeys := vm.arena.ObjectKeys(off)
+		names := vm.objectStringKeys(off, false)
 		symKeys := vm.arena.ObjectSymbolKeys(off)
-		out := make([]value.Value, 0, len(strKeys)+len(symKeys))
-		for _, k := range strKeys {
-			if !isInternalKey(vm.arena.ReadString(k)) {
-				out = append(out, value.StringRef(k))
+		out := make([]value.Value, 0, len(names)+len(symKeys))
+		savedPins := len(vm.pinnedVals)
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+		for _, ks := range names {
+			sOff, err := vm.internString(ks)
+			if err != nil {
+				return nil, err
 			}
+			out = append(out, value.StringRef(sOff))
+			vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
 		}
 		for _, sk := range symKeys {
 			if (vm.arena.CellFlagsOf(sk) & arena.SymFlagPrivate) == 0 {
 				out = append(out, value.SymbolRef(sk))
+				vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
 			}
 		}
 		return out, nil

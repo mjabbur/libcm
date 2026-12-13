@@ -980,18 +980,23 @@ func (vm *VM) initArrayBufferStdlib() error {
 		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
-		var arg1 value.Value = value.Undefined()
+		var arg0, arg1 value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			arg0 = args[0]
+		}
 		if len(args) > 1 {
 			arg1 = args[1]
 		}
+		uArg0 := vm.pinVal(&arg0)
+		defer uArg0()
 		uArg1 := vm.pinVal(&arg1)
 		defer uArg1()
 
 		length := int64(vm.arrayBufferByteLength(thisVal.RefOffset()))
 		start := int64(0)
 		end := length
-		if len(args) > 0 && !args[0].IsUndefined() {
-			f, err := vm.toIntegerOrInfinity(args[0])
+		if !arg0.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg0)
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -1008,25 +1013,60 @@ func (vm *VM) initArrayBufferStdlib() error {
 		if newLen < 0 {
 			newLen = 0
 		}
-		if vm.isArrayBufferDetached(thisVal.RefOffset()) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Cannot slice a detached ArrayBuffer")
-		}
-		// Copy slice bytes before allocating new ArrayBuffer (allocation may GC/move).
-		src := vm.arrayBufferSlice(thisVal.RefOffset())
-		tmp := make([]byte, newLen)
-		if newLen > 0 && start < int64(len(src)) {
-			avail := int64(len(src)) - start
-			copyLen := newLen
-			if copyLen > avail {
-				copyLen = avail
-			}
-			copy(tmp[:copyLen], src[start:start+copyLen])
-		}
-		newBuf, err := vm.newArrayBufferFromBytes(tmp)
+
+		defaultCtor := value.ObjectRef(vm.getWellKnown(wkArrayBufferCtor))
+		ctorVal, isDefault, err := vm.speciesConstructor(thisVal, defaultCtor)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		return value.ObjectRef(newBuf), nil
+		uCtor := vm.pinVal(&ctorVal)
+		defer uCtor()
+
+		var newVal value.Value
+		if isDefault {
+			if uint64(newLen) > maxAllocByteLen {
+				return value.Undefined(), vm.throwNewError("RangeError", "Invalid array buffer length")
+			}
+			newBuf, err := vm.newArrayBuffer(uint32(newLen))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			newVal = value.ObjectRef(newBuf)
+		} else {
+			newVal, err = vm.constructValue(ctorVal, ctorVal, []value.Value{value.NumberOrInt32(float64(newLen))})
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		uNew := vm.pinVal(&newVal)
+		defer uNew()
+
+		if !vm.isArrayBuffer(newVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer species constructor did not return an ArrayBuffer")
+		}
+		if vm.isArrayBufferDetached(newVal.RefOffset()) {
+			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer species constructor returned a detached ArrayBuffer")
+		}
+		if newVal.RefOffset() == thisVal.RefOffset() {
+			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer species constructor returned the same ArrayBuffer")
+		}
+		if int64(vm.arrayBufferByteLength(newVal.RefOffset())) < newLen {
+			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer species constructor returned a buffer that is too small")
+		}
+		if vm.isArrayBufferDetached(thisVal.RefOffset()) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot slice a detached ArrayBuffer")
+		}
+		src := vm.arrayBufferSlice(thisVal.RefOffset())
+		dst := vm.arrayBufferSlice(newVal.RefOffset())
+		currentLen := int64(len(src))
+		if start < currentLen && newLen > 0 {
+			copyLen := newLen
+			if currentLen-start < copyLen {
+				copyLen = currentLen - start
+			}
+			copy(dst[:copyLen], src[start:start+copyLen])
+		}
+		return newVal, nil
 	}); err != nil {
 		return err
 	}
@@ -1217,10 +1257,12 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if len(args) > 1 {
 			arg1 = args[1]
 		}
+		uArg0 := vm.pinVal(&arg0)
+		defer uArg0()
 		uArg1 := vm.pinVal(&arg1)
 		defer uArg1()
 
-		kind, bufOff, rawByteOff, rawLen := vm.typedArrayRawInfo(thisVal.RefOffset())
+		kind, _, rawByteOff, rawLen := vm.typedArrayRawInfo(thisVal.RefOffset())
 		_, _, _, elemLen, oob := vm.typedArrayOutOfBounds(thisVal.RefOffset())
 		spec := taSpecByKind(kind)
 		srcLen := int64(elemLen)
@@ -1233,53 +1275,41 @@ func (vm *VM) initTypedArrayStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if math.IsInf(f, -1) {
-				start = 0
-			} else if f < 0 {
-				start = srcLen + int64(f)
-				if start < 0 {
-					start = 0
-				}
-			} else if math.IsInf(f, 1) {
-				start = srcLen
-			} else {
-				start = int64(f)
-				if start > srcLen && !(rawLen == viewLenAuto && arg1.IsUndefined()) {
-					start = srcLen
-				}
-			}
-		}
-		if vm.isArrayBufferDetached(bufOff) {
-			return value.Undefined(), vm.throwNewError("TypeError", "%TypedArray%.prototype.subarray called on detached ArrayBuffer")
+			start = clampSliceIdx(f, srcLen)
 		}
 		newOff64 := uint64(rawByteOff) + uint64(start)*uint64(spec.elemSize)
-		if newOff64 > maxAllocByteLen {
-			return value.Undefined(), vm.throwNewError("RangeError", "Start offset is outside the bounds of the buffer")
-		}
+		var speciesArgs []value.Value
 		if rawLen == viewLenAuto && arg1.IsUndefined() {
-			taOff, err := vm.newTypedArrayViewRaw(kind, bufOff, uint32(newOff64), viewLenAuto)
-			if err != nil {
-				return value.Undefined(), err
+			_, bufOff, _, _ := vm.typedArrayRawInfo(thisVal.RefOffset())
+			speciesArgs = []value.Value{
+				value.ObjectRef(bufOff),
+				value.NumberOrInt32(float64(newOff64)),
 			}
-			return value.ObjectRef(taOff), nil
-		}
-		end := srcLen
-		if !arg1.IsUndefined() {
-			f, err := vm.toIntegerOrInfinity(arg1)
-			if err != nil {
-				return value.Undefined(), err
+		} else {
+			end := srcLen
+			if !arg1.IsUndefined() {
+				f, err := vm.toIntegerOrInfinity(arg1)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				end = clampSliceIdx(f, srcLen)
 			}
-			end = clampSliceIdx(f, srcLen)
+			newLen := end - start
+			if newLen < 0 {
+				newLen = 0
+			}
+			_, bufOff, _, _ := vm.typedArrayRawInfo(thisVal.RefOffset())
+			speciesArgs = []value.Value{
+				value.ObjectRef(bufOff),
+				value.NumberOrInt32(float64(newOff64)),
+				value.NumberOrInt32(float64(newLen)),
+			}
 		}
-		newLen := end - start
-		if newLen < 0 {
-			newLen = 0
-		}
-		taOff, err := vm.newTypedArrayView(kind, bufOff, uint32(newOff64), uint32(newLen))
+		outOff, _, err := vm.typedArraySpeciesCreate(thisVal, kind, speciesArgs)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		return value.ObjectRef(taOff), nil
+		return value.ObjectRef(outOff), nil
 	}); err != nil {
 		return err
 	}
@@ -1290,51 +1320,91 @@ func (vm *VM) initTypedArrayStdlib() error {
 		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
+		var arg0, arg1 value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			arg0 = args[0]
+		}
+		if len(args) > 1 {
+			arg1 = args[1]
+		}
+		uArg0 := vm.pinVal(&arg0)
+		defer uArg0()
+		uArg1 := vm.pinVal(&arg1)
+		defer uArg1()
 
-		kind, bufOff, byteOff, elemLen := vm.typedArrayInfo(thisVal.RefOffset())
+		kind, _, _, elemLen := vm.typedArrayInfo(thisVal.RefOffset())
 		spec := taSpecByKind(kind)
 		start := int64(0)
 		end := int64(elemLen)
-		if len(args) > 0 && !args[0].IsUndefined() {
-			start = clampSliceIdx(vm.toNumber(args[0]), int64(elemLen))
-		}
-		if len(args) > 1 && !args[1].IsUndefined() {
-			end = clampSliceIdx(vm.toNumber(args[1]), int64(elemLen))
-		}
-		newLen := end - start
-		if newLen < 0 {
-			newLen = 0
-		}
-		byteCount := uint64(newLen) * uint64(spec.elemSize)
-		tmp := make([]byte, byteCount)
-		if byteCount > 0 {
-			src := vm.arrayBufferSlice(bufOff)
-			srcOff := uint64(byteOff) + uint64(start)*uint64(spec.elemSize)
-			if srcOff+byteCount > uint64(len(src)) {
-				return value.Undefined(), vm.throwNewError("RangeError", "TypedArray slice is out of bounds")
-			}
-			copy(tmp, src[srcOff:srcOff+byteCount])
-		}
-		outOff, custom, err := vm.typedArraySpeciesCreate(thisVal, kind, uint32(newLen))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		if !custom {
-			outKind, outBuf, outByteOff, _ := vm.typedArrayInfo(outOff)
-			if outKind == kind && byteCount > 0 {
-				copy(vm.arrayBufferSlice(outBuf)[outByteOff:], tmp)
-				return value.ObjectRef(outOff), nil
-			}
-		}
-		uOut := vm.pinOff(&outOff)
-		defer uOut()
-		for i := uint32(0); i < uint32(newLen); i++ {
-			v, err := vm.typedArrayGetElem(thisVal.RefOffset(), uint32(start)+i)
+		if !arg0.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg0)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if err := vm.typedArraySetElem(outOff, i, v); err != nil {
+			start = clampSliceIdx(f, int64(elemLen))
+		}
+		if !arg1.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg1)
+			if err != nil {
 				return value.Undefined(), err
+			}
+			end = clampSliceIdx(f, int64(elemLen))
+		}
+		count := end - start
+		if count < 0 {
+			count = 0
+		}
+		outOff, _, err := vm.typedArraySpeciesCreate(thisVal, kind, []value.Value{value.NumberOrInt32(float64(count))})
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if count > 0 {
+			uOut := vm.pinOff(&outOff)
+			defer uOut()
+			_, curBufOff, curByteOff, curLen, curOOB := vm.typedArrayOutOfBounds(thisVal.RefOffset())
+			if curOOB {
+				return value.Undefined(), vm.throwNewError("TypeError", "%TypedArray%.prototype.slice called on detached or out-of-bounds TypedArray")
+			}
+			if int64(curLen)-start < count {
+				count = int64(curLen) - start
+			}
+			if count <= 0 {
+				return value.ObjectRef(outOff), nil
+			}
+			outKind, outBuf, outByteOff, _, outOOB := vm.typedArrayOutOfBounds(outOff)
+			if outOOB {
+				return value.Undefined(), vm.throwNewError("TypeError", "TypedArray species result is detached or out of bounds")
+			}
+			if outKind == kind {
+				byteCount := uint64(count) * uint64(spec.elemSize)
+				src := vm.arrayBufferSlice(curBufOff)
+				dst := vm.arrayBufferSlice(outBuf)
+				srcOff := uint64(curByteOff) + uint64(start)*uint64(spec.elemSize)
+				dstOff := uint64(outByteOff)
+				if srcOff+byteCount <= uint64(len(src)) && dstOff+byteCount <= uint64(len(dst)) {
+					if outBuf == curBufOff {
+						// ES262 %TypedArray%.prototype.slice copies byte-by-byte forward when
+						// species returns a view onto the same underlying buffer.
+						for b := uint64(0); b < byteCount; b++ {
+							dst[dstOff+b] = src[srcOff+b]
+						}
+					} else {
+						copy(dst[dstOff:dstOff+byteCount], src[srcOff:srcOff+byteCount])
+					}
+				}
+				return value.ObjectRef(outOff), nil
+			}
+			if isBigIntTypedArray(kind) != isBigIntTypedArray(outKind) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Cannot mix BigInt and other types")
+			}
+			for i := uint32(0); i < uint32(count); i++ {
+				v, err := vm.typedArrayGetElem(thisVal.RefOffset(), uint32(start)+i)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if err := vm.typedArraySetElem(outOff, i, v); err != nil {
+					return value.Undefined(), err
+				}
 			}
 		}
 		return value.ObjectRef(outOff), nil
@@ -1454,12 +1524,23 @@ func (vm *VM) initTypedArrayStdlib() error {
 		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
-		kind, _, _, elemLenU := vm.typedArrayInfo(thisVal.RefOffset())
-		elemLen := int64(elemLenU)
-		var fillVal value.Value = value.Undefined()
+		var fillVal, arg1, arg2 value.Value = value.Undefined(), value.Undefined(), value.Undefined()
 		if len(args) > 0 {
 			fillVal = args[0]
 		}
+		if len(args) > 1 {
+			arg1 = args[1]
+		}
+		if len(args) > 2 {
+			arg2 = args[2]
+		}
+		uArg1 := vm.pinVal(&arg1)
+		defer uArg1()
+		uArg2 := vm.pinVal(&arg2)
+		defer uArg2()
+
+		kind, _, _, elemLenU := vm.typedArrayInfo(thisVal.RefOffset())
+		elemLen := int64(elemLenU)
 		if isBigIntTypedArray(kind) {
 			var err error
 			fillVal, err = vm.toBigIntVal(fillVal)
@@ -1477,11 +1558,26 @@ func (vm *VM) initTypedArrayStdlib() error {
 		defer uFill()
 		start := int64(0)
 		end := elemLen
-		if len(args) > 1 && !args[1].IsUndefined() {
-			start = clampSliceIdx(vm.toNumber(args[1]), elemLen)
+		if !arg1.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg1)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			start = clampSliceIdx(f, elemLen)
 		}
-		if len(args) > 2 && !args[2].IsUndefined() {
-			end = clampSliceIdx(vm.toNumber(args[2]), elemLen)
+		if !arg2.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg2)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			end = clampSliceIdx(f, elemLen)
+		}
+		_, _, _, curLenU, curOOB := vm.typedArrayOutOfBounds(thisVal.RefOffset())
+		if curOOB {
+			return value.Undefined(), vm.throwNewError("TypeError", "%TypedArray%.prototype.fill called on detached or out-of-bounds TypedArray")
+		}
+		if int64(curLenU) < end {
+			end = int64(curLenU)
 		}
 		if end > start {
 			if err := vm.chargeFuel(1 + uint64(end-start)/16); err != nil {
@@ -1552,7 +1648,7 @@ func (vm *VM) initTypedArrayStdlib() error {
 		defer uCbThis()
 
 		kind, _, _, n := vm.typedArrayInfo(thisVal.RefOffset())
-		outOff, _, err := vm.typedArraySpeciesCreate(thisVal, kind, n)
+		outOff, _, err := vm.typedArraySpeciesCreate(thisVal, kind, []value.Value{value.NumberOrInt32(float64(n))})
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1597,7 +1693,13 @@ func (vm *VM) initTypedArrayStdlib() error {
 		defer uCbThis()
 
 		kind, _, _, n := vm.typedArrayInfo(thisVal.RefOffset())
-		kept := make([]value.Value, 0)
+		keptOff, err := vm.allocArray(0)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uKept := vm.pinOff(&keptOff)
+		defer uKept()
+		var keptCount uint32
 		for i := uint32(0); i < n; i++ {
 			el, err := vm.typedArrayGetElem(thisVal.RefOffset(), i)
 			if err != nil {
@@ -1605,25 +1707,28 @@ func (vm *VM) initTypedArrayStdlib() error {
 			}
 			uEl := vm.pinVal(&el)
 			keep, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
-			uEl()
 			if err != nil {
+				uEl()
 				return value.Undefined(), err
 			}
 			if vm.isTruthy(keep) {
-				kept = append(kept, el)
+				if err := vm.arraySet(keptOff, keptCount, el); err != nil {
+					uEl()
+					return value.Undefined(), err
+				}
+				keptCount++
 			}
+			uEl()
 		}
-		savedPins := len(vm.pinnedVals)
-		for i := range kept {
-			vm.pinnedVals = append(vm.pinnedVals, &kept[i])
-		}
-		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-		outOff, _, err := vm.typedArraySpeciesCreate(thisVal, kind, uint32(len(kept)))
+		outOff, _, err := vm.typedArraySpeciesCreate(thisVal, kind, []value.Value{value.NumberOrInt32(float64(keptCount))})
 		if err != nil {
 			return value.Undefined(), err
 		}
-		for i, v := range kept {
-			if err := vm.typedArraySetElem(outOff, uint32(i), v); err != nil {
+		uOut := vm.pinOff(&outOff)
+		defer uOut()
+		for i := uint32(0); i < keptCount; i++ {
+			v := vm.arena.ArrayGet(keptOff, i)
+			if err := vm.typedArraySetElem(outOff, i, v); err != nil {
 				return value.Undefined(), err
 			}
 		}
@@ -1683,20 +1788,58 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.indexOf"); err != nil {
 			return value.Undefined(), err
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		n := int64(vm.typedArrayLen(thisVal.RefOffset()))
-		if n == 0 || len(args) == 0 {
+		if n == 0 {
 			return value.Int32(-1), nil
 		}
+		var searchEl, arg1 value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			searchEl = args[0]
+		}
+		if len(args) > 1 {
+			arg1 = args[1]
+		}
+		uSearch := vm.pinVal(&searchEl)
+		defer uSearch()
 		from := int64(0)
-		if len(args) > 1 && !args[1].IsUndefined() {
-			from = clampSliceIdx(vm.toNumber(args[1]), n)
+		if !arg1.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg1)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if math.IsInf(f, 1) {
+				return value.Int32(-1), nil
+			}
+			if math.IsInf(f, -1) {
+				from = 0
+			} else if f >= 0 {
+				if f >= float64(n) {
+					return value.Int32(-1), nil
+				}
+				from = int64(f)
+			} else {
+				if f < -float64(n) {
+					from = 0
+				} else {
+					from = n + int64(f)
+					if from < 0 {
+						from = 0
+					}
+				}
+			}
 		}
 		for i := from; i < n; i++ {
+			_, _, _, curLen, curOOB := vm.typedArrayOutOfBounds(thisVal.RefOffset())
+			if curOOB || i >= int64(curLen) {
+				continue
+			}
 			el, err := vm.typedArrayGetElem(thisVal.RefOffset(), uint32(i))
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if vm.strictEqual(el, args[0]) {
+			if vm.strictEqual(el, searchEl) {
 				return value.Int32(int32(i)), nil
 			}
 		}
@@ -1709,20 +1852,54 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.includes"); err != nil {
 			return value.Undefined(), err
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		n := int64(vm.typedArrayLen(thisVal.RefOffset()))
-		if n == 0 || len(args) == 0 {
+		if n == 0 {
 			return value.Bool(false), nil
 		}
+		var searchEl, arg1 value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			searchEl = args[0]
+		}
+		if len(args) > 1 {
+			arg1 = args[1]
+		}
+		uSearch := vm.pinVal(&searchEl)
+		defer uSearch()
 		from := int64(0)
-		if len(args) > 1 && !args[1].IsUndefined() {
-			from = clampSliceIdx(vm.toNumber(args[1]), n)
+		if !arg1.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg1)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if math.IsInf(f, 1) {
+				return value.Bool(false), nil
+			}
+			if math.IsInf(f, -1) {
+				from = 0
+			} else if f >= 0 {
+				if f >= float64(n) {
+					return value.Bool(false), nil
+				}
+				from = int64(f)
+			} else {
+				if f < -float64(n) {
+					from = 0
+				} else {
+					from = n + int64(f)
+					if from < 0 {
+						from = 0
+					}
+				}
+			}
 		}
 		for i := from; i < n; i++ {
 			el, err := vm.typedArrayGetElem(thisVal.RefOffset(), uint32(i))
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if vm.sameValueZero(el, args[0]) {
+			if vm.sameValueZero(el, searchEl) {
 				return value.Bool(true), nil
 			}
 		}
@@ -1830,19 +2007,22 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.at"); err != nil {
 			return value.Undefined(), err
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		n := int64(vm.typedArrayLen(thisVal.RefOffset()))
 		var idx int64
 		if len(args) > 0 && !args[0].IsUndefined() {
-			f := vm.toNumber(args[0])
-			if !math.IsNaN(f) {
-				if math.IsInf(f, 1) {
-					idx = n
-				} else if math.IsInf(f, -1) {
-					idx = -1
-				} else {
-					idx = int64(math.Trunc(f))
-				}
+			f, err := vm.toIntegerOrInfinity(args[0])
+			if err != nil {
+				return value.Undefined(), err
 			}
+			if math.IsInf(f, 1) || f >= float64(n) {
+				return value.Undefined(), nil
+			}
+			if math.IsInf(f, -1) || f < -float64(n) {
+				return value.Undefined(), nil
+			}
+			idx = int64(f)
 		}
 		if idx < 0 {
 			idx += n
@@ -2051,34 +2231,50 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.lastIndexOf"); err != nil {
 			return value.Undefined(), err
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		n := int64(vm.typedArrayLen(thisVal.RefOffset()))
-		if n == 0 || len(args) == 0 {
+		if n == 0 {
 			return value.Int32(-1), nil
 		}
+		var searchEl value.Value = value.Undefined()
+		if len(args) > 0 {
+			searchEl = args[0]
+		}
+		uSearch := vm.pinVal(&searchEl)
+		defer uSearch()
 		from := n - 1
 		if len(args) > 1 {
-			f := vm.toNumber(args[1])
-			if math.IsNaN(f) {
-				from = 0
-			} else if math.IsInf(f, -1) {
+			f, err := vm.toIntegerOrInfinity(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if math.IsInf(f, -1) {
 				return value.Int32(-1), nil
-			} else if !math.IsInf(f, 1) {
-				t := int64(math.Trunc(f))
-				if t >= 0 {
-					if t < n {
-						from = t
+			}
+			if !math.IsInf(f, 1) {
+				if f >= 0 {
+					if f < float64(n-1) {
+						from = int64(f)
 					}
 				} else {
-					from = n + t
+					if f < -float64(n) {
+						return value.Int32(-1), nil
+					}
+					from = n + int64(f)
 				}
 			}
 		}
 		for i := from; i >= 0; i-- {
+			_, _, _, curLen, curOOB := vm.typedArrayOutOfBounds(thisVal.RefOffset())
+			if curOOB || i >= int64(curLen) {
+				continue
+			}
 			el, err := vm.typedArrayGetElem(thisVal.RefOffset(), uint32(i))
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if vm.strictEqual(el, args[0]) {
+			if vm.strictEqual(el, searchEl) {
 				return value.Int32(int32(i)), nil
 			}
 		}
@@ -2414,40 +2610,75 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.copyWithin"); err != nil {
 			return value.Undefined(), err
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		var arg0, arg1, arg2 value.Value = value.Undefined(), value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			arg0 = args[0]
+		}
+		if len(args) > 1 {
+			arg1 = args[1]
+		}
+		if len(args) > 2 {
+			arg2 = args[2]
+		}
+		uArg0 := vm.pinVal(&arg0)
+		defer uArg0()
+		uArg1 := vm.pinVal(&arg1)
+		defer uArg1()
+		uArg2 := vm.pinVal(&arg2)
+		defer uArg2()
+
 		n := int64(vm.typedArrayLen(thisVal.RefOffset()))
 		var targetF, startF float64
-		if len(args) > 0 && !args[0].IsUndefined() {
-			targetF = vm.toNumber(args[0])
+		if !arg0.IsUndefined() {
+			var err error
+			targetF, err = vm.toIntegerOrInfinity(arg0)
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		if len(args) > 1 && !args[1].IsUndefined() {
-			startF = vm.toNumber(args[1])
+		if !arg1.IsUndefined() {
+			var err error
+			startF, err = vm.toIntegerOrInfinity(arg1)
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		to := clampSliceIdx(targetF, n)
 		from := clampSliceIdx(startF, n)
 		final := n
-		if len(args) > 2 && !args[2].IsUndefined() {
-			final = clampSliceIdx(vm.toNumber(args[2]), n)
+		if !arg2.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg2)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			final = clampSliceIdx(f, n)
 		}
 		count := final - from
 		if n-to < count {
 			count = n - to
 		}
 		if count > 0 {
-			tmp := make([]value.Value, count)
-			savedPins := len(vm.pinnedVals)
-			for i := int64(0); i < count; i++ {
-				v, err := vm.typedArrayGetElem(thisVal.RefOffset(), uint32(from+i))
-				if err != nil {
-					vm.pinnedVals = vm.pinnedVals[:savedPins]
-					return value.Undefined(), err
-				}
-				tmp[i] = v
-				vm.pinnedVals = append(vm.pinnedVals, &tmp[i])
+			kind, bufOff, byteOff, curLen, curOOB := vm.typedArrayOutOfBounds(thisVal.RefOffset())
+			if curOOB {
+				return value.Undefined(), vm.throwNewError("TypeError", "%TypedArray%.prototype.copyWithin called on detached or out-of-bounds TypedArray")
 			}
-			defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-			for i := int64(0); i < count; i++ {
-				if err := vm.typedArraySetElem(thisVal.RefOffset(), uint32(to+i), tmp[i]); err != nil {
-					return value.Undefined(), err
+			if int64(curLen)-from < count {
+				count = int64(curLen) - from
+			}
+			if int64(curLen)-to < count {
+				count = int64(curLen) - to
+			}
+			if count > 0 {
+				spec := taSpecByKind(kind)
+				raw := vm.arrayBufferSlice(bufOff)
+				elemSize := uint64(spec.elemSize)
+				byteCount := uint64(count) * elemSize
+				srcOff := uint64(byteOff) + uint64(from)*elemSize
+				dstOff := uint64(byteOff) + uint64(to)*elemSize
+				if srcOff+byteCount <= uint64(len(raw)) && dstOff+byteCount <= uint64(len(raw)) {
+					copy(raw[dstOff:dstOff+byteCount], raw[srcOff:srcOff+byteCount])
 				}
 			}
 		}
@@ -2739,57 +2970,93 @@ func (vm *VM) initTypedArrayStdlib() error {
 	return nil
 }
 
-// typedArraySpeciesCreate allocates a TypedArray of length using ES262 TypedArraySpeciesCreate.
-// Returns (outOff, usedCustomCtor, err).
-func (vm *VM) typedArraySpeciesCreate(exemplar value.Value, defaultKind int32, length uint32) (uint32, bool, error) {
-	uEx := vm.pinVal(&exemplar)
-	defer uEx()
-	spec := taSpecByKind(defaultKind)
-	defaultProto := vm.getWellKnown(spec.wkProto)
-	defaultCtorVal, _ := vm.arena.ObjectGet(defaultProto, vm.atoms.constructor)
+// speciesConstructor implements ES262 SpeciesConstructor(O, defaultConstructor).
+// Returns (ctorVal, isDefault, err).
+func (vm *VM) speciesConstructor(objVal, defaultCtorVal value.Value) (value.Value, bool, error) {
+	uObj := vm.pinVal(&objVal)
+	defer uObj()
+	uDef := vm.pinVal(&defaultCtorVal)
+	defer uDef()
 
-	cVal, err := vm.getPropertyAtom(exemplar, vm.atoms.constructor)
+	cVal, err := vm.getPropertyAtom(objVal, vm.atoms.constructor)
 	if err != nil {
-		return arena.NullOffset, false, err
+		return value.Undefined(), false, err
+	}
+	if cVal.IsUndefined() {
+		return defaultCtorVal, true, nil
+	}
+	if !cVal.IsObject() {
+		return value.Undefined(), false, vm.throwNewError("TypeError", "Species constructor property is not an object")
 	}
 	uC := vm.pinVal(&cVal)
 	defer uC()
 
-	if cVal.IsObject() {
-		symSpecies := vm.getWellKnown(wkSymSpecies)
-		if symSpecies != arena.NullOffset {
-			cVal, err = vm.getPropertyAtom(cVal, symSpecies)
-			if err != nil {
-				return arena.NullOffset, false, err
-			}
-			if cVal.IsNull() {
-				cVal = value.Undefined()
-			}
-		}
+	symSpecies := vm.getWellKnown(wkSymSpecies)
+	if symSpecies == arena.NullOffset {
+		return defaultCtorVal, true, nil
 	}
+	sVal, err := vm.getPropertyAtom(cVal, symSpecies)
+	if err != nil {
+		return value.Undefined(), false, err
+	}
+	if sVal.IsUndefined() || sVal.IsNull() {
+		return defaultCtorVal, true, nil
+	}
+	if !vm.isConstructor(sVal) {
+		return value.Undefined(), false, vm.throwNewError("TypeError", "Species is not a constructor")
+	}
+	isDefault := sVal.IsObject() && defaultCtorVal.IsObject() && sVal.RefOffset() == defaultCtorVal.RefOffset()
+	return sVal, isDefault, nil
+}
 
-	if cVal.IsUndefined() || (cVal.IsObject() && defaultCtorVal.IsObject() && cVal.RefOffset() == defaultCtorVal.RefOffset()) {
-		newBuf, err := vm.newArrayBuffer(length * spec.elemSize)
+// typedArraySpeciesCreate implements ES262 TypedArraySpeciesCreate(exemplar, argumentList).
+// Returns (outOff, usedCustomCtor, err).
+func (vm *VM) typedArraySpeciesCreate(exemplar value.Value, defaultKind int32, args []value.Value) (uint32, bool, error) {
+	uEx := vm.pinVal(&exemplar)
+	defer uEx()
+	savedPins := len(vm.pinnedVals)
+	for i := range args {
+		vm.pinnedVals = append(vm.pinnedVals, &args[i])
+	}
+	defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+
+	spec := taSpecByKind(defaultKind)
+	defaultProto := vm.getWellKnown(spec.wkProto)
+	defaultCtorVal, _ := vm.arena.ObjectGet(defaultProto, vm.atoms.constructor)
+
+	ctorVal, isDefault, err := vm.speciesConstructor(exemplar, defaultCtorVal)
+	if err != nil {
+		return arena.NullOffset, false, err
+	}
+	uCtor := vm.pinVal(&ctorVal)
+	defer uCtor()
+
+	var outVal value.Value
+	if isDefault {
+		outVal, err = vm.constructTypedArray(spec, args)
 		if err != nil {
 			return arena.NullOffset, false, err
 		}
-		outOff, err := vm.newTypedArrayView(defaultKind, newBuf, 0, length)
-		return outOff, false, err
-	}
-	if !vm.isConstructor(cVal) {
-		return arena.NullOffset, false, vm.throwNewError("TypeError", "Species is not a constructor")
-	}
-	outVal, err := vm.constructValue(cVal, cVal, []value.Value{value.NumberOrInt32(float64(length))})
-	if err != nil {
-		return arena.NullOffset, false, err
+	} else {
+		outVal, err = vm.constructValue(ctorVal, ctorVal, args)
+		if err != nil {
+			return arena.NullOffset, false, err
+		}
 	}
 	if !vm.isTypedArray(outVal) {
 		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species constructor did not return a TypedArray")
 	}
-	if uint32(vm.typedArrayLen(outVal.RefOffset())) < length {
-		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is too short")
+	_, _, _, outLen, outOOB := vm.typedArrayOutOfBounds(outVal.RefOffset())
+	if outOOB {
+		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is detached or out of bounds")
 	}
-	return outVal.RefOffset(), true, nil
+	if len(args) == 1 && args[0].IsNumber() {
+		reqLen := uint64(vm.toNumber(args[0]))
+		if uint64(outLen) < reqLen {
+			return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is too short")
+		}
+	}
+	return outVal.RefOffset(), !isDefault, nil
 }
 
 func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (value.Value, error) {

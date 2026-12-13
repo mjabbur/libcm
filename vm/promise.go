@@ -414,8 +414,8 @@ func (vm *VM) resolvePromise(pid int32, val value.Value) error {
 		return nil
 	}
 
-	// Check for non-Promise thenable object with callable .then.
-	if val.IsObject() && vm.arena.CellKindOf(val.RefOffset()) == arena.KindObject {
+	// Check for non-Promise thenable object (including Array, Function, Proxy) with callable .then.
+	if val.IsObject() {
 		thenVal, err := vm.getProp(val, "then")
 		if err != nil {
 			var sig jsThrowSignal
@@ -1516,31 +1516,151 @@ func (vm *VM) initPromiseStdlib() error {
 	}
 
 	// Promise.resolve(value)
-	if err := vm.setMethodLen(ctorOff, "resolve", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "resolve", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Promise.resolve called on non-object")
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		val := value.Undefined()
 		if len(args) > 0 {
 			val = args[0]
 		}
-		_, pVal, err := vm.promiseResolveValue(val)
-		return pVal, err
+		uVal := vm.pinVal(&val)
+		defer uVal()
+		if _, ok := vm.getPromiseID(val); ok {
+			ctor, err := vm.getPropertyAtom(val, vm.atoms.constructor)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if vm.sameValue(ctor, thisVal) {
+				return val, nil
+			}
+		}
+		pVal, capResolve, _, pid, err := vm.newPromiseCapability(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if pid >= 0 {
+			uP := vm.pinVal(&pVal)
+			err := vm.resolvePromise(pid, val)
+			uP()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return pVal, nil
+		}
+		uP := vm.pinVal(&pVal)
+		defer uP()
+		if _, err := vm.callValue(capResolve, value.Undefined(), []value.Value{val}); err != nil {
+			return value.Undefined(), err
+		}
+		return pVal, nil
 	}); err != nil {
 		return err
 	}
 	vm.promiseResolveNativeID = int32(len(vm.natives) - 1)
 
 	// Promise.reject(reason)
-	if err := vm.setMethodLen(ctorOff, "reject", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "reject", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Promise.reject called on non-object")
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		reason := value.Undefined()
 		if len(args) > 0 {
 			reason = args[0]
 		}
 		uR := vm.pinVal(&reason)
 		defer uR()
-		pid, pVal, err := vm.newPromise()
+		pVal, _, capReject, pid, err := vm.newPromiseCapability(thisVal)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		vm.rejectPromise(pid, reason)
+		if pid >= 0 {
+			vm.rejectPromise(pid, reason)
+			return pVal, nil
+		}
+		uP := vm.pinVal(&pVal)
+		defer uP()
+		if _, err := vm.callValue(capReject, value.Undefined(), []value.Value{reason}); err != nil {
+			return value.Undefined(), err
+		}
+		return pVal, nil
+	}); err != nil {
+		return err
+	}
+
+	// Promise.try(callbackfn, ...args)
+	if err := vm.setMethodLen(ctorOff, "try", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if !vm.isConstructor(thisVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Promise.try called on non-constructor")
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		cb := value.Undefined()
+		var rest []value.Value
+		if len(args) > 0 {
+			cb = args[0]
+			rest = args[1:]
+		}
+		res, callErr := vm.callValue(cb, value.Undefined(), rest)
+		if callErr != nil {
+			if isFatalVMError(callErr) {
+				return value.Undefined(), callErr
+			}
+			var sig jsThrowSignal
+			if !errors.As(callErr, &sig) {
+				return value.Undefined(), callErr
+			}
+			uErr := vm.pinVal(&sig.val)
+			defer uErr()
+			pVal, _, capReject, pid, capErr := vm.newPromiseCapability(thisVal)
+			if capErr != nil {
+				return value.Undefined(), capErr
+			}
+			if pid >= 0 {
+				vm.rejectPromise(pid, sig.val)
+				return pVal, nil
+			}
+			uP := vm.pinVal(&pVal)
+			defer uP()
+			if _, rejErr := vm.callValue(capReject, value.Undefined(), []value.Value{sig.val}); rejErr != nil {
+				return value.Undefined(), rejErr
+			}
+			return pVal, nil
+		}
+		uRes := vm.pinVal(&res)
+		defer uRes()
+		if _, ok := vm.getPromiseID(res); ok {
+			resCtor, ctorErr := vm.getPropertyAtom(res, vm.atoms.constructor)
+			if ctorErr == nil && vm.sameValue(resCtor, thisVal) {
+				return res, nil
+			}
+		}
+		pVal, capResolve, _, pid, capErr := vm.newPromiseCapability(thisVal)
+		if capErr != nil {
+			return value.Undefined(), capErr
+		}
+		if pid >= 0 {
+			uP := vm.pinVal(&pVal)
+			err := vm.resolvePromise(pid, res)
+			uP()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return pVal, nil
+		}
+		uP := vm.pinVal(&pVal)
+		defer uP()
+		if _, resErr := vm.callValue(capResolve, value.Undefined(), []value.Value{res}); resErr != nil {
+			return value.Undefined(), resErr
+		}
 		return pVal, nil
 	}); err != nil {
 		return err
@@ -2019,7 +2139,9 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 					}
 					vm.rejectPromise(pid, aggErr)
 				} else {
-					vm.fulfillPromise(pid, resultsArrVal)
+					if err := vm.resolvePromise(pid, resultsArrVal); err != nil {
+						return value.Undefined(), err
+					}
 				}
 			}
 		} else {
@@ -2036,13 +2158,15 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 					if pid >= 0 {
 						vm.rejectPromise(pid, aggErr)
 					} else if _, err := vm.callValue(capReject, value.Undefined(), []value.Value{aggErr}); err != nil {
-						return value.Undefined(), err
+						return ifAbruptReject(err)
 					}
 				} else {
 					if pid >= 0 {
-						vm.fulfillPromise(pid, resultsArrVal)
+						if err := vm.resolvePromise(pid, resultsArrVal); err != nil {
+							return value.Undefined(), err
+						}
 					} else if _, err := vm.callValue(capResolve, value.Undefined(), []value.Value{resultsArrVal}); err != nil {
-						return value.Undefined(), err
+						return ifAbruptReject(err)
 					}
 				}
 			}

@@ -354,7 +354,7 @@ func TestWave1CIteratorHelpersAndAsyncProto(t *testing.T) {
 	}
 	if got["subMapped"] != "1,2,3,4" || got["pipeline"] != "20,40,60" || got["taken"] != "1,2" ||
 		got["closedCount"] != float64(1) || got["fm"] != "1,2,2,4,3,6" || got["visited"] != "0:10,1:20" ||
-		got["toStringTag"] != "[object Iterator]" {
+		got["toStringTag"] != "[object Array Iterator]" {
 		t.Fatalf("iterator pipeline mismatch: %#v", got)
 	}
 }

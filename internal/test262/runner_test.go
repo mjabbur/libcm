@@ -306,10 +306,15 @@ func TestClassifyPositive(t *testing.T) {
 			wantSig: "deadlock:unsettled-promise",
 		},
 		{
-			name:    "unhandled rejection",
-			er:      execResult{compiledOK: true, rejections: 1},
-			want:    OutcomeFail,
-			wantSig: "unhandled-rejection",
+			name: "sync test ignores discarded rejected promise",
+			er:   execResult{compiledOK: true, rejections: 1},
+			want: OutcomePass,
+		},
+		{
+			name: "async test calling $DONE() ignores detached rejected promise",
+			fm:   Frontmatter{Flags: []string{"async"}},
+			er:   execResult{compiledOK: true, asyncFlag: true, done: doneState{called: true}, rejections: 1},
+			want: OutcomePass,
 		},
 		{
 			name: "async test that calls $DONE() passes",

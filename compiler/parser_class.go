@@ -661,6 +661,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			if err := p.expect(TokRBracket); err != nil {
 				return err
 			}
+			p.fn.emitOp(OpToPropertyKey, mLine)
 			compKeyVar = p.newTempName()
 			ckDecl, err := p.declareVar(compKeyVar, varConst, classScopeID)
 			if err != nil {
@@ -785,19 +786,23 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		if isMethod {
 			if isPrivate {
 				privVar := ctx.privNames[propName]
-				// Private methods & accessors are installed during instance/static initialization.
+				// Private methods & accessors are installed during instance/static initialization,
+				// but the closure itself is created once in the class scope and reused across instances.
 				targetFn := instInitFn
 				if isStatic {
-					// Ensure <initStatic> exists BEFORE compiling the method body:
-					// parseFuncBodyEx appends the method at fnIdx, and the truncation
-					// below (ChildFuncs[:fnIdx]) must not wipe out <initStatic>.
 					if err := ensureStaticInit(); err != nil {
 						return err
 					}
 					targetFn = staticInitFn
 				}
+				methodName := propName
+				if isGet {
+					methodName = "get " + propName
+				} else if isSet {
+					methodName = "set " + propName
+				}
 				p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
-				fnIdx, err := p.parseFuncBodyEx(propName, isAsync, isGen, false, true)
+				fnIdx, err := p.parseFuncBodyEx(methodName, isAsync, isGen, false, true)
 				p.popSuperCtx()
 				if err != nil {
 					return err
@@ -805,14 +810,14 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 				if err := p.validateAccessorParams(p.fn.ChildFuncs[fnIdx], isGet, isSet); err != nil {
 					return err
 				}
-				// Re-attach compiled method closure onto targetFn.ChildFuncs so targetFn can OpNewClosure it!
-				methodProto := p.fn.ChildFuncs[fnIdx]
-				methodProto.IsMethod = true
-				p.fn.ChildFuncs = p.fn.ChildFuncs[:fnIdx]
-				methodProto.parent = targetFn
-				methodProto.parentScopeID = 0
-				subIdx := uint16(len(targetFn.ChildFuncs))
-				targetFn.ChildFuncs = append(targetFn.ChildFuncs, methodProto)
+				p.fn.ChildFuncs[fnIdx].IsMethod = true
+				pmVar := p.newTempName()
+				pmDecl, err := p.declareVar(pmVar, varConst, classScopeID)
+				if err != nil {
+					return err
+				}
+				p.fn.emitU16(OpNewClosure, fnIdx, mLine)
+				p.emitInitName(pmVar, classScopeID, pmDecl, mLine)
 
 				savedFn := p.fn
 				savedScope := p.curScopeID
@@ -820,7 +825,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 				p.curScopeID = 0
 				p.emitGetName("this", 0, mLine)
 				p.emitGetName(privVar, 0, mLine)
-				p.fn.emitU16(OpNewClosure, subIdx, mLine)
+				p.emitGetName(pmVar, 0, mLine)
 				if isGet || isSet {
 					var fl uint16
 					if isSet {
@@ -838,7 +843,15 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 
 			methodName := propName
 			if isComputed {
-				methodName = "<method>"
+				if isGet || isSet {
+					methodName = "<accessor>"
+				} else {
+					methodName = "<method>"
+				}
+			} else if isGet {
+				methodName = "get " + propName
+			} else if isSet {
+				methodName = "set " + propName
 			}
 			p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
 			fnIdx, err := p.parseFuncBodyEx(methodName, isAsync, isGen, false, true)
@@ -1014,6 +1027,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			p.fn.emitU16(OpPushConst, m.keyConst, m.line)
 		}
 		p.fn.emitU16(OpNewClosure, m.childIdx, m.line)
+		if m.isComputed && !m.isAccessor {
+			p.fn.emitOp(OpSetFuncNameKey, m.line)
+		}
 		if m.isAccessor {
 			var fl uint16 // enumerable=0 for class accessors
 			if m.isSetter {

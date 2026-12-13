@@ -479,6 +479,15 @@ func (vm *VM) startGeneratorCall(
 	vm.suspended = append(vm.suspended, sf)
 
 	genProto := vm.getWellKnown(wkGeneratorProto)
+	if closureOff != arena.NullOffset {
+		pv, err := vm.getPropertyAtom(value.ObjectRef(closureOff), vm.atoms.prototype)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if pv.IsObject() {
+			genProto = pv.RefOffset()
+		}
+	}
 	objOff, err := vm.allocObject(genProto)
 	if err != nil {
 		return value.Undefined(), err
@@ -595,31 +604,51 @@ func (vm *VM) execYieldStar(iterable value.Value) error {
 
 // resumeGeneratorStep executes one step of a generator and returns (val, done, err).
 func (vm *VM) resumeGeneratorStep(sfID int32, mode genResumeMode, arg value.Value) (value.Value, bool, error) {
+	val, rawRes, done, err := vm.resumeGeneratorStepRaw(sfID, mode, arg)
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if !done && !rawRes.IsUndefined() {
+		uR := vm.pinVal(&rawRes)
+		v, gErr := vm.getProp(rawRes, "value")
+		uR()
+		if gErr != nil {
+			return value.Undefined(), true, gErr
+		}
+		return v, false, nil
+	}
+	return val, done, nil
+}
+
+// resumeGeneratorStepRaw executes one step of a generator, returning rawRes
+// when yield* delegates to an incomplete custom iterator result object so
+// Generator.prototype.{next,return,throw} return it without reading `.value`.
+func (vm *VM) resumeGeneratorStepRaw(sfID int32, mode genResumeMode, arg value.Value) (value.Value, value.Value, bool, error) {
 	sf := vm.suspended[sfID]
 	uArg := vm.pinVal(&arg)
 	defer uArg()
 
 	if sf.State == SuspendRunning || sf.State == SuspendDelegating {
-		return value.Undefined(), true, vm.throwNewError("TypeError", "Generator is already running")
+		return value.Undefined(), value.Undefined(), true, vm.throwNewError("TypeError", "Generator is already running")
 	}
 	if sf.State == SuspendCompleted {
 		switch mode {
 		case genResumeThrow:
-			return value.Undefined(), true, jsThrowSignal{val: arg}
+			return value.Undefined(), value.Undefined(), true, jsThrowSignal{val: arg}
 		case genResumeReturn:
-			return arg, true, nil
+			return arg, value.Undefined(), true, nil
 		default:
-			return value.Undefined(), true, nil
+			return value.Undefined(), value.Undefined(), true, nil
 		}
 	}
 	if sf.State == SuspendStart {
 		switch mode {
 		case genResumeReturn:
 			sf.clearState()
-			return arg, true, nil
+			return arg, value.Undefined(), true, nil
 		case genResumeThrow:
 			sf.clearState()
-			return value.Undefined(), true, jsThrowSignal{val: arg}
+			return value.Undefined(), value.Undefined(), true, jsThrowSignal{val: arg}
 		case genResumeNext:
 			// First .next(v) ignores v and starts from PC=0.
 			arg = value.Undefined()
@@ -632,13 +661,13 @@ func (vm *VM) resumeGeneratorStep(sfID int32, mode genResumeMode, arg value.Valu
 			// Mark outer generator as actively delegating so reentrant .next()/.throw()/.return()
 			// throws TypeError per ECMAScript, while remaining GC-rooted in vm.suspended.
 			sf.State = SuspendDelegating
-			delVal, delDone, finishedDelegation, nextMode, nextArg, err := vm.stepDelegatedIter(sf, mode, arg)
+			delVal, delRaw, delDone, finishedDelegation, nextMode, nextArg, err := vm.stepDelegatedIter(sf, mode, arg)
 			if sf.State == SuspendDelegating {
 				sf.State = SuspendSuspended
 			}
 			if err != nil {
 				if isFatalVMError(err) {
-					return value.Undefined(), true, err
+					return value.Undefined(), value.Undefined(), true, err
 				}
 				var sig jsThrowSignal
 				if errors.As(err, &sig) {
@@ -648,10 +677,10 @@ func (vm *VM) resumeGeneratorStep(sfID int32, mode genResumeMode, arg value.Valu
 					arg = sig.val
 					goto resumeOuter
 				}
-				return value.Undefined(), true, err
+				return value.Undefined(), value.Undefined(), true, err
 			}
 			if !finishedDelegation {
-				return delVal, delDone, nil
+				return delVal, delRaw, delDone, nil
 			}
 			// Delegation completed: resume outer generator with nextMode/nextArg.
 			sf.DelegatedIter = value.Undefined()
@@ -672,16 +701,16 @@ func (vm *VM) resumeGeneratorStep(sfID int32, mode genResumeMode, arg value.Valu
 				caught, _, _ := vm.handleThrowEx(stopDepth, arg)
 				if !caught {
 					sf.clearState()
-					return value.Undefined(), true, jsThrowSignal{val: arg}
+					return value.Undefined(), value.Undefined(), true, jsThrowSignal{val: arg}
 				}
 			case genResumeReturn:
 				done, retVal, err := vm.handleReturn(stopDepth, arg)
 				if err != nil {
-					return value.Undefined(), true, err
+					return value.Undefined(), value.Undefined(), true, err
 				}
 				if done {
 					sf.clearState()
-					return retVal, true, nil
+					return retVal, value.Undefined(), true, nil
 				}
 			}
 		}
@@ -696,29 +725,29 @@ func (vm *VM) resumeGeneratorStep(sfID int32, mode genResumeMode, arg value.Valu
 					arg = value.Undefined()
 					continue
 				}
-				return ys.val, false, nil
+				return ys.val, value.Undefined(), false, nil
 			}
 			if isFatalVMError(err) {
-				return value.Undefined(), true, err
+				return value.Undefined(), value.Undefined(), true, err
 			}
 			sf.clearState()
-			return value.Undefined(), true, err
+			return value.Undefined(), value.Undefined(), true, err
 		}
 
 		// Generator returned normally.
 		sf.clearState()
-		return res, true, nil
+		return res, value.Undefined(), true, nil
 	}
 }
 
 // stepDelegatedIter forwards next/return/throw to sf.DelegatedIter during yield*.
-// If finishedDelegation is false, (val, done) is returned directly to the outer caller.
+// If finishedDelegation is false, (val, rawRes, done) is returned directly to the outer caller.
 // If finishedDelegation is true, the outer generator should resume with (nextMode, nextArg).
 func (vm *VM) stepDelegatedIter(
 	sf *SuspendedFrame,
 	mode genResumeMode,
 	arg value.Value,
-) (val value.Value, done bool, finishedDelegation bool, nextMode genResumeMode, nextArg value.Value, err error) {
+) (val value.Value, rawRes value.Value, done bool, finishedDelegation bool, nextMode genResumeMode, nextArg value.Value, err error) {
 	iter := sf.DelegatedIter
 	uIt := vm.pinVal(&iter)
 	defer uIt()
@@ -727,17 +756,37 @@ func (vm *VM) stepDelegatedIter(
 
 	// Case 1: Delegated iterator is itself a Generator.
 	if innerID, ok := vm.getGeneratorID(iter); ok {
-		v, d, err := vm.resumeGeneratorStep(innerID, mode, arg)
+		v, r, d, err := vm.resumeGeneratorStepRaw(innerID, mode, arg)
 		if err != nil {
-			return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+			return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 		}
 		if !d {
-			return v, false, false, genResumeNext, value.Undefined(), nil
+			return v, r, false, false, genResumeNext, value.Undefined(), nil
 		}
 		if mode == genResumeReturn {
-			return value.Undefined(), true, true, genResumeReturn, v, nil
+			return value.Undefined(), value.Undefined(), true, true, genResumeReturn, v, nil
 		}
-		return value.Undefined(), true, true, genResumeNext, v, nil
+		return value.Undefined(), value.Undefined(), true, true, genResumeNext, v, nil
+	}
+
+	finishCustomStep := func(resObj value.Value, finMode genResumeMode) (value.Value, value.Value, bool, bool, genResumeMode, value.Value, error) {
+		if !resObj.IsObject() {
+			return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
+		}
+		uR := vm.pinVal(&resObj)
+		defer uR()
+		dVal, err := vm.getProp(resObj, "done")
+		if err != nil {
+			return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+		}
+		if !vm.isTruthy(dVal) {
+			return value.Undefined(), resObj, false, false, genResumeNext, value.Undefined(), nil
+		}
+		vVal, err := vm.getProp(resObj, "value")
+		if err != nil {
+			return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+		}
+		return value.Undefined(), value.Undefined(), true, true, finMode, vVal, nil
 	}
 
 	// Case 2: Custom iterator object (not a built-in internal iterator) with .next/.return/.throw.
@@ -762,7 +811,7 @@ func (vm *VM) stepDelegatedIter(
 			case genResumeNext:
 				nextFn, err := vm.getProp(target, "next")
 				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 				}
 				var callArgs []value.Value
 				if !arg.IsUndefined() {
@@ -770,94 +819,55 @@ func (vm *VM) stepDelegatedIter(
 				}
 				resObj, err := vm.callValue(nextFn, target, callArgs)
 				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 				}
-				uR := vm.pinVal(&resObj)
-				defer uR()
-				dVal, err := vm.getProp(resObj, "done")
-				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
-				}
-				vVal, err := vm.getProp(resObj, "value")
-				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
-				}
-				if !vm.isTruthy(dVal) {
-					return vVal, false, false, genResumeNext, value.Undefined(), nil
-				}
-				return value.Undefined(), true, true, genResumeNext, vVal, nil
+				return finishCustomStep(resObj, genResumeNext)
 
 			case genResumeReturn:
 				retFn, err := vm.getProp(target, "return")
 				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 				}
 				if retFn.IsUndefined() || retFn.IsNull() {
-					return value.Undefined(), true, true, genResumeReturn, arg, nil
+					return value.Undefined(), value.Undefined(), true, true, genResumeReturn, arg, nil
 				}
 				resObj, err := vm.callValue(retFn, target, []value.Value{arg})
 				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 				}
-				uR := vm.pinVal(&resObj)
-				defer uR()
-				dVal, err := vm.getProp(resObj, "done")
-				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
-				}
-				vVal, err := vm.getProp(resObj, "value")
-				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
-				}
-				if !vm.isTruthy(dVal) {
-					return vVal, false, false, genResumeNext, value.Undefined(), nil
-				}
-				return value.Undefined(), true, true, genResumeReturn, vVal, nil
+				return finishCustomStep(resObj, genResumeReturn)
 
 			case genResumeThrow:
 				thrFn, err := vm.getProp(target, "throw")
 				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 				}
 				if thrFn.IsUndefined() || thrFn.IsNull() {
 					// Per ECMAScript §15.5.5, perform IteratorClose(inner, NormalCompletion)
 					// propagating any error from getting/calling return(), then throw TypeError.
 					retFn, rErr := vm.getProp(target, "return")
 					if rErr != nil {
-						return value.Undefined(), true, false, genResumeNext, value.Undefined(), rErr
+						return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), rErr
 					}
 					if !retFn.IsUndefined() && !retFn.IsNull() {
 						if !vm.isCallable(retFn) {
-							return value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "Iterator return is not a function")
+							return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "Iterator return is not a function")
 						}
 						retRes, cErr := vm.callValue(retFn, target, nil)
 						if cErr != nil {
-							return value.Undefined(), true, false, genResumeNext, value.Undefined(), cErr
+							return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), cErr
 						}
 						if !retRes.IsObject() {
-							return value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
+							return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
 						}
 					}
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
+					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
 				}
 				resObj, err := vm.callValue(thrFn, target, []value.Value{arg})
 				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 				}
-				uR := vm.pinVal(&resObj)
-				defer uR()
-				dVal, err := vm.getProp(resObj, "done")
-				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
-				}
-				vVal, err := vm.getProp(resObj, "value")
-				if err != nil {
-					return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
-				}
-				if !vm.isTruthy(dVal) {
-					return vVal, false, false, genResumeNext, value.Undefined(), nil
-				}
-				return value.Undefined(), true, true, genResumeNext, vVal, nil
+				return finishCustomStep(resObj, genResumeNext)
 			}
 		}
 	}
@@ -867,20 +877,20 @@ func (vm *VM) stepDelegatedIter(
 	case genResumeNext:
 		v, d, err := vm.iterNext(iter)
 		if err != nil {
-			return value.Undefined(), true, false, genResumeNext, value.Undefined(), err
+			return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 		}
 		if !d {
-			return v, false, false, genResumeNext, value.Undefined(), nil
+			return v, value.Undefined(), false, false, genResumeNext, value.Undefined(), nil
 		}
-		return value.Undefined(), true, true, genResumeNext, value.Undefined(), nil
+		return value.Undefined(), value.Undefined(), true, true, genResumeNext, value.Undefined(), nil
 	case genResumeReturn:
-		return value.Undefined(), true, true, genResumeReturn, arg, nil
+		return value.Undefined(), value.Undefined(), true, true, genResumeReturn, arg, nil
 	case genResumeThrow:
 		// Built-in iterators do not provide a 'throw' method; per ECMAScript §15.5.5
 		// throw a TypeError into the outer generator.
-		return value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
+		return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
 	}
-	return value.Undefined(), true, true, genResumeNext, value.Undefined(), nil
+	return value.Undefined(), value.Undefined(), true, true, genResumeNext, value.Undefined(), nil
 }
 
 // initGeneratorStdlib installs Generator.prototype.{next, return, throw}.
@@ -889,57 +899,34 @@ func (vm *VM) initGeneratorStdlib() error {
 	uProto := vm.pinOff(&proto)
 	defer uProto()
 
-	if err := vm.setMethod(proto, "next", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		gid, ok := vm.getGeneratorID(thisVal)
-		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "Generator.prototype.next called on incompatible receiver")
+	resumeMethod := func(mode genResumeMode, method string) func(*VM, value.Value, []value.Value, bool) (value.Value, error) {
+		return func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			gid, ok := vm.getGeneratorID(thisVal)
+			if !ok {
+				return value.Undefined(), vm.throwNewError("TypeError", "Generator.prototype."+method+" called on incompatible receiver")
+			}
+			arg := value.Undefined()
+			if len(args) > 0 {
+				arg = args[0]
+			}
+			v, rawRes, done, err := vm.resumeGeneratorStepRaw(gid, mode, arg)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !done && !rawRes.IsUndefined() {
+				return rawRes, nil
+			}
+			return vm.makeIterResult(v, done)
 		}
-		arg := value.Undefined()
-		if len(args) > 0 {
-			arg = args[0]
-		}
-		v, done, err := vm.resumeGeneratorStep(gid, genResumeNext, arg)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		return vm.makeIterResult(v, done)
-	}); err != nil {
-		return err
 	}
 
-	if err := vm.setMethod(proto, "return", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		gid, ok := vm.getGeneratorID(thisVal)
-		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "Generator.prototype.return called on incompatible receiver")
-		}
-		arg := value.Undefined()
-		if len(args) > 0 {
-			arg = args[0]
-		}
-		v, done, err := vm.resumeGeneratorStep(gid, genResumeReturn, arg)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		return vm.makeIterResult(v, done)
-	}); err != nil {
+	if err := vm.setMethod(proto, "next", resumeMethod(genResumeNext, "next")); err != nil {
 		return err
 	}
-
-	if err := vm.setMethod(proto, "throw", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		gid, ok := vm.getGeneratorID(thisVal)
-		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "Generator.prototype.throw called on incompatible receiver")
-		}
-		arg := value.Undefined()
-		if len(args) > 0 {
-			arg = args[0]
-		}
-		v, done, err := vm.resumeGeneratorStep(gid, genResumeThrow, arg)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		return vm.makeIterResult(v, done)
-	}); err != nil {
+	if err := vm.setMethod(proto, "return", resumeMethod(genResumeReturn, "return")); err != nil {
+		return err
+	}
+	if err := vm.setMethod(proto, "throw", resumeMethod(genResumeThrow, "throw")); err != nil {
 		return err
 	}
 
@@ -1018,6 +1005,15 @@ func (vm *VM) startAsyncGeneratorCall(
 	vm.suspended = append(vm.suspended, sf)
 
 	agProto := vm.getWellKnown(wkAsyncGeneratorProto)
+	if closureOff != arena.NullOffset {
+		pv, err := vm.getPropertyAtom(value.ObjectRef(closureOff), vm.atoms.prototype)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if pv.IsObject() {
+			agProto = pv.RefOffset()
+		}
+	}
 	objOff, err := vm.allocObject(agProto)
 	if err != nil {
 		return value.Undefined(), err
@@ -1664,16 +1660,25 @@ func (vm *VM) createAsyncIterator(iterable value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), err
 	}
+	var nextMethod value.Value
+	hasCachedNext := false
 	if syncIter.IsObject() && vm.arena.CellKindOf(syncIter.RefOffset()) == arena.KindObject && (vm.arena.CellFlagsOf(syncIter.RefOffset())&objFlagIter) != 0 {
 		if kv, ok := vm.objectGetName(syncIter.RefOffset(), slotIterKind); ok && kv.AsInt32() == iterKindCustom {
+			if cn, ok := vm.objectGetName(syncIter.RefOffset(), slotIterExtra); ok {
+				nextMethod = cn
+				hasCachedNext = true
+			}
 			syncIter, _ = vm.objectGetName(syncIter.RefOffset(), slotIterTarget)
 		}
 	}
-	uSync := vm.pinVal(&syncIter)
-	nextMethod, err := vm.getProp(syncIter, "next")
-	uSync()
-	if err != nil {
-		return value.Undefined(), err
+	if !hasCachedNext {
+		uSync := vm.pinVal(&syncIter)
+		var gErr error
+		nextMethod, gErr = vm.getProp(syncIter, "next")
+		uSync()
+		if gErr != nil {
+			return value.Undefined(), gErr
+		}
 	}
 	return vm.newIteratorObject(iterKindAsyncFromSync, syncIter, 0, nextMethod)
 }

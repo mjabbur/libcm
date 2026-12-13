@@ -19,10 +19,20 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 	if err != nil {
 		return err
 	}
+	uKey := vm.pinOff(&keyAtom)
+	defer uKey()
 	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
 		_ = curVal
 		if (curFl & arena.PropFlagConfigurable) == 0 {
 			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
+		}
+	} else {
+		ext, err := vm.isExtensibleVal(obj)
+		if err != nil {
+			return err
+		}
+		if !ext {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s, object is not extensible", vm.keyAtomLabel(keyAtom)))
 		}
 	}
 	flags := arena.PropFlagLive
@@ -55,13 +65,11 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 
 	isSetter := (flBits & 1) != 0
 	isEnum := (flBits & 2) != 0
-	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
-		_ = curVal
-		if (curFl & arena.PropFlagConfigurable) == 0 {
-			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
-		}
+	isPrivate := vm.arena.CellKindOf(keyAtom) == arena.KindSymbol && (vm.arena.CellFlagsOf(keyAtom)&arena.SymFlagPrivate) != 0
+	flags := arena.PropFlagLive | arena.PropFlagAccessor
+	if !isPrivate {
+		flags |= arena.PropFlagConfigurable
 	}
-	flags := arena.PropFlagLive | arena.PropFlagAccessor | arena.PropFlagConfigurable
 	if isEnum {
 		flags |= arena.PropFlagEnumerable
 	}
@@ -69,11 +77,24 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 	// Merge with an existing accessor on the same key if present.
 	var gOff, sOff uint32
 	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
-		if (curFl & arena.PropFlagConfigurable) == 0 {
+		if !isPrivate && (curFl&arena.PropFlagConfigurable) == 0 {
 			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
 		}
 		if (curFl&arena.PropFlagAccessor) != 0 && curVal.IsInternal() {
 			gOff, sOff = vm.arena.AccessorHandles(curVal.RefOffset())
+			if isPrivate && ((isSetter && sOff != arena.NullOffset) || (!isSetter && gOff != arena.NullOffset)) {
+				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot initialize private accessor %s twice on the same object", vm.keyAtomLabel(keyAtom)))
+			}
+		} else if isPrivate {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot initialize private accessor %s twice on the same object", vm.keyAtomLabel(keyAtom)))
+		}
+	} else {
+		ext, err := vm.isExtensibleVal(obj)
+		if err != nil {
+			return err
+		}
+		if !ext {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s, object is not extensible", vm.keyAtomLabel(keyAtom)))
 		}
 	}
 	if isSetter {
@@ -84,6 +105,24 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 	accOff, err := vm.allocAccessor(gOff, sOff)
 	if err != nil {
 		return err
+	}
+	if vm.arena.CellKindOf(fnVal.RefOffset()) == arena.KindClosure && vm.closureOwnNameAtom(fnVal.RefOffset()) == vm.atoms.empty {
+		prefix := "get "
+		if isSetter {
+			prefix = "set "
+		}
+		keyStr := ""
+		switch vm.arena.CellKindOf(keyAtom) {
+		case arena.KindString:
+			keyStr = vm.arena.ReadString(keyAtom)
+		case arena.KindSymbol:
+			if desc, ok := vm.symbolDescriptionString(keyAtom); ok {
+				keyStr = "[" + desc + "]"
+			}
+		}
+		if err := vm.setAnonymousFuncName(fnVal, prefix+keyStr); err != nil {
+			return err
+		}
 	}
 	return vm.objectDefineProp(obj.RefOffset(), keyAtom, value.InternalRef(accOff), flags)
 }
@@ -99,7 +138,7 @@ func (vm *VM) execSetupClass(ctorVal, superVal value.Value, hasSuper bool) (valu
 		if superVal.IsNull() {
 			parentProto = arena.NullOffset
 		} else {
-			if !vm.isCallable(superVal) {
+			if !vm.isConstructor(superVal) {
 				return value.Undefined(), value.Undefined(), vm.throwNewError("TypeError", "Class extends value is not a constructor or null")
 			}
 			pv, err := vm.getPropertyAtom(superVal, vm.atoms.prototype)
@@ -141,9 +180,6 @@ func (vm *VM) execSetupClass(ctorVal, superVal value.Value, hasSuper bool) (valu
 
 func (vm *VM) execSuperCall(frameIdx int, args []value.Value) (value.Value, error) {
 	f := &vm.frames[frameIdx]
-	if !f.thisVal.IsTDZ() {
-		return value.Undefined(), vm.throwNewError("ReferenceError", "Super constructor may only be called once")
-	}
 	superOff := vm.protoOf(f.closureOff)
 	if superOff == arena.NullOffset {
 		return value.Undefined(), vm.throwNewError("TypeError", "Super constructor is not a constructor")
@@ -162,6 +198,9 @@ func (vm *VM) execSuperCall(frameIdx int, args []value.Value) (value.Value, erro
 		return value.Undefined(), err
 	}
 	// Refresh frame pointer after potential GC / stack reallocation.
+	if !vm.frames[frameIdx].thisVal.IsTDZ() {
+		return value.Undefined(), vm.throwNewError("ReferenceError", "Super constructor may only be called once")
+	}
 	vm.frames[frameIdx].thisVal = res
 	vm.frames[frameIdx].newObj = res
 	return res, nil
@@ -260,7 +299,7 @@ func (vm *VM) execSuperGet(home, recv value.Value, keyAtom uint32) (value.Value,
 	}
 	superProto := vm.protoOf(home.RefOffset())
 	if superProto == arena.NullOffset {
-		return value.Undefined(), nil
+		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read properties of null (super)")
 	}
 	return vm.lookupProtoChainWithReceiver(superProto, keyAtom, recv)
 }
@@ -277,8 +316,10 @@ func (vm *VM) execSuperSet(home, recv value.Value, keyAtom uint32, val value.Val
 	defer uKey()
 
 	superProto := vm.protoOf(home.RefOffset())
-	if superProto != arena.NullOffset {
-		if pVal, pFl, found := vm.lookupProtoChainEntry(superProto, keyAtom); found {
+	if superProto == arena.NullOffset {
+		return vm.throwNewError("TypeError", "Cannot set properties of null (super)")
+	}
+	if pVal, pFl, found := vm.lookupProtoChainEntry(superProto, keyAtom); found {
 			if (pFl & arena.PropFlagAccessor) != 0 {
 				var setter uint32
 				if pVal.IsInternal() {
@@ -293,7 +334,6 @@ func (vm *VM) execSuperSet(home, recv value.Value, keyAtom uint32, val value.Val
 			if (pFl & arena.PropFlagWritable) == 0 {
 				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot assign to read only property '%s'", vm.keyAtomLabel(keyAtom)))
 			}
-		}
 	}
 	return vm.setPropertyAtom(recv, keyAtom, val)
 }
@@ -304,6 +344,19 @@ func (vm *VM) execDefinePrivateField(obj, privSym, val value.Value, flBits uint1
 	}
 	if vm.arena.ObjectHas(obj.RefOffset(), privSym.RefOffset()) {
 		return vm.throwNewError("TypeError", fmt.Sprintf("Cannot initialize private field %s twice on the same object", vm.symbolToString(privSym.RefOffset())))
+	}
+	uObj := vm.pinVal(&obj)
+	uSym := vm.pinVal(&privSym)
+	uVal := vm.pinVal(&val)
+	ext, err := vm.isExtensibleVal(obj)
+	uVal()
+	uSym()
+	uObj()
+	if err != nil {
+		return err
+	}
+	if !ext {
+		return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define private field %s on non-extensible object", vm.symbolToString(privSym.RefOffset())))
 	}
 	flags := arena.PropFlagLive
 	if flBits&1 != 0 {
@@ -324,7 +377,17 @@ func (vm *VM) execGetPrivate(obj, privSym value.Value) (value.Value, error) {
 	if !found {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private member from an object whose class did not declare it")
 	}
-	return vm.resolvePropEntry(obj, val, fl)
+	if (fl & arena.PropFlagAccessor) != 0 {
+		if !val.IsInternal() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private getter-less accessor")
+		}
+		getter, _ := vm.arena.AccessorHandles(val.RefOffset())
+		if getter == arena.NullOffset {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private getter-less accessor")
+		}
+		return vm.callValue(value.ObjectRef(getter), obj, nil)
+	}
+	return val, nil
 }
 
 func (vm *VM) execSetPrivate(obj, privSym, val value.Value) error {

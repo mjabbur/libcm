@@ -185,6 +185,8 @@ func (vm *VM) weakSetAddEntry(objOff uint32, key value.Value) error {
 
 func (vm *VM) initWeakStdlib() error {
 	symTag := vm.getWellKnown(wkSymToStringTag)
+	uSymTag := vm.pinOff(&symTag)
+	defer uSymTag()
 	setToStringTag := func(protoOff uint32, tag string) error {
 		if symTag == arena.NullOffset {
 			return nil
@@ -200,6 +202,8 @@ func (vm *VM) initWeakStdlib() error {
 
 	// ---- WeakMap ----
 	wmProto := vm.getWellKnown(wkWeakMapProto)
+	uWMProto := vm.pinOff(&wmProto)
+	defer uWMProto()
 	if err := setToStringTag(wmProto, "WeakMap"); err != nil {
 		return err
 	}
@@ -340,6 +344,8 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkWeakMapCtor, wmCtor)
+	uWMCtor := vm.pinOff(&wmCtor)
+	defer uWMCtor()
 	if err := vm.objectDefineProp(wmCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkWeakMapProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
@@ -352,6 +358,8 @@ func (vm *VM) initWeakStdlib() error {
 
 	// ---- WeakSet ----
 	wsProto := vm.getWellKnown(wkWeakSetProto)
+	uWSProto := vm.pinOff(&wsProto)
+	defer uWSProto()
 	if err := setToStringTag(wsProto, "WeakSet"); err != nil {
 		return err
 	}
@@ -448,6 +456,8 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkWeakSetCtor, wsCtor)
+	uWSCtor := vm.pinOff(&wsCtor)
+	defer uWSCtor()
 	if err := vm.objectDefineProp(wsCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkWeakSetProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
@@ -460,6 +470,8 @@ func (vm *VM) initWeakStdlib() error {
 
 	// ---- WeakRef ----
 	wrProto := vm.getWellKnown(wkWeakRefProto)
+	uWRProto := vm.pinOff(&wrProto)
+	defer uWRProto()
 	if err := setToStringTag(wrProto, "WeakRef"); err != nil {
 		return err
 	}
@@ -504,6 +516,8 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkWeakRefCtor, wrCtor)
+	uWRCtor := vm.pinOff(&wrCtor)
+	defer uWRCtor()
 	if err := vm.objectDefineProp(wrCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkWeakRefProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
@@ -516,6 +530,8 @@ func (vm *VM) initWeakStdlib() error {
 
 	// ---- FinalizationRegistry ----
 	frProto := vm.getWellKnown(wkFinalizationRegistryProto)
+	uFRProto := vm.pinOff(&frProto)
+	defer uFRProto()
 	if err := setToStringTag(frProto, "FinalizationRegistry"); err != nil {
 		return err
 	}
@@ -613,6 +629,8 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkFinalizationRegistryCtor, frCtor)
+	uFRCtor := vm.pinOff(&frCtor)
+	defer uFRCtor()
 	if err := vm.objectDefineProp(frCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkFinalizationRegistryProto)), arena.PropFlagLive); err != nil {
 		return err
 	}

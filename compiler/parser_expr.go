@@ -30,6 +30,7 @@ type lhsInfo struct {
 	inOptChain      bool
 	deleteForbidden bool
 	isUnaryPrefix   bool
+	inParens        bool
 }
 
 func (p *parser) rewindLHS(lhs lhsInfo) {
@@ -176,8 +177,8 @@ func (p *parser) emitAssignment(lhs lhsInfo, opKind TokenKind, allowIn bool, lin
 
 	// Simple assignment `=`
 	if opKind == TokAssign {
-		isAnon := lhs.kind == lhsIdent && p.isAnonymousFunctionExpr()
-		if lhs.kind == lhsIdent && p.cur.Kind == TokClass {
+		isAnon := lhs.kind == lhsIdent && !lhs.inParens && p.isAnonymousFunctionExpr()
+		if lhs.kind == lhsIdent && !lhs.inParens && p.cur.Kind == TokClass {
 			p.pendingClassName = lhs.name
 		}
 		err := p.parseAssignExpr(allowIn)
@@ -262,8 +263,8 @@ func (p *parser) emitLogicalAssignment(lhs lhsInfo, opKind TokenKind, allowIn bo
 		p.fn.emitOp(OpDup, line)
 		skipJump := p.fn.emitJump(jumpOp, line)
 		p.fn.emitOp(OpPop, line)
-		isAnon := p.isAnonymousFunctionExpr()
-		if p.cur.Kind == TokClass {
+		isAnon := !lhs.inParens && p.isAnonymousFunctionExpr()
+		if !lhs.inParens && p.cur.Kind == TokClass {
 			p.pendingClassName = lhs.name
 		}
 		err := p.parseAssignExpr(allowIn)
@@ -1024,7 +1025,7 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 				if err := p.checkUnsupportedCallTarget(lhs); err != nil {
 					return lhsInfo{}, err
 				}
-				if lhs.kind == lhsProp || lhs.kind == lhsElem {
+				if lhs.kind == lhsProp || lhs.kind == lhsElem || lhs.kind == lhsSuperProp || lhs.kind == lhsSuperElem {
 					if err := p.emitOptionalMethodCall(lhs, &optShortJumps, line); err != nil {
 						return lhsInfo{}, err
 					}
@@ -1150,6 +1151,10 @@ func (p *parser) emitOptionalMethodCall(lhs lhsInfo, optShortJumps *[]int, line 
 		if err := p.prepareElemMethodCall(lhs, line); err != nil {
 			return err
 		}
+	case lhsSuperProp, lhsSuperElem:
+		// Stack already has [fn]; push `this` and swap to [this, fn].
+		p.emitGetName("this", p.curScopeID, line)
+		p.fn.emitOp(OpSwap, line)
 	}
 	// Stack is [obj, fn]; check fn != null && fn != undefined.
 	p.fn.emitOp(OpDup, line)
@@ -1529,6 +1534,7 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 			return lhsInfo{}, err
 		}
 		if !hasComma && innerLHS.kind != lhsNone {
+			innerLHS.inParens = true
 			return innerLHS, nil
 		}
 		return lhsInfo{kind: lhsNone}, nil
@@ -1787,6 +1793,7 @@ func (p *parser) parseObjectLiteral() error {
 	p.pushScope(false)
 	defer p.popScope()
 	p.fn.emitOp(OpNewObject, line)
+	hasProtoColonProp := false
 	var homeVar string
 	ensureHomeVar := func(hLine uint32) error {
 		if homeVar != "" {
@@ -1892,7 +1899,6 @@ func (p *parser) parseObjectLiteral() error {
 				}
 				p.fn.emitU16(OpDefineAccessor, accFlags, propLine)
 			} else {
-				p.fn.emitOp(OpDup, propLine) // [obj, obj]
 				if err := p.parseAssignExpr(true); err != nil {
 					return err
 				}
@@ -1923,8 +1929,7 @@ func (p *parser) parseObjectLiteral() error {
 						p.fn.emitOp(OpSetFuncNameKey, propLine)
 					}
 				}
-				p.fn.emitOp(OpSetElem, propLine)
-				p.fn.emitOp(OpPop, propLine) // [obj]
+				p.fn.emitU16(OpDefineProp, 7, propLine)
 			}
 		} else {
 			var propName string
@@ -2005,23 +2010,33 @@ func (p *parser) parseObjectLiteral() error {
 				if err := p.advance(); err != nil {
 					return err
 				}
-				p.fn.emitOp(OpDup, propLine)
-				isAnon := propName != "__proto__" && p.isAnonymousFunctionExpr()
-				if propName != "__proto__" && p.cur.Kind == TokClass {
-					p.pendingClassName = propName
-				}
-				err := p.parseAssignExpr(true)
-				p.pendingClassName = ""
-				if err != nil {
-					return err
-				}
-				if isAnon {
-					if err := p.emitSetFuncName(propName, propLine); err != nil {
+				if propName == "__proto__" {
+					if hasProtoColonProp {
+						return p.syntaxErr("Duplicate __proto__ fields are not allowed in object literals")
+					}
+					hasProtoColonProp = true
+					if err := p.parseAssignExpr(true); err != nil {
 						return err
 					}
+					p.fn.emitOp(OpSetProto, propLine)
+				} else {
+					p.fn.emitU16(OpPushConst, cidx, propLine)
+					isAnon := p.isAnonymousFunctionExpr()
+					if p.cur.Kind == TokClass {
+						p.pendingClassName = propName
+					}
+					err := p.parseAssignExpr(true)
+					p.pendingClassName = ""
+					if err != nil {
+						return err
+					}
+					if isAnon {
+						if err := p.emitSetFuncName(propName, propLine); err != nil {
+							return err
+						}
+					}
+					p.fn.emitU16(OpDefineProp, 7, propLine)
 				}
-				p.fn.emitU16(OpSetProp, cidx, propLine)
-				p.fn.emitOp(OpPop, propLine)
 			} else {
 				// Shorthand property `{ env }`
 				if !isIdent {
@@ -2030,10 +2045,9 @@ func (p *parser) parseObjectLiteral() error {
 				if (p.inFieldInit || p.inStaticBlock) && propName == "arguments" {
 					return p.syntaxErr("'arguments' is not allowed in class field initializer or static block")
 				}
-				p.fn.emitOp(OpDup, propLine)
+				p.fn.emitU16(OpPushConst, cidx, propLine)
 				p.emitGetName(propName, p.curScopeID, propLine)
-				p.fn.emitU16(OpSetProp, cidx, propLine)
-				p.fn.emitOp(OpPop, propLine)
+				p.fn.emitU16(OpDefineProp, 7, propLine)
 			}
 		}
 
@@ -2080,6 +2094,24 @@ func (p *parser) parseFuncExpr(isAsync bool) error {
 			return err
 		}
 	}
+	if name != "" {
+		p.pushScope(false)
+		decl, err := p.declareVar(name, varConst, p.curScopeID)
+		if err != nil {
+			p.popScope()
+			return err
+		}
+		childIdx, err := p.parseFuncBody(name, isAsync, isGen, false)
+		if err != nil {
+			p.popScope()
+			return err
+		}
+		p.fn.emitU16(OpNewClosure, childIdx, line)
+		p.fn.emitOp(OpDup, line)
+		p.emitInitName(name, p.curScopeID, decl, line)
+		p.popScope()
+		return nil
+	}
 	childIdx, err := p.parseFuncBody(name, isAsync, isGen, false)
 	if err != nil {
 		return err
@@ -2103,7 +2135,11 @@ func (p *parser) parseNewExpr() error {
 		if err := p.advance(); err != nil {
 			return err
 		}
-		if p.fn.parent == nil && p.opts.Mode != ModeAsyncFunction {
+		fn := p.fn
+		for fn != nil && fn.IsArrow {
+			fn = fn.parent
+		}
+		if fn == nil || (fn.parent == nil && p.opts.Mode != ModeAsyncFunction) {
 			return p.syntaxErr("'new.target' expression is not allowed outside of a function")
 		}
 		p.fn.emitOp(OpNewTarget, line)

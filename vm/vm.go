@@ -209,6 +209,20 @@ const (
 	wkBigUint64ArrayProto
 	// Wave 4D: %ThrowTypeError% singleton
 	wkThrowTypeErrorFn
+	// Wave 5B: %Object.prototype.toString% and concrete iterator prototypes
+	wkObjToStringFn
+	wkArrayIteratorProto
+	wkStringIteratorProto
+	wkMapIteratorProto
+	wkSetIteratorProto
+	wkArrayIterNextFn
+	wkStringIterNextFn
+	wkMapIterNextFn
+	wkSetIterNextFn
+	// Wave 5D: GeneratorFunction / AsyncGeneratorFunction / AsyncFunction prototypes
+	wkGeneratorFunctionProto
+	wkAsyncGeneratorFunctionProto
+	wkAsyncFunctionProto
 	wkCount
 )
 
@@ -258,6 +272,7 @@ const (
 	iterKindMapKeys
 	iterKindMapValues
 	iterKindSetValues
+	iterKindSetEntries
 	iterKindKeysArray
 	iterKindMatchAll
 	iterKindGenerator
@@ -1141,8 +1156,15 @@ func (vm *VM) collectGC() {
 		for i := range vm.pending {
 			vm.pending[i].val = remapVal(vm.pending[i].val)
 		}
-		for _, p := range vm.pinnedVals {
-			*p = remapVal(*p)
+		if len(vm.pinnedVals) > 0 {
+			remappedValPtrs := make(map[*value.Value]struct{}, len(vm.pinnedVals))
+			for _, p := range vm.pinnedVals {
+				if _, done := remappedValPtrs[p]; done {
+					continue
+				}
+				remappedValPtrs[p] = struct{}{}
+				*p = remapVal(*p)
+			}
 		}
 		var remappedOffPtrs map[*uint32]struct{}
 		if len(vm.pinnedOffs) > 0 {

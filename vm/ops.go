@@ -373,6 +373,20 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 				}
 				f.locals[slot] = val
 			}
+		case compiler.OpSetConstLocal:
+			slot := readU16(code, f.pc)
+			f.pc += 2
+			isTDZ := false
+			if slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] && f.locals[slot].IsInternal() {
+				isTDZ = vm.arena.BoxGet(f.locals[slot].RefOffset()).IsTDZ()
+			} else {
+				isTDZ = f.locals[slot].IsTDZ()
+			}
+			if isTDZ {
+				execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+			} else {
+				execErr = vm.throwNewError("TypeError", "Assignment to constant variable.")
+			}
 		case compiler.OpInitLocal:
 			slot := readU16(code, f.pc)
 			f.pc += 2
@@ -441,6 +455,16 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 				execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
 			} else {
 				vm.arena.BoxSet(boxRef.RefOffset(), val)
+			}
+		case compiler.OpSetConstUpvalue:
+			idx := readU16(code, f.pc)
+			f.pc += 2
+			_, uvOff, _ := vm.arena.ClosureHandles(f.closureOff)
+			boxRef := vm.arena.ValueArrayGet(uvOff, uint32(idx))
+			if vm.arena.BoxGet(boxRef.RefOffset()).IsTDZ() {
+				execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+			} else {
+				execErr = vm.throwNewError("TypeError", "Assignment to constant variable.")
 			}
 		case compiler.OpInitUpvalue:
 			idx := readU16(code, f.pc)
@@ -619,7 +643,15 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			objVal := vm.stack[len(vm.stack)-2]
 			vm.stack = vm.stack[:len(vm.stack)-1] // leave obj on stack
 			nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-			execErr = vm.setPropertyAtom(objVal, nameOff, fnVal)
+			execErr = vm.objectDefineProp(objVal.RefOffset(), nameOff, fnVal, arena.PropFlagDefault)
+
+		case compiler.OpSetProto:
+			protoVal := vm.stack[len(vm.stack)-1]
+			objVal := vm.stack[len(vm.stack)-2]
+			vm.stack = vm.stack[:len(vm.stack)-1] // leave obj on stack
+			if protoVal.IsObject() || protoVal.IsNull() {
+				_, execErr = vm.setPrototypeOfBool(objVal, protoVal)
+			}
 
 		// ---- Arithmetic, Bitwise, Comparison, Logical ----
 		case compiler.OpAdd:
@@ -1853,6 +1885,13 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 
 	tmplOff := vm.getTemplateOff(childProtoID)
 	fnProto := vm.arena.GetRoot(arena.RootFunctionProto)
+	if childProto.IsAsync && childProto.IsGenerator {
+		fnProto = vm.getWellKnown(wkAsyncGeneratorFunctionProto)
+	} else if childProto.IsGenerator {
+		fnProto = vm.getWellKnown(wkGeneratorFunctionProto)
+	} else if childProto.IsAsync {
+		fnProto = vm.getWellKnown(wkAsyncFunctionProto)
+	}
 	clOff, err := vm.allocClosure(tmplOff, uvOff, fnProto)
 	if err != nil {
 		return value.Undefined(), err
@@ -2933,26 +2972,44 @@ func (vm *VM) instanceofVal(lhs, rhs value.Value) (bool, error) {
 	if !vm.isCallable(rhs) {
 		return false, vm.throwNewError("TypeError", "Right-hand side of 'instanceof' is not callable")
 	}
-	if !lhs.IsObject() {
+	return vm.ordinaryHasInstance(rhs, lhs)
+}
+
+// ordinaryHasInstance implements ES262 7.3.22 OrdinaryHasInstance(C, O).
+func (vm *VM) ordinaryHasInstance(c, o value.Value) (bool, error) {
+	if !vm.isCallable(c) {
 		return false, nil
 	}
-	protoVal, err := vm.getPropertyAtom(rhs, vm.atoms.prototype)
+	if c.IsObject() && vm.arena.CellKindOf(c.RefOffset()) == arena.KindObject {
+		if target, hasBound := vm.arena.ObjectGet(c.RefOffset(), vm.atoms.slotBoundTarget); hasBound {
+			return vm.instanceofVal(o, target)
+		}
+	}
+	if !o.IsObject() {
+		return false, nil
+	}
+	uC := vm.pinVal(&c)
+	defer uC()
+	uO := vm.pinVal(&o)
+	defer uO()
+
+	protoVal, err := vm.getPropertyAtom(c, vm.atoms.prototype)
 	if err != nil {
 		return false, err
 	}
 	if !protoVal.IsObject() {
-		return false, nil
+		return false, vm.throwNewError("TypeError", "Function has non-object prototype in instanceof check")
 	}
 	uProto := vm.pinVal(&protoVal)
 	defer uProto()
 
-	curVal, err := vm.getPrototypeOfVal(lhs)
+	curVal, err := vm.getPrototypeOfVal(o)
 	if err != nil {
 		return false, err
 	}
 	uCur := vm.pinVal(&curVal)
 	defer uCur()
-	for steps := 0; curVal.IsObject() && steps < 64; steps++ {
+	for steps := 0; curVal.IsObject() && steps < 256; steps++ {
 		if curVal.RefOffset() == protoVal.RefOffset() {
 			return true, nil
 		}
@@ -3224,6 +3281,19 @@ func (vm *VM) ensureClosureMeta(clOff uint32) (uint32, error) {
 	if err := vm.objectDefineProp(clOff, vm.atoms.name, value.StringRef(nameAtom), arena.PropFlagConfigurable); err != nil {
 		return clOff, err
 	}
+	if proto.IsGenerator && !vm.arena.ObjectHas(clOff, vm.atoms.prototype) {
+		protoBase := vm.getWellKnown(wkGeneratorProto)
+		if proto.IsAsync {
+			protoBase = vm.getWellKnown(wkAsyncGeneratorProto)
+		}
+		pObj, err := vm.allocObject(protoBase)
+		if err != nil {
+			return clOff, err
+		}
+		uP := vm.pinOff(&pObj)
+		_ = vm.objectDefineProp(clOff, vm.atoms.prototype, value.ObjectRef(pObj), arena.PropFlagWritable)
+		uP()
+	}
 	vm.arena.SetCellFlags(clOff, vm.arena.CellFlagsOf(clOff)|closureFlagMetaInit)
 	return clOff, nil
 }
@@ -3326,14 +3396,21 @@ func (vm *VM) getPropertyAtomWithReceiver(obj value.Value, keyAtom uint32, recei
 			if keyAtom == vm.atoms.prototype {
 				tmplOff, _, _ := vm.arena.ClosureHandles(off)
 				proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
-				if !proto.IsArrow && !proto.IsAsync && (!proto.IsMethod || proto.IsGenerator) {
-					// Lazily create default .prototype object for regular/generator functions.
-					protoBase := vm.arena.GetRoot(arena.RootObjectProto)
-					if proto.IsGenerator {
-						protoBase = vm.getWellKnown(wkGeneratorProto)
+				if proto.IsGenerator {
+					uR := vm.pinVal(&receiver)
+					var err error
+					off, err = vm.ensureClosureMeta(off)
+					uR()
+					if err != nil {
+						return value.Undefined(), err
 					}
+					if v, ok := vm.arena.ObjectGet(off, vm.atoms.prototype); ok {
+						return v, nil
+					}
+				} else if !proto.IsArrow && !proto.IsAsync && !proto.IsMethod {
+					// Lazily create default .prototype object for regular functions.
 					uObj := vm.pinVal(&obj)
-					pObj, err := vm.allocObject(protoBase)
+					pObj, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
 					uObj()
 					if err != nil {
 						return value.Undefined(), err
@@ -4078,7 +4155,13 @@ func (vm *VM) createIterator(iterable value.Value) (value.Value, error) {
 						(vm.arena.CellFlagsOf(iterObj.RefOffset())&(objFlagIter|objFlagGenerator)) != 0 {
 						return iterObj, nil
 					}
-					return vm.newIteratorObject(iterKindCustom, iterObj, 0, value.Undefined())
+					uIterObj := vm.pinVal(&iterObj)
+					nextFn, err := vm.getProp(iterObj, "next")
+					uIterObj()
+					if err != nil {
+						return value.Undefined(), err
+					}
+					return vm.newIteratorObject(iterKindCustom, iterObj, 0, nextFn)
 				}
 			}
 			return value.Undefined(), vm.throwNewError("TypeError", "object is not iterable")
@@ -4118,7 +4201,13 @@ func (vm *VM) createIterator(iterable value.Value) (value.Value, error) {
 						(vm.arena.CellFlagsOf(iterObj.RefOffset())&(objFlagIter|objFlagGenerator)) != 0 {
 						return iterObj, nil
 					}
-					return vm.newIteratorObject(iterKindCustom, iterObj, 0, value.Undefined())
+					uIterObj := vm.pinVal(&iterObj)
+					nextFn, err := vm.getProp(iterObj, "next")
+					uIterObj()
+					if err != nil {
+						return value.Undefined(), err
+					}
+					return vm.newIteratorObject(iterKindCustom, iterObj, 0, nextFn)
 				}
 			}
 			// Fallback custom iterator protocol: object with a callable .next() method.
@@ -4128,7 +4217,7 @@ func (vm *VM) createIterator(iterable value.Value) (value.Value, error) {
 					return value.Undefined(), err
 				}
 			} else if vm.isCallable(nextFn) {
-				return vm.newIteratorObject(iterKindCustom, iterable, 0, value.Undefined())
+				return vm.newIteratorObject(iterKindCustom, iterable, 0, nextFn)
 			}
 		}
 	}
@@ -4140,9 +4229,28 @@ func (vm *VM) newIteratorObject(kind int32, target value.Value, idx int32, extra
 	defer uT()
 	uE := vm.pinVal(&extra)
 	defer uE()
-	proto := vm.getWellKnown(wkIteratorProto)
-	if kind == iterKindAsyncFromSync {
+	var proto uint32
+	var nextWK uint32 = wkIterNextFn
+	hasOwnNext := true
+	switch kind {
+	case iterKindArray, iterKindArrayLike, iterKindArrayKeys, iterKindArrayEntries,
+		iterKindTypedArray, iterKindTypedArrayKeys, iterKindTypedArrayEntries:
+		proto = vm.getWellKnown(wkArrayIteratorProto)
+		hasOwnNext = false
+	case iterKindString:
+		proto = vm.getWellKnown(wkStringIteratorProto)
+		hasOwnNext = false
+	case iterKindMapEntries, iterKindMapKeys, iterKindMapValues:
+		proto = vm.getWellKnown(wkMapIteratorProto)
+		hasOwnNext = false
+	case iterKindSetValues, iterKindSetEntries:
+		proto = vm.getWellKnown(wkSetIteratorProto)
+		hasOwnNext = false
+	case iterKindAsyncFromSync:
 		proto = vm.getWellKnown(wkAsyncIteratorProto)
+		nextWK = wkAsyncIterNextFn
+	default:
+		proto = vm.getWellKnown(wkIteratorProto)
 	}
 	if proto == arena.NullOffset {
 		proto = vm.arena.GetRoot(arena.RootObjectProto)
@@ -4168,17 +4276,15 @@ func (vm *VM) newIteratorObject(kind int32, target value.Value, idx int32, extra
 			return value.Undefined(), err
 		}
 	}
-	nextWK := wkIterNextFn
-	if kind == iterKindAsyncFromSync {
-		nextWK = wkAsyncIterNextFn
-	}
-	if nextOff := vm.getWellKnown(nextWK); nextOff != arena.NullOffset {
-		nextAtom, err := vm.internString("next")
-		if err != nil {
-			return value.Undefined(), err
-		}
-		if err := vm.objectDefineProp(objOff, nextAtom, value.ObjectRef(nextOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
-			return value.Undefined(), err
+	if hasOwnNext {
+		if nextOff := vm.getWellKnown(nextWK); nextOff != arena.NullOffset {
+			nextAtom, err := vm.internString("next")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if err := vm.objectDefineProp(objOff, nextAtom, value.ObjectRef(nextOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+				return value.Undefined(), err
+			}
 		}
 	}
 	switch kind {
@@ -4225,7 +4331,7 @@ func (vm *VM) iterStepWithNext(iterVal, nextFn value.Value) (value.Value, bool, 
 	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
 		kv, _ := vm.objectGetName(off, slotIterKind)
 		if kv.AsInt32() != iterKindCustom {
-			if nextFn.IsObject() && nextFn.RefOffset() == vm.getWellKnown(wkIterNextFn) {
+			if nextFn.IsObject() && vm.isMatchingBuiltinIterNext(kv.AsInt32(), nextFn.RefOffset()) {
 				return vm.iterNext(iterVal)
 			}
 		} else {
@@ -4377,6 +4483,27 @@ func (vm *VM) iterHelperReturn(itVal value.Value) (value.Value, error) {
 	return vm.makeIterResult(value.Undefined(), true)
 }
 
+func (vm *VM) isMatchingBuiltinIterNext(kind int32, nextOff uint32) bool {
+	switch kind {
+	case iterKindArray, iterKindArrayLike, iterKindArrayKeys, iterKindArrayEntries,
+		iterKindTypedArray, iterKindTypedArrayKeys, iterKindTypedArrayEntries:
+		return nextOff == vm.getWellKnown(wkArrayIterNextFn)
+	case iterKindString:
+		return nextOff == vm.getWellKnown(wkStringIterNextFn)
+	case iterKindMapEntries, iterKindMapKeys, iterKindMapValues:
+		return nextOff == vm.getWellKnown(wkMapIterNextFn)
+	case iterKindSetValues, iterKindSetEntries:
+		return nextOff == vm.getWellKnown(wkSetIterNextFn)
+	default:
+		return nextOff == vm.getWellKnown(wkIterNextFn)
+	}
+}
+
+func (vm *VM) markIterDone(iterOff uint32) {
+	_ = vm.objectSetName(iterOff, slotIterIndex, value.Int32(-1))
+	_ = vm.objectSetName(iterOff, slotIterTarget, value.Undefined())
+}
+
 func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 	if !itVal.IsObject() || (vm.arena.CellFlagsOf(itVal.RefOffset())&objFlagIter) == 0 {
 		return value.Undefined(), true, vm.throwNewError("TypeError", "invalid iterator")
@@ -4395,18 +4522,33 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 	switch kindVal.AsInt32() {
 	case iterKindArray, iterKindKeysArray, iterKindMatchAll:
 		if !target.IsObject() || vm.arena.CellKindOf(target.RefOffset()) != arena.KindArray {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		arrLen := int32(vm.arena.ArrayLen(target.RefOffset()))
 		if idx >= arrLen {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
-		}
-		v := vm.arena.ArrayGet(target.RefOffset(), uint32(idx))
-		if v.IsHole() {
-			v = value.Undefined()
 		}
 		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
 			return value.Undefined(), true, err
+		}
+		var v value.Value
+		if vm.arena.ArrayPropTable(target.RefOffset()) != arena.NullOffset {
+			var err error
+			v, err = vm.getElem(target, value.Int32(idx))
+			if err != nil {
+				return value.Undefined(), true, err
+			}
+		} else {
+			v = vm.arena.ArrayGet(target.RefOffset(), uint32(idx))
+			if v.IsHole() {
+				var err error
+				v, err = vm.getElem(target, value.Int32(idx))
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+			}
 		}
 		return v, false, nil
 
@@ -4424,6 +4566,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			arrLen = vm.toInt32(lenVal)
 		}
 		if arrLen < 0 || idx >= arrLen {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
@@ -4446,6 +4589,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			arrLen = vm.toInt32(lenVal)
 		}
 		if arrLen < 0 || idx >= arrLen {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		var el value.Value
@@ -4486,6 +4630,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		}
 		arrLen := vm.toInt32(lenVal)
 		if arrLen < 0 || idx >= arrLen {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		v, err := vm.getElem(target, value.Int32(idx))
@@ -4501,10 +4646,12 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 
 	case iterKindString:
 		if !target.IsString() {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		s := vm.arena.ReadString(target.RefOffset())
 		if int(idx) >= len(s) {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		r, size := utf8.DecodeRuneInString(s[idx:])
@@ -4520,6 +4667,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 	case iterKindMapEntries, iterKindMapKeys, iterKindMapValues:
 		entriesVal, ok := vm.objectGetName(target.RefOffset(), slotMapEntries)
 		if !ok || !entriesVal.IsInternal() {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		vaOff := entriesVal.RefOffset()
@@ -4557,7 +4705,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 				return value.ObjectRef(pairOff), false, nil
 			}
 		}
-		_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx))
+		vm.markIterDone(itVal.RefOffset())
 		return value.Undefined(), true, nil
 
 	case iterKindGenerator:
@@ -4568,13 +4716,20 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		return vm.resumeGeneratorStep(gid, genResumeNext, value.Undefined())
 
 	case iterKindCustom:
-		nextFn, err := vm.getProp(target, "next")
-		if err != nil {
-			return value.Undefined(), true, err
+		nextFn, hasNext := vm.objectGetName(off, slotIterExtra)
+		if !hasNext {
+			var err error
+			nextFn, err = vm.getProp(target, "next")
+			if err != nil {
+				return value.Undefined(), true, err
+			}
 		}
 		resObj, err := vm.callValue(nextFn, target, nil)
 		if err != nil {
 			return value.Undefined(), true, err
+		}
+		if !resObj.IsObject() {
+			return value.Undefined(), true, vm.throwNewError("TypeError", "Iterator result is not an object")
 		}
 		uR := vm.pinVal(&resObj)
 		defer uR()
@@ -4591,9 +4746,10 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		}
 		return vVal, false, nil
 
-	case iterKindSetValues:
+	case iterKindSetValues, iterKindSetEntries:
 		entriesVal, ok := vm.objectGetName(target.RefOffset(), slotSetEntries)
 		if !ok || !entriesVal.IsInternal() {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		vaOff := entriesVal.RefOffset()
@@ -4607,9 +4763,23 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx)); err != nil {
 				return value.Undefined(), true, err
 			}
+			if kindVal.AsInt32() == iterKindSetEntries {
+				uV := vm.pinVal(&v)
+				pairOff, err := vm.allocArray(2)
+				if err != nil {
+					uV()
+					return value.Undefined(), true, err
+				}
+				uP := vm.pinOff(&pairOff)
+				_ = vm.arraySet(pairOff, 0, v)
+				_ = vm.arraySet(pairOff, 1, v)
+				uP()
+				uV()
+				return value.ObjectRef(pairOff), false, nil
+			}
 			return v, false, nil
 		}
-		_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx))
+		vm.markIterDone(itVal.RefOffset())
 		return value.Undefined(), true, nil
 
 	case iterKindTypedArray:
@@ -4618,6 +4788,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			return value.Undefined(), false, vm.throwNewError("TypeError", "TypedArray is detached or out-of-bounds")
 		}
 		if idx >= int32(taLenU) {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		v, err := vm.typedArrayGetElem(target.RefOffset(), uint32(idx))
@@ -4638,6 +4809,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			return value.Undefined(), false, vm.throwNewError("TypeError", "TypedArray is detached or out-of-bounds")
 		}
 		if idx >= int32(taLenU) {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
@@ -4651,6 +4823,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			return value.Undefined(), false, vm.throwNewError("TypeError", "TypedArray is detached or out-of-bounds")
 		}
 		if idx >= int32(taLenU) {
+			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		v, err := vm.typedArrayGetElem(target.RefOffset(), uint32(idx))
@@ -5003,13 +5176,9 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 		for steps := 0; cur != arena.NullOffset && steps < 64; steps++ {
 			switch vm.arena.CellKindOf(cur) {
 			case arena.KindObject, arena.KindClosure:
-				keys := vm.arena.ObjectKeysEnumerable(cur)
+				keys := vm.objectEnumStringKeys(cur)
 				names := make([]string, 0, len(keys))
-				for _, kOff := range keys {
-					ks := vm.arena.ReadString(kOff)
-					if isInternalKey(ks) {
-						continue
-					}
+				for _, ks := range keys {
 					if _, dup := seen[ks]; dup {
 						continue
 					}
@@ -5458,14 +5627,11 @@ func (vm *VM) objectRestCopy(src, exclArr value.Value) (value.Value, error) {
 		}
 		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindObject, arena.KindClosure:
-		keys := vm.arena.ObjectKeysEnumerable(src.RefOffset())
+		keys := vm.objectEnumStringKeys(src.RefOffset())
 		keyNames := make([]string, 0, len(keys))
-		for _, k := range keys {
-			ks := vm.arena.ReadString(k)
-			if !isInternalKey(ks) {
-				if _, skip := exclStrs[ks]; !skip {
-					keyNames = append(keyNames, ks)
-				}
+		for _, ks := range keys {
+			if _, skip := exclStrs[ks]; !skip {
+				keyNames = append(keyNames, ks)
 			}
 		}
 		for _, ks := range keyNames {

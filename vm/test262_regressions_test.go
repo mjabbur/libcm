@@ -537,8 +537,8 @@ func TestWave1BMutabilityDescriptorsAndConstruct(t *testing.T) {
 
 		checkDesc(regular, "regular", 1);
 		checkDesc(withRest, "withRest", 2);
-		checkDesc(arrow, "", 2);
-		checkDesc(singleArrow, "", 1);
+		checkDesc(arrow, "arrow", 2);
+		checkDesc(singleArrow, "singleArrow", 1);
 		checkDesc(obj.m, "m", 2);
 		checkDesc(Object.getOwnPropertyDescriptor(obj, "g").get, "get g", 0);
 		checkDesc(Object.getOwnPropertyDescriptor(obj, "g").set, "set g", 1);

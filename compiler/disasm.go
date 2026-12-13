@@ -94,7 +94,7 @@ func disassembleFunc(b *strings.Builder, fn *FuncProto, path string) {
 					}
 				}
 				fmt.Fprintf(b, " func#%d (%s)", v, childName)
-			case OpGetUpvalue, OpSetUpvalue, OpInitUpvalue:
+			case OpGetUpvalue, OpSetUpvalue, OpInitUpvalue, OpSetConstUpvalue:
 				if int(v) < len(fn.Upvalues) {
 					fmt.Fprintf(b, " %d (%s)", v, fn.Upvalues[v].Name)
 				} else {

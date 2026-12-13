@@ -433,7 +433,13 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 				return err
 			}
 			if decl != nil && decl.kind == varConst {
-				return fmt.Errorf("%w: assignment to constant variable %q at line %d", libcm.ErrSyntax, ref.name, ref.line)
+				switch kind {
+				case resLocal:
+					appendU16(OpSetConstLocal, idx)
+				case resUpvalue:
+					appendU16(OpSetConstUpvalue, idx)
+				}
+				break
 			}
 			switch kind {
 			case resLocal:

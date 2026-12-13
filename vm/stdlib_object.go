@@ -95,7 +95,7 @@ func (vm *VM) initObjectStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(op, "toString", func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	if toStrOff, err := vm.registerNativeLen("toString", 0, func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if thisVal.IsUndefined() {
 			sOff, err := vm.allocString("[object Undefined]")
 			if err != nil {
@@ -144,18 +144,12 @@ func (vm *VM) initObjectStdlib() error {
 				switch {
 				case fl&objFlagNativeFn != 0:
 					tag = "Function"
-				case fl&objFlagMap != 0:
-					tag = "Map"
-				case fl&objFlagSet != 0:
-					tag = "Set"
 				case fl&objFlagRegExp != 0:
 					tag = "RegExp"
 				case fl&objFlagDate != 0:
 					tag = "Date"
 				case fl&objFlagError != 0:
 					tag = "Error"
-				case fl&objFlagPromise != 0:
-					tag = "Promise"
 				case fl&objFlagGenerator != 0:
 					tag = "Generator"
 				default:
@@ -192,6 +186,19 @@ func (vm *VM) initObjectStdlib() error {
 		return value.StringRef(sOff), nil
 	}); err != nil {
 		return err
+	} else {
+		vm.setWellKnown(wkObjToStringFn, toStrOff)
+		uToStr := vm.pinOff(&toStrOff)
+		toStrAtom, err := vm.internString("toString")
+		if err != nil {
+			uToStr()
+			return err
+		}
+		err = vm.objectDefineProp(op, toStrAtom, value.ObjectRef(toStrOff), arena.PropFlagWritable|arena.PropFlagConfigurable)
+		uToStr()
+		if err != nil {
+			return err
+		}
 	}
 	if err := vm.setMethod(op, "valueOf", func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		return thisVal, nil
@@ -474,14 +481,7 @@ func (vm *VM) initObjectStdlib() error {
 				}
 				vm.pinnedVals = vm.pinnedVals[:savedPins]
 			} else if ck == arena.KindObject || ck == arena.KindClosure {
-				keys := vm.arena.ObjectKeysEnumerable(src.RefOffset())
-				names := make([]string, 0, len(keys))
-				for _, k := range keys {
-					ks := vm.arena.ReadString(k)
-					if !isInternalKey(ks) {
-						names = append(names, ks)
-					}
-				}
+				names := vm.objectEnumStringKeys(src.RefOffset())
 				for _, ks := range names {
 					ka, err := vm.internString(ks)
 					if err != nil {
@@ -1467,14 +1467,7 @@ func (vm *VM) objectOwnPropNamesArray(obj value.Value) (value.Value, error) {
 				return value.Undefined(), err
 			}
 		}
-		keys := vm.arena.ObjectKeys(off)
-		names := make([]string, 0, len(keys))
-		for _, k := range keys {
-			ks := vm.arena.ReadString(k)
-			if !isInternalKey(ks) {
-				names = append(names, ks)
-			}
-		}
+		names := vm.objectStringKeys(off, false)
 		for _, ks := range names {
 			sOff, err := vm.internString(ks)
 			if err != nil {
@@ -2359,7 +2352,16 @@ func (vm *VM) toObject(v value.Value) (value.Value, error) {
 // objectEnumStringKeys returns own enumerable non-internal string keys of objOff
 // in ECMAScript OrdinaryOwnPropertyKeys order (ascending array indices, then insertion order).
 func (vm *VM) objectEnumStringKeys(objOff uint32) []string {
-	keys := vm.arena.ObjectKeysEnumerable(objOff)
+	return vm.objectStringKeys(objOff, true)
+}
+
+func (vm *VM) objectStringKeys(objOff uint32, enumOnly bool) []string {
+	var keys []uint32
+	if enumOnly {
+		keys = vm.arena.ObjectKeysEnumerable(objOff)
+	} else {
+		keys = vm.arena.ObjectKeys(objOff)
+	}
 	var indices []uint32
 	var nonIdx []string
 	for _, k := range keys {

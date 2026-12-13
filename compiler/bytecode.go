@@ -206,6 +206,9 @@ const (
 	OpUnitDec       // (numeric) -> numeric - 1
 	OpCopyParamVars // () -> () (copies shadowed param slots into body var scope)
 	OpSetFuncNameKey // (key, val) -> (key, val) (SetFunctionName from runtime property key)
+	OpSetProto       // (obj, val) -> obj (sets [[Prototype]] if val is Object or Null)
+	OpSetConstLocal  // [u16 slot] (val) -> throws ReferenceError if TDZ else TypeError
+	OpSetConstUpvalue // [u16 idx] (val) -> throws ReferenceError if TDZ else TypeError
 
 	opMax
 )
@@ -365,6 +368,9 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpUnitDec:            {"UNIT_DEC", FmtNone},
 	OpCopyParamVars:      {"COPY_PARAM_VARS", FmtNone},
 	OpSetFuncNameKey:     {"SET_FUNC_NAME_KEY", FmtNone},
+	OpSetProto:           {"SET_PROTO", FmtNone},
+	OpSetConstLocal:      {"SET_CONST_LOCAL", FmtU16},
+	OpSetConstUpvalue:    {"SET_CONST_UPVALUE", FmtU16},
 }
 
 // Info returns the static metadata for op.

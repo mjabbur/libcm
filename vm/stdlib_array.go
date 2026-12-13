@@ -1397,6 +1397,11 @@ func (vm *VM) initArrayStdlib() error {
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Array.prototype.concat called on null or undefined")
 		}
+		var err error
+		thisVal, err = vm.toObject(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
 		for i := range args {
@@ -1444,10 +1449,12 @@ func (vm *VM) initArrayStdlib() error {
 					denseEnd = tlen
 				}
 				if isPlainArr && baseOut+denseEnd <= math.MaxUint32 && baseOut+denseEnd < sparseDenseIndexLimit {
-					for i := int64(0); i < denseEnd; i++ {
-						if err := vm.chargeFuel(1); err != nil {
+					if denseEnd > 0 {
+						if err := vm.chargeFuel(1 + uint64(denseEnd)/64); err != nil {
 							return err
 						}
+					}
+					for i := int64(0); i < denseEnd; i++ {
 						el, err := vm.typedArrayGetElem(item.RefOffset(), uint32(i))
 						if err != nil {
 							return err
@@ -1457,7 +1464,7 @@ func (vm *VM) initArrayStdlib() error {
 						}
 					}
 					for i := denseEnd; i < an; i++ {
-						if an-i > sparseSkipThreshold {
+						if an-i > 16 {
 							nextIdx, found, canSkip := vm.nextSparseIndex(item, i, an)
 							if canSkip {
 								if !found {
@@ -1643,27 +1650,31 @@ func (vm *VM) initArrayStdlib() error {
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
 		}
-		uT := vm.pinVal(&thisVal)
+		array := thisVal
+		if !array.IsObject() {
+			var err error
+			array, err = vm.toObject(thisVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		uT := vm.pinVal(&array)
 		defer uT()
 		joinAtom, err := vm.internString("join")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		joinFn, err := vm.getPropertyAtom(thisVal, joinAtom)
+		joinFn, err := vm.getPropertyAtom(array, joinAtom)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		if vm.isCallable(joinFn) {
-			return vm.callValue(joinFn, thisVal, nil)
+			return vm.callValue(joinFn, array, nil)
 		}
-		objToStrAtom, err := vm.internString("toString")
-		if err != nil {
-			return value.Undefined(), err
+		if objToStrOff := vm.getWellKnown(wkObjToStringFn); objToStrOff != arena.NullOffset {
+			return vm.callValue(value.ObjectRef(objToStrOff), array, nil)
 		}
-		if objToStr, ok := vm.arena.ObjectGet(vm.arena.GetRoot(arena.RootObjectProto), objToStrAtom); ok && vm.isCallable(objToStr) {
-			return vm.callValue(objToStr, thisVal, nil)
-		}
-		sOff, err := vm.allocString(vm.toStringNoAlloc(thisVal))
+		sOff, err := vm.allocString(vm.toStringNoAlloc(array))
 		if err != nil {
 			return value.Undefined(), err
 		}

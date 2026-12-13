@@ -283,16 +283,24 @@ func TestClosuresMultiLevelUpvalues(t *testing.T) {
 
 func TestConstReassignmentAndBlockShadowing(t *testing.T) {
 	t.Run("direct_const_reassign", func(t *testing.T) {
-		_, err := compiler.Compile(`const x = 1; x = 2;`, compiler.CompileOptions{Mode: compiler.ModeScript})
-		if !errors.Is(err, libcm.ErrSyntax) {
-			t.Fatalf("expected ErrSyntax for const reassignment, got: %v", err)
+		unit, err := compiler.Compile(`const x = 1; x = 2;`, compiler.CompileOptions{Mode: compiler.ModeScript})
+		if err != nil {
+			t.Fatalf("expected compile to succeed (const reassignment throws TypeError at runtime), got: %v", err)
+		}
+		dis := compiler.Disassemble(unit)
+		if !strings.Contains(dis, "SET_CONST_LOCAL") {
+			t.Fatalf("expected SET_CONST_LOCAL in disassembly, got:\n%s", dis)
 		}
 	})
 
 	t.Run("closure_const_reassign", func(t *testing.T) {
-		_, err := compiler.Compile(`const x = 1; const f = () => { x = 2; };`, compiler.CompileOptions{Mode: compiler.ModeScript})
-		if !errors.Is(err, libcm.ErrSyntax) {
-			t.Fatalf("expected ErrSyntax for const reassignment inside closure, got: %v", err)
+		unit, err := compiler.Compile(`const x = 1; const f = () => { x = 2; };`, compiler.CompileOptions{Mode: compiler.ModeScript})
+		if err != nil {
+			t.Fatalf("expected compile to succeed (closure const reassignment throws TypeError at runtime), got: %v", err)
+		}
+		dis := compiler.Disassemble(unit)
+		if !strings.Contains(dis, "SET_CONST_UPVALUE") {
+			t.Fatalf("expected SET_CONST_UPVALUE in disassembly, got:\n%s", dis)
 		}
 	})
 
@@ -511,9 +519,9 @@ func TestControlFlowUnwinding(t *testing.T) {
 		}
 		assertNoUnresolvedNames(t, unit.Main)
 		ops := opcodesOf(unit.Main.ChildFuncs[0])
-		// `break outer` must pop inner for..of iterator before OpJump.
-		if !hasOpcodeSubseq(ops, compiler.OpPop, compiler.OpJump) {
-			t.Fatalf("expected OpPop before OpJump for labeled break outer, got ops=%v\n%s", ops, compiler.Disassemble(unit))
+		// `break outer` must unwind inner for..of try/finally via OpUnwindJump before OpJump.
+		if !hasOpcodeSubseq(ops, compiler.OpUnwindJump, compiler.OpJump) {
+			t.Fatalf("expected OpUnwindJump before OpJump for labeled break outer, got ops=%v\n%s", ops, compiler.Disassemble(unit))
 		}
 	})
 

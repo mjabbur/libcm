@@ -675,9 +675,8 @@ func classifyPositive(fm Frontmatter, er execResult) (Outcome, string, string) {
 			if er.done.errMsg != "" {
 				return OutcomeFail, "async:$DONE(" + normalizeDetail(er.done.errMsg) + ")", er.done.errMsg
 			}
-			if er.rejections > 0 {
-				return OutcomeFail, "unhandled-rejection", fmt.Sprintf("%d unhandled rejection(s)", er.rejections)
-			}
+			// Per Test262 INTERPRETING.md, once $DONE() is called with no error,
+			// detached rejected promises (e.g. rxn-handler-*-next-abrupt.js) do not fail the test.
 			return OutcomePass, "", ""
 		}
 		if er.printed.complete {
@@ -689,9 +688,10 @@ func classifyPositive(fm Frontmatter, er execResult) (Outcome, string, string) {
 		return OutcomeFail, "async:$DONE-not-called", "async test finished without calling $DONE"
 	}
 
-	if er.rejections > 0 {
-		return OutcomeFail, "unhandled-rejection", fmt.Sprintf("%d unhandled rejection(s)", er.rejections)
-	}
+	// Per Test262 INTERPRETING.md, synchronous (non-async) tests only fail on
+	// uncaught synchronous exceptions; they legitimately create and discard
+	// rejected Promises (e.g. Promise.all(throwingIter), Promise.reject.call(...))
+	// without attaching rejection handlers.
 	return OutcomePass, "", ""
 }
 

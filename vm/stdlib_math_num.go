@@ -2,6 +2,7 @@ package vm
 
 import (
 	"math"
+	"math/big"
 	"math/bits"
 	"math/rand/v2"
 	"strconv"
@@ -42,6 +43,9 @@ func (vm *VM) initMathNumStdlib() error {
 	np := vm.getWellKnown(wkNumberProto)
 	uNP := vm.pinOff(&np)
 	defer uNP()
+	if err := vm.objectSetName(np, slotPrimitiveVal, value.Int32(0)); err != nil {
+		return err
+	}
 	if err := vm.setMethod(np, "toFixed", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		f, err := vm.thisNumberValue(thisVal, "toFixed")
 		if err != nil {
@@ -68,23 +72,33 @@ func (vm *VM) initMathNumStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(np, "toString", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(np, "toString", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		f, err := vm.thisNumberValue(thisVal, "toString")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		radix := 10
 		if len(args) > 0 && !args[0].IsUndefined() {
-			radix = int(vm.toInt32(args[0]))
-		}
-		if radix < 2 || radix > 36 {
-			return value.Undefined(), vm.throwNewError("RangeError", "toString() radix argument must be between 2 and 36")
+			rNum, err := vm.toIntegerOrInfinity(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if rNum < 2 || rNum > 36 {
+				return value.Undefined(), vm.throwNewError("RangeError", "toString() radix argument must be between 2 and 36")
+			}
+			radix = int(rNum)
 		}
 		var s string
 		if radix == 10 || math.IsNaN(f) || math.IsInf(f, 0) {
 			s = formatJSNumber(f)
-		} else {
+		} else if f == 0 {
+			s = "0"
+		} else if math.Abs(f) < 9223372036854775808 && math.Trunc(f) == f {
 			s = strconv.FormatInt(int64(f), radix)
+		} else {
+			var bi big.Int
+			new(big.Float).SetFloat64(f).Int(&bi)
+			s = bi.Text(radix)
 		}
 		off, err := vm.allocString(s)
 		if err != nil {
@@ -243,6 +257,8 @@ func (vm *VM) initMathNumStdlib() error {
 	if err := vm.objectDefineProp(vm.getWellKnown(wkNumberProto), vm.atoms.constructor, value.ObjectRef(numCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return err
 	}
+	_ = vm.defineBuiltinProp(numCtor, "MAX_VALUE", value.Number(math.MaxFloat64), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(numCtor, "MIN_VALUE", value.Number(math.SmallestNonzeroFloat64), arena.PropFlagLive)
 	_ = vm.defineBuiltinProp(numCtor, "MAX_SAFE_INTEGER", value.Number(jsMaxSafeInteger), arena.PropFlagLive)
 	_ = vm.defineBuiltinProp(numCtor, "MIN_SAFE_INTEGER", value.Number(jsMinSafeInteger), arena.PropFlagLive)
 	_ = vm.defineBuiltinProp(numCtor, "EPSILON", value.Number(jsEpsilon), arena.PropFlagLive)
@@ -430,6 +446,12 @@ func (vm *VM) initMathNumStdlib() error {
 	defer uMath()
 	_ = vm.defineBuiltinProp(mathOff, "PI", value.Number(math.Pi), arena.PropFlagLive)
 	_ = vm.defineBuiltinProp(mathOff, "E", value.Number(math.E), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(mathOff, "LN10", value.Number(math.Ln10), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(mathOff, "LN2", value.Number(math.Ln2), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(mathOff, "LOG10E", value.Number(math.Log10E), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(mathOff, "LOG2E", value.Number(math.Log2E), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(mathOff, "SQRT1_2", value.Number(1.0/math.Sqrt2), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(mathOff, "SQRT2", value.Number(math.Sqrt2), arena.PropFlagLive)
 	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
 		if sOff, err := vm.internString("Math"); err == nil {
 			_ = vm.objectDefineProp(mathOff, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
@@ -587,6 +609,124 @@ func (vm *VM) initMathNumStdlib() error {
 			}
 		}
 		return value.NumberOrInt32(res), nil
+	})
+	_ = vm.setMethodLen(mathOff, "sumPrecise", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		items := value.Undefined()
+		if len(args) > 0 {
+			items = args[0]
+		}
+		uItems := vm.pinVal(&items)
+		defer uItems()
+		it, err := vm.createIterator(items)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uIt := vm.pinVal(&it)
+		defer uIt()
+		nextFn, err := vm.getIteratorDirect(it)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+
+		const (
+			sumMinusZero = iota
+			sumFinite
+			sumPlusInf
+			sumMinusInf
+			sumNaN
+		)
+		state := sumMinusZero
+		var acc, tmp big.Int
+		for {
+			nextVal, done, err := vm.iterStepWithNext(it, nextFn)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				break
+			}
+			if !nextVal.IsNumber() {
+				vm.iterCloseBestEffort(it)
+				return value.Undefined(), vm.throwNewError("TypeError", "Math.sumPrecise requires all elements to be Numbers")
+			}
+			n := nextVal.AsFloat64()
+			if state == sumNaN {
+				continue
+			}
+			if math.IsNaN(n) {
+				state = sumNaN
+				continue
+			}
+			if math.IsInf(n, 1) {
+				if state == sumMinusInf {
+					state = sumNaN
+				} else {
+					state = sumPlusInf
+				}
+				continue
+			}
+			if math.IsInf(n, -1) {
+				if state == sumPlusInf {
+					state = sumNaN
+				} else {
+					state = sumMinusInf
+				}
+				continue
+			}
+			if state == sumPlusInf || state == sumMinusInf {
+				continue
+			}
+			if n == 0 {
+				if !math.Signbit(n) {
+					state = sumFinite
+				}
+				continue
+			}
+			state = sumFinite
+			b := math.Float64bits(n)
+			sign := (b >> 63) != 0
+			exp := int((b >> 52) & 0x7FF)
+			frac := b & ((uint64(1) << 52) - 1)
+			var mant uint64
+			var shift uint
+			if exp == 0 {
+				mant = frac
+				shift = 0
+			} else {
+				mant = (uint64(1) << 52) | frac
+				shift = uint(exp - 1)
+			}
+			tmp.SetUint64(mant)
+			tmp.Lsh(&tmp, shift)
+			if sign {
+				acc.Sub(&acc, &tmp)
+			} else {
+				acc.Add(&acc, &tmp)
+			}
+		}
+
+		switch state {
+		case sumNaN:
+			return value.Number(math.NaN()), nil
+		case sumPlusInf:
+			return value.Number(math.Inf(1)), nil
+		case sumMinusInf:
+			return value.Number(math.Inf(-1)), nil
+		case sumMinusZero:
+			return value.Number(math.Copysign(0, -1)), nil
+		default:
+			if acc.Sign() == 0 {
+				return value.Int32(0), nil
+			}
+			var denom big.Int
+			denom.SetBit(&denom, 1074, 1)
+			var r big.Rat
+			r.SetFrac(&acc, &denom)
+			f, _ := r.Float64()
+			return value.NumberOrInt32(f), nil
+		}
 	})
 
 	// Attach globals.

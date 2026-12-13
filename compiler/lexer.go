@@ -290,7 +290,17 @@ func (l *Lexer) skipWhitespaceAndComments() (bool, error) {
 			if next == '/' {
 				l.state.pos += 2
 				l.state.col += 2
-				for l.state.pos < len(l.src) && l.src[l.state.pos] != '\n' && l.src[l.state.pos] != '\r' {
+				for l.state.pos < len(l.src) {
+					c := l.src[l.state.pos]
+					if c == '\n' || c == '\r' {
+						break
+					}
+					if c >= 0x80 {
+						r, _ := utf8.DecodeRuneInString(l.src[l.state.pos:])
+						if r == '\u2028' || r == '\u2029' {
+							break
+						}
+					}
 					l.state.pos++
 					l.state.col++
 				}
@@ -317,6 +327,17 @@ func (l *Lexer) skipWhitespaceAndComments() (bool, error) {
 						}
 						l.state.line++
 						l.state.col = 1
+					} else if l.src[l.state.pos] >= 0x80 {
+						r, sz := utf8.DecodeRuneInString(l.src[l.state.pos:])
+						if r == '\u2028' || r == '\u2029' {
+							lineTerm = true
+							l.state.pos += sz
+							l.state.line++
+							l.state.col = 1
+						} else {
+							l.state.pos += sz
+							l.state.col++
+						}
 					} else {
 						l.advance()
 					}
@@ -337,7 +358,7 @@ func (l *Lexer) skipWhitespaceAndComments() (bool, error) {
 					l.state.col = 1
 					continue
 				}
-				if unicode.IsSpace(r) {
+				if r == '\uFEFF' || unicode.IsSpace(r) {
 					l.state.pos += sz
 					l.state.col++
 					continue

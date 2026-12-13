@@ -556,6 +556,39 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
+	if err := vm.setMethodLen(sp, "charAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.charAt called on null or undefined")
+		}
+		s, err := vm.toStringVal(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		var posF float64
+		if len(args) > 0 && !args[0].IsUndefined() {
+			posF, err = vm.toIntegerOrInfinity(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		u16 := utf16.Encode([]rune(s))
+		if posF < 0 || posF >= float64(len(u16)) || math.IsInf(posF, 0) {
+			off, err := vm.internString("")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		idx := int(posF)
+		off, err := vm.allocString(string(utf16.Decode(u16[idx : idx+1])))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+
 	if err := vm.setMethodLen(sp, "charCodeAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "charCodeAt")
 		if err != nil {

@@ -769,6 +769,7 @@ func (p *parser) parseVarDeclList(kind varKind, allowIn bool) error {
 				if err := p.advance(); err != nil {
 					return err
 				}
+				isAnon := p.isAnonymousFunctionExpr()
 				if p.cur.Kind == TokClass {
 					p.pendingClassName = name
 				}
@@ -776,6 +777,11 @@ func (p *parser) parseVarDeclList(kind varKind, allowIn bool) error {
 				p.pendingClassName = ""
 				if err != nil {
 					return err
+				}
+				if isAnon {
+					if err := p.emitSetFuncName(name, line); err != nil {
+						return err
+					}
 				}
 				if kind == varVar {
 					// var bindings are hoisted to undefined at frame entry; assign to the
@@ -1067,6 +1073,13 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 		}
 		p.fn.emitOp(OpPushFalse, line)
 		p.emitInitName(doneTmp, p.curScopeID, doneDecl, line) // []
+		isThrowTmp := p.newTempName()
+		isThrowDecl, err := p.declareVar(isThrowTmp, varLet, p.curScopeID)
+		if err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPushFalse, line)
+		p.emitInitName(isThrowTmp, p.curScopeID, isThrowDecl, line) // []
 
 		tryPatch := p.fn.emitPushTry(line)
 		for p.cur.Kind != TokRBracket && p.cur.Kind != TokEOF {
@@ -1183,27 +1196,35 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 			}
 			break
 		}
-		// Normal completion: pop try, close iterator if !done.
+		// Normal completion: pop try, jump to finally.
 		p.fn.emitOp(OpPopTry, line)
-		p.emitGetName(doneTmp, p.curScopeID, line)
-		skipNormClose := p.fn.emitJump(OpJumpIfTrue, line)
-		p.emitGetName(iterTmp, p.curScopeID, line)
-		p.fn.emitOp(OpIterClose, line)
-		p.fn.patchJump(skipNormClose)
-		afterClose := p.fn.emitJump(OpJump, line)
+		normJump := p.fn.emitJump(OpJump, line)
 
-		// Abrupt completion: close iterator best-effort if !done, then rethrow.
+		// Catch: mark isThrow=true and rethrow so finally runs IteratorCloseAbrupt.
 		catchPC := len(p.fn.Code)
-		p.emitGetName(doneTmp, p.curScopeID, line)
-		skipAbruptClose := p.fn.emitJump(OpJumpIfTrue, line)
-		p.emitGetName(iterTmp, p.curScopeID, line)
-		p.fn.emitOp(OpIterCloseAbrupt, line)
-		p.fn.patchJump(skipAbruptClose)
-		p.fn.emitOp(OpPopTry, line)
+		p.fn.emitOp(OpPushTrue, line)
+		p.emitSetName(isThrowTmp, p.curScopeID, line)
+		p.fn.emitOp(OpPop, line)
 		p.fn.emitOp(OpThrow, line)
 
-		p.fn.patchJump(afterClose)
-		p.fn.patchTryOffsets(tryPatch, catchPC, -1)
+		// Finally: close iterator if !done (abrupt if isThrow, normal/return otherwise).
+		finallyPC := len(p.fn.Code)
+		p.fn.patchJump(normJump)
+		p.emitGetName(doneTmp, p.curScopeID, line)
+		skipClose := p.fn.emitJump(OpJumpIfTrue, line)
+		p.emitGetName(iterTmp, p.curScopeID, line)
+		p.emitGetName(isThrowTmp, p.curScopeID, line)
+		notThrowJump := p.fn.emitJump(OpJumpIfFalse, line)
+		p.fn.emitOp(OpIterCloseAbrupt, line)
+		afterCloseJump := p.fn.emitJump(OpJump, line)
+		p.fn.patchJump(notThrowJump)
+		p.fn.emitOp(OpIterClose, line)
+		p.fn.patchJump(afterCloseJump)
+		p.fn.patchJump(skipClose)
+		endFinPatch := p.fn.emitJump(OpEndFinally, line)
+		p.fn.patchJumpTo(endFinPatch, finallyPC)
+
+		p.fn.patchTryOffsets(tryPatch, catchPC, finallyPC)
 		return p.expect(TokRBracket)
 
 	case TokLBrace:
@@ -1785,25 +1806,67 @@ func (p *parser) parseForStmt(labels []string) error {
 	// Non-declaration `for` init: check for `for (lhs of/in expr)` vs `for (expr; cond; post)`
 	if p.cur.Kind != TokSemi {
 		patCP := p.checkpoint()
-		if p.isIdentToken() || p.cur.Kind == TokLBrace || p.cur.Kind == TokLBracket {
+		startsLHS := p.isIdentToken() || p.cur.Kind == TokLBrace || p.cur.Kind == TokLBracket ||
+			p.cur.Kind == TokLParen || p.cur.Kind == TokThis || p.cur.Kind == TokSuper
+		if startsLHS {
+			isBareAsync := p.cur.Kind == TokIdent && p.cur.Lit == "async" && !p.cur.Escaped
 			switch p.cur.Kind {
-			case TokIdent, TokAwait:
+			case TokIdent, TokAwait, TokThis, TokSuper:
 				if err := p.advance(); err != nil {
 					return err
 				}
+			case TokLParen:
+				isBareAsync = false
+				if err := p.skipBalanced(TokLParen, TokRParen); err != nil {
+					return err
+				}
 			case TokLBrace:
+				isBareAsync = false
 				if err := p.skipBalanced(TokLBrace, TokRBrace); err != nil {
 					return err
 				}
 			case TokLBracket:
+				isBareAsync = false
 				if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
 					return err
 				}
+			}
+			for {
+				if p.cur.Kind == TokDot {
+					isBareAsync = false
+					if err := p.advance(); err != nil {
+						return err
+					}
+					if p.cur.Kind != TokEOF {
+						if err := p.advance(); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				if p.cur.Kind == TokLBracket {
+					isBareAsync = false
+					if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
+						return err
+					}
+					continue
+				}
+				if p.cur.Kind == TokLParen {
+					isBareAsync = false
+					if err := p.skipBalanced(TokLParen, TokRParen); err != nil {
+						return err
+					}
+					continue
+				}
+				break
 			}
 			if p.isContextual("of") || p.cur.Kind == TokIn {
 				isForIn := p.cur.Kind == TokIn
 				if isForAwait && isForIn {
 					return p.syntaxErr("'for await' cannot be used with 'in'")
+				}
+				if !isForIn && isBareAsync {
+					return p.syntaxErr("the left-hand side of a for-of loop may not be 'async'")
 				}
 				if err := p.advance(); err != nil {
 					return err
@@ -2000,40 +2063,138 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	}
 	bodyCP := p.checkpoint()
 
-	if isForIn {
-		p.fn.emitOp(OpForInInit, line)
-	} else if isForAwait {
-		p.fn.emitOp(OpGetAsyncIter, line)
-	} else {
-		p.fn.emitOp(OpGetIter, line)
+	if isForIn || isForAwait {
+		if isForIn {
+			p.fn.emitOp(OpForInInit, line)
+		} else {
+			p.fn.emitOp(OpGetAsyncIter, line)
+		}
+
+		loopPC := len(p.fn.Code)
+		ctx := &cfEntry{kind: cfLoop, labels: labels, stackSlots: 1, continuePC: loopPC, finallyPC: -1}
+		p.pushCF(ctx)
+		defer p.popCF()
+
+		p.fn.emitOp(OpDup, line)
+		if isForIn {
+			p.fn.emitOp(OpForInNext, line) // [iter, key, done]
+		} else {
+			p.fn.emitOp(OpAsyncIterNext, line) // [iter, nextPromise]
+			p.fn.emitOp(OpAwait, line)         // [iter, resultObj]
+			p.fn.emitOp(OpIterResult, line)    // [iter, val, done]
+		}
+		exitJump := p.fn.emitJump(OpJumpIfTrue, line)
+
+		// Bind iteration variable(s) in a fresh per-iteration block scope.
+		p.pushScope(false)
+		p.restore(patCP)
+		if !isDecl && !p.isNestedDestrPattern() {
+			dt, err := p.parseDestrTargetRef(line)
+			if err != nil {
+				return err
+			}
+			if err := p.emitStoreDestrTarget(dt, line); err != nil {
+				return err
+			}
+		} else if err := p.emitBindPattern(declKind, isDecl, line); err != nil {
+			return err
+		}
+		p.restore(bodyCP)
+
+		if err := p.parseStmtEx(false, false); err != nil {
+			return err
+		}
+		p.popScope()
+
+		backJump := p.fn.emitJump(OpJump, line)
+		p.fn.patchJumpTo(backJump, loopPC)
+		p.fn.patchJump(exitJump)
+		p.fn.emitOp(OpPop, line) // pop undefined val from done iter
+		for _, j := range ctx.breakJumps {
+			p.fn.patchJump(j)
+		}
+		p.fn.emitOp(OpPop, line) // pop iterator
+		return nil
 	}
+
+	p.fn.emitOp(OpGetIter, line)
+	p.pushScope(false)
+	iterTmp := p.newTempName()
+	iterDecl, err := p.declareVar(iterTmp, varLet, p.curScopeID)
+	if err != nil {
+		p.popScope()
+		return err
+	}
+	p.emitInitName(iterTmp, p.curScopeID, iterDecl, line)
+	doneTmp := p.newTempName()
+	doneDecl, err := p.declareVar(doneTmp, varLet, p.curScopeID)
+	if err != nil {
+		p.popScope()
+		return err
+	}
+	p.fn.emitOp(OpPushFalse, line)
+	p.emitInitName(doneTmp, p.curScopeID, doneDecl, line)
+	isThrowTmp := p.newTempName()
+	isThrowDecl, err := p.declareVar(isThrowTmp, varLet, p.curScopeID)
+	if err != nil {
+		p.popScope()
+		return err
+	}
+	p.fn.emitOp(OpPushFalse, line)
+	p.emitInitName(isThrowTmp, p.curScopeID, isThrowDecl, line)
+
+	tryPatch := p.fn.emitPushTry(line)
+	tryEntry := &cfEntry{kind: cfTry, finallyPC: -1}
+	p.pushCF(tryEntry)
 
 	loopPC := len(p.fn.Code)
-	ctx := &cfEntry{kind: cfLoop, labels: labels, stackSlots: 1, continuePC: loopPC, finallyPC: -1}
+	ctx := &cfEntry{kind: cfLoop, labels: labels, stackSlots: 0, continuePC: loopPC, finallyPC: -1}
 	p.pushCF(ctx)
-	defer p.popCF()
 
-	p.fn.emitOp(OpDup, line)
-	if isForIn {
-		p.fn.emitOp(OpForInNext, line) // [iter, key, done]
-	} else if isForAwait {
-		p.fn.emitOp(OpAsyncIterNext, line) // [iter, nextPromise]
-		p.fn.emitOp(OpAwait, line)         // [iter, resultObj]
-		p.fn.emitOp(OpIterResult, line)    // [iter, val, done]
-	} else {
-		p.fn.emitOp(OpIterNext, line) // [iter, val, done]
-	}
+	// Mark done=true before OpIterNext so a throw inside .next() does not trigger IteratorClose.
+	p.fn.emitOp(OpPushTrue, line)
+	p.emitSetName(doneTmp, p.curScopeID, line)
+	p.fn.emitOp(OpPop, line)
+	p.emitGetName(iterTmp, p.curScopeID, line)
+	p.fn.emitOp(OpIterNext, line) // [val, done]
+	p.fn.emitOp(OpDup, line)      // [val, done, done]
+	p.emitSetName(doneTmp, p.curScopeID, line)
+	p.fn.emitOp(OpPop, line) // [val, done]
 	exitJump := p.fn.emitJump(OpJumpIfTrue, line)
 
 	// Bind iteration variable(s) in a fresh per-iteration block scope.
 	p.pushScope(false)
 	p.restore(patCP)
-	if err := p.emitBindPattern(declKind, isDecl, line); err != nil {
+	if !isDecl && !p.isNestedDestrPattern() {
+		dt, err := p.parseDestrTargetRef(line)
+		if err != nil {
+			p.popScope()
+			p.popCF()
+			p.popCF()
+			p.popScope()
+			return err
+		}
+		if err := p.emitStoreDestrTarget(dt, line); err != nil {
+			p.popScope()
+			p.popCF()
+			p.popCF()
+			p.popScope()
+			return err
+		}
+	} else if err := p.emitBindPattern(declKind, isDecl, line); err != nil {
+		p.popScope()
+		p.popCF()
+		p.popCF()
+		p.popScope()
 		return err
 	}
 	p.restore(bodyCP)
 
 	if err := p.parseStmtEx(false, false); err != nil {
+		p.popScope()
+		p.popCF()
+		p.popCF()
+		p.popScope()
 		return err
 	}
 	p.popScope()
@@ -2045,7 +2206,37 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	for _, j := range ctx.breakJumps {
 		p.fn.patchJump(j)
 	}
-	p.fn.emitOp(OpPop, line) // pop iterator
+	p.popCF() // ctx
+
+	p.fn.emitOp(OpPopTry, line)
+	normJump := p.fn.emitJump(OpJump, line)
+
+	catchPC := len(p.fn.Code)
+	p.fn.emitOp(OpPushTrue, line)
+	p.emitSetName(isThrowTmp, p.curScopeID, line)
+	p.fn.emitOp(OpPop, line)
+	p.fn.emitOp(OpThrow, line)
+
+	p.popCF() // tryEntry
+
+	finallyPC := len(p.fn.Code)
+	p.fn.patchJump(normJump)
+	p.emitGetName(doneTmp, p.curScopeID, line)
+	skipClose := p.fn.emitJump(OpJumpIfTrue, line)
+	p.emitGetName(iterTmp, p.curScopeID, line)
+	p.emitGetName(isThrowTmp, p.curScopeID, line)
+	notThrowJump := p.fn.emitJump(OpJumpIfFalse, line)
+	p.fn.emitOp(OpIterCloseAbrupt, line)
+	afterCloseJump := p.fn.emitJump(OpJump, line)
+	p.fn.patchJump(notThrowJump)
+	p.fn.emitOp(OpIterClose, line)
+	p.fn.patchJump(afterCloseJump)
+	p.fn.patchJump(skipClose)
+	endFinPatch := p.fn.emitJump(OpEndFinally, line)
+	p.fn.patchJumpTo(endFinPatch, finallyPC)
+
+	p.fn.patchTryOffsets(tryPatch, catchPC, finallyPC)
+	p.popScope()
 	return nil
 }
 
@@ -3088,17 +3279,114 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 		if !inClass && ch == '(' && i+1 < len(pattern) && pattern[i+1] == '?' {
 			if i+2 < len(pattern) {
 				c2 := pattern[i+2]
-				if c2 == '=' || c2 == '!' {
+				if c2 == '=' || c2 == '!' || (c2 == '<' && i+3 < len(pattern) && (pattern[i+3] == '=' || pattern[i+3] == '!')) {
+					isLookbehind := c2 == '<'
+					endIdx, closed := findClosingParenRegExp(pattern, i)
+					if !closed {
+						return "", fmt.Errorf("%w: unterminated group in RegExp", libcm.ErrSyntax)
+					}
+					hasQuantifier := endIdx+1 < len(pattern) && (pattern[endIdx+1] == '?' || pattern[endIdx+1] == '*' || pattern[endIdx+1] == '+' || pattern[endIdx+1] == '{')
+					if hasQuantifier && (isLookbehind || isUnicode) {
+						return "", fmt.Errorf("%w: quantified assertion in RegExp", libcm.ErrSyntax)
+					}
+					if isLookbehind {
+						return "", fmt.Errorf("%w: RegExp lookbehind assertion '(?<%c...)' is not supported", libcm.ErrUnsupportedSyntax, pattern[i+3])
+					}
 					return "", fmt.Errorf("%w: RegExp lookahead assertion '(?%c...)' is not supported", libcm.ErrUnsupportedSyntax, c2)
 				}
-				if c2 == '<' && i+3 < len(pattern) && (pattern[i+3] == '=' || pattern[i+3] == '!') {
-					return "", fmt.Errorf("%w: RegExp lookbehind assertion '(?<%c...)' is not supported", libcm.ErrUnsupportedSyntax, pattern[i+3])
+				if c2 != ':' && c2 != '<' {
+					if err := validateRegExpModifiers(pattern, i+2); err != nil {
+						return "", err
+					}
 				}
 			}
 		}
 		sb.WriteByte(ch)
 	}
 	return sb.String(), nil
+}
+
+func findClosingParenRegExp(pattern string, openIdx int) (int, bool) {
+	depth := 0
+	inCls := false
+	for j := openIdx; j < len(pattern); j++ {
+		c := pattern[j]
+		if c == '\\' {
+			j++
+			continue
+		}
+		if inCls {
+			if c == ']' {
+				inCls = false
+			}
+			continue
+		}
+		if c == '[' {
+			inCls = true
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				return j, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func validateRegExpModifiers(pattern string, start int) error {
+	var addMask, remMask int
+	seenDash := false
+	foundColon := false
+	for j := start; j < len(pattern); j++ {
+		c := pattern[j]
+		if c == ':' {
+			foundColon = true
+			break
+		}
+		if c == '-' {
+			if seenDash {
+				return fmt.Errorf("%w: duplicate '-' in RegExp modifiers", libcm.ErrSyntax)
+			}
+			seenDash = true
+			continue
+		}
+		var bit int
+		switch c {
+		case 'i':
+			bit = 1
+		case 'm':
+			bit = 2
+		case 's':
+			bit = 4
+		default:
+			return fmt.Errorf("%w: invalid RegExp modifier %q", libcm.ErrSyntax, c)
+		}
+		if !seenDash {
+			if (addMask & bit) != 0 {
+				return fmt.Errorf("%w: duplicate RegExp modifier %q", libcm.ErrSyntax, c)
+			}
+			addMask |= bit
+		} else {
+			if (remMask & bit) != 0 {
+				return fmt.Errorf("%w: duplicate RegExp modifier %q", libcm.ErrSyntax, c)
+			}
+			remMask |= bit
+		}
+	}
+	if !foundColon {
+		return fmt.Errorf("%w: missing ':' in RegExp modifiers", libcm.ErrSyntax)
+	}
+	if addMask == 0 && remMask == 0 {
+		return fmt.Errorf("%w: empty RegExp modifiers", libcm.ErrSyntax)
+	}
+	if (addMask & remMask) != 0 {
+		return fmt.Errorf("%w: conflicting RegExp modifiers", libcm.ErrSyntax)
+	}
+	return nil
 }
 
 // validateRegExp enforces fail-closed rejection of JS-only regex features

@@ -192,6 +192,16 @@ func (vm *VM) initStdlib() error {
 	if err := allocProto(wkIteratorProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
 		return err
 	}
+	for _, wkIter := range []uint32{
+		wkArrayIteratorProto,
+		wkStringIteratorProto,
+		wkMapIteratorProto,
+		wkSetIteratorProto,
+	} {
+		if err := allocProto(wkIter, vm.getWellKnown(wkIteratorProto)); err != nil {
+			return err
+		}
+	}
 	if err := allocProto(wkAsyncIteratorProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
 		return err
 	}
@@ -268,6 +278,27 @@ func (vm *VM) initStdlib() error {
 	if err := allocProto(wkFinalizationRegistryProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
 		return err
 	}
+	if err := allocProto(wkGeneratorFunctionProto, vm.arena.GetRoot(arena.RootFunctionProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkAsyncGeneratorFunctionProto, vm.arena.GetRoot(arena.RootFunctionProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkAsyncFunctionProto, vm.arena.GetRoot(arena.RootFunctionProto)); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(vm.getWellKnown(wkGeneratorFunctionProto), vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkGeneratorProto)), arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(vm.getWellKnown(wkGeneratorProto), vm.atoms.constructor, value.ObjectRef(vm.getWellKnown(wkGeneratorFunctionProto)), arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(vm.getWellKnown(wkAsyncGeneratorFunctionProto), vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkAsyncGeneratorProto)), arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(vm.getWellKnown(wkAsyncGeneratorProto), vm.atoms.constructor, value.ObjectRef(vm.getWellKnown(wkAsyncGeneratorFunctionProto)), arena.PropFlagConfigurable); err != nil {
+		return err
+	}
 
 	// Global object.
 	globalObj, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
@@ -283,6 +314,28 @@ func (vm *VM) initStdlib() error {
 	// Populate Symbol & well-known symbols first so other stdlib modules can reference them.
 	if err := vm.initSymbolStdlib(); err != nil {
 		return err
+	}
+	// Populate Function.prototype[Symbol.hasInstance] (ES262 20.2.3.6).
+	if symHasInst := vm.getWellKnown(wkSymHasInstance); symHasInst != arena.NullOffset {
+		uSym := vm.pinOff(&symHasInst)
+		hasInstFn, err := vm.registerNativeLen("[Symbol.hasInstance]", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			v := value.Undefined()
+			if len(args) > 0 {
+				v = args[0]
+			}
+			ok, err := vm.ordinaryHasInstance(thisVal, v)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.Bool(ok), nil
+		})
+		uSym()
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(vm.arena.GetRoot(arena.RootFunctionProto), symHasInst, value.ObjectRef(hasInstFn), arena.PropFlagLive); err != nil {
+			return err
+		}
 	}
 	// Populate each core stdlib module.
 	if err := vm.initObjectStdlib(); err != nil {
@@ -335,6 +388,8 @@ func (vm *VM) initStdlib() error {
 
 	// Global constants and aliases.
 	g := vm.arena.GetRoot(arena.RootGlobalObject)
+	uG := vm.pinOff(&g)
+	defer uG()
 	if err := vm.defineBuiltinProp(g, "undefined", value.Undefined(), arena.PropFlagLive); err != nil {
 		return err
 	}

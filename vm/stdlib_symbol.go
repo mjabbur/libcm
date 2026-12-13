@@ -392,6 +392,76 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 	}
 
+	initConcreteIterProto := func(protoWK, nextWK uint32, tag string, matchKind func(int32) bool) error {
+		p := vm.getWellKnown(protoWK)
+		uP := vm.pinOff(&p)
+		defer uP()
+		if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+			uTag := vm.pinOff(&tagSym)
+			sOff, err := vm.internString(tag)
+			if err != nil {
+				uTag()
+				return err
+			}
+			err = vm.objectDefineProp(p, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
+			uTag()
+			if err != nil {
+				return err
+			}
+		}
+		nextOff, err := vm.registerNativeLen("next", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			if !thisVal.IsObject() || vm.arena.CellKindOf(thisVal.RefOffset()) != arena.KindObject || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagIter) == 0 {
+				return value.Undefined(), vm.throwNewError("TypeError", "Method "+tag+".prototype.next called on incompatible receiver")
+			}
+			kv, ok := vm.objectGetName(thisVal.RefOffset(), slotIterKind)
+			if !ok || !matchKind(kv.AsInt32()) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Method "+tag+".prototype.next called on incompatible receiver")
+			}
+			val, done, err := vm.iterNext(thisVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return vm.makeIterResult(val, done)
+		})
+		if err != nil {
+			return err
+		}
+		vm.setWellKnown(nextWK, nextOff)
+		uN := vm.pinOff(&nextOff)
+		defer uN()
+		nextAtom, err := vm.internString("next")
+		if err != nil {
+			return err
+		}
+		return vm.objectDefineProp(p, nextAtom, value.ObjectRef(nextOff), arena.PropFlagWritable|arena.PropFlagConfigurable)
+	}
+
+	if err := initConcreteIterProto(wkArrayIteratorProto, wkArrayIterNextFn, "Array Iterator", func(k int32) bool {
+		switch k {
+		case iterKindArray, iterKindArrayLike, iterKindArrayKeys, iterKindArrayEntries,
+			iterKindTypedArray, iterKindTypedArrayKeys, iterKindTypedArrayEntries:
+			return true
+		}
+		return false
+	}); err != nil {
+		return err
+	}
+	if err := initConcreteIterProto(wkStringIteratorProto, wkStringIterNextFn, "String Iterator", func(k int32) bool {
+		return k == iterKindString
+	}); err != nil {
+		return err
+	}
+	if err := initConcreteIterProto(wkMapIteratorProto, wkMapIterNextFn, "Map Iterator", func(k int32) bool {
+		return k == iterKindMapEntries || k == iterKindMapKeys || k == iterKindMapValues
+	}); err != nil {
+		return err
+	}
+	if err := initConcreteIterProto(wkSetIteratorProto, wkSetIterNextFn, "Set Iterator", func(k int32) bool {
+		return k == iterKindSetValues || k == iterKindSetEntries
+	}); err != nil {
+		return err
+	}
+
 	requireIterObj := func(vm *VM, v value.Value, method string) error {
 		if !v.IsObject() {
 			return vm.throwNewError("TypeError", "Iterator.prototype."+method+" called on non-object")
@@ -893,6 +963,8 @@ func (vm *VM) initIteratorStdlib() error {
 
 func (vm *VM) initBuiltinIterators() error {
 	symIter := vm.getWellKnown(wkSymIterator)
+	uSym := vm.pinOff(&symIter)
+	defer uSym()
 
 	// Array.prototype[Symbol.iterator] === Array.prototype.values
 	arrProto := vm.arena.GetRoot(arena.RootArrayProto)
