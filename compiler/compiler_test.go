@@ -671,3 +671,112 @@ func TestUpdateExprNumericCoercion(t *testing.T) {
 		})
 	}
 }
+
+func TestLexerUnicodeIdentifierEscapes(t *testing.T) {
+	t.Run("valid_tokens", func(t *testing.T) {
+		lex := compiler.NewLexer(`\u0061 b\u0063 \u{10400} \u{000064} \u2118 a\u200C\u200D #\u0069f c\u0061se if`)
+		want := []struct {
+			kind    compiler.TokenKind
+			lit     string
+			escaped bool
+		}{
+			{compiler.TokIdent, "a", true},
+			{compiler.TokIdent, "bc", true},
+			{compiler.TokIdent, "\U00010400", true},
+			{compiler.TokIdent, "d", true},
+			{compiler.TokIdent, "\u2118", true},
+			{compiler.TokIdent, "a\u200C\u200D", true},
+			{compiler.TokPrivateIdent, "#if", true},
+			{compiler.TokIdent, "case", true},
+			{compiler.TokIf, "if", false},
+		}
+		for i, w := range want {
+			tok, err := lex.Next()
+			if err != nil {
+				t.Fatalf("token %d: unexpected error: %v", i, err)
+			}
+			if tok.Kind != w.kind || tok.Lit != w.lit || tok.Escaped != w.escaped {
+				t.Fatalf("token %d: got (%v, %q, escaped=%v), want (%v, %q, escaped=%v)",
+					i, tok.Kind, tok.Lit, tok.Escaped, w.kind, w.lit, w.escaped)
+			}
+		}
+	})
+
+	t.Run("invalid_escapes", func(t *testing.T) {
+		cases := []string{
+			`\u0030`,
+			`\u0020`,
+			`\u2E2F`,
+			`a\u0020`,
+			`a\u2E2F`,
+			`\u123`,
+			`\u{}`,
+			`\u{110000}`,
+			`\u{123`,
+			`\x41`,
+			`#\u0030`,
+			`#\u{110000}`,
+			`123\u0061`,
+		}
+		for _, src := range cases {
+			lex := compiler.NewLexer(src)
+			if _, err := lex.Next(); !errors.Is(err, libcm.ErrSyntax) {
+				t.Fatalf("input %q: expected ErrSyntax, got %v", src, err)
+			}
+		}
+	})
+}
+
+func TestCompilerUnicodeIdentifierEscapes(t *testing.T) {
+	t.Run("valid_identifiers_and_property_names", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+			mode compiler.CompileMode
+		}{
+			{"escaped_vars", `var \u0061 = 1; var \u{62} = \u0061; var $\u{30} = 2;`, compiler.ModeScript},
+			{"member_prop", `const obj = { case: 42 }; obj.c\u0061se;`, compiler.ModeScript},
+			{"obj_literal_prop_and_method", `const o = { c\u0061se: 1, \u0069f() { return 2; } };`, compiler.ModeScript},
+			{"destructuring_prop", `const { c\u0061se: x } = { case: 42 };`, compiler.ModeScript},
+			{"class_method_and_private", `class C { c\u0061se() { return this.#\u0069f; } #\u0069f = 7; }`, compiler.ModeScript},
+			{"module_import_export_names", `import { \u0069f as x } from "./a.js"; export { x as c\u0061se };`, compiler.ModeScript},
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				unit, err := compiler.Compile(tc.src, compiler.CompileOptions{Mode: tc.mode})
+				if err != nil {
+					t.Fatalf("compile failed: %v", err)
+				}
+				assertNoUnresolvedNames(t, unit.Main)
+			})
+		}
+	})
+
+	t.Run("rejected_escaped_keywords", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+			mode compiler.CompileMode
+		}{
+			{"escaped_if_stmt", `\u0069f (true) {}`, compiler.ModeScript},
+			{"escaped_var_binding", `var \u0069f = 1;`, compiler.ModeScript},
+			{"escaped_false_ref", `f\u0061lse = 0;`, compiler.ModeScript},
+			{"escaped_shorthand_obj", `const o = { i\u0066 };`, compiler.ModeScript},
+			{"escaped_arrow_dstr", `const f = ({ i\u0066 }) => {};`, compiler.ModeScript},
+			{"escaped_label", `\u0069f: for (;;) break;`, compiler.ModeScript},
+			{"escaped_async_decl", `\u0061sync function f() {}`, compiler.ModeScript},
+			{"escaped_for_of", `for (const x \u006ff [1]) {}`, compiler.ModeScript},
+			{"escaped_export_from", `export {} \u0066rom "./a.js";`, compiler.ModeScript},
+			{"escaped_export_local", `export { \u0069f };`, compiler.ModeScript},
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := compiler.Compile(tc.src, compiler.CompileOptions{Mode: tc.mode}); !errors.Is(err, libcm.ErrSyntax) {
+					t.Fatalf("expected ErrSyntax for %q, got %v", tc.src, err)
+				}
+			})
+		}
+	})
+}

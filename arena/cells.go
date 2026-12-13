@@ -81,11 +81,12 @@ const (
 	objPropTableOff uint32 = 12
 	objCellSize     uint32 = 16
 
-	// KindArray: [header 8B][proto u32][elements u32][length u32][reserved u32]
-	arrProtoOff uint32 = 8
-	arrElemsOff uint32 = 12
-	arrLenOff   uint32 = 16
-	arrCellSize uint32 = 24
+	// KindArray: [header 8B][proto u32][elements u32][length u32][propTable u32]
+	arrProtoOff     uint32 = 8
+	arrElemsOff     uint32 = 12
+	arrLenOff       uint32 = 16
+	arrPropTableOff uint32 = 20
+	arrCellSize     uint32 = 24
 
 	// KindBoxCell: [header 8B][val Value]
 	boxValOff   uint32 = 8
@@ -527,6 +528,49 @@ func (a *Arena) SetArrayLen(arrOff, newLen uint32) {
 	}
 }
 
+// ArrayPropTable returns the optional KindPropTable offset of a KindArray cell (NullOffset if none).
+func (a *Arena) ArrayPropTable(arrOff uint32) uint32 {
+	return a.getU32(arrOff + arrPropTableOff)
+}
+
+// ArrayDenseLen returns the number of backing slots currently materialized in a KindArray (<= ArrayLen).
+func (a *Arena) ArrayDenseLen(arrOff uint32) uint32 {
+	n := a.getU32(arrOff + arrLenOff)
+	elems := a.getU32(arrOff + arrElemsOff)
+	if elems == NullOffset {
+		return 0
+	}
+	vl := a.ValueArrayLen(elems)
+	if vl < n {
+		return vl
+	}
+	return n
+}
+
+// ArrayHasDenseElem reports whether idx holds a non-hole element in the dense backing array.
+func (a *Arena) ArrayHasDenseElem(arrOff, idx uint32) (value.Value, bool) {
+	if idx >= a.getU32(arrOff+arrLenOff) {
+		return value.Undefined(), false
+	}
+	elems := a.getU32(arrOff + arrElemsOff)
+	if elems == NullOffset || idx >= a.ValueArrayLen(elems) {
+		return value.Undefined(), false
+	}
+	v := a.ValueArrayGet(elems, idx)
+	if v.IsHole() {
+		return value.Undefined(), false
+	}
+	return v, true
+}
+
+// ArrayClearDenseElem writes value.Hole() into the dense backing slot at idx if present.
+func (a *Arena) ArrayClearDenseElem(arrOff, idx uint32) {
+	elems := a.getU32(arrOff + arrElemsOff)
+	if elems != NullOffset && idx < a.ValueArrayLen(elems) {
+		a.ValueArraySet(elems, idx, value.Hole())
+	}
+}
+
 // ArrayGet returns the element at idx in a KindArray cell, or value.Undefined()
 // if idx is out of bounds or holds a sparse hole.
 func (a *Arena) ArrayGet(arrOff, idx uint32) value.Value {
@@ -627,6 +671,22 @@ func (a *Arena) AllocObject(proto uint32) (uint32, error) {
 	return off, nil
 }
 
+// AllocObjectWithPropCap allocates a KindObject cell with a pre-sized KindPropTable
+// (e.g. capacity 2 for single-slot native function objects).
+func (a *Arena) AllocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
+	ptOff, err := a.allocPropTable(propCap)
+	if err != nil {
+		return NullOffset, err
+	}
+	off, err := a.allocRaw(KindObject, objCellSize)
+	if err != nil {
+		return NullOffset, err
+	}
+	a.putU32(off+objProtoOff, proto)
+	a.putU32(off+objPropTableOff, ptOff)
+	return off, nil
+}
+
 // ObjectProto returns the prototype offset of a KindObject cell.
 func (a *Arena) ObjectProto(objOff uint32) uint32 {
 	return a.getU32(objOff + objProtoOff)
@@ -657,6 +717,8 @@ func (a *Arena) propTableFieldOff(objOff uint32) uint32 {
 	switch a.CellKindOf(objOff) {
 	case KindObject:
 		return objOff + objPropTableOff
+	case KindArray:
+		return objOff + arrPropTableOff
 	case KindClosure:
 		return objOff + clPropTableOff
 	default:

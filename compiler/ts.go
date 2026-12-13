@@ -77,7 +77,7 @@ func (p *parser) skipTypeParamList() error {
 	}
 	for {
 		// Optional variance/const modifiers: `const`, `in`, `out`
-		for p.cur.Kind == TokConst || (p.cur.Kind == TokIdent && (p.cur.Lit == "in" || p.cur.Lit == "out")) {
+		for p.cur.Kind == TokConst || (p.cur.Kind == TokIdent && !p.cur.Escaped && (p.cur.Lit == "in" || p.cur.Lit == "out")) {
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -249,7 +249,7 @@ func (p *parser) skipUnionOrIntersectionType() error {
 
 func (p *parser) skipPrefixOrPrimaryType() error {
 	// Constructor type: `new <T>(...) => R` or `abstract new (...) => R`
-	if p.cur.Kind == TokIdent && p.cur.Lit == "abstract" {
+	if p.isContextual("abstract") {
 		cp := p.checkpoint()
 		if err := p.advance(); err != nil {
 			return err
@@ -269,7 +269,7 @@ func (p *parser) skipPrefixOrPrimaryType() error {
 	}
 
 	// Prefix type operators: `readonly`, `keyof`, `unique`, `infer`, `asserts`
-	if p.cur.Kind == TokIdent {
+	if p.cur.Kind == TokIdent && !p.cur.Escaped {
 		switch p.cur.Lit {
 		case "readonly", "keyof", "unique":
 			if err := p.advance(); err != nil {
@@ -302,7 +302,7 @@ func (p *parser) skipPrefixOrPrimaryType() error {
 				if err := p.advance(); err != nil {
 					return err
 				}
-				if p.cur.Kind == TokIdent && p.cur.Lit == "is" {
+				if p.isContextual("is") {
 					if err := p.advance(); err != nil {
 						return err
 					}
@@ -539,7 +539,7 @@ func (p *parser) skipTypePostfixes() error {
 			continue
 		}
 		// Type predicate: `param is Type`
-		if p.cur.Kind == TokIdent && p.cur.Lit == "is" && !p.cur.LineTerminatorBefore {
+		if p.isContextual("is") && !p.cur.LineTerminatorBefore {
 			if err := p.advance(); err != nil {
 				return err
 			}

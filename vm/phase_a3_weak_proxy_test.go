@@ -310,8 +310,8 @@ func TestPhaseA3ProxyAll13TrapsAndReflect(t *testing.T) {
 			if (!log.includes(e)) throw new Error("missing trap log: " + e + " in " + log.join(","));
 		}
 
-		// Reflect frozen & non-constructible
-		if (!Object.isFrozen(Reflect)) throw new Error("Reflect must be frozen");
+		// Reflect extensible per ES262 & non-constructible
+		if (!Object.isExtensible(Reflect) || Object.isFrozen(Reflect)) throw new Error("Reflect must be extensible per ES262");
 		let refNewThrew = false;
 		try { new Reflect(); } catch (e) { refNewThrew = e instanceof TypeError; }
 		if (!refNewThrew) throw new Error("new Reflect() must throw");

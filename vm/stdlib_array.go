@@ -5,9 +5,119 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/value"
 )
+
+func (vm *VM) isArrayValue(v value.Value) (bool, error) {
+	if !v.IsObject() {
+		return false, nil
+	}
+	cur := v.RefOffset()
+	for vm.arena.CellKindOf(cur) == arena.KindProxy {
+		targetOff, _, err := vm.proxyParts(cur, "Array.isArray")
+		if err != nil {
+			return false, err
+		}
+		cur = targetOff
+	}
+	return vm.arena.CellKindOf(cur) == arena.KindArray, nil
+}
+
+// arraySpeciesCreate implements ES262 ArraySpeciesCreate(originalArray, length).
+// Returns (resultObj, isPlainArray, err).
+func (vm *VM) arraySpeciesCreate(orig value.Value, length uint32) (value.Value, bool, error) {
+	uOrig := vm.pinVal(&orig)
+	defer uOrig()
+
+	isArr, err := vm.isArrayValue(orig)
+	if err != nil {
+		return value.Undefined(), false, err
+	}
+	if !isArr {
+		arrOff, err := vm.allocArray(length)
+		if err != nil {
+			return value.Undefined(), false, err
+		}
+		return value.ObjectRef(arrOff), true, nil
+	}
+
+	cVal, err := vm.getPropertyAtom(orig, vm.atoms.constructor)
+	if err != nil {
+		return value.Undefined(), false, err
+	}
+	uC := vm.pinVal(&cVal)
+	defer uC()
+
+	if cVal.IsObject() {
+		symSpecies := vm.getWellKnown(wkSymSpecies)
+		if symSpecies != arena.NullOffset {
+			cVal, err = vm.getPropertyAtom(cVal, symSpecies)
+			if err != nil {
+				return value.Undefined(), false, err
+			}
+			if cVal.IsNull() {
+				cVal = value.Undefined()
+			}
+		}
+	}
+
+	if cVal.IsUndefined() {
+		arrOff, err := vm.allocArray(length)
+		if err != nil {
+			return value.Undefined(), false, err
+		}
+		return value.ObjectRef(arrOff), true, nil
+	}
+	if !vm.isConstructor(cVal) {
+		return value.Undefined(), false, vm.throwNewError("TypeError", "Species is not a constructor")
+	}
+	if cVal.IsObject() && cVal.RefOffset() == vm.getWellKnown(wkArrayCtor) {
+		arrOff, err := vm.allocArray(length)
+		if err != nil {
+			return value.Undefined(), false, err
+		}
+		return value.ObjectRef(arrOff), true, nil
+	}
+	res, err := vm.constructValue(cVal, cVal, []value.Value{value.NumberOrInt32(float64(length))})
+	if err != nil {
+		return value.Undefined(), false, err
+	}
+	return res, false, nil
+}
+
+// createDataPropOrThrow implements ES262 CreateDataPropertyOrThrow for integer index keys.
+func (vm *VM) createDataPropOrThrow(obj value.Value, isPlainArr bool, idx uint32, val value.Value) error {
+	if isPlainArr && obj.IsObject() && vm.arena.CellKindOf(obj.RefOffset()) == arena.KindArray &&
+		vm.arena.ArrayPropTable(obj.RefOffset()) == arena.NullOffset &&
+		(vm.arena.CellFlagsOf(obj.RefOffset())&(objFlagFrozen|arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 {
+		return vm.arraySet(obj.RefOffset(), idx, val)
+	}
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	uVal := vm.pinVal(&val)
+	defer uVal()
+	descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	if err != nil {
+		return err
+	}
+	uD := vm.pinOff(&descOff)
+	defer uD()
+	if err := vm.objectSetName(descOff, "value", val); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(descOff, "writable", value.Bool(true)); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(descOff, "enumerable", value.Bool(true)); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(descOff, "configurable", value.Bool(true)); err != nil {
+		return err
+	}
+	return vm.definePropertyFromDesc(obj, value.NumberOrInt32(float64(idx)), value.ObjectRef(descOff))
+}
 
 func (vm *VM) requireArray(v value.Value, method string) (uint32, error) {
 	if !v.IsObject() || vm.arena.CellKindOf(v.RefOffset()) != arena.KindArray {
@@ -42,9 +152,38 @@ func (vm *VM) arrayLikeLen(thisVal *value.Value, method string) (uint32, bool, e
 	return uint32(math.Trunc(lf)), false, nil
 }
 
+func (vm *VM) checkArrayAllocLimit(n, elemBytes uint64) error {
+	if elemBytes == 0 {
+		elemBytes = 8
+	}
+	if n > uint64(vm.cfg.MemoryLimitBytes)/elemBytes {
+		return libcm.ErrOutOfMemory
+	}
+	if n > 0 {
+		return vm.chargeFuel(n)
+	}
+	return nil
+}
+
+func (vm *VM) arrayElemGet(arrVal value.Value, idx uint32) (value.Value, error) {
+	off := arrVal.RefOffset()
+	if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+		if v, has := vm.arena.ArrayHasDenseElem(off, idx); has {
+			return v, nil
+		}
+	}
+	return vm.getElem(arrVal, value.NumberOrInt32(float64(idx)))
+}
+
 func (vm *VM) arrayLikeHas(thisVal *value.Value, isArr bool, idx uint32) (bool, error) {
 	if isArr {
-		return idx < vm.arena.ArrayLen(thisVal.RefOffset()), nil
+		off := thisVal.RefOffset()
+		if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+			if _, has := vm.arena.ArrayHasDenseElem(off, idx); has {
+				return true, nil
+			}
+		}
+		return vm.opIn(value.NumberOrInt32(float64(idx)), *thisVal)
 	}
 	if thisVal.IsString() {
 		return int(idx) < utf16Len(vm.arena.ReadString(thisVal.RefOffset())), nil
@@ -61,7 +200,7 @@ func (vm *VM) arrayLikeHas(thisVal *value.Value, isArr bool, idx uint32) (bool, 
 
 func (vm *VM) arrayLikeGet(thisVal *value.Value, isArr bool, idx uint32) (value.Value, error) {
 	if isArr {
-		return vm.arena.ArrayGet(thisVal.RefOffset(), idx), nil
+		return vm.arrayElemGet(*thisVal, idx)
 	}
 	return vm.getElem(*thisVal, value.NumberOrInt32(float64(idx)))
 }
@@ -228,8 +367,10 @@ func clampIndex(idx, length int) int {
 
 func (vm *VM) initArrayStdlib() error {
 	ap := vm.arena.GetRoot(arena.RootArrayProto)
+	uAP := vm.pinOff(&ap)
+	defer uAP()
 
-	if err := vm.setMethod(ap, "push", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "push", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireArray(thisVal, "push"); err != nil {
 			return value.Undefined(), err
 		}
@@ -295,7 +436,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "unshift", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "unshift", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireArray(thisVal, "unshift"); err != nil {
 			return value.Undefined(), err
 		}
@@ -329,43 +470,63 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "slice", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "slice"); err != nil {
-			return value.Undefined(), err
-		}
+	if err := vm.setMethodLen(ap, "slice", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uT := vm.pinVal(&thisVal)
 		defer uT()
-		n := int(vm.arena.ArrayLen(thisVal.RefOffset()))
-		start := 0
-		end := n
-		if len(args) > 0 && !args[0].IsUndefined() {
-			start = clampIndex(int(vm.toInt32(args[0])), n)
-		}
-		if len(args) > 1 && !args[1].IsUndefined() {
-			end = clampIndex(int(vm.toInt32(args[1])), n)
-		}
-		count := 0
-		if end > start {
-			count = end - start
-		}
-		resOff, err := vm.allocArray(uint32(count))
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "slice")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uR := vm.pinOff(&resOff)
+		start := int64(0)
+		end := int64(n)
+		if len(args) > 0 && !args[0].IsUndefined() {
+			start = clampSliceIdx(vm.toNumber(args[0]), int64(n))
+		}
+		if len(args) > 1 && !args[1].IsUndefined() {
+			end = clampSliceIdx(vm.toNumber(args[1]), int64(n))
+		}
+		var count uint32
+		if end > start {
+			count = uint32(end - start)
+		}
+		resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, count)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uR := vm.pinVal(&resVal)
 		defer uR()
+		k := uint32(0)
 		for i := start; i < end; i++ {
-			v := vm.arena.ArrayGet(thisVal.RefOffset(), uint32(i))
-			if _, err := vm.arrayPush(resOff, v); err != nil {
+			has, err := vm.arrayLikeHas(&thisVal, isArr, uint32(i))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if has {
+				v, err := vm.arrayLikeGet(&thisVal, isArr, uint32(i))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if err := vm.createDataPropOrThrow(resVal, isPlainArr, k, v); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			k++
+		}
+		if isPlainArr {
+			if vm.arena.ArrayLen(resVal.RefOffset()) < count {
+				vm.arena.SetArrayLen(resVal.RefOffset(), count)
+			}
+		} else {
+			if err := vm.setPropertyAtom(resVal, vm.atoms.length, value.NumberOrInt32(float64(count))); err != nil {
 				return value.Undefined(), err
 			}
 		}
-		return value.ObjectRef(resOff), nil
+		return resVal, nil
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "splice", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "splice", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireArray(thisVal, "splice"); err != nil {
 			return value.Undefined(), err
 		}
@@ -398,20 +559,34 @@ func (vm *VM) initArrayStdlib() error {
 		if len(args) > 2 {
 			insert = args[2:]
 		}
-		removedOff, err := vm.allocArray(uint32(delCount))
+		removedVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, uint32(delCount))
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uRem := vm.pinOff(&removedOff)
+		uRem := vm.pinVal(&removedVal)
 		defer uRem()
 		for i := 0; i < delCount; i++ {
 			v := vm.arena.ArrayGet(thisVal.RefOffset(), uint32(start+i))
-			if _, err := vm.arrayPush(removedOff, v); err != nil {
+			if !v.IsHole() {
+				if err := vm.createDataPropOrThrow(removedVal, isPlainArr, uint32(i), v); err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+		if isPlainArr {
+			if vm.arena.ArrayLen(removedVal.RefOffset()) < uint32(delCount) {
+				vm.arena.SetArrayLen(removedVal.RefOffset(), uint32(delCount))
+			}
+		} else {
+			if err := vm.setPropertyAtom(removedVal, vm.atoms.length, value.NumberOrInt32(float64(delCount))); err != nil {
 				return value.Undefined(), err
 			}
 		}
 		// Rebuild tail elements cleanly.
 		tailCount := n - (start + delCount)
+		if err := vm.checkArrayAllocLimit(uint64(tailCount), 8); err != nil {
+			return value.Undefined(), err
+		}
 		tail := make([]value.Value, tailCount)
 		for i := 0; i < tailCount; i++ {
 			tail[i] = vm.arena.ArrayGet(thisVal.RefOffset(), uint32(start+delCount+i))
@@ -432,12 +607,12 @@ func (vm *VM) initArrayStdlib() error {
 			}
 		}
 		vm.arena.SetArrayLen(thisVal.RefOffset(), uint32(newLen))
-		return value.ObjectRef(removedOff), nil
+		return removedVal, nil
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "concat", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "concat", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Array.prototype.concat called on null or undefined")
 		}
@@ -447,12 +622,13 @@ func (vm *VM) initArrayStdlib() error {
 			uA := vm.pinVal(&args[i])
 			defer uA()
 		}
-		resOff, err := vm.allocArray(4)
+		resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, 0)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uR := vm.pinOff(&resOff)
+		uR := vm.pinVal(&resVal)
 		defer uR()
+		var outIdx uint32
 
 		appendConcatItem := func(item value.Value) error {
 			uItem := vm.pinVal(&item)
@@ -462,15 +638,29 @@ func (vm *VM) initArrayStdlib() error {
 				return err
 			}
 			if !spreadable {
-				_, err := vm.arrayPush(resOff, item)
-				return err
+				if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, item); err != nil {
+					return err
+				}
+				outIdx++
+				return nil
 			}
 			if item.IsObject() && vm.arena.CellKindOf(item.RefOffset()) == arena.KindArray {
 				an := vm.arena.ArrayLen(item.RefOffset())
 				for i := uint32(0); i < an; i++ {
-					if _, err := vm.arrayPush(resOff, vm.arena.ArrayGet(item.RefOffset(), i)); err != nil {
+					has, err := vm.arrayLikeHas(&item, true, i)
+					if err != nil {
 						return err
 					}
+					if has {
+						el, err := vm.arrayLikeGet(&item, true, i)
+						if err != nil {
+							return err
+						}
+						if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, el); err != nil {
+							return err
+						}
+					}
+					outIdx++
 				}
 				return nil
 			}
@@ -491,13 +681,20 @@ func (vm *VM) initArrayStdlib() error {
 			}
 			n := uint32(math.Trunc(lf))
 			for i := uint32(0); i < n; i++ {
-				el, err := vm.getElem(item, value.Int32(int32(i)))
+				has, err := vm.opIn(value.NumberOrInt32(float64(i)), item)
 				if err != nil {
 					return err
 				}
-				if _, err := vm.arrayPush(resOff, el); err != nil {
-					return err
+				if has {
+					el, err := vm.getElem(item, value.NumberOrInt32(float64(i)))
+					if err != nil {
+						return err
+					}
+					if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, el); err != nil {
+						return err
+					}
 				}
+				outIdx++
 			}
 			return nil
 		}
@@ -510,28 +707,51 @@ func (vm *VM) initArrayStdlib() error {
 				return value.Undefined(), err
 			}
 		}
-		return value.ObjectRef(resOff), nil
+		if isPlainArr {
+			if vm.arena.ArrayLen(resVal.RefOffset()) < outIdx {
+				vm.arena.SetArrayLen(resVal.RefOffset(), outIdx)
+			}
+		} else {
+			if err := vm.setPropertyAtom(resVal, vm.atoms.length, value.NumberOrInt32(float64(outIdx))); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return resVal, nil
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "join", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		off, err := vm.requireArray(thisVal, "join")
+	if err := vm.setMethodLen(ap, "join", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "join")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		sep := ","
 		if len(args) > 0 && !args[0].IsUndefined() {
-			sep = vm.toStringNoAlloc(args[0])
+			sep, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		n := vm.arena.ArrayLen(off)
+		if err := vm.checkArrayAllocLimit(uint64(n), 16); err != nil {
+			return value.Undefined(), err
+		}
 		parts := make([]string, n)
 		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(off, i)
-			if el.IsUndefined() || el.IsNull() {
+			el, err := vm.arrayLikeGet(&thisVal, isArr, i)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if el.IsUndefined() || el.IsNull() || el.IsHole() {
 				parts[i] = ""
 			} else {
-				parts[i] = vm.toStringNoAlloc(el)
+				s, err := vm.toStringVal(el)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				parts[i] = s
 			}
 		}
 		sOff, err := vm.allocString(strings.Join(parts, sep))
@@ -543,7 +763,80 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "toString", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "toLocaleString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "toLocaleString")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.checkArrayAllocLimit(uint64(n), 16); err != nil {
+			return value.Undefined(), err
+		}
+		parts := make([]string, n)
+		for i := uint32(0); i < n; i++ {
+			el, err := vm.arrayLikeGet(&thisVal, isArr, i)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if el.IsUndefined() || el.IsNull() {
+				parts[i] = ""
+				continue
+			}
+			uEl := vm.pinVal(&el)
+			m, err := vm.getProp(el, "toLocaleString")
+			if err != nil {
+				uEl()
+				return value.Undefined(), err
+			}
+			if !vm.isCallable(m) {
+				uEl()
+				return value.Undefined(), vm.throwNewError("TypeError", "toLocaleString is not a function")
+			}
+			res, err := vm.callValue(m, el, nil)
+			uEl()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			s, err := vm.toStringVal(res)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			parts[i] = s
+		}
+		sOff, err := vm.allocString(strings.Join(parts, ","))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(sOff), nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ap, "toString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		joinAtom, err := vm.internString("join")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		joinFn, err := vm.getPropertyAtom(thisVal, joinAtom)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if vm.isCallable(joinFn) {
+			return vm.callValue(joinFn, thisVal, nil)
+		}
+		objToStrAtom, err := vm.internString("toString")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if objToStr, ok := vm.arena.ObjectGet(vm.arena.GetRoot(arena.RootObjectProto), objToStrAtom); ok && vm.isCallable(objToStr) {
+			return vm.callValue(objToStr, thisVal, nil)
+		}
 		sOff, err := vm.allocString(vm.toStringNoAlloc(thisVal))
 		if err != nil {
 			return value.Undefined(), err
@@ -553,7 +846,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "indexOf", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "indexOf", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireArray(thisVal, "indexOf")
 		if err != nil {
 			return value.Undefined(), err
@@ -577,7 +870,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "lastIndexOf", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "lastIndexOf", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireArray(thisVal, "lastIndexOf")
 		if err != nil {
 			return value.Undefined(), err
@@ -609,7 +902,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "includes", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "includes", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireArray(thisVal, "includes")
 		if err != nil {
 			return value.Undefined(), err
@@ -633,7 +926,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "at", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "at", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireArray(thisVal, "at")
 		if err != nil {
 			return value.Undefined(), err
@@ -649,7 +942,7 @@ func (vm *VM) initArrayStdlib() error {
 		if idx < 0 || idx >= n {
 			return value.Undefined(), nil
 		}
-		return vm.arena.ArrayGet(off, uint32(idx)), nil
+		return vm.arrayElemGet(thisVal, uint32(idx))
 	}); err != nil {
 		return err
 	}
@@ -674,7 +967,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "forEach", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "forEach", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uT := vm.pinVal(&thisVal)
 		defer uT()
 		for i := range args {
@@ -700,7 +993,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "map", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "map", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uT := vm.pinVal(&thisVal)
 		defer uT()
 		for i := range args {
@@ -715,34 +1008,30 @@ func (vm *VM) initArrayStdlib() error {
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		initCap := n
-		if initCap > 1024 {
-			initCap = 1024
-		}
-		resOff, err := vm.allocArray(initCap)
+		resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, n)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uR := vm.pinOff(&resOff)
+		uR := vm.pinVal(&resVal)
 		defer uR()
 		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i uint32, el value.Value) (bool, error) {
 			mapped, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}
-			return true, vm.arraySet(resOff, i, mapped)
+			return true, vm.createDataPropOrThrow(resVal, isPlainArr, i, mapped)
 		}); err != nil {
 			return value.Undefined(), err
 		}
-		if vm.arena.ArrayLen(resOff) < n {
-			vm.arena.SetArrayLen(resOff, n)
+		if isPlainArr && vm.arena.ArrayLen(resVal.RefOffset()) < n {
+			vm.arena.SetArrayLen(resVal.RefOffset(), n)
 		}
-		return value.ObjectRef(resOff), nil
+		return resVal, nil
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "filter", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "filter", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uT := vm.pinVal(&thisVal)
 		defer uT()
 		for i := range args {
@@ -757,44 +1046,46 @@ func (vm *VM) initArrayStdlib() error {
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		resOff, err := vm.allocArray(0)
+		resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, 0)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uR := vm.pinOff(&resOff)
+		uR := vm.pinVal(&resVal)
 		defer uR()
+		var outIdx uint32
 		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i uint32, el value.Value) (bool, error) {
 			keep, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}
 			if vm.isTruthy(keep) {
-				if _, err := vm.arrayPush(resOff, el); err != nil {
+				if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, el); err != nil {
 					return false, err
 				}
+				outIdx++
 			}
 			return true, nil
 		}); err != nil {
 			return value.Undefined(), err
 		}
-		return value.ObjectRef(resOff), nil
+		return resVal, nil
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "reduce", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "reduce", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.arrayReduce(thisVal, args, false)
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "reduceRight", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "reduceRight", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.arrayReduce(thisVal, args, true)
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "find", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "find", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uT := vm.pinVal(&thisVal)
 		defer uT()
 		for i := range args {
@@ -830,7 +1121,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "findIndex", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "findIndex", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uT := vm.pinVal(&thisVal)
 		defer uT()
 		for i := range args {
@@ -864,7 +1155,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "some", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "some", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uT := vm.pinVal(&thisVal)
 		defer uT()
 		for i := range args {
@@ -898,7 +1189,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "every", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "every", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uT := vm.pinVal(&thisVal)
 		defer uT()
 		for i := range args {
@@ -932,7 +1223,7 @@ func (vm *VM) initArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "sort", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "sort", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireArray(thisVal, "sort"); err != nil {
 			return value.Undefined(), err
 		}
@@ -951,6 +1242,9 @@ func (vm *VM) initArrayStdlib() error {
 		n := int(vm.arena.ArrayLen(thisVal.RefOffset()))
 		if n <= 1 {
 			return thisVal, nil
+		}
+		if err := vm.checkArrayAllocLimit(uint64(n), 8); err != nil {
+			return value.Undefined(), err
 		}
 		items := make([]value.Value, n)
 		for i := 0; i < n; i++ {
@@ -1021,21 +1315,22 @@ func (vm *VM) initArrayStdlib() error {
 		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
-		resOff, err := vm.allocArray(0)
+		resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, 0)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uR := vm.pinOff(&resOff)
+		uR := vm.pinVal(&resVal)
 		defer uR()
-		if err := vm.flattenInto(&resOff, thisVal, depth); err != nil {
+		var outIdx uint32
+		if err := vm.flattenInto(&resVal, isPlainArr, &outIdx, thisVal, depth); err != nil {
 			return value.Undefined(), err
 		}
-		return value.ObjectRef(resOff), nil
+		return resVal, nil
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(ap, "flatMap", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ap, "flatMap", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireArray(thisVal, "flatMap"); err != nil {
 			return value.Undefined(), err
 		}
@@ -1054,6 +1349,292 @@ func (vm *VM) initArrayStdlib() error {
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
 		n := vm.arena.ArrayLen(thisVal.RefOffset())
+		resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, 0)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uR := vm.pinVal(&resVal)
+		defer uR()
+		var outIdx uint32
+		for i := uint32(0); i < n; i++ {
+			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
+			if el.IsHole() {
+				continue
+			}
+			mapped, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uM := vm.pinVal(&mapped)
+			isArrMapped, err := vm.isArrayValue(mapped)
+			if err != nil {
+				uM()
+				return value.Undefined(), err
+			}
+			if isArrMapped {
+				if vm.arena.CellKindOf(mapped.RefOffset()) == arena.KindArray {
+					mn := vm.arena.ArrayLen(mapped.RefOffset())
+					for j := uint32(0); j < mn; j++ {
+						elem := vm.arena.ArrayGet(mapped.RefOffset(), j)
+						if elem.IsHole() {
+							continue
+						}
+						if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, elem); err != nil {
+							uM()
+							return value.Undefined(), err
+						}
+						outIdx++
+					}
+				} else {
+					mn, _, err := vm.arrayLikeLen(&mapped, "flatMap")
+					if err != nil {
+						uM()
+						return value.Undefined(), err
+					}
+					for j := uint32(0); j < mn; j++ {
+						has, err := vm.arrayLikeHas(&mapped, false, j)
+						if err != nil {
+							uM()
+							return value.Undefined(), err
+						}
+						if !has {
+							continue
+						}
+						elem, err := vm.arrayLikeGet(&mapped, false, j)
+						if err != nil {
+							uM()
+							return value.Undefined(), err
+						}
+						if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, elem); err != nil {
+							uM()
+							return value.Undefined(), err
+						}
+						outIdx++
+					}
+				}
+			} else {
+				if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, mapped); err != nil {
+					uM()
+					return value.Undefined(), err
+				}
+				outIdx++
+			}
+			uM()
+		}
+		return resVal, nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ap, "keys", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		return vm.newIteratorObject(iterKindArrayKeys, thisVal, 0, value.Undefined())
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(ap, "values", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		kind := iterKindArrayLike
+		if thisVal.IsObject() && vm.arena.CellKindOf(thisVal.RefOffset()) == arena.KindArray {
+			kind = iterKindArray
+		}
+		return vm.newIteratorObject(kind, thisVal, 0, value.Undefined())
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(ap, "entries", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		return vm.newIteratorObject(iterKindArrayEntries, thisVal, 0, value.Undefined())
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ap, "fill", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "fill")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if thisVal.IsObject() && (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagFrozen) != 0 {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot assign to read only property of frozen object")
+		}
+		var fillVal value.Value = value.Undefined()
+		if len(args) > 0 {
+			fillVal = args[0]
+		}
+		uFill := vm.pinVal(&fillVal)
+		defer uFill()
+		start := int64(0)
+		end := int64(n)
+		if len(args) > 1 && !args[1].IsUndefined() {
+			start = clampSliceIdx(vm.toNumber(args[1]), int64(n))
+		}
+		if len(args) > 2 && !args[2].IsUndefined() {
+			end = clampSliceIdx(vm.toNumber(args[2]), int64(n))
+		}
+		for k := start; k < end; k++ {
+			if isArr {
+				if err := vm.arraySet(thisVal.RefOffset(), uint32(k), fillVal); err != nil {
+					return value.Undefined(), err
+				}
+			} else {
+				if err := vm.setElem(thisVal, value.NumberOrInt32(float64(k)), fillVal); err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+		return thisVal, nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ap, "copyWithin", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "copyWithin")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if thisVal.IsObject() && (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagFrozen) != 0 {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot assign to read only property of frozen object")
+		}
+		var targetF, startF float64
+		if len(args) > 0 && !args[0].IsUndefined() {
+			targetF = vm.toNumber(args[0])
+		}
+		if len(args) > 1 && !args[1].IsUndefined() {
+			startF = vm.toNumber(args[1])
+		}
+		to := clampSliceIdx(targetF, int64(n))
+		from := clampSliceIdx(startF, int64(n))
+		final := int64(n)
+		if len(args) > 2 && !args[2].IsUndefined() {
+			final = clampSliceIdx(vm.toNumber(args[2]), int64(n))
+		}
+		count := final - from
+		if int64(n)-to < count {
+			count = int64(n) - to
+		}
+		if count > 0 {
+			if err := vm.checkArrayAllocLimit(uint64(count), 9); err != nil {
+				return value.Undefined(), err
+			}
+			tmp := make([]value.Value, count)
+			has := make([]bool, count)
+			for i := int64(0); i < count; i++ {
+				ok, err := vm.arrayLikeHas(&thisVal, isArr, uint32(from+i))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				has[i] = ok
+				if ok {
+					el, err := vm.arrayLikeGet(&thisVal, isArr, uint32(from+i))
+					if err != nil {
+						return value.Undefined(), err
+					}
+					tmp[i] = el
+				}
+			}
+			savedPins := len(vm.pinnedVals)
+			for i := range tmp {
+				vm.pinnedVals = append(vm.pinnedVals, &tmp[i])
+			}
+			defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+			for i := int64(0); i < count; i++ {
+				if isArr {
+					v := tmp[i]
+					if !has[i] {
+						v = value.Hole()
+					}
+					if err := vm.arraySet(thisVal.RefOffset(), uint32(to+i), v); err != nil {
+						return value.Undefined(), err
+					}
+				} else if has[i] {
+					if err := vm.setElem(thisVal, value.NumberOrInt32(float64(to+i)), tmp[i]); err != nil {
+						return value.Undefined(), err
+					}
+				} else {
+					if _, err := vm.deleteElem(thisVal, value.NumberOrInt32(float64(to+i))); err != nil {
+						return value.Undefined(), err
+					}
+				}
+			}
+		}
+		return thisVal, nil
+	}); err != nil {
+		return err
+	}
+
+	arrayFindLastHelper := func(vm *VM, thisVal value.Value, args []value.Value, method string, returnIdx bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, method)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uCb := vm.pinVal(&cb)
+		defer uCb()
+		uCt := vm.pinVal(&cbThis)
+		defer uCt()
+		for i := int64(n) - 1; i >= 0; i-- {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			el, err := vm.arrayLikeGet(&thisVal, isArr, uint32(i))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if el.IsHole() {
+				el = value.Undefined()
+			}
+			uEl := vm.pinVal(&el)
+			res, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+			uEl()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if vm.isTruthy(res) {
+				if returnIdx {
+					return value.NumberOrInt32(float64(i)), nil
+				}
+				return el, nil
+			}
+		}
+		if returnIdx {
+			return value.Int32(-1), nil
+		}
+		return value.Undefined(), nil
+	}
+
+	if err := vm.setMethodLen(ap, "findLast", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return arrayFindLastHelper(vm, thisVal, args, "findLast", false)
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(ap, "findLastIndex", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return arrayFindLastHelper(vm, thisVal, args, "findLastIndex", true)
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ap, "toReversed", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "toReversed")
+		if err != nil {
+			return value.Undefined(), err
+		}
 		resOff, err := vm.allocArray(n)
 		if err != nil {
 			return value.Undefined(), err
@@ -1061,23 +1642,235 @@ func (vm *VM) initArrayStdlib() error {
 		uR := vm.pinOff(&resOff)
 		defer uR()
 		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			mapped, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
+			el, err := vm.arrayLikeGet(&thisVal, isArr, n-1-i)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if mapped.IsObject() && vm.arena.CellKindOf(mapped.RefOffset()) == arena.KindArray {
-				uM := vm.pinVal(&mapped)
-				mn := vm.arena.ArrayLen(mapped.RefOffset())
-				for j := uint32(0); j < mn; j++ {
-					if _, err := vm.arrayPush(resOff, vm.arena.ArrayGet(mapped.RefOffset(), j)); err != nil {
-						uM()
-						return value.Undefined(), err
-					}
+			if el.IsHole() {
+				el = value.Undefined()
+			}
+			if err := vm.arraySet(resOff, i, el); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return value.ObjectRef(resOff), nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ap, "toSorted", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		var cmp value.Value
+		hasCmp := len(args) > 0 && !args[0].IsUndefined()
+		if hasCmp {
+			if !vm.isCallable(args[0]) {
+				return value.Undefined(), vm.throwNewError("TypeError", "The comparison function must be either a function or undefined")
+			}
+			cmp = args[0]
+		}
+		uCmp := vm.pinVal(&cmp)
+		defer uCmp()
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "toSorted")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.checkArrayAllocLimit(uint64(n), 8); err != nil {
+			return value.Undefined(), err
+		}
+		items := make([]value.Value, n)
+		for i := uint32(0); i < n; i++ {
+			el, err := vm.arrayLikeGet(&thisVal, isArr, i)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if el.IsHole() {
+				el = value.Undefined()
+			}
+			items[i] = el
+		}
+		savedPins := len(vm.pinnedVals)
+		for i := range items {
+			vm.pinnedVals = append(vm.pinnedVals, &items[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+
+		var sortErr error
+		sort.SliceStable(items, func(i, j int) bool {
+			if sortErr != nil {
+				return false
+			}
+			a, b := items[i], items[j]
+			if a.IsUndefined() && b.IsUndefined() {
+				return false
+			}
+			if a.IsUndefined() {
+				return false
+			}
+			if b.IsUndefined() {
+				return true
+			}
+			if hasCmp {
+				r, err := vm.callValue(cmp, value.Undefined(), []value.Value{a, b})
+				if err != nil {
+					sortErr = err
+					return false
 				}
-				uM()
+				f := vm.toNumber(r)
+				if math.IsNaN(f) {
+					return false
+				}
+				return f < 0
+			}
+			return vm.toStringNoAlloc(a) < vm.toStringNoAlloc(b)
+		})
+		if sortErr != nil {
+			return value.Undefined(), sortErr
+		}
+		resOff, err := vm.allocArray(n)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uR := vm.pinOff(&resOff)
+		defer uR()
+		for i, it := range items {
+			if err := vm.arraySet(resOff, uint32(i), it); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return value.ObjectRef(resOff), nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ap, "toSpliced", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "toSpliced")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		var actualStart int64
+		if len(args) > 0 && !args[0].IsUndefined() {
+			actualStart = clampSliceIdx(vm.toNumber(args[0]), int64(n))
+		}
+		var actualSkip int64
+		if len(args) == 1 {
+			actualSkip = int64(n) - actualStart
+		} else if len(args) >= 2 {
+			dcF := vm.toNumber(args[1])
+			if !math.IsNaN(dcF) && dcF > 0 {
+				if math.IsInf(dcF, 1) || dcF > float64(int64(n)-actualStart) {
+					actualSkip = int64(n) - actualStart
+				} else {
+					actualSkip = int64(math.Trunc(dcF))
+				}
+			}
+		}
+		var insert []value.Value
+		if len(args) > 2 {
+			insert = args[2:]
+		}
+		newLen := int64(n) + int64(len(insert)) - actualSkip
+		resOff, err := vm.allocArray(uint32(newLen))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uR := vm.pinOff(&resOff)
+		defer uR()
+		var k uint32
+		for i := int64(0); i < actualStart; i++ {
+			el, err := vm.arrayLikeGet(&thisVal, isArr, uint32(i))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if el.IsHole() {
+				el = value.Undefined()
+			}
+			if err := vm.arraySet(resOff, k, el); err != nil {
+				return value.Undefined(), err
+			}
+			k++
+		}
+		for _, ins := range insert {
+			if err := vm.arraySet(resOff, k, ins); err != nil {
+				return value.Undefined(), err
+			}
+			k++
+		}
+		for i := actualStart + actualSkip; i < int64(n); i++ {
+			el, err := vm.arrayLikeGet(&thisVal, isArr, uint32(i))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if el.IsHole() {
+				el = value.Undefined()
+			}
+			if err := vm.arraySet(resOff, k, el); err != nil {
+				return value.Undefined(), err
+			}
+			k++
+		}
+		return value.ObjectRef(resOff), nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ap, "with", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		n, isArr, err := vm.arrayLikeLen(&thisVal, "with")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		var idxF float64
+		if len(args) > 0 && !args[0].IsUndefined() {
+			idxF = vm.toNumber(args[0])
+		}
+		var idx int64
+		if math.IsInf(idxF, 1) {
+			idx = int64(n)
+		} else if math.IsInf(idxF, -1) {
+			idx = -1
+		} else if !math.IsNaN(idxF) {
+			idx = int64(math.Trunc(idxF))
+		}
+		if idx < 0 {
+			idx += int64(n)
+		}
+		if idx < 0 || idx >= int64(n) {
+			return value.Undefined(), vm.throwNewError("RangeError", "Invalid index")
+		}
+		var val value.Value = value.Undefined()
+		if len(args) > 1 {
+			val = args[1]
+		}
+		uV := vm.pinVal(&val)
+		defer uV()
+		resOff, err := vm.allocArray(n)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uR := vm.pinOff(&resOff)
+		defer uR()
+		for i := uint32(0); i < n; i++ {
+			if int64(i) == idx {
+				if err := vm.arraySet(resOff, i, val); err != nil {
+					return value.Undefined(), err
+				}
 			} else {
-				if _, err := vm.arrayPush(resOff, mapped); err != nil {
+				el, err := vm.arrayLikeGet(&thisVal, isArr, i)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if el.IsHole() {
+					el = value.Undefined()
+				}
+				if err := vm.arraySet(resOff, i, el); err != nil {
 					return value.Undefined(), err
 				}
 			}
@@ -1086,9 +1879,7 @@ func (vm *VM) initArrayStdlib() error {
 	}); err != nil {
 		return err
 	}
-
-	// Array constructor + static methods.
-	ctorOff, err := vm.registerNative("Array", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtor("Array", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 1 && args[0].IsNumber() {
 			f := args[0].AsFloat64()
 			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f || f >= math.MaxUint32 {
@@ -1129,117 +1920,207 @@ func (vm *VM) initArrayStdlib() error {
 	vm.setWellKnown(wkArrayCtor, ctorOff)
 	uCtor := vm.pinOff(&ctorOff)
 	defer uCtor()
-	if err := vm.objectSetName(ctorOff, "prototype", value.ObjectRef(vm.arena.GetRoot(arena.RootArrayProto))); err != nil {
+	if err := vm.objectDefineProp(ctorOff, vm.atoms.prototype, value.ObjectRef(vm.arena.GetRoot(arena.RootArrayProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.setMethod(ctorOff, "isArray", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if len(args) == 0 || !args[0].IsObject() {
+	if err := vm.objectDefineProp(vm.arena.GetRoot(arena.RootArrayProto), vm.atoms.constructor, value.ObjectRef(ctorOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.defineSpeciesGetter(ctorOff); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(ctorOff, "isArray", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) == 0 {
 			return value.Bool(false), nil
 		}
-		cur := args[0].RefOffset()
-		for vm.arena.CellKindOf(cur) == arena.KindProxy {
-			targetOff, _, err := vm.proxyParts(cur, "Array.isArray")
-			if err != nil {
-				return value.Undefined(), err
-			}
-			cur = targetOff
+		isArr, err := vm.isArrayValue(args[0])
+		if err != nil {
+			return value.Undefined(), err
 		}
-		return value.Bool(vm.arena.CellKindOf(cur) == arena.KindArray), nil
+		return value.Bool(isArr), nil
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(ctorOff, "of", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "of", 0, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
 		for i := range args {
 			uA := vm.pinVal(&args[i])
 			defer uA()
 		}
-		arrOff, err := vm.allocArray(uint32(len(args)))
-		if err != nil {
-			return value.Undefined(), err
+		n := uint32(len(args))
+		var resVal value.Value
+		isPlainArr := true
+		if vm.isConstructor(thisVal) && (!thisVal.IsObject() || thisVal.RefOffset() != vm.getWellKnown(wkArrayCtor)) {
+			var err error
+			resVal, err = vm.constructValue(thisVal, thisVal, []value.Value{value.NumberOrInt32(float64(n))})
+			if err != nil {
+				return value.Undefined(), err
+			}
+			isPlainArr = false
+		} else {
+			arrOff, err := vm.allocArray(n)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			resVal = value.ObjectRef(arrOff)
 		}
-		uArr := vm.pinOff(&arrOff)
-		defer uArr()
-		for _, a := range args {
-			if _, err := vm.arrayPush(arrOff, a); err != nil {
+		uR := vm.pinVal(&resVal)
+		defer uR()
+		for i, a := range args {
+			if err := vm.createDataPropOrThrow(resVal, isPlainArr, uint32(i), a); err != nil {
 				return value.Undefined(), err
 			}
 		}
-		return value.ObjectRef(arrOff), nil
+		if !isPlainArr {
+			if err := vm.setPropertyAtom(resVal, vm.atoms.length, value.NumberOrInt32(float64(n))); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return resVal, nil
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(ctorOff, "from", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if len(args) == 0 || args[0].IsNull() || args[0].IsUndefined() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
-		}
-		src := args[0]
+	if err := vm.setMethodLen(ctorOff, "from", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uT := vm.pinVal(&thisVal)
+		defer uT()
 		var mapFn value.Value
 		hasMap := len(args) > 1 && !args[1].IsUndefined()
 		if hasMap {
 			mapFn = args[1]
+			if !vm.isCallable(mapFn) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Array.from: mapfn is not callable")
+			}
+		}
+		if len(args) == 0 || args[0].IsNull() || args[0].IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		src := args[0]
+		thisArg := value.Undefined()
+		if len(args) > 2 {
+			thisArg = args[2]
 		}
 		uS := vm.pinVal(&src)
 		defer uS()
 		uM := vm.pinVal(&mapFn)
 		defer uM()
-		resOff, err := vm.allocArray(0)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uR := vm.pinOff(&resOff)
-		defer uR()
+		uArg := vm.pinVal(&thisArg)
+		defer uArg()
 
-		// Iterable fast path.
-		if it, err := vm.createIterator(src); err == nil {
+		allocTarget := func(withLen bool, length uint32) (value.Value, bool, error) {
+			if vm.isConstructor(thisVal) && (!thisVal.IsObject() || thisVal.RefOffset() != vm.getWellKnown(wkArrayCtor)) {
+				var ctorArgs []value.Value
+				if withLen {
+					ctorArgs = []value.Value{value.NumberOrInt32(float64(length))}
+				}
+				v, err := vm.constructValue(thisVal, thisVal, ctorArgs)
+				return v, false, err
+			}
+			arrOff, err := vm.allocArray(length)
+			if err != nil {
+				return value.Undefined(), false, err
+			}
+			return value.ObjectRef(arrOff), true, nil
+		}
+
+		// Check [Symbol.iterator] per ES262 §23.1.2.1.
+		hasIter := false
+		if symIter := vm.getWellKnown(wkSymIterator); symIter != arena.NullOffset {
+			iterMethod, err := vm.getPropertyAtom(src, symIter)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !iterMethod.IsUndefined() && !iterMethod.IsNull() {
+				hasIter = true
+			}
+		}
+
+		if hasIter {
+			resVal, isPlainArr, err := allocTarget(false, 0)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uR := vm.pinVal(&resVal)
+			defer uR()
+			it, err := vm.createIterator(src)
+			if err != nil {
+				return value.Undefined(), err
+			}
 			uIt := vm.pinVal(&it)
-			idx := int32(0)
+			defer uIt()
+			idx := uint32(0)
 			for {
 				v, done, err := vm.iterNext(it)
 				if err != nil {
-					uIt()
 					return value.Undefined(), err
 				}
 				if done {
 					break
 				}
 				if hasMap {
-					v, err = vm.callValue(mapFn, value.Undefined(), []value.Value{v, value.Int32(idx)})
+					v, err = vm.callValue(mapFn, thisArg, []value.Value{v, value.NumberOrInt32(float64(idx))})
 					if err != nil {
-						uIt()
 						return value.Undefined(), err
 					}
 				}
-				if _, err := vm.arrayPush(resOff, v); err != nil {
-					uIt()
+				if err := vm.createDataPropOrThrow(resVal, isPlainArr, idx, v); err != nil {
 					return value.Undefined(), err
 				}
 				idx++
 			}
-			uIt()
-			return value.ObjectRef(resOff), nil
-		}
-		// Array-like `{ length: N }` fallback.
-		if src.IsObject() {
-			if lv, ok := vm.objectGetName(src.RefOffset(), "length"); ok {
-				n := int(vm.toInt32(lv))
-				for i := 0; i < n; i++ {
-					v, err := vm.getElem(src, value.Int32(int32(i)))
-					if err != nil {
-						return value.Undefined(), err
-					}
-					if hasMap {
-						v, err = vm.callValue(mapFn, value.Undefined(), []value.Value{v, value.Int32(int32(i))})
-						if err != nil {
-							return value.Undefined(), err
-						}
-					}
-					if _, err := vm.arrayPush(resOff, v); err != nil {
-						return value.Undefined(), err
-					}
+			if !isPlainArr {
+				if err := vm.setPropertyAtom(resVal, vm.atoms.length, value.NumberOrInt32(float64(idx))); err != nil {
+					return value.Undefined(), err
 				}
 			}
+			return resVal, nil
 		}
-		return value.ObjectRef(resOff), nil
+
+		// Array-like `{ length: N }` fallback.
+		n, isArr, err := vm.arrayLikeLen(&src, "from")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		resVal, isPlainArr, err := allocTarget(true, n)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uR := vm.pinVal(&resVal)
+		defer uR()
+		for i := uint32(0); i < n; i++ {
+			v, err := vm.arrayLikeGet(&src, isArr, i)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if v.IsHole() {
+				v = value.Undefined()
+			}
+			if hasMap {
+				v, err = vm.callValue(mapFn, thisArg, []value.Value{v, value.NumberOrInt32(float64(i))})
+				if err != nil {
+					return value.Undefined(), err
+				}
+			}
+			if err := vm.createDataPropOrThrow(resVal, isPlainArr, i, v); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		if isPlainArr {
+			if vm.arena.ArrayLen(resVal.RefOffset()) < n {
+				vm.arena.SetArrayLen(resVal.RefOffset(), n)
+			}
+		} else {
+			if err := vm.setPropertyAtom(resVal, vm.atoms.length, value.NumberOrInt32(float64(n))); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return resVal, nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ctorOff, "fromAsync", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return vm.arrayFromAsync(args)
 	}); err != nil {
 		return err
 	}
@@ -1256,8 +2137,7 @@ func (vm *VM) initArrayStdlib() error {
 	}
 	vm.setWellKnown(wkArgumentsIterFn, argsIterFn)
 
-	g := vm.arena.GetRoot(arena.RootGlobalObject)
-	return vm.objectSetName(g, "Array", value.ObjectRef(ctorOff))
+	return vm.defineGlobal("Array", value.ObjectRef(ctorOff))
 }
 
 func (vm *VM) isConcatSpreadable(v value.Value) (bool, error) {
@@ -1276,24 +2156,34 @@ func (vm *VM) isConcatSpreadable(v value.Value) (bool, error) {
 			return vm.isTruthy(spreadable), nil
 		}
 	}
-	return vm.arena.CellKindOf(v.RefOffset()) == arena.KindArray, nil
+	return vm.isArrayValue(v)
 }
 
-func (vm *VM) flattenInto(resOff *uint32, src value.Value, depth int) error {
+func (vm *VM) flattenInto(resVal *value.Value, isPlainArr bool, outIdx *uint32, src value.Value, depth int) error {
 	uS := vm.pinVal(&src)
 	defer uS()
 	n := vm.arena.ArrayLen(src.RefOffset())
 	for i := uint32(0); i < n; i++ {
 		el := vm.arena.ArrayGet(src.RefOffset(), i)
-		if depth > 0 && el.IsObject() && vm.arena.CellKindOf(el.RefOffset()) == arena.KindArray {
-			if err := vm.flattenInto(resOff, el, depth-1); err != nil {
+		if el.IsHole() {
+			continue
+		}
+		if depth > 0 {
+			isArrEl, err := vm.isArrayValue(el)
+			if err != nil {
 				return err
 			}
-		} else {
-			if _, err := vm.arrayPush(*resOff, el); err != nil {
-				return err
+			if isArrEl && vm.arena.CellKindOf(el.RefOffset()) == arena.KindArray {
+				if err := vm.flattenInto(resVal, isPlainArr, outIdx, el, depth-1); err != nil {
+					return err
+				}
+				continue
 			}
 		}
+		if err := vm.createDataPropOrThrow(*resVal, isPlainArr, *outIdx, el); err != nil {
+			return err
+		}
+		*outIdx++
 	}
 	return nil
 }

@@ -314,7 +314,7 @@ func (r *Runner) exec(c Case, fm Frontmatter, script string) execResult {
 	// Step(), so the callback fires before the test is considered finished.
 	done := &doneState{}
 	if err := v.RegisterHostFunc("$DONE", func(v *vm.VM, args []value.Value) (value.Value, error) {
-		done.record(v.ToString, args)
+		done.record(v.FormatDiagnostic, args)
 		return value.Undefined(), nil
 	}); err != nil {
 		er.vmInitErr = err
@@ -377,7 +377,7 @@ func safeToString(v *vm.VM, val value.Value) (out string) {
 	if val.IsUndefined() || val.IsNull() {
 		return ""
 	}
-	return v.ToString(val)
+	return v.FormatDiagnostic(val)
 }
 
 // doneState records `$DONE(...)` invocations for one async test.
@@ -415,6 +415,27 @@ func doneArgIsError(toStr func(value.Value) string, a value.Value) (string, bool
 		if f == 0 || math.IsNaN(f) {
 			return "", false
 		}
+	}
+	if a.IsString() {
+		text := toStr(a)
+		if text == "" {
+			return "", false
+		}
+		return truncate(text, 160), true
+	}
+	if a.IsBigInt() {
+		text := toStr(a)
+		if text == "0" {
+			return "", false
+		}
+		return truncate(text, 160), true
+	}
+	if a.IsObject() {
+		text := toStr(a)
+		if text == "" {
+			text = "[object Object]"
+		}
+		return truncate(text, 160), true
 	}
 	text := toStr(a)
 	switch text {

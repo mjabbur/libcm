@@ -412,11 +412,13 @@ type FuncProto struct {
 	ProtoID        uint32 // deterministic pre-order ID assigned at compile time
 	Name           string
 	ParamCount     uint16
+	ExpectedArgs   uint16 // ES262 ExpectedArgumentCount (non-rest params before first default)
 	LocalCount     uint16
 	HasRestParam   bool
 	IsAsync        bool
 	IsGenerator    bool
 	IsArrow        bool
+	IsMethod       bool
 	IsClassCtor    bool
 	IsDerivedCtor  bool
 	ArgumentsSlot  int32  // local slot for `arguments` object, or -1 if unused
@@ -716,9 +718,13 @@ func HashFuncProto(h hash.Hash, fn *FuncProto) {
 	if fn.IsDerivedCtor {
 		flags |= 1 << 5
 	}
+	if fn.IsMethod {
+		flags |= 1 << 6
+	}
 	buf[8] = flags
 	binary.LittleEndian.PutUint32(buf[9:13], uint32(fn.ArgumentsSlot))
-	h.Write(buf[:13])
+	binary.LittleEndian.PutUint16(buf[13:15], fn.ExpectedArgs)
+	h.Write(buf[:15])
 
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.Name)))
 	h.Write(buf[:4])

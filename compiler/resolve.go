@@ -35,6 +35,7 @@ type lexScope struct {
 	hasHoisted  bool
 	decls       map[string]*varDecl
 	declOrder   []*varDecl
+	varCrossed  map[string]struct{} // var names hoisted through this block scope
 }
 
 type hoistedFunc struct {

@@ -266,8 +266,9 @@ func TestStdlibFreezeCycleDateRepeatAndPrototypeProtection(t *testing.T) {
 		let freezeThrew = false;
 		try { frozen.a = 2; } catch (e) { freezeThrew = e instanceof TypeError; }
 
-		let protoThrew = false;
-		try { Object.prototype.polluted = true; } catch (e) { protoThrew = e instanceof TypeError; }
+		Object.prototype.customProp = 42;
+		const protoMutable = ({}).customProp === 42;
+		delete Object.prototype.customProp;
 
 		const cyc = {};
 		cyc.self = cyc;
@@ -288,7 +289,7 @@ func TestStdlibFreezeCycleDateRepeatAndPrototypeProtection(t *testing.T) {
 		return {
 			isFrozen: Object.isFrozen(frozen),
 			freezeThrew,
-			protoThrew,
+			protoMutable,
 			cycleThrew,
 			repeatThrew,
 			nowMs,
@@ -297,7 +298,7 @@ func TestStdlibFreezeCycleDateRepeatAndPrototypeProtection(t *testing.T) {
 		};
 	})()`
 	got := evalJSONHelper(t, src, vm.WithNowFn(func() time.Time { return fixed })).((map[string]any))
-	if got["isFrozen"] != true || got["freezeThrew"] != true || got["protoThrew"] != true || got["cycleThrew"] != true || got["repeatThrew"] != true {
+	if got["isFrozen"] != true || got["freezeThrew"] != true || got["protoMutable"] != true || got["cycleThrew"] != true || got["repeatThrew"] != true {
 		t.Fatalf("expected all safety guards true, got %#v", got)
 	}
 	if got["iso"] != "2026-12-12T17:00:00.000Z" || got["nowMs"] != float64(fixed.UnixMilli()) {

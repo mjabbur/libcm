@@ -51,7 +51,7 @@ func (p *parser) parseClassDecl() error {
 	if err := p.advance(); err != nil { // consume 'class'
 		return err
 	}
-	if p.cur.Kind != TokIdent {
+	if !p.isValidIdent() {
 		return p.syntaxErr("expected class name in class declaration")
 	}
 	name := p.cur.Lit
@@ -77,6 +77,12 @@ func (p *parser) parseClassExpr() error {
 	}
 	name := ""
 	if p.cur.Kind == TokIdent {
+		if err := p.requireValidIdent(); err != nil {
+			return err
+		}
+		if isStrictBindingForbidden(p.cur.Lit) {
+			return p.syntaxErr(fmt.Sprintf("unexpected %q in strict mode", p.cur.Lit))
+		}
 		name = p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
@@ -210,7 +216,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 		isSet := false
 
 		// Skip TS modifiers & static
-		for p.cur.Kind == TokIdent {
+		for p.cur.Kind == TokIdent && !p.cur.Escaped {
 			lit := p.cur.Lit
 			if lit == "static" || isTSClassModifier(lit) {
 				cp2 := p.checkpoint()
@@ -236,7 +242,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 		}
 
 		// async / * / get / set
-		if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+		if p.isContextual("async") {
 			cp2 := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return nil, false, err
@@ -255,7 +261,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 				return nil, false, err
 			}
 		}
-		if !isAsync && !isGen && p.cur.Kind == TokIdent && (p.cur.Lit == "get" || p.cur.Lit == "set") {
+		if !isAsync && !isGen && (p.isContextual("get") || p.isContextual("set")) {
 			lit := p.cur.Lit
 			cp2 := p.checkpoint()
 			if err := p.advance(); err != nil {
@@ -499,7 +505,7 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 		isSet := false
 
 		// Parse TS modifiers & `static`
-		for p.cur.Kind == TokIdent {
+		for p.cur.Kind == TokIdent && !p.cur.Escaped {
 			lit := p.cur.Lit
 			if lit == "static" || isTSClassModifier(lit) {
 				cp := p.checkpoint()
@@ -526,7 +532,7 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 		}
 
 		// Parse `async` / `*` / `get` / `set`
-		if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+		if p.isContextual("async") {
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return err
@@ -545,7 +551,7 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 				return err
 			}
 		}
-		if !isAsync && !isGen && p.cur.Kind == TokIdent && (p.cur.Lit == "get" || p.cur.Lit == "set") {
+		if !isAsync && !isGen && (p.isContextual("get") || p.isContextual("set")) {
 			lit := p.cur.Lit
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
@@ -647,6 +653,22 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 			homeVar = clsVar
 		}
 
+		// Class member early errors (ECMAScript 15.7.1)
+		if isPrivate && propName == "#constructor" {
+			return p.syntaxErr("classes may not have a private element named '#constructor'")
+		}
+		if isStatic && !isComputed && !isPrivate && propName == "prototype" {
+			return p.syntaxErr("classes may not have a static property named 'prototype'")
+		}
+		if !isStatic && !isComputed && !isPrivate && propName == "constructor" {
+			if !isMethod {
+				return p.syntaxErr("classes may not have a field named 'constructor'")
+			}
+			if isGet || isSet || isAsync || isGen {
+				return p.syntaxErr("class constructor may not be an accessor, async, or generator")
+			}
+		}
+
 		// ---- Constructor ----
 		if !isStatic && !isComputed && !isPrivate && !isGet && !isSet && !isAsync && !isGen && propName == "constructor" && isMethod {
 			if hasCtor {
@@ -692,8 +714,12 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 				if err != nil {
 					return err
 				}
+				if err := p.validateAccessorParams(p.fn.ChildFuncs[fnIdx], isGet, isSet); err != nil {
+					return err
+				}
 				// Re-attach compiled method closure onto targetFn.ChildFuncs so targetFn can OpNewClosure it!
 				methodProto := p.fn.ChildFuncs[fnIdx]
+				methodProto.IsMethod = true
 				p.fn.ChildFuncs = p.fn.ChildFuncs[:fnIdx]
 				methodProto.parent = targetFn
 				methodProto.parentScopeID = 0
@@ -732,6 +758,10 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 			if err != nil {
 				return err
 			}
+			if err := p.validateAccessorParams(p.fn.ChildFuncs[fnIdx], isGet, isSet); err != nil {
+				return err
+			}
+			p.fn.ChildFuncs[fnIdx].IsMethod = true
 			rec := classMemberRec{
 				isStatic:   isStatic,
 				isAccessor: isGet || isSet,
@@ -796,7 +826,11 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 				p.cfStack = savedCF
 				return err
 			}
-			if err := p.parseAssignExpr(true); err != nil {
+			prevInFieldInit := p.inFieldInit
+			p.inFieldInit = true
+			err := p.parseAssignExpr(true)
+			p.inFieldInit = prevInFieldInit
+			if err != nil {
 				p.popSuperCtx()
 				p.fn = savedFn
 				p.curScopeID = savedScope
@@ -927,14 +961,21 @@ func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstIn
 	p.fn = child
 	p.curScopeID = 0
 	p.cfStack = nil
+	parentInParams := p.inParams
+	parentInFieldInit := p.inFieldInit
+	p.inParams = false
+	p.inFieldInit = false
 	defer func() {
 		p.fn = parentFn
 		p.curScopeID = parentScope
 		p.cfStack = parentCF
+		p.inParams = parentInParams
+		p.inFieldInit = parentInFieldInit
 	}()
 
 	p.trySkipTypeParams()
-	if err := p.parseParamList(child); err != nil {
+	hasNonSimpleParam, err := p.parseParamList(child)
+	if err != nil {
 		return 0, err
 	}
 	if err := p.skipTypeAnnotation(); err != nil {
@@ -951,6 +992,9 @@ func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstIn
 	}
 
 	if err := p.expect(TokLBrace); err != nil {
+		return 0, err
+	}
+	if err := p.checkDirectivePrologue(hasNonSimpleParam); err != nil {
 		return 0, err
 	}
 	for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
@@ -984,10 +1028,16 @@ func (p *parser) synthesizeDefaultCtor(className string, hasSuper, hasInstInit b
 	p.fn = child
 	p.curScopeID = 0
 	p.cfStack = nil
+	parentInParams := p.inParams
+	parentInFieldInit := p.inFieldInit
+	p.inParams = false
+	p.inFieldInit = false
 	defer func() {
 		p.fn = parentFn
 		p.curScopeID = parentScope
 		p.cfStack = parentCF
+		p.inParams = parentInParams
+		p.inFieldInit = parentInFieldInit
 	}()
 
 	if hasSuper {

@@ -97,10 +97,14 @@ const (
 	arrFlagNonExtensible       uint16 = 1 << 1
 	arrFlagConcatSpreadableSet uint16 = 1 << 2
 	arrFlagConcatSpreadableVal uint16 = 1 << 3
+	arrFlagLengthNonWritable   uint16 = 1 << 4
 
 	// Proxy-only cell flags (stored in KindProxy CellHeader flags; bit 0 kept 0 so objFlagFrozen never collides).
 	proxyFlagCallable    uint16 = 1 << 1
 	proxyFlagConstructor uint16 = 1 << 2
+
+	// Closure-only cell flags (KindClosure only uses objFlagFrozen on bit 0).
+	closureFlagMetaInit uint16 = 1 << 1 // own `length` and `name` materialized into propTable
 )
 
 // Well-known prototype & constructor slots stored inside the KindValueArray rooted at arena.RootUser0.
@@ -145,6 +149,7 @@ const (
 	wkSymToPrimitive
 	wkSymHasInstance
 	wkSymIsConcatSpreadable
+	wkSymSpecies
 	wkArgumentsIterFn
 	// Phase A2: BigInt, AggregateError, AsyncGenerator, Binary Data, Web APIs
 	wkBigIntProto
@@ -185,6 +190,19 @@ const (
 	wkFinalizationRegistryCtor
 	wkProxyCtor
 	wkReflectObj
+	// Wave 1C: URIError, EvalError, Float16Array, TypedArray intrinsic, Iterator, AsyncIterator
+	wkURIErrorProto
+	wkURIErrorCtor
+	wkEvalErrorProto
+	wkEvalErrorCtor
+	wkFloat16ArrayProto
+	wkTypedArrayCtor
+	wkIteratorProto
+	wkIteratorCtor
+	wkAsyncIteratorProto
+	wkIterNextFn
+	wkAsyncIterNextFn
+	wkIterReturnFn
 	wkCount
 )
 
@@ -240,6 +258,15 @@ const (
 	iterKindURLParamsKeys
 	iterKindURLParamsValues
 	iterKindArrayLike
+	iterKindArrayKeys
+	iterKindArrayEntries
+	iterKindTypedArrayKeys
+	iterKindTypedArrayEntries
+	iterKindIterMap
+	iterKindIterFilter
+	iterKindIterTake
+	iterKindIterDrop
+	iterKindIterFlatMap
 )
 
 const (
@@ -259,9 +286,11 @@ const (
 type nativeFn func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error)
 
 type nativeEntry struct {
-	name string
-	kind NativeKind
-	fn   nativeFn
+	name   string
+	kind   NativeKind
+	isCtor bool
+	length int32
+	fn     nativeFn
 }
 
 type callFrame struct {
@@ -757,7 +786,11 @@ func (vm *VM) execUnit(unit *compiler.CompiledUnit) (value.Value, error) {
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
 
-	frame, err := vm.initFrame(unit.Main, uint32(protoID)-unit.Main.ProtoID, arena.NullOffset, constsOff, value.Undefined(), nil, false, value.Undefined())
+	topThis := value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject))
+	if unit.Module != nil {
+		topThis = value.Undefined()
+	}
+	frame, err := vm.initFrame(unit.Main, uint32(protoID)-unit.Main.ProtoID, arena.NullOffset, constsOff, topThis, nil, false, value.Undefined())
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -1479,6 +1512,13 @@ func (vm *VM) arraySet(arrOff, idx uint32, val value.Value) error {
 // ---- Error Creation Helpers ----
 
 func (vm *VM) newErrorObject(kind string, msg string) (value.Value, error) {
+	return vm.newErrorObjectOpts(kind, msg, msg != "", value.Undefined())
+}
+
+func (vm *VM) newErrorObjectOpts(kind string, msg string, hasMsg bool, options value.Value) (value.Value, error) {
+	uOpts := vm.pinVal(&options)
+	defer uOpts()
+
 	var proto uint32
 	switch kind {
 	case "TypeError":
@@ -1489,6 +1529,10 @@ func (vm *VM) newErrorObject(kind string, msg string) (value.Value, error) {
 		proto = vm.getWellKnown(wkSyntaxErrorProto)
 	case "ReferenceError":
 		proto = vm.getWellKnown(wkReferenceErrorProto)
+	case "URIError":
+		proto = vm.getWellKnown(wkURIErrorProto)
+	case "EvalError":
+		proto = vm.getWellKnown(wkEvalErrorProto)
 	case "AggregateError":
 		proto = vm.getWellKnown(wkAggregateErrorProto)
 	default:
@@ -1503,18 +1547,24 @@ func (vm *VM) newErrorObject(kind string, msg string) (value.Value, error) {
 	unpin := vm.pinOff(&objOff)
 	defer unpin()
 
-	nameOff, err := vm.internString(kind)
-	if err != nil {
-		return value.Undefined(), err
+	if hasMsg {
+		msgOff, err := vm.allocString(msg)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uMsg := vm.pinOff(&msgOff)
+		msgAtom, err := vm.internString("message")
+		if err != nil {
+			uMsg()
+			return value.Undefined(), err
+		}
+		err = vm.objectDefineProp(objOff, msgAtom, value.StringRef(msgOff), arena.PropFlagWritable|arena.PropFlagConfigurable)
+		uMsg()
+		if err != nil {
+			return value.Undefined(), err
+		}
 	}
-	if err := vm.objectSetName(objOff, "name", value.StringRef(nameOff)); err != nil {
-		return value.Undefined(), err
-	}
-	msgOff, err := vm.allocString(msg)
-	if err != nil {
-		return value.Undefined(), err
-	}
-	if err := vm.objectSetName(objOff, "message", value.StringRef(msgOff)); err != nil {
+	if err := vm.installErrorCause(objOff, options); err != nil {
 		return value.Undefined(), err
 	}
 	stackStr := vm.formatStackTrace(kind, msg)
@@ -1522,22 +1572,66 @@ func (vm *VM) newErrorObject(kind string, msg string) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), err
 	}
-	if err := vm.objectSetName(objOff, "stack", value.StringRef(stackOff)); err != nil {
+	uStack := vm.pinOff(&stackOff)
+	stackAtom, err := vm.internString("stack")
+	if err != nil {
+		uStack()
+		return value.Undefined(), err
+	}
+	err = vm.objectDefineProp(objOff, stackAtom, value.StringRef(stackOff), arena.PropFlagWritable|arena.PropFlagConfigurable)
+	uStack()
+	if err != nil {
 		return value.Undefined(), err
 	}
 	return value.ObjectRef(objOff), nil
 }
 
+func (vm *VM) installErrorCause(objOff uint32, options value.Value) error {
+	if !options.IsObject() {
+		return nil
+	}
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+	uOpts := vm.pinVal(&options)
+	defer uOpts()
+
+	causeAtom, err := vm.internString("cause")
+	if err != nil {
+		return err
+	}
+	uAtom := vm.pinOff(&causeAtom)
+	defer uAtom()
+	hasCause, err := vm.opIn(value.StringRef(causeAtom), options)
+	if err != nil || !hasCause {
+		return err
+	}
+	causeVal, err := vm.getPropertyAtom(options, causeAtom)
+	if err != nil {
+		return err
+	}
+	return vm.objectDefineProp(objOff, causeAtom, causeVal, arena.PropFlagWritable|arena.PropFlagConfigurable)
+}
+
 func (vm *VM) newAggregateErrorObject(errorsArrOff uint32, msg string) (value.Value, error) {
+	return vm.newAggregateErrorObjectOpts(errorsArrOff, msg, msg != "", value.Undefined())
+}
+
+func (vm *VM) newAggregateErrorObjectOpts(errorsArrOff uint32, msg string, hasMsg bool, options value.Value) (value.Value, error) {
 	uArr := vm.pinOff(&errorsArrOff)
 	defer uArr()
-	errVal, err := vm.newErrorObject("AggregateError", msg)
+	uOpts := vm.pinVal(&options)
+	defer uOpts()
+	errVal, err := vm.newErrorObjectOpts("AggregateError", msg, hasMsg, options)
 	if err != nil {
 		return value.Undefined(), err
 	}
 	uErr := vm.pinVal(&errVal)
 	defer uErr()
-	if err := vm.objectSetName(errVal.RefOffset(), "errors", value.ObjectRef(errorsArrOff)); err != nil {
+	errorsAtom, err := vm.internString("errors")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectDefineProp(errVal.RefOffset(), errorsAtom, value.ObjectRef(errorsArrOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return value.Undefined(), err
 	}
 	return errVal, nil
@@ -1591,13 +1685,13 @@ func (vm *VM) makeRuntimeError(thrown value.Value) *RuntimeError {
 	}
 	if thrown.IsObject() && vm.arena.CellKindOf(thrown.RefOffset()) == arena.KindObject {
 		off := thrown.RefOffset()
-		if nv, ok := vm.objectGetName(off, "name"); ok && !nv.IsUndefined() {
+		if nv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.name); ok && !nv.IsUndefined() {
 			re.Name = vm.toStringNoAlloc(nv)
 		}
-		if mv, ok := vm.objectGetName(off, "message"); ok && !mv.IsUndefined() {
+		if mv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.message); ok && !mv.IsUndefined() {
 			re.Message = vm.toStringNoAlloc(mv)
 		}
-		if sv, ok := vm.objectGetName(off, "stack"); ok && !sv.IsUndefined() {
+		if sv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.stack); ok && !sv.IsUndefined() {
 			re.Stack = vm.toStringNoAlloc(sv)
 		}
 	} else {

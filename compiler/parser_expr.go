@@ -65,6 +65,9 @@ func (p *parser) parseCommaExpr(allowIn bool) error {
 func (p *parser) parseAssignExpr(allowIn bool) error {
 	// `yield` / `yield*` inside generator functions
 	if p.cur.Kind == TokYield && p.fn.IsGenerator {
+		if p.inParams {
+			return p.syntaxErr("'yield' expression is not allowed in formal parameters")
+		}
 		return p.parseYieldExpr(allowIn)
 	}
 
@@ -100,6 +103,9 @@ func (p *parser) parseAssignExpr(allowIn bool) error {
 	if isAssignOp(p.cur.Kind) {
 		if lhs.kind == lhsNone || lhs.inOptChain {
 			return p.syntaxErr("invalid left-hand side in assignment")
+		}
+		if lhs.kind == lhsIdent && isStrictBindingForbidden(lhs.name) {
+			return p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", lhs.name))
 		}
 		opKind := p.cur.Kind
 		line := p.cur.Line
@@ -380,7 +386,7 @@ func (p *parser) tryDetectArrow() (isArrow bool, isAsync bool) {
 	cp := p.checkpoint()
 	defer p.restore(cp)
 
-	if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+	if p.isContextual("async") {
 		if err := p.advance(); err != nil {
 			return false, false
 		}
@@ -398,7 +404,7 @@ func (p *parser) tryDetectArrow() (isArrow bool, isAsync bool) {
 		hasTypeParams = true
 	}
 
-	if p.cur.Kind == TokIdent && !hasTypeParams {
+	if p.isValidIdent() && !hasTypeParams {
 		if err := p.advance(); err != nil {
 			return false, false
 		}
@@ -609,7 +615,7 @@ func (p *parser) parseBinaryTail(lhs lhsInfo, allowIn bool, minPrec int) (lhsInf
 
 	for {
 		// Inline TypeScript `expr as Type` and `expr satisfies Type` at relational precedence (7)
-		if minPrec <= 7 && p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore &&
+		if minPrec <= 7 && p.cur.Kind == TokIdent && !p.cur.Escaped && !p.cur.LineTerminatorBefore &&
 			(p.cur.Lit == "as" || p.cur.Lit == "satisfies") {
 			if err := p.advance(); err != nil {
 				return lhsInfo{}, err
@@ -646,6 +652,12 @@ func (p *parser) parseUnaryExpr() (lhsInfo, error) {
 	line := p.cur.Line
 	switch p.cur.Kind {
 	case TokAwait:
+		if !p.fn.IsAsync {
+			return lhsInfo{}, p.syntaxErr("'await' is only valid in async functions")
+		}
+		if p.inParams {
+			return lhsInfo{}, p.syntaxErr("'await' expression is not allowed in formal parameters")
+		}
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
 		}
@@ -759,6 +771,9 @@ func (p *parser) parseUnaryExpr() (lhsInfo, error) {
 func (p *parser) emitUpdateExpr(target lhsInfo, isInc bool, isPostfix bool, line uint32) error {
 	if target.kind == lhsNone || target.inOptChain {
 		return p.syntaxErr("invalid left-hand side expression in update operation")
+	}
+	if target.kind == lhsIdent && isStrictBindingForbidden(target.name) {
+		return p.syntaxErr(fmt.Sprintf("cannot update %q in strict mode", target.name))
 	}
 	p.rewindLHS(target)
 	op := OpAdd
@@ -1388,7 +1403,7 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 
 	case TokIdent:
 		// `async function (...) { ... }` expression
-		if p.cur.Lit == "async" {
+		if p.isContextual("async") {
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return lhsInfo{}, err
@@ -1398,7 +1413,13 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 			}
 			p.restore(cp)
 		}
+		if err := p.requireValidIdent(); err != nil {
+			return lhsInfo{}, err
+		}
 		name := p.cur.Lit
+		if p.inFieldInit && name == "arguments" {
+			return lhsInfo{}, p.syntaxErr("'arguments' is not allowed in class field initializer")
+		}
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
 		}
@@ -1568,7 +1589,7 @@ func (p *parser) parseObjectLiteral() error {
 		isGenMethod := false
 		isGetter := false
 		isSetter := false
-		if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+		if p.isContextual("async") {
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return err
@@ -1585,7 +1606,7 @@ func (p *parser) parseObjectLiteral() error {
 				return err
 			}
 		}
-		if !isAsyncMethod && !isGenMethod && p.cur.Kind == TokIdent && (p.cur.Lit == "get" || p.cur.Lit == "set") {
+		if !isAsyncMethod && !isGenMethod && (p.isContextual("get") || p.isContextual("set")) {
 			lit := p.cur.Lit
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
@@ -1619,6 +1640,10 @@ func (p *parser) parseObjectLiteral() error {
 				if err != nil {
 					return err
 				}
+				if err := p.validateAccessorParams(p.fn.ChildFuncs[childIdx], isGetter, isSetter); err != nil {
+					return err
+				}
+				p.fn.ChildFuncs[childIdx].IsMethod = true
 				p.fn.emitU16(OpNewClosure, childIdx, propLine)
 				var accFlags uint16 = 2 // enumerable=1 in object literal
 				if isSetter {
@@ -1638,6 +1663,7 @@ func (p *parser) parseObjectLiteral() error {
 					if err != nil {
 						return err
 					}
+					p.fn.ChildFuncs[childIdx].IsMethod = true
 					p.fn.emitU16(OpNewClosure, childIdx, propLine)
 				} else {
 					if err := p.expect(TokColon); err != nil {
@@ -1656,7 +1682,7 @@ func (p *parser) parseObjectLiteral() error {
 			switch p.cur.Kind {
 			case TokIdent:
 				propName = p.cur.Lit
-				isIdent = true
+				isIdent = p.isValidIdent()
 			case TokString, TokNumber:
 				propName = p.cur.Lit
 			default:
@@ -1683,6 +1709,10 @@ func (p *parser) parseObjectLiteral() error {
 				if err != nil {
 					return err
 				}
+				if err := p.validateAccessorParams(p.fn.ChildFuncs[childIdx], isGetter, isSetter); err != nil {
+					return err
+				}
+				p.fn.ChildFuncs[childIdx].IsMethod = true
 				p.fn.emitU16(OpPushConst, cidx, propLine)
 				p.fn.emitU16(OpNewClosure, childIdx, propLine)
 				var accFlags uint16 = 2 // enumerable=1 in object literal
@@ -1696,6 +1726,7 @@ func (p *parser) parseObjectLiteral() error {
 				if err != nil {
 					return err
 				}
+				p.fn.ChildFuncs[childIdx].IsMethod = true
 				p.fn.emitU16(OpNewClosure, childIdx, propLine)
 				p.fn.emitU16(OpDefineMethod, cidx, propLine)
 			} else if p.cur.Kind == TokColon {
@@ -1712,6 +1743,9 @@ func (p *parser) parseObjectLiteral() error {
 				// Shorthand property `{ env }`
 				if !isIdent {
 					return p.syntaxErr("expected ':' after non-identifier property name")
+				}
+				if p.inFieldInit && propName == "arguments" {
+					return p.syntaxErr("'arguments' is not allowed in class field initializer")
 				}
 				p.fn.emitOp(OpDup, propLine)
 				p.emitGetName(propName, p.curScopeID, propLine)
@@ -1745,6 +1779,12 @@ func (p *parser) parseFuncExpr(isAsync bool) error {
 	}
 	name := ""
 	if p.cur.Kind == TokIdent {
+		if err := p.requireValidIdent(); err != nil {
+			return err
+		}
+		if isStrictBindingForbidden(p.cur.Lit) {
+			return p.syntaxErr(fmt.Sprintf("unexpected %q in strict mode", p.cur.Lit))
+		}
 		name = p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
@@ -1762,6 +1802,22 @@ func (p *parser) parseNewExpr() error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'new'
 		return err
+	}
+	if p.cur.Kind == TokDot {
+		if err := p.advance(); err != nil {
+			return err
+		}
+		if !p.isContextual("target") {
+			return p.syntaxErr("expected 'target' after 'new.'")
+		}
+		if err := p.advance(); err != nil {
+			return err
+		}
+		if p.fn.parent == nil && p.opts.Mode != ModeAsyncFunction {
+			return p.syntaxErr("'new.target' expression is not allowed outside of a function")
+		}
+		p.fn.emitOp(OpPushUndef, line)
+		return nil
 	}
 	calleeLHS, err := p.parseMemberAndCallExpr(false)
 	if err != nil {

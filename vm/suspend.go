@@ -1417,6 +1417,8 @@ func (vm *VM) rethrowIntoAsyncGen(sf *SuspendedFrame, err error) error {
 
 func (vm *VM) initAsyncGeneratorStdlib() error {
 	proto := vm.getWellKnown(wkAsyncGeneratorProto)
+	uProto := vm.pinOff(&proto)
+	defer uProto()
 
 	if err := vm.setMethod(proto, "next", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		gid, ok := vm.getAsyncGeneratorID(thisVal)

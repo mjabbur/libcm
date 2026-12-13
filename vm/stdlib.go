@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"math"
 
 	"github.com/mjabbur/libcm"
@@ -12,10 +13,22 @@ func (vm *VM) registerNative(name string, fn nativeFn) (uint32, error) {
 	return vm.registerNativeKind(name, NativeStdlib, fn)
 }
 
+func (vm *VM) registerNativeLen(name string, length int32, fn nativeFn) (uint32, error) {
+	id := int32(len(vm.natives))
+	vm.natives = append(vm.natives, nativeEntry{name: name, kind: NativeStdlib, length: length, fn: fn})
+	return vm.newNativeObjectLen(name, id, length)
+}
+
+func (vm *VM) registerNativeCtor(name string, length int32, fn nativeFn) (uint32, error) {
+	id := int32(len(vm.natives))
+	vm.natives = append(vm.natives, nativeEntry{name: name, kind: NativeStdlib, isCtor: true, length: length, fn: fn})
+	return vm.newNativeObjectLen(name, id, length)
+}
+
 func (vm *VM) registerNativeKind(name string, kind NativeKind, fn nativeFn) (uint32, error) {
 	id := int32(len(vm.natives))
-	vm.natives = append(vm.natives, nativeEntry{name: name, kind: kind, fn: fn})
-	return vm.newNativeObject(name, id)
+	vm.natives = append(vm.natives, nativeEntry{name: name, kind: kind, length: 0, fn: fn})
+	return vm.newNativeObjectLen(name, id, 0)
 }
 
 func (vm *VM) registerInternalNativeID(name string) int32 {
@@ -31,35 +44,47 @@ func (vm *VM) registerInternalNativeID(name string) int32 {
 }
 
 func (vm *VM) newNativeObject(name string, id int32) (uint32, error) {
+	return vm.newNativeObjectLen(name, id, 0)
+}
+
+func (vm *VM) newNativeObjectLen(name string, id int32, length int32) (uint32, error) {
 	fnProto := vm.arena.GetRoot(arena.RootFunctionProto)
-	off, err := vm.allocObject(fnProto)
+	off, err := vm.arena.AllocObjectWithPropCap(fnProto, 2)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		vm.collectGC()
+		fnProto = vm.arena.GetRoot(arena.RootFunctionProto)
+		off, err = vm.arena.AllocObjectWithPropCap(fnProto, 2)
+	}
 	if err != nil {
 		return arena.NullOffset, err
 	}
 	vm.arena.SetCellFlags(off, objFlagNativeFn)
 	u := vm.pinOff(&off)
 	defer u()
-	if err := vm.objectSetName(off, slotNativeID, value.Int32(id)); err != nil {
-		return arena.NullOffset, err
-	}
-	nameOff, err := vm.internString(name)
-	if err != nil {
-		return arena.NullOffset, err
-	}
-	if err := vm.objectSetName(off, "name", value.StringRef(nameOff)); err != nil {
+	if err := vm.objectDefineProp(off, vm.atoms.slotNativeID, value.Int32(id), arena.PropFlagDefault); err != nil {
 		return arena.NullOffset, err
 	}
 	return off, nil
 }
 
 func (vm *VM) setMethod(objOff uint32, name string, fn nativeFn) error {
+	return vm.setMethodLen(objOff, name, 0, fn)
+}
+
+func (vm *VM) setMethodLen(objOff uint32, name string, length int32, fn nativeFn) error {
 	u := vm.pinOff(&objOff)
 	defer u()
-	fnOff, err := vm.registerNative(name, fn)
+	fnOff, err := vm.registerNativeLen(name, length, fn)
 	if err != nil {
 		return err
 	}
-	return vm.objectSetName(objOff, name, value.ObjectRef(fnOff))
+	uFn := vm.pinOff(&fnOff)
+	defer uFn()
+	ka, err := vm.internString(name)
+	if err != nil {
+		return err
+	}
+	return vm.objectDefineProp(objOff, ka, value.ObjectRef(fnOff), arena.PropFlagWritable|arena.PropFlagConfigurable)
 }
 
 func (vm *VM) initStdlib() error {
@@ -107,10 +132,11 @@ func (vm *VM) initStdlib() error {
 	}
 	vm.arena.SetRoot(arena.RootFunctionProto, fnProto)
 
-	arrProto, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	arrProto, err := vm.allocArray(0)
 	if err != nil {
 		return err
 	}
+	vm.arena.SetArrayProto(arrProto, vm.arena.GetRoot(arena.RootObjectProto))
 	vm.arena.SetRoot(arena.RootArrayProto, arrProto)
 
 	strProto, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
@@ -152,6 +178,18 @@ func (vm *VM) initStdlib() error {
 	if err := allocProto(wkReferenceErrorProto, vm.arena.GetRoot(arena.RootErrorProto)); err != nil {
 		return err
 	}
+	if err := allocProto(wkURIErrorProto, vm.arena.GetRoot(arena.RootErrorProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkEvalErrorProto, vm.arena.GetRoot(arena.RootErrorProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkIteratorProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
+	if err := allocProto(wkAsyncIteratorProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
 	if err := allocProto(wkMapProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
 		return err
 	}
@@ -167,7 +205,7 @@ func (vm *VM) initStdlib() error {
 	if err := allocProto(wkPromiseProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
 		return err
 	}
-	if err := allocProto(wkGeneratorProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+	if err := allocProto(wkGeneratorProto, vm.getWellKnown(wkIteratorProto)); err != nil {
 		return err
 	}
 	if err := allocProto(wkSymbolProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
@@ -179,7 +217,7 @@ func (vm *VM) initStdlib() error {
 	if err := allocProto(wkAggregateErrorProto, vm.arena.GetRoot(arena.RootErrorProto)); err != nil {
 		return err
 	}
-	if err := allocProto(wkAsyncGeneratorProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+	if err := allocProto(wkAsyncGeneratorProto, vm.getWellKnown(wkAsyncIteratorProto)); err != nil {
 		return err
 	}
 	if err := allocProto(wkArrayBufferProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
@@ -191,7 +229,7 @@ func (vm *VM) initStdlib() error {
 	for _, wkTA := range []uint32{
 		wkUint8ArrayProto, wkUint8ClampedArrayProto, wkInt8ArrayProto,
 		wkInt16ArrayProto, wkUint16ArrayProto, wkInt32ArrayProto,
-		wkUint32ArrayProto, wkFloat32ArrayProto, wkFloat64ArrayProto,
+		wkUint32ArrayProto, wkFloat16ArrayProto, wkFloat32ArrayProto, wkFloat64ArrayProto,
 	} {
 		if err := allocProto(wkTA, vm.getWellKnown(wkTypedArrayProto)); err != nil {
 			return err
@@ -280,77 +318,35 @@ func (vm *VM) initStdlib() error {
 	if err := vm.initProxyReflectStdlib(); err != nil {
 		return err
 	}
+	if err := vm.initIteratorStdlib(); err != nil {
+		return err
+	}
 
 	// Wire [Symbol.iterator] onto built-in iterable prototypes.
 	if err := vm.initBuiltinIterators(); err != nil {
 		return err
 	}
 
-	// Global constants.
+	// Global constants and aliases.
 	g := vm.arena.GetRoot(arena.RootGlobalObject)
-	if err := vm.objectSetName(g, "undefined", value.Undefined()); err != nil {
+	if err := vm.defineBuiltinProp(g, "undefined", value.Undefined(), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(g, "NaN", value.Number(math.NaN())); err != nil {
+	if err := vm.defineBuiltinProp(g, "NaN", value.Number(math.NaN()), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(g, "Infinity", value.Number(math.Inf(1))); err != nil {
+	if err := vm.defineBuiltinProp(g, "Infinity", value.Number(math.Inf(1)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(g, "globalThis", value.ObjectRef(g)); err != nil {
+	if err := vm.defineGlobal("globalThis", value.ObjectRef(g)); err != nil {
+		return err
+	}
+	if err := vm.defineGlobal("global", value.ObjectRef(g)); err != nil {
 		return err
 	}
 
-	// Freeze built-in prototypes to prevent prototype pollution.
-	protosToFreeze := []uint32{
-		vm.arena.GetRoot(arena.RootObjectProto),
-		vm.arena.GetRoot(arena.RootArrayProto),
-		vm.arena.GetRoot(arena.RootFunctionProto),
-		vm.arena.GetRoot(arena.RootStringProto),
-		vm.arena.GetRoot(arena.RootErrorProto),
-		vm.getWellKnown(wkNumberProto),
-		vm.getWellKnown(wkBooleanProto),
-		vm.getWellKnown(wkTypeErrorProto),
-		vm.getWellKnown(wkRangeErrorProto),
-		vm.getWellKnown(wkSyntaxErrorProto),
-		vm.getWellKnown(wkReferenceErrorProto),
-		vm.getWellKnown(wkMapProto),
-		vm.getWellKnown(wkSetProto),
-		vm.getWellKnown(wkRegExpProto),
-		vm.getWellKnown(wkDateProto),
-		vm.getWellKnown(wkPromiseProto),
-		vm.getWellKnown(wkGeneratorProto),
-		vm.getWellKnown(wkSymbolProto),
-		vm.getWellKnown(wkBigIntProto),
-		vm.getWellKnown(wkAggregateErrorProto),
-		vm.getWellKnown(wkAsyncGeneratorProto),
-		vm.getWellKnown(wkArrayBufferProto),
-		vm.getWellKnown(wkTypedArrayProto),
-		vm.getWellKnown(wkUint8ArrayProto),
-		vm.getWellKnown(wkUint8ClampedArrayProto),
-		vm.getWellKnown(wkInt8ArrayProto),
-		vm.getWellKnown(wkInt16ArrayProto),
-		vm.getWellKnown(wkUint16ArrayProto),
-		vm.getWellKnown(wkInt32ArrayProto),
-		vm.getWellKnown(wkUint32ArrayProto),
-		vm.getWellKnown(wkFloat32ArrayProto),
-		vm.getWellKnown(wkFloat64ArrayProto),
-		vm.getWellKnown(wkDataViewProto),
-		vm.getWellKnown(wkTextEncoderProto),
-		vm.getWellKnown(wkTextDecoderProto),
-		vm.getWellKnown(wkURLProto),
-		vm.getWellKnown(wkURLSearchParamsProto),
-		vm.getWellKnown(wkWeakMapProto),
-		vm.getWellKnown(wkWeakSetProto),
-		vm.getWellKnown(wkWeakRefProto),
-		vm.getWellKnown(wkFinalizationRegistryProto),
-		vm.getWellKnown(wkReflectObj),
-	}
-	for _, p := range protosToFreeze {
-		if p != arena.NullOffset {
-			vm.arena.SetCellFlags(p, vm.arena.CellFlagsOf(p)|objFlagFrozen)
-		}
-	}
+	// Built-in prototypes and constructors remain mutable per ECMAScript; per-VM
+	// isolation is guaranteed by BaseImage arena cloning (NewFromBase).
 
 	// Register fixed internal native IDs used by dynamic function objects
 	// (bound functions, Promise resolve/reject, Promise.finally continuation)
@@ -369,7 +365,35 @@ func (vm *VM) initStdlib() error {
 
 func (vm *VM) initFunctionProto() error {
 	fp := vm.arena.GetRoot(arena.RootFunctionProto)
-	if err := vm.setMethod(fp, "call", func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	// Per ES262 20.2.3, Function.prototype is itself a callable non-constructor
+	// function object returning undefined, with own length=0 and name="".
+	fpID := vm.registerInternalNativeID("")
+	vm.arena.SetCellFlags(fp, objFlagNativeFn)
+	if err := vm.objectSetName(fp, slotNativeID, value.Int32(fpID)); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(fp, vm.atoms.length, value.Int32(0), arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(fp, vm.atoms.name, value.StringRef(vm.atoms.empty), arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(fp, "toString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !vm.isCallable(thisVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Function.prototype.toString requires that 'this' be a Function")
+		}
+		off, err := vm.allocString("function () { [native code] }")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(fp, "call", 1, func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		if !vm.isCallable(thisVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Function.prototype.call called on non-function")
+		}
 		var callThis value.Value = value.Undefined()
 		var callArgs []value.Value
 		if len(args) > 0 {
@@ -380,25 +404,71 @@ func (vm *VM) initFunctionProto() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(fp, "apply", func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	if err := vm.setMethodLen(fp, "apply", 2, func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		if !vm.isCallable(thisVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Function.prototype.apply called on non-function")
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		var callThis value.Value = value.Undefined()
 		var callArgs []value.Value
 		if len(args) > 0 {
 			callThis = args[0]
 		}
-		if len(args) > 1 && args[1].IsObject() && vm.arena.CellKindOf(args[1].RefOffset()) == arena.KindArray {
-			arrOff := args[1].RefOffset()
-			n := vm.arena.ArrayLen(arrOff)
-			callArgs = make([]value.Value, n)
-			for i := uint32(0); i < n; i++ {
-				callArgs[i] = vm.arena.ArrayGet(arrOff, i)
+		uCallThis := vm.pinVal(&callThis)
+		defer uCallThis()
+		if len(args) > 1 && !args[1].IsUndefined() && !args[1].IsNull() {
+			argArray := args[1]
+			if !argArray.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "CreateListFromArrayLike called on non-object")
+			}
+			uArr := vm.pinVal(&argArray)
+			defer uArr()
+			if vm.arena.CellKindOf(argArray.RefOffset()) == arena.KindArray {
+				arrOff := argArray.RefOffset()
+				n := vm.arena.ArrayLen(arrOff)
+				callArgs = make([]value.Value, n)
+				for i := uint32(0); i < n; i++ {
+					v := vm.arena.ArrayGet(arrOff, i)
+					if v.IsHole() {
+						v = value.Undefined()
+					}
+					callArgs[i] = v
+				}
+			} else {
+				lenVal, err := vm.getPropertyAtom(argArray, vm.atoms.length)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				lf, err := vm.toNumberVal(lenVal)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				var n uint32
+				if !math.IsNaN(lf) && lf > 0 {
+					if math.IsInf(lf, 1) || lf > 65536 {
+						return value.Undefined(), vm.throwNewError("RangeError", "Too many arguments passed to Function.prototype.apply")
+					}
+					n = uint32(math.Trunc(lf))
+				}
+				callArgs = make([]value.Value, n)
+				for i := uint32(0); i < n; i++ {
+					el, err := vm.getElem(argArray, value.Int32(int32(i)))
+					if err != nil {
+						return value.Undefined(), err
+					}
+					callArgs[i] = el
+				}
 			}
 		}
 		return vm.callValue(thisVal, callThis, callArgs)
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(fp, "bind", func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	if err := vm.setMethodLen(fp, "bind", 1, func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		if !vm.isCallable(thisVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Bind must be called on a function")
+		}
 		savedVals := len(vm.pinnedVals)
 		vm.pinnedVals = append(vm.pinnedVals, &thisVal)
 		bThis := value.Undefined()
@@ -413,13 +483,72 @@ func (vm *VM) initFunctionProto() error {
 		}
 		defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
 
-		boundOff, err := vm.newNativeObject("bound", vm.boundNativeID)
+		// ES262 20.2.3.2 steps 5-11: compute bound length and name from Target.
+		var boundLen int32
+		hasLen, err := vm.objectHasOwn(thisVal, value.StringRef(vm.atoms.length))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if hasLen.AsBool() {
+			tLen, err := vm.getPropertyAtom(thisVal, vm.atoms.length)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if tLen.IsInt32() {
+				l := int(tLen.AsInt32()) - len(rest)
+				if l > 0 {
+					boundLen = int32(l)
+				}
+			} else if tLen.IsNumber() {
+				f := tLen.AsFloat64()
+				if !math.IsNaN(f) {
+					if math.IsInf(f, 1) {
+						boundLen = math.MaxInt32
+					} else if !math.IsInf(f, -1) {
+						l := int(math.Trunc(f)) - len(rest)
+						if l > 0 {
+							boundLen = int32(l)
+						}
+					}
+				}
+			}
+		}
+		tNameVal, err := vm.getPropertyAtom(thisVal, vm.atoms.name)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		boundName := "bound "
+		if tNameVal.IsString() {
+			boundName += vm.arena.ReadString(tNameVal.RefOffset())
+		}
+
+		boundOff, err := vm.newNativeObjectLen(boundName, vm.boundNativeID, boundLen)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		savedOffs := len(vm.pinnedOffs)
 		vm.pinnedOffs = append(vm.pinnedOffs, &boundOff)
 		defer func() { vm.pinnedOffs = vm.pinnedOffs[:savedOffs] }()
+		if err := vm.objectDefineProp(boundOff, vm.atoms.length, value.Int32(boundLen), arena.PropFlagConfigurable); err != nil {
+			return value.Undefined(), err
+		}
+		bNameOff, err := vm.internString(boundName)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.objectDefineProp(boundOff, vm.atoms.name, value.StringRef(bNameOff), arena.PropFlagConfigurable); err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.objectSetName(boundOff, slotFuncName, value.Bool(true)); err != nil {
+			return value.Undefined(), err
+		}
+
+		// Preserve Target's [[Prototype]] per ES262 BoundFunctionCreate.
+		if thisVal.IsObject() {
+			if tp := vm.protoOf(thisVal.RefOffset()); tp != arena.NullOffset {
+				vm.arena.SetObjectProto(boundOff, tp)
+			}
+		}
 
 		if err := vm.objectSetName(boundOff, slotBoundTarget, thisVal); err != nil {
 			return value.Undefined(), err
@@ -448,7 +577,7 @@ func (vm *VM) initFunctionProto() error {
 	// Global `Function` constructor. Dynamic code construction is excluded from
 	// the fail-closed cut-list, so every call returns ErrUnsupportedSyntax: guest
 	// strings are never compiled or evaluated, even through an indirect alias.
-	ctorOff, err := vm.registerNative("Function", func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtor("Function", 1, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		return value.Undefined(), libcm.ErrUnsupportedSyntax
 	})
 	if err != nil {
@@ -463,10 +592,22 @@ func (vm *VM) initFunctionProto() error {
 	if err := vm.objectDefineProp(fp, vm.atoms.constructor, value.ObjectRef(ctorOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return err
 	}
-	if err := vm.objectDefineProp(ctorOff, vm.atoms.length, value.Int32(1), arena.PropFlagLive); err != nil {
+
+	return vm.defineGlobal("Function", value.ObjectRef(ctorOff))
+}
+
+func (vm *VM) defineBuiltinProp(objOff uint32, name string, val value.Value, flags uint32) error {
+	u1 := vm.pinOff(&objOff)
+	defer u1()
+	u2 := vm.pinVal(&val)
+	defer u2()
+	ka, err := vm.internString(name)
+	if err != nil {
 		return err
 	}
-	vm.arena.SetCellFlags(ctorOff, vm.arena.CellFlagsOf(ctorOff)|objFlagFrozen)
+	return vm.objectDefineProp(objOff, ka, val, flags)
+}
 
-	return vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "Function", value.ObjectRef(ctorOff))
+func (vm *VM) defineGlobal(name string, val value.Value) error {
+	return vm.defineBuiltinProp(vm.arena.GetRoot(arena.RootGlobalObject), name, val, arena.PropFlagWritable|arena.PropFlagConfigurable)
 }

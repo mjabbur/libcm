@@ -2,6 +2,8 @@ package vm
 
 import (
 	"math"
+	"math/bits"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 
@@ -18,6 +20,8 @@ const (
 func (vm *VM) initMathNumStdlib() error {
 	// ---- Number.prototype ----
 	np := vm.getWellKnown(wkNumberProto)
+	uNP := vm.pinOff(&np)
+	defer uNP()
 	if err := vm.setMethod(np, "toFixed", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if !thisVal.IsNumber() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toFixed requires a number")
@@ -70,9 +74,114 @@ func (vm *VM) initMathNumStdlib() error {
 	}); err != nil {
 		return err
 	}
+	if err := vm.setMethodLen(np, "toExponential", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsNumber() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toExponential requires that 'this' be a Number")
+		}
+		f := thisVal.AsFloat64()
+		prec := -1
+		if len(args) > 0 && !args[0].IsUndefined() {
+			fd, err := vm.toNumberVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !math.IsNaN(f) && !math.IsInf(f, 0) {
+				d := math.Trunc(fd)
+				if math.IsNaN(d) {
+					d = 0
+				}
+				if d < 0 || d > 100 {
+					return value.Undefined(), vm.throwNewError("RangeError", "toExponential() argument must be between 0 and 100")
+				}
+				prec = int(d)
+			}
+		}
+		var s string
+		if math.IsNaN(f) {
+			s = "NaN"
+		} else if math.IsInf(f, 1) {
+			s = "Infinity"
+		} else if math.IsInf(f, -1) {
+			s = "-Infinity"
+		} else {
+			s = strconv.FormatFloat(f, 'e', prec, 64)
+			if idx := strings.IndexByte(s, 'e'); idx >= 0 && idx+3 < len(s) && s[idx+2] == '0' {
+				s = s[:idx+2] + s[idx+3:]
+			}
+		}
+		off, err := vm.allocString(s)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(np, "toPrecision", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsNumber() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toPrecision requires that 'this' be a Number")
+		}
+		f := thisVal.AsFloat64()
+		if len(args) == 0 || args[0].IsUndefined() {
+			off, err := vm.allocString(formatJSNumber(f))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		pd, err := vm.toNumberVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if math.IsNaN(f) {
+			off, err := vm.allocString("NaN")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		if math.IsInf(f, 1) {
+			off, err := vm.allocString("Infinity")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		if math.IsInf(f, -1) {
+			off, err := vm.allocString("-Infinity")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		p := math.Trunc(pd)
+		if math.IsNaN(p) || p < 1 || p > 100 {
+			return value.Undefined(), vm.throwNewError("RangeError", "toPrecision() argument must be between 1 and 100")
+		}
+		s := strconv.FormatFloat(f, 'g', int(p), 64)
+		off, err := vm.allocString(s)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(np, "toLocaleString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsNumber() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toLocaleString requires that 'this' be a Number")
+		}
+		off, err := vm.allocString(formatJSNumber(thisVal.AsFloat64()))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
 
 	// ---- Number constructor/function + statics ----
-	numCtor, err := vm.registerNative("Number", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	numCtor, err := vm.registerNativeCtor("Number", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Int32(0), nil
 		}
@@ -93,7 +202,12 @@ func (vm *VM) initMathNumStdlib() error {
 	vm.setWellKnown(wkNumberCtor, numCtor)
 	uNum := vm.pinOff(&numCtor)
 	defer uNum()
-	_ = vm.objectSetName(numCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkNumberProto)))
+	if err := vm.objectDefineProp(numCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkNumberProto)), arena.PropFlagLive); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(vm.getWellKnown(wkNumberProto), vm.atoms.constructor, value.ObjectRef(numCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
 	_ = vm.objectSetName(numCtor, "MAX_SAFE_INTEGER", value.Number(jsMaxSafeInteger))
 	_ = vm.objectSetName(numCtor, "MIN_SAFE_INTEGER", value.Number(jsMinSafeInteger))
 	_ = vm.objectSetName(numCtor, "EPSILON", value.Number(jsEpsilon))
@@ -101,7 +215,7 @@ func (vm *VM) initMathNumStdlib() error {
 	_ = vm.objectSetName(numCtor, "POSITIVE_INFINITY", value.Number(math.Inf(1)))
 	_ = vm.objectSetName(numCtor, "NEGATIVE_INFINITY", value.Number(math.Inf(-1)))
 
-	if err := vm.setMethod(numCtor, "isNaN", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(numCtor, "isNaN", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 || !args[0].IsNumber() {
 			return value.Bool(false), nil
 		}
@@ -109,7 +223,7 @@ func (vm *VM) initMathNumStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(numCtor, "isFinite", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(numCtor, "isFinite", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 || !args[0].IsNumber() {
 			return value.Bool(false), nil
 		}
@@ -118,7 +232,7 @@ func (vm *VM) initMathNumStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(numCtor, "isInteger", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(numCtor, "isInteger", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 || !args[0].IsNumber() {
 			return value.Bool(false), nil
 		}
@@ -127,7 +241,7 @@ func (vm *VM) initMathNumStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(numCtor, "isSafeInteger", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(numCtor, "isSafeInteger", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 || !args[0].IsNumber() {
 			return value.Bool(false), nil
 		}
@@ -214,11 +328,38 @@ func (vm *VM) initMathNumStdlib() error {
 		return value.NumberOrInt32(f), nil
 	}
 
-	_ = vm.setMethod(numCtor, "parseInt", parseIntFn)
-	_ = vm.setMethod(numCtor, "parseFloat", parseFloatFn)
+	_ = vm.setMethodLen(numCtor, "parseInt", 2, parseIntFn)
+	_ = vm.setMethodLen(numCtor, "parseFloat", 1, parseFloatFn)
 
 	// ---- Boolean ----
-	boolCtor, err := vm.registerNative("Boolean", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	bp := vm.getWellKnown(wkBooleanProto)
+	uBP := vm.pinOff(&bp)
+	defer uBP()
+	if err := vm.setMethodLen(bp, "toString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsBool() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Boolean.prototype.toString requires that 'this' be a Boolean")
+		}
+		s := "false"
+		if thisVal.AsBool() {
+			s = "true"
+		}
+		off, err := vm.internString(s)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(bp, "valueOf", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsBool() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Boolean.prototype.valueOf requires that 'this' be a Boolean")
+		}
+		return thisVal, nil
+	}); err != nil {
+		return err
+	}
+	boolCtor, err := vm.registerNativeCtor("Boolean", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Bool(false), nil
 		}
@@ -228,7 +369,14 @@ func (vm *VM) initMathNumStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkBooleanCtor, boolCtor)
-	_ = vm.objectSetName(boolCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkBooleanProto)))
+	uBool := vm.pinOff(&boolCtor)
+	defer uBool()
+	if err := vm.objectDefineProp(boolCtor, vm.atoms.prototype, value.ObjectRef(bp), arena.PropFlagLive); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(bp, vm.atoms.constructor, value.ObjectRef(boolCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
 
 	// ---- Math ----
 	mathOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
@@ -240,9 +388,14 @@ func (vm *VM) initMathNumStdlib() error {
 	defer uMath()
 	_ = vm.objectSetName(mathOff, "PI", value.Number(math.Pi))
 	_ = vm.objectSetName(mathOff, "E", value.Number(math.E))
+	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+		if sOff, err := vm.internString("Math"); err == nil {
+			_ = vm.objectDefineProp(mathOff, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
+		}
+	}
 
 	unaryMath := func(name string, fn func(float64) float64) error {
-		return vm.setMethod(mathOff, name, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return vm.setMethodLen(mathOff, name, 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 			if len(args) == 0 {
 				return value.Number(math.NaN()), nil
 			}
@@ -250,12 +403,98 @@ func (vm *VM) initMathNumStdlib() error {
 		})
 	}
 	_ = unaryMath("abs", math.Abs)
+	_ = unaryMath("acos", math.Acos)
+	_ = unaryMath("acosh", math.Acosh)
+	_ = unaryMath("asin", math.Asin)
+	_ = unaryMath("asinh", math.Asinh)
+	_ = unaryMath("atan", math.Atan)
+	_ = unaryMath("atanh", math.Atanh)
+	_ = unaryMath("cbrt", math.Cbrt)
 	_ = unaryMath("ceil", math.Ceil)
-	_ = unaryMath("floor", math.Floor)
-	_ = unaryMath("trunc", math.Trunc)
-	_ = unaryMath("sqrt", math.Sqrt)
-	_ = unaryMath("log", math.Log)
+	_ = unaryMath("clz32", func(f float64) float64 {
+		return float64(bits.LeadingZeros32(vm.toUint32(value.Number(f))))
+	})
+	_ = unaryMath("cos", math.Cos)
+	_ = unaryMath("cosh", math.Cosh)
 	_ = unaryMath("exp", math.Exp)
+	_ = unaryMath("expm1", math.Expm1)
+	_ = unaryMath("floor", math.Floor)
+	_ = unaryMath("fround", func(f float64) float64 {
+		return float64(float32(f))
+	})
+	_ = unaryMath("log", math.Log)
+	_ = unaryMath("log1p", math.Log1p)
+	_ = unaryMath("log10", math.Log10)
+	_ = unaryMath("log2", math.Log2)
+	_ = unaryMath("sin", math.Sin)
+	_ = unaryMath("sinh", math.Sinh)
+	_ = unaryMath("sqrt", math.Sqrt)
+	_ = unaryMath("tan", math.Tan)
+	_ = unaryMath("tanh", math.Tanh)
+	_ = unaryMath("trunc", math.Trunc)
+	_ = vm.setMethodLen(mathOff, "atan2", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) < 2 {
+			return value.Number(math.NaN()), nil
+		}
+		y, err := vm.toNumberVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		x, err := vm.toNumberVal(args[1])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.Number(math.Atan2(y, x)), nil
+	})
+	_ = vm.setMethodLen(mathOff, "hypot", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) == 0 {
+			return value.Int32(0), nil
+		}
+		hasInf := false
+		hasNaN := false
+		var sumSq float64
+		for _, a := range args {
+			f, err := vm.toNumberVal(a)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if math.IsInf(f, 0) {
+				hasInf = true
+			} else if math.IsNaN(f) {
+				hasNaN = true
+			} else {
+				sumSq += f * f
+			}
+		}
+		if hasInf {
+			return value.Number(math.Inf(1)), nil
+		}
+		if hasNaN {
+			return value.Number(math.NaN()), nil
+		}
+		return value.NumberOrInt32(math.Sqrt(sumSq)), nil
+	})
+	_ = vm.setMethodLen(mathOff, "imul", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		var a, b uint32
+		if len(args) > 0 {
+			fa, err := vm.toNumberVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			a = vm.toUint32(value.Number(fa))
+		}
+		if len(args) > 1 {
+			fb, err := vm.toNumberVal(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			b = vm.toUint32(value.Number(fb))
+		}
+		return value.Int32(int32(a * b)), nil
+	})
+	_ = vm.setMethodLen(mathOff, "random", 0, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		return value.Number(rand.Float64()), nil
+	})
 	_ = unaryMath("round", func(f float64) float64 {
 		if math.IsNaN(f) || math.IsInf(f, 0) || f == 0 {
 			return f
@@ -272,13 +511,16 @@ func (vm *VM) initMathNumStdlib() error {
 		}
 		return -1
 	})
-	_ = vm.setMethod(mathOff, "pow", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	_ = unaryMath("f16round", func(f float64) float64 {
+		return float16BitsToFloat64(float64ToFloat16Bits(f))
+	})
+	_ = vm.setMethodLen(mathOff, "pow", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) < 2 {
 			return value.Number(math.NaN()), nil
 		}
 		return value.NumberOrInt32(jsPow(vm.toNumber(args[0]), vm.toNumber(args[1]))), nil
 	})
-	_ = vm.setMethod(mathOff, "min", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	_ = vm.setMethodLen(mathOff, "min", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		res := math.Inf(1)
 		for _, a := range args {
 			f := vm.toNumber(a)
@@ -291,7 +533,7 @@ func (vm *VM) initMathNumStdlib() error {
 		}
 		return value.NumberOrInt32(res), nil
 	})
-	_ = vm.setMethod(mathOff, "max", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	_ = vm.setMethodLen(mathOff, "max", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		res := math.Inf(-1)
 		for _, a := range args {
 			f := vm.toNumber(a)
@@ -307,18 +549,18 @@ func (vm *VM) initMathNumStdlib() error {
 
 	// Attach globals.
 	g := vm.arena.GetRoot(arena.RootGlobalObject)
-	_ = vm.objectSetName(g, "Number", value.ObjectRef(numCtor))
-	_ = vm.objectSetName(g, "Boolean", value.ObjectRef(boolCtor))
-	_ = vm.objectSetName(g, "Math", value.ObjectRef(mathOff))
-	_ = vm.setMethod(g, "parseInt", parseIntFn)
-	_ = vm.setMethod(g, "parseFloat", parseFloatFn)
-	_ = vm.setMethod(g, "isNaN", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	_ = vm.defineGlobal("Number", value.ObjectRef(numCtor))
+	_ = vm.defineGlobal("Boolean", value.ObjectRef(boolCtor))
+	_ = vm.defineGlobal("Math", value.ObjectRef(mathOff))
+	_ = vm.setMethodLen(g, "parseInt", 2, parseIntFn)
+	_ = vm.setMethodLen(g, "parseFloat", 1, parseFloatFn)
+	_ = vm.setMethodLen(g, "isNaN", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Bool(true), nil
 		}
 		return value.Bool(math.IsNaN(vm.toNumber(args[0]))), nil
 	})
-	_ = vm.setMethod(g, "isFinite", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	_ = vm.setMethodLen(g, "isFinite", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Bool(false), nil
 		}

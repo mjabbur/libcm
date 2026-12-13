@@ -352,12 +352,17 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 		_, _, constsOff, _ = vm.arena.FuncTemplateHandles(tmplOff)
 	}
 
+	topThis := value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject))
+	if unit.Module != nil {
+		topThis = value.Undefined()
+	}
+
 	if unit.Main.IsAsync {
 		savedVals := len(vm.pinnedVals)
 		for i := range entryLocals {
 			vm.pinnedVals = append(vm.pinnedVals, &entryLocals[i])
 		}
-		pid, err := vm.startAsyncFrame(unit.Main, protoID, protoBaseID, arena.NullOffset, constsOff, value.Undefined(), nil)
+		pid, err := vm.startAsyncFrame(unit.Main, protoID, protoBaseID, arena.NullOffset, constsOff, topThis, nil)
 		vm.pinnedVals = vm.pinnedVals[:savedVals]
 		if err != nil {
 			return protoID, true, err
@@ -384,7 +389,7 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 		return protoID, true, nil
 	}
 
-	frame, err := vm.initFrame(unit.Main, protoBaseID, arena.NullOffset, constsOff, value.Undefined(), nil, false, value.Undefined())
+	frame, err := vm.initFrame(unit.Main, protoBaseID, arena.NullOffset, constsOff, topThis, nil, false, value.Undefined())
 	if err != nil {
 		return protoID, true, err
 	}
@@ -582,6 +587,51 @@ func (vm *VM) ThrowRangeError(msg string) error {
 
 // ToString converts a Value to its JS string representation without allocating in the arena.
 func (vm *VM) ToString(v value.Value) string {
+	return vm.toStringNoAlloc(v)
+}
+
+// ToStringValue converts a Value to its JS string representation using ECMAScript
+// ToString semantics (invoking Symbol.toPrimitive, toString, and valueOf when applicable).
+func (vm *VM) ToStringValue(v value.Value) (string, error) {
+	return vm.toStringVal(v)
+}
+
+// FormatDiagnostic converts a Value to a human-readable diagnostic string for host
+// harnesses and error reporting without failing on Symbols or plain error-like objects.
+func (vm *VM) FormatDiagnostic(v value.Value) string {
+	if !v.IsObject() {
+		return vm.toStringNoAlloc(v)
+	}
+	if s, err := vm.toStringVal(v); err == nil && s != "" && s != "[object Object]" {
+		return s
+	}
+	off := v.RefOffset()
+	if vm.arena.CellKindOf(off) == arena.KindObject {
+		name := ""
+		if nv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.name); ok && !nv.IsUndefined() {
+			name = vm.toStringNoAlloc(nv)
+		}
+		msg := ""
+		if mv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.message); ok && !mv.IsUndefined() {
+			msg = vm.toStringNoAlloc(mv)
+		}
+		if name != "" || msg != "" {
+			if name == "" {
+				return msg
+			}
+			if msg == "" {
+				return name
+			}
+			return name + ": " + msg
+		}
+		if ctor, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.constructor); ok && ctor.IsObject() {
+			if cn, _, ok := vm.lookupProtoChainEntry(ctor.RefOffset(), vm.atoms.name); ok && !cn.IsUndefined() {
+				if ctorName := vm.toStringNoAlloc(cn); ctorName != "" && ctorName != "Object" {
+					return ctorName
+				}
+			}
+		}
+	}
 	return vm.toStringNoAlloc(v)
 }
 

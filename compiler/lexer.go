@@ -183,6 +183,7 @@ type Token struct {
 	Line                 uint32 // 1-based line number
 	Col                  uint32 // 1-based column number
 	LineTerminatorBefore bool   // true if a line terminator preceded this token
+	Escaped              bool   // true if identifier contained a Unicode escape sequence
 }
 
 const maxTemplateDepth = 32
@@ -369,13 +370,17 @@ func (l *Lexer) Next() (Token, error) {
 	if ch == '#' {
 		l.advance()
 		nextCh := l.peek()
-		if !isIdentStart(nextCh) && !(nextCh >= 0x80 && isUnicodeIdentStart(l.src[l.state.pos:])) {
+		if !isIdentStart(nextCh) && !(nextCh >= 0x80 && isUnicodeIdentStart(l.src[l.state.pos:])) && !(nextCh == '\\' && l.peekAt(1) == 'u') {
 			return Token{}, fmt.Errorf("%w: expected identifier after '#' at line %d:%d", libcm.ErrSyntax, line, col)
 		}
-		tok := l.scanIdent(l.state.pos, line, col, lineTerm)
+		tok, err := l.scanIdent(pos, line, col, lineTerm)
+		if err != nil {
+			return Token{}, err
+		}
 		return Token{
 			Kind:                 TokPrivateIdent,
 			Lit:                  "#" + tok.Lit,
+			Escaped:              tok.Escaped,
 			Pos:                  pos,
 			Line:                 line,
 			Col:                  col,
@@ -384,8 +389,8 @@ func (l *Lexer) Next() (Token, error) {
 	}
 
 	// Identifiers and keywords
-	if isIdentStart(ch) || (ch >= 0x80 && isUnicodeIdentStart(l.src[pos:])) {
-		return l.scanIdent(pos, line, col, lineTerm), nil
+	if isIdentStart(ch) || (ch >= 0x80 && isUnicodeIdentStart(l.src[pos:])) || (ch == '\\' && l.peekAt(1) == 'u') {
+		return l.scanIdent(pos, line, col, lineTerm)
 	}
 
 	// Numeric literals (including .5)
@@ -426,30 +431,132 @@ func (l *Lexer) Next() (Token, error) {
 	return l.scanPunct(pos, line, col, lineTerm)
 }
 
-func (l *Lexer) scanIdent(pos int, line, col uint32, lineTerm bool) Token {
-	start := pos
+func (l *Lexer) scanIdent(tokPos int, line, col uint32, lineTerm bool) (Token, error) {
+	start := l.state.pos
+	hasEscape := false
+	var sb strings.Builder
 	for l.state.pos < len(l.src) {
+		isFirst := l.state.pos == start
 		ch := l.src[l.state.pos]
-		if isIdentPart(ch) {
+		if !isFirst && isIdentPart(ch) {
+			if hasEscape {
+				sb.WriteByte(ch)
+			}
+			l.advance()
+			continue
+		}
+		if isFirst && isIdentStart(ch) {
 			l.advance()
 			continue
 		}
 		if ch >= 0x80 {
 			r, sz := utf8.DecodeRuneInString(l.src[l.state.pos:])
-			if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '$' {
+			valid := isECMAIdentPartRune(r)
+			if isFirst {
+				valid = isECMAIdentStartRune(r)
+			}
+			if valid {
+				if hasEscape {
+					sb.WriteString(l.src[l.state.pos : l.state.pos+sz])
+				}
 				l.state.pos += sz
 				l.state.col++
 				continue
 			}
 		}
+		if ch == '\\' {
+			if !hasEscape {
+				sb.WriteString(l.src[start:l.state.pos])
+				hasEscape = true
+			}
+			l.advance() // consume '\'
+			r, err := l.scanIdentUnicodeEscape(line, col)
+			if err != nil {
+				return Token{}, err
+			}
+			valid := isECMAIdentPartRune(r)
+			if isFirst {
+				valid = isECMAIdentStartRune(r)
+			}
+			if !valid {
+				return Token{}, fmt.Errorf("%w: invalid unicode escape %q in identifier at line %d:%d", libcm.ErrSyntax, r, line, col)
+			}
+			sb.WriteRune(r)
+			continue
+		}
 		break
 	}
-	lit := l.src[start:l.state.pos]
-	kind := TokIdent
-	if kw, ok := keywords[lit]; ok {
-		kind = kw
+	var lit string
+	if hasEscape {
+		lit = sb.String()
+	} else {
+		lit = l.src[start:l.state.pos]
 	}
-	return Token{Kind: kind, Lit: lit, Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}
+	kind := TokIdent
+	// Escaped reserved words cannot become keyword tokens per ECMAScript spec.
+	if !hasEscape {
+		if kw, ok := keywords[lit]; ok {
+			kind = kw
+		}
+	}
+	return Token{
+		Kind:                 kind,
+		Lit:                  lit,
+		Escaped:              hasEscape,
+		Pos:                  tokPos,
+		Line:                 line,
+		Col:                  col,
+		LineTerminatorBefore: lineTerm,
+	}, nil
+}
+
+// scanIdentUnicodeEscape parses `\uXXXX` or `\u{...}` after the leading `\`
+// has already been consumed.
+func (l *Lexer) scanIdentUnicodeEscape(line, col uint32) (rune, error) {
+	if l.peek() != 'u' {
+		return 0, fmt.Errorf("%w: invalid escape sequence in identifier at line %d:%d", libcm.ErrSyntax, line, col)
+	}
+	l.advance() // consume 'u'
+	if l.peek() == '{' {
+		l.advance() // consume '{'
+		var val uint32
+		digits := 0
+		for l.state.pos < len(l.src) {
+			ch := l.peek()
+			if ch == '}' {
+				break
+			}
+			d, ok := hexVal(ch)
+			if !ok {
+				return 0, fmt.Errorf("%w: invalid unicode escape in identifier at line %d:%d", libcm.ErrSyntax, line, col)
+			}
+			val = (val << 4) | d
+			if val > 0x10FFFF {
+				return 0, fmt.Errorf("%w: unicode code point out of range in identifier at line %d:%d", libcm.ErrSyntax, line, col)
+			}
+			digits++
+			l.advance()
+		}
+		if l.peek() != '}' || digits == 0 {
+			return 0, fmt.Errorf("%w: invalid unicode escape in identifier at line %d:%d", libcm.ErrSyntax, line, col)
+		}
+		l.advance() // consume '}'
+		return rune(val), nil
+	}
+
+	if l.state.pos+4 > len(l.src) {
+		return 0, fmt.Errorf("%w: invalid unicode escape in identifier at line %d:%d", libcm.ErrSyntax, line, col)
+	}
+	var val uint32
+	for i := 0; i < 4; i++ {
+		d, ok := hexVal(l.peek())
+		if !ok {
+			return 0, fmt.Errorf("%w: invalid unicode escape in identifier at line %d:%d", libcm.ErrSyntax, line, col)
+		}
+		val = (val << 4) | d
+		l.advance()
+	}
+	return rune(val), nil
 }
 
 func (l *Lexer) scanNumber(pos int, line, col uint32, lineTerm bool) (Token, error) {
@@ -561,7 +668,7 @@ func (l *Lexer) finishNumber(start, pos int, line, col uint32, lineTerm bool) (T
 			LineTerminatorBefore: lineTerm,
 		}, nil
 	}
-	if isIdentStart(l.peek()) {
+	if isIdentStart(l.peek()) || (l.peek() == '\\' && l.peekAt(1) == 'u') || (l.peek() >= 0x80 && isUnicodeIdentStart(l.src[l.state.pos:])) {
 		return Token{}, fmt.Errorf("%w: identifier immediately after number literal at line %d:%d",
 			libcm.ErrSyntax, line, col)
 	}
@@ -986,6 +1093,19 @@ func isHexDigit(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
+func hexVal(b byte) (uint32, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return uint32(b - '0'), true
+	case b >= 'a' && b <= 'f':
+		return uint32(b-'a') + 10, true
+	case b >= 'A' && b <= 'F':
+		return uint32(b-'A') + 10, true
+	default:
+		return 0, false
+	}
+}
+
 func isIdentStart(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
 }
@@ -996,5 +1116,46 @@ func isIdentPart(b byte) bool {
 
 func isUnicodeIdentStart(s string) bool {
 	r, _ := utf8.DecodeRuneInString(s)
-	return unicode.IsLetter(r)
+	return isUnicodeIDStart(r)
+}
+
+func isUnicodeIDStart(r rune) bool {
+	if unicode.Is(unicode.Pattern_Syntax, r) || unicode.Is(unicode.Pattern_White_Space, r) {
+		return false
+	}
+	return unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) || unicode.Is(unicode.Other_ID_Start, r)
+}
+
+func isUnicodeIDContinue(r rune) bool {
+	if unicode.Is(unicode.Pattern_Syntax, r) || unicode.Is(unicode.Pattern_White_Space, r) {
+		return false
+	}
+	return unicode.IsLetter(r) ||
+		unicode.Is(unicode.Nl, r) ||
+		unicode.Is(unicode.Other_ID_Start, r) ||
+		unicode.Is(unicode.Mn, r) ||
+		unicode.Is(unicode.Mc, r) ||
+		unicode.Is(unicode.Nd, r) ||
+		unicode.Is(unicode.Pc, r) ||
+		unicode.Is(unicode.Other_ID_Continue, r)
+}
+
+func isECMAIdentStartRune(r rune) bool {
+	if r == '$' || r == '_' {
+		return true
+	}
+	if r < 0x80 {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+	}
+	return isUnicodeIDStart(r)
+}
+
+func isECMAIdentPartRune(r rune) bool {
+	if r == '$' || r == '_' || r == '\u200C' || r == '\u200D' {
+		return true
+	}
+	if r < 0x80 {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+	}
+	return isUnicodeIDContinue(r)
 }

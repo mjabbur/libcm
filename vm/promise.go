@@ -30,6 +30,7 @@ const (
 	reactAsyncFromSync
 	reactAsyncGenYield
 	reactAsyncGenDelegate
+	reactFromAsync
 )
 
 type promiseCombinator struct {
@@ -747,8 +748,371 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 
 	case reactAsyncGenDelegate:
 		return vm.finishAsyncGenDelegate(r.asyncFrameID, state, val)
+
+	case reactFromAsync:
+		return vm.handleFromAsyncReaction(r.childPID, r.onFulfilled, r.combinatorIdx, state, val)
 	}
 	return nil
+}
+
+const (
+	fromAsyncStepIter uint32 = 0
+	fromAsyncStepMap  uint32 = 1
+	fromAsyncStepElem uint32 = 2
+)
+
+func (vm *VM) arrayFromAsync(args []value.Value) (value.Value, error) {
+	outPID, outPVal, err := vm.newPromise()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uOut := vm.pinVal(&outPVal)
+	defer uOut()
+
+	rejectErr := func(err error) (value.Value, error) {
+		if isFatalVMError(err) {
+			return value.Undefined(), err
+		}
+		var sig jsThrowSignal
+		if errors.As(err, &sig) {
+			vm.rejectPromise(outPID, sig.val)
+			return outPVal, nil
+		}
+		return value.Undefined(), err
+	}
+
+	var mapFn, thisArg value.Value = value.Undefined(), value.Undefined()
+	hasMap := len(args) > 1 && !args[1].IsUndefined()
+	if hasMap {
+		if !vm.isCallable(args[1]) {
+			errObj, err := vm.newErrorObject("TypeError", "Array.fromAsync mapFn is not a function")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			vm.rejectPromise(outPID, errObj)
+			return outPVal, nil
+		}
+		mapFn = args[1]
+	}
+	if len(args) > 2 {
+		thisArg = args[2]
+	}
+	uMap := vm.pinVal(&mapFn)
+	defer uMap()
+	uArg := vm.pinVal(&thisArg)
+	defer uArg()
+
+	if len(args) == 0 || args[0].IsNull() || args[0].IsUndefined() {
+		errObj, err := vm.newErrorObject("TypeError", "Cannot convert undefined or null to object")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		vm.rejectPromise(outPID, errObj)
+		return outPVal, nil
+	}
+	src := args[0]
+	uSrc := vm.pinVal(&src)
+	defer uSrc()
+
+	var iterOrSrc value.Value = src
+	isArrayLike := false
+	var arrayLikeLen int32
+
+	// 1. Check [Symbol.asyncIterator]
+	var usingMethod value.Value = value.Undefined()
+	if asyncSym := vm.getWellKnown(wkSymAsyncIterator); asyncSym != arena.NullOffset {
+		m, err := vm.getPropertyAtom(src, asyncSym)
+		if err != nil {
+			return rejectErr(err)
+		}
+		if !m.IsUndefined() && !m.IsNull() {
+			if !vm.isCallable(m) {
+				errObj, err := vm.newErrorObject("TypeError", "Symbol.asyncIterator is not a function")
+				if err != nil {
+					return value.Undefined(), err
+				}
+				vm.rejectPromise(outPID, errObj)
+				return outPVal, nil
+			}
+			usingMethod = m
+		}
+	}
+	// 2. Fallback to [Symbol.iterator]
+	if usingMethod.IsUndefined() {
+		if syncSym := vm.getWellKnown(wkSymIterator); syncSym != arena.NullOffset {
+			m, err := vm.getPropertyAtom(src, syncSym)
+			if err != nil {
+				return rejectErr(err)
+			}
+			if !m.IsUndefined() && !m.IsNull() {
+				if !vm.isCallable(m) {
+					errObj, err := vm.newErrorObject("TypeError", "Symbol.iterator is not a function")
+					if err != nil {
+						return value.Undefined(), err
+					}
+					vm.rejectPromise(outPID, errObj)
+					return outPVal, nil
+				}
+				usingMethod = m
+			}
+		}
+	}
+
+	if !usingMethod.IsUndefined() {
+		it, err := vm.createAsyncIterator(src)
+		if err != nil {
+			return rejectErr(err)
+		}
+		iterOrSrc = it
+	} else {
+		// 3. Array-like fallback
+		isArrayLike = true
+		lenVal, err := vm.getPropertyAtom(src, vm.atoms.length)
+		if err != nil {
+			return rejectErr(err)
+		}
+		lf, err := vm.toNumberVal(lenVal)
+		if err != nil {
+			return rejectErr(err)
+		}
+		if !(lf <= 0) && lf == lf {
+			if lf > 1e7 {
+				errObj, err := vm.newErrorObject("RangeError", "Invalid array length")
+				if err != nil {
+					return value.Undefined(), err
+				}
+				vm.rejectPromise(outPID, errObj)
+				return outPVal, nil
+			}
+			arrayLikeLen = int32(lf)
+		}
+	}
+	uIOS := vm.pinVal(&iterOrSrc)
+	defer uIOS()
+
+	resArrOff, err := vm.allocArray(4)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uRes := vm.pinOff(&resArrOff)
+	defer uRes()
+
+	stateOff, err := vm.allocArray(7)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uState := vm.pinOff(&stateOff)
+	defer uState()
+	_ = vm.arraySet(stateOff, 0, value.ObjectRef(resArrOff))
+	_ = vm.arraySet(stateOff, 1, iterOrSrc)
+	_ = vm.arraySet(stateOff, 2, mapFn)
+	_ = vm.arraySet(stateOff, 3, thisArg)
+	_ = vm.arraySet(stateOff, 4, value.Bool(isArrayLike))
+	_ = vm.arraySet(stateOff, 5, value.Int32(0))
+	_ = vm.arraySet(stateOff, 6, value.Int32(arrayLikeLen))
+
+	if err := vm.fromAsyncAdvance(outPID, stateOff); err != nil {
+		return rejectErr(err)
+	}
+	return outPVal, nil
+}
+
+func (vm *VM) fromAsyncAdvance(outPID int32, stateOff uint32) error {
+	uState := vm.pinOff(&stateOff)
+	defer uState()
+
+	rejectErr := func(err error) error {
+		if isFatalVMError(err) {
+			return err
+		}
+		var sig jsThrowSignal
+		if errors.As(err, &sig) {
+			vm.rejectPromise(outPID, sig.val)
+			return nil
+		}
+		return err
+	}
+
+	isArrayLike := vm.arena.ArrayGet(stateOff, 4).AsBool()
+	if isArrayLike {
+		idx := vm.arena.ArrayGet(stateOff, 5).AsInt32()
+		arrLen := vm.arena.ArrayGet(stateOff, 6).AsInt32()
+		if idx >= arrLen {
+			resArr := vm.arena.ArrayGet(stateOff, 0)
+			vm.fulfillPromise(outPID, resArr)
+			return nil
+		}
+		src := vm.arena.ArrayGet(stateOff, 1)
+		el, err := vm.getElem(src, value.Int32(idx))
+		if err != nil {
+			return rejectErr(err)
+		}
+		uEl := vm.pinVal(&el)
+		elPID, _, err := vm.promiseResolveValue(el)
+		uEl()
+		if err != nil {
+			return rejectErr(err)
+		}
+		vm.attachReaction(elPID, promiseReaction{
+			kind:          reactFromAsync,
+			childPID:      outPID,
+			onFulfilled:   value.ObjectRef(stateOff),
+			combinatorIdx: fromAsyncStepElem,
+		})
+		return nil
+	}
+
+	iterObj := vm.arena.ArrayGet(stateOff, 1)
+	stepVal, err := vm.asyncIterNext(iterObj)
+	if err != nil {
+		return rejectErr(err)
+	}
+	uStep := vm.pinVal(&stepVal)
+	stepPID, _, err := vm.promiseResolveValue(stepVal)
+	uStep()
+	if err != nil {
+		return rejectErr(err)
+	}
+	vm.attachReaction(stepPID, promiseReaction{
+		kind:          reactFromAsync,
+		childPID:      outPID,
+		onFulfilled:   value.ObjectRef(stateOff),
+		combinatorIdx: fromAsyncStepIter,
+	})
+	return nil
+}
+
+func (vm *VM) fromAsyncCloseIterBestEffort(stateOff uint32) {
+	if vm.arena.ArrayGet(stateOff, 4).AsBool() {
+		return
+	}
+	iterObj := vm.arena.ArrayGet(stateOff, 1)
+	if !iterObj.IsObject() {
+		return
+	}
+	uIt := vm.pinVal(&iterObj)
+	defer uIt()
+	if vm.isAsyncFromSyncIter(iterObj) {
+		syncIter, _ := vm.objectGetName(iterObj.RefOffset(), slotIterTarget)
+		if syncIter.IsObject() {
+			retFn, err := vm.getProp(syncIter, "return")
+			if err == nil && vm.isCallable(retFn) {
+				_, _ = vm.callValue(retFn, syncIter, nil)
+			}
+		}
+		return
+	}
+	retFn, err := vm.getProp(iterObj, "return")
+	if err == nil && vm.isCallable(retFn) {
+		_, _ = vm.callValue(retFn, iterObj, nil)
+	}
+}
+
+func (vm *VM) handleFromAsyncReaction(outPID int32, stateVal value.Value, step uint32, state promiseState, val value.Value) error {
+	if !stateVal.IsObject() {
+		return nil
+	}
+	stateOff := stateVal.RefOffset()
+	uState := vm.pinOff(&stateOff)
+	defer uState()
+	uVal := vm.pinVal(&val)
+	defer uVal()
+
+	rejectErr := func(err error, closeIter bool) error {
+		if isFatalVMError(err) {
+			return err
+		}
+		var sig jsThrowSignal
+		if errors.As(err, &sig) {
+			if closeIter {
+				vm.fromAsyncCloseIterBestEffort(stateOff)
+			}
+			vm.rejectPromise(outPID, sig.val)
+			return nil
+		}
+		return err
+	}
+
+	if state == promiseRejected {
+		if step == fromAsyncStepMap {
+			vm.fromAsyncCloseIterBestEffort(stateOff)
+		}
+		vm.rejectPromise(outPID, val)
+		return nil
+	}
+
+	pushAndContinue := func(item value.Value) error {
+		uItem := vm.pinVal(&item)
+		defer uItem()
+		resArrOff := vm.arena.ArrayGet(stateOff, 0).RefOffset()
+		idx := vm.arena.ArrayGet(stateOff, 5).AsInt32()
+		if err := vm.arraySet(resArrOff, uint32(idx), item); err != nil {
+			return err
+		}
+		if err := vm.arraySet(stateOff, 5, value.Int32(idx+1)); err != nil {
+			return err
+		}
+		return vm.fromAsyncAdvance(outPID, stateOff)
+	}
+
+	if step == fromAsyncStepMap {
+		return pushAndContinue(val)
+	}
+
+	var itemVal value.Value
+	if step == fromAsyncStepIter {
+		if !val.IsObject() {
+			errObj, err := vm.newErrorObject("TypeError", "Iterator result is not an object")
+			if err != nil {
+				return err
+			}
+			vm.rejectPromise(outPID, errObj)
+			return nil
+		}
+		doneVal, err := vm.getProp(val, "done")
+		if err != nil {
+			return rejectErr(err, false)
+		}
+		if vm.isTruthy(doneVal) {
+			resArr := vm.arena.ArrayGet(stateOff, 0)
+			vm.fulfillPromise(outPID, resArr)
+			return nil
+		}
+		itemVal, err = vm.getProp(val, "value")
+		if err != nil {
+			return rejectErr(err, false)
+		}
+	} else {
+		// fromAsyncStepElem
+		itemVal = val
+	}
+
+	mapFn := vm.arena.ArrayGet(stateOff, 2)
+	if !mapFn.IsUndefined() {
+		uItem := vm.pinVal(&itemVal)
+		thisArg := vm.arena.ArrayGet(stateOff, 3)
+		idx := vm.arena.ArrayGet(stateOff, 5)
+		mapped, err := vm.callValue(mapFn, thisArg, []value.Value{itemVal, idx})
+		uItem()
+		if err != nil {
+			return rejectErr(err, true)
+		}
+		uMap := vm.pinVal(&mapped)
+		mapPID, _, err := vm.promiseResolveValue(mapped)
+		uMap()
+		if err != nil {
+			return rejectErr(err, true)
+		}
+		vm.attachReaction(mapPID, promiseReaction{
+			kind:          reactFromAsync,
+			childPID:      outPID,
+			onFulfilled:   value.ObjectRef(stateOff),
+			combinatorIdx: fromAsyncStepMap,
+		})
+		return nil
+	}
+
+	return pushAndContinue(itemVal)
 }
 
 // attachFinallyContinuation awaits finPID; if finPID fulfills, settles childPID with
@@ -800,7 +1164,7 @@ func (vm *VM) initPromiseStdlib() error {
 	defer uProto()
 
 	// Promise.prototype.then(onFulfilled, onRejected)
-	if err := vm.setMethod(proto, "then", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(proto, "then", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		pid, ok := vm.getPromiseID(thisVal)
 		if !ok {
 			return value.Undefined(), vm.throwNewError("TypeError", "Promise.prototype.then called on non-Promise")
@@ -834,7 +1198,7 @@ func (vm *VM) initPromiseStdlib() error {
 	}
 
 	// Promise.prototype.catch(onRejected)
-	if err := vm.setMethod(proto, "catch", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(proto, "catch", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		pid, ok := vm.getPromiseID(thisVal)
 		if !ok {
 			return value.Undefined(), vm.throwNewError("TypeError", "Promise.prototype.catch called on non-Promise")
@@ -862,7 +1226,7 @@ func (vm *VM) initPromiseStdlib() error {
 	}
 
 	// Promise.prototype.finally(onFinally)
-	if err := vm.setMethod(proto, "finally", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(proto, "finally", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		pid, ok := vm.getPromiseID(thisVal)
 		if !ok {
 			return value.Undefined(), vm.throwNewError("TypeError", "Promise.prototype.finally called on non-Promise")
@@ -889,7 +1253,7 @@ func (vm *VM) initPromiseStdlib() error {
 	}
 
 	// Promise constructor: new Promise(executor)
-	ctorOff, err := vm.registerNative("Promise", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtor("Promise", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor Promise requires 'new'")
 		}
@@ -938,15 +1302,31 @@ func (vm *VM) initPromiseStdlib() error {
 	uCtor := vm.pinOff(&ctorOff)
 	defer uCtor()
 
-	if err := vm.objectSetName(ctorOff, "prototype", value.ObjectRef(vm.getWellKnown(wkPromiseProto))); err != nil {
+	if err := vm.objectDefineProp(ctorOff, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkPromiseProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.getWellKnown(wkPromiseProto), "constructor", value.ObjectRef(ctorOff)); err != nil {
+	if err := vm.objectDefineProp(vm.getWellKnown(wkPromiseProto), vm.atoms.constructor, value.ObjectRef(ctorOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+		uTag := vm.pinOff(&tagSym)
+		sOff, err := vm.internString("Promise")
+		if err != nil {
+			uTag()
+			return err
+		}
+		err = vm.objectDefineProp(vm.getWellKnown(wkPromiseProto), tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
+		uTag()
+		if err != nil {
+			return err
+		}
+	}
+	if err := vm.defineSpeciesGetter(ctorOff); err != nil {
 		return err
 	}
 
 	// Promise.resolve(value)
-	if err := vm.setMethod(ctorOff, "resolve", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "resolve", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		val := value.Undefined()
 		if len(args) > 0 {
 			val = args[0]
@@ -958,7 +1338,7 @@ func (vm *VM) initPromiseStdlib() error {
 	}
 
 	// Promise.reject(reason)
-	if err := vm.setMethod(ctorOff, "reject", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "reject", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		reason := value.Undefined()
 		if len(args) > 0 {
 			reason = args[0]
@@ -976,35 +1356,35 @@ func (vm *VM) initPromiseStdlib() error {
 	}
 
 	// Promise.all(iterable)
-	if err := vm.setMethod(ctorOff, "all", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "all", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.promiseCombinatorCall(args, reactAll)
 	}); err != nil {
 		return err
 	}
 
 	// Promise.allSettled(iterable)
-	if err := vm.setMethod(ctorOff, "allSettled", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "allSettled", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.promiseCombinatorCall(args, reactAllSettled)
 	}); err != nil {
 		return err
 	}
 
 	// Promise.race(iterable)
-	if err := vm.setMethod(ctorOff, "race", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "race", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.promiseCombinatorCall(args, reactRace)
 	}); err != nil {
 		return err
 	}
 
 	// Promise.any(iterable)
-	if err := vm.setMethod(ctorOff, "any", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "any", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.promiseCombinatorCall(args, reactAny)
 	}); err != nil {
 		return err
 	}
 
 	vm.setWellKnown(wkPromiseCtor, ctorOff)
-	return vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "Promise", value.ObjectRef(ctorOff))
+	return vm.defineGlobal("Promise", value.ObjectRef(ctorOff))
 }
 
 func (vm *VM) promiseCombinatorCall(args []value.Value, kind reactionKind) (value.Value, error) {

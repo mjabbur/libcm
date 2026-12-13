@@ -166,6 +166,26 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 	}
 
 	if kind == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
+		// Unwrap bound function wrapper before constructing.
+		if target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); hasBound {
+			if !vm.isConstructor(target) {
+				return value.Undefined(), vm.throwNewError("TypeError", "function is not a constructor")
+			}
+			bArgsVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundArgs)
+			var combined []value.Value
+			if bArgsVal.IsObject() && vm.arena.CellKindOf(bArgsVal.RefOffset()) == arena.KindArray {
+				bn := vm.arena.ArrayLen(bArgsVal.RefOffset())
+				combined = make([]value.Value, 0, int(bn)+len(args))
+				for i := uint32(0); i < bn; i++ {
+					combined = append(combined, vm.arena.ArrayGet(bArgsVal.RefOffset(), i))
+				}
+			}
+			combined = append(combined, args...)
+			if newTarget == callee {
+				newTarget = target
+			}
+			return vm.constructValue(target, newTarget, combined)
+		}
 		// Native super constructor (e.g. `class MyError extends Error` or `class MyArray extends Array`).
 		nidVal, ok := vm.arena.ObjectGet(off, vm.atoms.slotNativeID)
 		if !ok || !nidVal.IsInt32() {
@@ -175,7 +195,14 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 		if nid < 0 || nid >= len(vm.natives) {
 			return value.Undefined(), vm.throwNewError("TypeError", "unknown native constructor")
 		}
-		res, err := vm.natives[nid].fn(vm, value.Undefined(), args, true)
+		if !vm.natives[nid].isCtor {
+			return value.Undefined(), vm.throwNewError("TypeError", fmt.Sprintf("%s is not a constructor", vm.natives[nid].name))
+		}
+		callThis := value.Undefined()
+		if newTarget.IsObject() {
+			callThis = newTarget
+		}
+		res, err := vm.natives[nid].fn(vm, callThis, args, true)
 		if err != nil {
 			return value.Undefined(), err
 		}

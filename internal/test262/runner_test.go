@@ -1,9 +1,12 @@
 package test262
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -409,5 +412,80 @@ func TestOptionsFromEnv(t *testing.T) {
 	opts, _ = OptionsFromEnv()
 	if opts.Workers <= 0 || opts.Limit != 0 {
 		t.Fatalf("opts = %+v", opts)
+	}
+}
+
+func TestDoneArgIsErrorStringAndObjectTruthiness(t *testing.T) {
+	// Non-empty falsy-looking strings and objects returning "" must still count as errors.
+	strVal := value.StringRef(1)
+	if msg, isErr := doneArgIsError(func(value.Value) string { return "false" }, strVal); !isErr || msg != "false" {
+		t.Fatalf(`doneArgIsError("false") = (%q, %v), want ("false", true)`, msg, isErr)
+	}
+	if msg, isErr := doneArgIsError(func(value.Value) string { return "0" }, strVal); !isErr || msg != "0" {
+		t.Fatalf(`doneArgIsError("0") = (%q, %v), want ("0", true)`, msg, isErr)
+	}
+	if msg, isErr := doneArgIsError(func(value.Value) string { return "" }, value.ObjectRef(0)); !isErr || msg != "[object Object]" {
+		t.Fatalf(`doneArgIsError(obj -> "") = (%q, %v), want ("[object Object]", true)`, msg, isErr)
+	}
+}
+
+func TestRunnerDoneUnwrapsTest262ErrorObjects(t *testing.T) {
+	dir := t.TempDir()
+	harnessDir := filepath.Join(dir, "harness")
+	testDir := filepath.Join(dir, "test", "built-ins", "Async")
+	if err := os.MkdirAll(harnessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(testDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staJS := `function Test262Error(message) { this.message = message || ""; }
+Test262Error.prototype.toString = function () { return "Test262Error: " + this.message; };`
+	if err := os.WriteFile(filepath.Join(harnessDir, "sta.js"), []byte(staJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(harnessDir, "assert.js"), []byte("function assert(x) { if (!x) throw new Test262Error('assert failed'); }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTest := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(testDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTest("reject-t262.js", "/*---\nflags: [async]\n---*/\nPromise.reject(new Test262Error('expected failure')).then($DONE, $DONE);\n")
+	writeTest("reject-obj-msg.js", "/*---\nflags: [async]\n---*/\nPromise.reject({ name: 'CustomErr', message: 'boom' }).then($DONE, $DONE);\n")
+	writeTest("reject-null-proto.js", "/*---\nflags: [async]\n---*/\nconst o = Object.create(null); o.message = 'null-proto'; Promise.reject(o).then($DONE, $DONE);\n")
+	writeTest("sync-t262.js", "/*---\n---*/\nthrow new Test262Error('sync assertion');\n")
+
+	runner, err := NewRunner(Options{Root: dir, Workers: 1})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	report, err := runner.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	if report.Executed != 4 || report.Failed != 4 {
+		t.Fatalf("report = %+v", report)
+	}
+	sigs := make(map[string]int)
+	for _, cl := range report.TopFailures() {
+		sigs[cl.Signature] = cl.Count
+		if strings.Contains(cl.Signature, "[object Object]") {
+			t.Fatalf("unexpected [object Object] signature: %+v", cl)
+		}
+	}
+	wantSigs := []string{
+		"async:$DONE(Test262Error: expected failure)",
+		"async:$DONE(CustomErr: boom)",
+		"async:$DONE(null-proto)",
+		"assert:sync assertion",
+	}
+	for _, want := range wantSigs {
+		if sigs[want] != 1 {
+			t.Fatalf("missing expected signature %q in %+v", want, sigs)
+		}
 	}
 }

@@ -1852,7 +1852,7 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 			}
 			return vm.throwNewError("TypeError", fmt.Sprintf("Class constructor %s cannot be invoked without 'new'", name))
 		}
-		if isNew && (proto.IsArrow || proto.IsAsync || proto.IsGenerator) {
+		if isNew && (proto.IsArrow || proto.IsAsync || proto.IsGenerator || proto.IsMethod) {
 			return vm.throwNewError("TypeError", "function is not a constructor")
 		}
 		_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
@@ -1932,7 +1932,7 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 
 	if kind == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
 		savedVals := len(vm.pinnedVals)
-		vm.pinnedVals = append(vm.pinnedVals, &callee, &thisVal)
+		vm.pinnedVals = append(vm.pinnedVals, &callee, &thisVal, &newTarget)
 		for i := range args {
 			vm.pinnedVals = append(vm.pinnedVals, &args[i])
 		}
@@ -1948,6 +1948,9 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 		}
 		// Check bound function wrapper.
 		if target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); hasBound {
+			if isNew && !vm.isConstructor(target) {
+				return vm.throwNewError("TypeError", "function is not a constructor")
+			}
 			bThis, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundThis)
 			bArgsVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundArgs)
 			var combined []value.Value
@@ -1959,7 +1962,15 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 				}
 			}
 			combined = append(combined, args...)
-			return vm.invokeCallable(target, bThis, combined, isNew)
+			nt := newTarget
+			if isNew && (nt.IsUndefined() || nt == callee) {
+				nt = target
+			}
+			return vm.invokeCallableWithNewTarget(target, bThis, nt, combined, isNew)
+		}
+
+		if isNew && !vm.natives[nid].isCtor {
+			return vm.throwNewError("TypeError", fmt.Sprintf("%s is not a constructor", vm.natives[nid].name))
 		}
 
 		if res, handled, err := vm.invokePromiseInternalNative(int32(nid), off, args); handled {
@@ -1970,9 +1981,33 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 			return nil
 		}
 
-		res, err := vm.natives[nid].fn(vm, thisVal, args, isNew)
+		callThis := thisVal
+		if isNew {
+			if newTarget.IsObject() {
+				callThis = newTarget
+			} else {
+				callThis = callee
+			}
+		}
+		res, err := vm.natives[nid].fn(vm, callThis, args, isNew)
 		if err != nil {
 			return err
+		}
+		if isNew && res.IsObject() && newTarget.IsObject() && newTarget != callee {
+			uRes := vm.pinVal(&res)
+			pv, err := vm.getPropertyAtom(newTarget, vm.atoms.prototype)
+			uRes()
+			if err != nil {
+				return err
+			}
+			if pv.IsObject() {
+				switch vm.arena.CellKindOf(res.RefOffset()) {
+				case arena.KindObject:
+					vm.arena.SetObjectProto(res.RefOffset(), pv.RefOffset())
+				case arena.KindArray:
+					vm.arena.SetArrayProto(res.RefOffset(), pv.RefOffset())
+				}
+			}
 		}
 		vm.stack = append(vm.stack, res)
 		return nil
@@ -2286,19 +2321,14 @@ func (vm *VM) toStringNoAlloc(v value.Value) string {
 			if fl&objFlagNativeFn != 0 {
 				return "function () { [native code] }"
 			}
-			if fl&objFlagError != 0 {
-				name := "Error"
-				msg := ""
-				if nv, ok := vm.objectGetName(off, "name"); ok {
-					name = vm.toStringNoAlloc(nv)
+			if fl&objFlagError != 0 || vm.hasProtoInChain(off, vm.arena.GetRoot(arena.RootErrorProto)) {
+				return vm.errorToStringNoAlloc(off)
+			}
+			if fl&objFlagDate != 0 {
+				if s, err := vm.dateToISOString(off); err == nil {
+					return s
 				}
-				if mv, ok := vm.objectGetName(off, "message"); ok {
-					msg = vm.toStringNoAlloc(mv)
-				}
-				if msg == "" {
-					return name
-				}
-				return name + ": " + msg
+				return "Invalid Date"
 			}
 			if fl&objFlagRegExp != 0 {
 				src, _ := vm.objectGetName(off, slotRegexSource)
@@ -2309,6 +2339,38 @@ func (vm *VM) toStringNoAlloc(v value.Value) string {
 		}
 	}
 	return ""
+}
+
+func (vm *VM) hasProtoInChain(off, targetProto uint32) bool {
+	if targetProto == arena.NullOffset {
+		return false
+	}
+	cur := vm.protoOf(off)
+	for steps := 0; cur != arena.NullOffset && steps < 64; steps++ {
+		if cur == targetProto {
+			return true
+		}
+		cur = vm.protoOf(cur)
+	}
+	return false
+}
+
+func (vm *VM) errorToStringNoAlloc(off uint32) string {
+	name := "Error"
+	if nv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.name); ok && !nv.IsUndefined() {
+		name = vm.toStringNoAlloc(nv)
+	}
+	msg := ""
+	if mv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.message); ok && !mv.IsUndefined() {
+		msg = vm.toStringNoAlloc(mv)
+	}
+	if name == "" {
+		return msg
+	}
+	if msg == "" {
+		return name
+	}
+	return name + ": " + msg
 }
 
 func (vm *VM) toPrimitive(v value.Value, hint string) (value.Value, error) {
@@ -2343,7 +2405,33 @@ func (vm *VM) toPrimitive(v value.Value, hint string) (value.Value, error) {
 			return res, nil
 		}
 	}
-	return v, nil
+	// ES §7.1.1.1 OrdinaryToPrimitive(input, hint)
+	methodNames := [2]string{"valueOf", "toString"}
+	if hint == "string" {
+		methodNames = [2]string{"toString", "valueOf"}
+	}
+	for _, name := range methodNames {
+		atom, err := vm.internString(name)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		method, err := vm.getPropertyAtom(v, atom)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if vm.isCallable(method) {
+			uM := vm.pinVal(&method)
+			res, err := vm.callValue(method, v, nil)
+			uM()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !res.IsObject() {
+				return res, nil
+			}
+		}
+	}
+	return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert object to primitive value")
 }
 
 func (vm *VM) toNumberVal(v value.Value) (float64, error) {
@@ -2844,13 +2932,20 @@ func (vm *VM) opIn(lhs, rhs value.Value) (bool, error) {
 		if ck == arena.KindProxy {
 			return vm.proxyHas(cur, vm.keyAtomToValue(keyAtom))
 		}
-		if ck == arena.KindArray && vm.arena.CellKindOf(keyAtom) == arena.KindString {
-			keyStr := vm.arena.ReadString(keyAtom)
-			if keyStr == "length" {
+		if ck == arena.KindArray {
+			if vm.arena.ArrayPropTable(cur) != arena.NullOffset && vm.arena.ObjectHas(cur, keyAtom) {
 				return true, nil
 			}
-			if idx, ok := parseArrayIndex(keyStr); ok && idx < vm.arena.ArrayLen(cur) {
-				return true, nil
+			if vm.arena.CellKindOf(keyAtom) == arena.KindString {
+				keyStr := vm.arena.ReadString(keyAtom)
+				if keyStr == "length" {
+					return true, nil
+				}
+				if idx, ok := parseArrayIndex(keyStr); ok {
+					if _, has := vm.arena.ArrayHasDenseElem(cur, idx); has {
+						return true, nil
+					}
+				}
 			}
 		}
 		if (ck == arena.KindObject || ck == arena.KindClosure) && vm.arena.ObjectHas(cur, keyAtom) {
@@ -2950,7 +3045,7 @@ func (vm *VM) lookupProtoChainWithReceiver(proto uint32, keyAtom uint32, receive
 		if ck == arena.KindProxy {
 			return vm.proxyGet(proto, vm.keyAtomToValue(keyAtom), receiver)
 		}
-		if ck == arena.KindObject || ck == arena.KindClosure {
+		if ck == arena.KindObject || ck == arena.KindClosure || (ck == arena.KindArray && vm.arena.ArrayPropTable(proto) != arena.NullOffset) {
 			if v, fl, ok := vm.arena.ObjectGetEntry(proto, keyAtom); ok {
 				return vm.resolvePropEntry(receiver, v, fl)
 			}
@@ -2963,7 +3058,7 @@ func (vm *VM) lookupProtoChainWithReceiver(proto uint32, keyAtom uint32, receive
 func (vm *VM) lookupProtoChainEntry(proto uint32, keyAtom uint32) (value.Value, uint32, bool) {
 	for steps := 0; proto != arena.NullOffset && steps < 64; steps++ {
 		ck := vm.arena.CellKindOf(proto)
-		if ck == arena.KindObject || ck == arena.KindClosure {
+		if ck == arena.KindObject || ck == arena.KindClosure || (ck == arena.KindArray && vm.arena.ArrayPropTable(proto) != arena.NullOffset) {
 			if v, fl, ok := vm.arena.ObjectGetEntry(proto, keyAtom); ok {
 				return v, fl, true
 			}
@@ -2971,6 +3066,82 @@ func (vm *VM) lookupProtoChainEntry(proto uint32, keyAtom uint32) (value.Value, 
 		proto = vm.protoOf(proto)
 	}
 	return value.Undefined(), 0, false
+}
+
+func (vm *VM) closureOwnNameAtom(clOff uint32) uint32 {
+	tmplOff, _, _ := vm.arena.ClosureHandles(clOff)
+	nameAtom, _, _, _ := vm.arena.FuncTemplateHandles(tmplOff)
+	if nameAtom == arena.NullOffset {
+		return vm.atoms.empty
+	}
+	s := vm.arena.ReadString(nameAtom)
+	if s == "<arrow>" || s == "<method>" || s == "<accessor>" {
+		return vm.atoms.empty
+	}
+	return nameAtom
+}
+
+// ensureClosureMeta lazily materializes own `length` and `name` properties on
+// a KindClosure or native function KindObject with ES262 descriptor
+// {writable: false, enumerable: false, configurable: true}.
+// Safe across GC: pins clOff and returns the (possibly moved) offset.
+func (vm *VM) ensureClosureMeta(clOff uint32) (uint32, error) {
+	ck := vm.arena.CellKindOf(clOff)
+	if ck == arena.KindObject {
+		if (vm.arena.CellFlagsOf(clOff) & objFlagNativeFn) == 0 {
+			return clOff, nil
+		}
+		if _, ok := vm.objectGetName(clOff, slotFuncName); ok {
+			return clOff, nil
+		}
+		nidVal, ok := vm.arena.ObjectGet(clOff, vm.atoms.slotNativeID)
+		if !ok || !nidVal.IsInt32() {
+			return clOff, nil
+		}
+		nid := int(nidVal.AsInt32())
+		if nid < 0 || nid >= len(vm.natives) {
+			return clOff, nil
+		}
+		uCl := vm.pinOff(&clOff)
+		defer uCl()
+		entry := vm.natives[nid]
+		if !vm.arena.ObjectHas(clOff, vm.atoms.length) {
+			if err := vm.objectDefineProp(clOff, vm.atoms.length, value.Int32(entry.length), arena.PropFlagConfigurable); err != nil {
+				return clOff, err
+			}
+		}
+		if !vm.arena.ObjectHas(clOff, vm.atoms.name) {
+			nameOff, err := vm.internString(entry.name)
+			if err != nil {
+				return clOff, err
+			}
+			if err := vm.objectDefineProp(clOff, vm.atoms.name, value.StringRef(nameOff), arena.PropFlagConfigurable); err != nil {
+				return clOff, err
+			}
+		}
+		if err := vm.objectSetName(clOff, slotFuncName, value.Bool(true)); err != nil {
+			return clOff, err
+		}
+		return clOff, nil
+	}
+	if (vm.arena.CellFlagsOf(clOff) & closureFlagMetaInit) != 0 {
+		return clOff, nil
+	}
+	uCl := vm.pinOff(&clOff)
+	defer uCl()
+	tmplOff, _, _ := vm.arena.ClosureHandles(clOff)
+	proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+	nameAtom := vm.closureOwnNameAtom(clOff)
+	uName := vm.pinOff(&nameAtom)
+	defer uName()
+	if err := vm.objectDefineProp(clOff, vm.atoms.length, value.Int32(int32(proto.ExpectedArgs)), arena.PropFlagConfigurable); err != nil {
+		return clOff, err
+	}
+	if err := vm.objectDefineProp(clOff, vm.atoms.name, value.StringRef(nameAtom), arena.PropFlagConfigurable); err != nil {
+		return clOff, err
+	}
+	vm.arena.SetCellFlags(clOff, vm.arena.CellFlagsOf(clOff)|closureFlagMetaInit)
+	return clOff, nil
 }
 
 func (vm *VM) getPropertyAtom(obj value.Value, keyAtom uint32) (value.Value, error) {
@@ -3029,6 +3200,11 @@ func (vm *VM) getPropertyAtomWithReceiver(obj value.Value, keyAtom uint32, recei
 		return vm.proxyGet(off, vm.keyAtomToValue(keyAtom), receiver)
 
 	case arena.KindArray:
+		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
+			if v, fl, ok := vm.arena.ObjectGetEntry(off, keyAtom); ok {
+				return vm.resolvePropEntry(receiver, v, fl)
+			}
+		}
 		if isSymKey {
 			if keyAtom == vm.getWellKnown(wkSymIsConcatSpreadable) {
 				fl := vm.arena.CellFlagsOf(off)
@@ -3041,7 +3217,9 @@ func (vm *VM) getPropertyAtomWithReceiver(obj value.Value, keyAtom uint32, recei
 				return value.Int32(int32(vm.arena.ArrayLen(off))), nil
 			}
 			if idx, ok := vm.arena.StringParseArrayIndex(keyAtom); ok {
-				return vm.arena.ArrayGet(off, idx), nil
+				if v, has := vm.arena.ArrayHasDenseElem(off, idx); has {
+					return v, nil
+				}
 			}
 		}
 		return vm.lookupProtoChainWithReceiver(vm.arena.ArrayProto(off), keyAtom, receiver)
@@ -3051,26 +3229,27 @@ func (vm *VM) getPropertyAtomWithReceiver(obj value.Value, keyAtom uint32, recei
 			return vm.resolvePropEntry(receiver, v, fl)
 		}
 		if !isSymKey {
-			if keyAtom == vm.atoms.length {
-				tmplOff, _, _ := vm.arena.ClosureHandles(off)
-				proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
-				return value.Int32(int32(proto.ParamCount)), nil
-			}
-			if keyAtom == vm.atoms.name {
-				tmplOff, _, _ := vm.arena.ClosureHandles(off)
-				nameAtom, _, _, _ := vm.arena.FuncTemplateHandles(tmplOff)
-				if nameAtom != arena.NullOffset {
-					return value.StringRef(nameAtom), nil
+			if (vm.arena.CellFlagsOf(off) & closureFlagMetaInit) == 0 {
+				if keyAtom == vm.atoms.length {
+					tmplOff, _, _ := vm.arena.ClosureHandles(off)
+					proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+					return value.Int32(int32(proto.ExpectedArgs)), nil
 				}
-				return value.StringRef(vm.atoms.empty), nil
+				if keyAtom == vm.atoms.name {
+					return value.StringRef(vm.closureOwnNameAtom(off)), nil
+				}
 			}
 			if keyAtom == vm.atoms.prototype {
 				tmplOff, _, _ := vm.arena.ClosureHandles(off)
 				proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
-				if !proto.IsArrow && !proto.IsAsync {
-					// Lazily create default .prototype object for regular functions.
+				if !proto.IsArrow && !proto.IsAsync && (!proto.IsMethod || proto.IsGenerator) {
+					// Lazily create default .prototype object for regular/generator functions.
+					protoBase := vm.arena.GetRoot(arena.RootObjectProto)
+					if proto.IsGenerator {
+						protoBase = vm.getWellKnown(wkGeneratorProto)
+					}
 					uObj := vm.pinVal(&obj)
-					pObj, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+					pObj, err := vm.allocObject(protoBase)
 					uObj()
 					if err != nil {
 						return value.Undefined(), err
@@ -3135,6 +3314,23 @@ func (vm *VM) getPropertyAtomWithReceiver(obj value.Value, keyAtom uint32, recei
 		if v, pFl, ok := vm.arena.ObjectGetEntry(off, keyAtom); ok {
 			return vm.resolvePropEntry(receiver, v, pFl)
 		}
+		if !isSymKey && (fl&objFlagNativeFn) != 0 && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
+			if _, hasMeta := vm.objectGetName(off, slotFuncName); !hasMeta {
+				if nidVal, ok := vm.arena.ObjectGet(off, vm.atoms.slotNativeID); ok && nidVal.IsInt32() {
+					nid := int(nidVal.AsInt32())
+					if nid >= 0 && nid < len(vm.natives) {
+						if keyAtom == vm.atoms.length {
+							return value.Int32(vm.natives[nid].length), nil
+						}
+						nameOff, err := vm.internString(vm.natives[nid].name)
+						if err != nil {
+							return value.Undefined(), err
+						}
+						return value.StringRef(nameOff), nil
+					}
+				}
+			}
+		}
 		return vm.lookupProtoChainWithReceiver(vm.arena.ObjectProto(off), keyAtom, receiver)
 	}
 	return value.Undefined(), nil
@@ -3152,7 +3348,11 @@ func (vm *VM) getElem(obj, key value.Value) (value.Value, error) {
 				off := obj.RefOffset()
 				switch vm.arena.CellKindOf(off) {
 				case arena.KindArray:
-					return vm.arena.ArrayGet(off, uint32(n)), nil
+					if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+						if v, has := vm.arena.ArrayHasDenseElem(off, uint32(n)); has {
+							return v, nil
+						}
+					}
 				case arena.KindObject:
 					if (vm.arena.CellFlagsOf(off) & objFlagTypedArray) != 0 {
 						return vm.typedArrayGetElem(off, uint32(n)), nil
@@ -3204,6 +3404,19 @@ func (vm *VM) setPropertyAtom(obj value.Value, keyAtom uint32, val value.Value) 
 	}
 	switch vm.arena.CellKindOf(off) {
 	case arena.KindObject, arena.KindClosure:
+		if (vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
+			uO := vm.pinVal(&obj)
+			uK := vm.pinOff(&keyAtom)
+			uV := vm.pinVal(&val)
+			var err error
+			off, err = vm.ensureClosureMeta(off)
+			uV()
+			uK()
+			uO()
+			if err != nil {
+				return err
+			}
+		}
 		if (vm.arena.CellFlagsOf(off)&objFlagTypedArray) != 0 && vm.arena.CellKindOf(keyAtom) == arena.KindString {
 			if idx, ok := vm.arena.StringParseArrayIndex(keyAtom); ok {
 				vm.typedArraySetElem(off, idx, val)
@@ -3259,6 +3472,25 @@ func (vm *VM) setPropertyAtom(obj value.Value, keyAtom uint32, val value.Value) 
 		}
 		return vm.objectSet(obj.RefOffset(), keyAtom, val)
 	case arena.KindArray:
+		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
+			if curVal, curFl, exists := vm.arena.ObjectGetEntry(off, keyAtom); exists {
+				if (curFl & arena.PropFlagAccessor) != 0 {
+					var setter uint32
+					if curVal.IsInternal() {
+						_, setter = vm.arena.AccessorHandles(curVal.RefOffset())
+					}
+					if setter == arena.NullOffset {
+						return vm.throwNewError("TypeError", fmt.Sprintf("Cannot set property %s which has only a getter", vm.keyAtomLabel(keyAtom)))
+					}
+					_, err := vm.callValue(value.ObjectRef(setter), obj, []value.Value{val})
+					return err
+				}
+				if (curFl & arena.PropFlagWritable) == 0 {
+					return vm.throwNewError("TypeError", fmt.Sprintf("Cannot assign to read only property '%s'", vm.keyAtomLabel(keyAtom)))
+				}
+				return vm.objectDefineProp(off, keyAtom, val, curFl)
+			}
+		}
 		if vm.arena.CellKindOf(keyAtom) == arena.KindSymbol {
 			if keyAtom == vm.getWellKnown(wkSymIsConcatSpreadable) {
 				fl := vm.arena.CellFlagsOf(off)
@@ -3273,33 +3505,55 @@ func (vm *VM) setPropertyAtom(obj value.Value, keyAtom uint32, val value.Value) 
 					}
 				}
 				vm.arena.SetCellFlags(off, fl)
+				return nil
 			}
-			return nil
+			if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
+				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", vm.keyAtomLabel(keyAtom)))
+			}
+			return vm.objectSet(off, keyAtom, val)
 		}
 		keyStr := vm.arena.ReadString(keyAtom)
 		if keyStr == "length" {
-			f := vm.toNumber(val)
-			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f || f >= math.MaxUint32 {
+			f, err := vm.toNumberVal(val)
+			if err != nil {
+				return err
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f || f >= float64(math.MaxUint32) {
 				return vm.throwNewError("RangeError", "Invalid array length")
+			}
+			if (vm.arena.CellFlagsOf(off) & arrFlagLengthNonWritable) != 0 {
+				return vm.throwNewError("TypeError", "Cannot assign to read only property 'length'")
 			}
 			newLen := uint32(f)
 			curLen := vm.arena.ArrayLen(off)
 			if newLen < curLen {
-				vm.arena.SetArrayLen(off, newLen)
-			} else if newLen > curLen {
-				if err := vm.arraySet(off, newLen-1, value.Hole()); err != nil {
-					return err
+				if !vm.arrayShrinkLength(off, newLen) {
+					return vm.throwNewError("TypeError", "Cannot redefine non-configurable property")
 				}
+			} else if newLen > curLen {
+				vm.arena.SetArrayLen(off, newLen)
 			}
 			return nil
 		}
 		if idx, ok := parseArrayIndex(keyStr); ok {
-			if idx >= vm.arena.ArrayLen(off) && (vm.arena.CellFlagsOf(off)&arrFlagNonExtensible) != 0 {
-				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", keyStr))
+			if idx >= vm.arena.ArrayLen(off) {
+				if (vm.arena.CellFlagsOf(off) & arrFlagLengthNonWritable) != 0 {
+					return vm.throwNewError("TypeError", "Cannot add property, array length is not writable")
+				}
+				if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
+					return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", keyStr))
+				}
+			} else if _, has := vm.arena.ArrayHasDenseElem(off, idx); !has {
+				if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
+					return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", keyStr))
+				}
 			}
 			return vm.arraySet(off, idx, val)
 		}
-		return nil
+		if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", keyStr))
+		}
+		return vm.objectSet(off, keyAtom, val)
 	}
 	return nil
 }
@@ -3320,6 +3574,21 @@ func (vm *VM) setPropertyAtomBool(obj value.Value, keyAtom uint32, val, receiver
 	}
 	switch vm.arena.CellKindOf(off) {
 	case arena.KindObject, arena.KindClosure:
+		if (vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
+			uO := vm.pinVal(&obj)
+			uK := vm.pinOff(&keyAtom)
+			uV := vm.pinVal(&val)
+			uR := vm.pinVal(&receiver)
+			var err error
+			off, err = vm.ensureClosureMeta(off)
+			uR()
+			uV()
+			uK()
+			uO()
+			if err != nil {
+				return false, err
+			}
+		}
 		if (vm.arena.CellFlagsOf(off)&objFlagTypedArray) != 0 && vm.arena.CellKindOf(keyAtom) == arena.KindString {
 			if idx, ok := vm.arena.StringParseArrayIndex(keyAtom); ok {
 				vm.typedArraySetElem(off, idx, val)
@@ -3449,33 +3718,70 @@ func (vm *VM) setPropertyAtomBool(obj value.Value, keyAtom uint32, val, receiver
 		}
 		return true, vm.objectSet(receiver.RefOffset(), keyAtom, val)
 	case arena.KindArray:
+		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
+			if curVal, curFl, exists := vm.arena.ObjectGetEntry(off, keyAtom); exists {
+				if (curFl & arena.PropFlagAccessor) != 0 {
+					var setter uint32
+					if curVal.IsInternal() {
+						_, setter = vm.arena.AccessorHandles(curVal.RefOffset())
+					}
+					if setter == arena.NullOffset {
+						return false, nil
+					}
+					_, err := vm.callValue(value.ObjectRef(setter), receiver, []value.Value{val})
+					return err == nil, err
+				}
+				if (curFl & arena.PropFlagWritable) == 0 {
+					return false, nil
+				}
+				return true, vm.objectDefineProp(off, keyAtom, val, curFl)
+			}
+		}
 		if vm.arena.CellKindOf(keyAtom) == arena.KindSymbol {
-			return false, nil
+			if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
+				return false, nil
+			}
+			return true, vm.objectSet(off, keyAtom, val)
 		}
 		keyStr := vm.arena.ReadString(keyAtom)
 		if keyStr == "length" {
-			f := vm.toNumber(val)
-			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f || f >= math.MaxUint32 {
+			f, err := vm.toNumberVal(val)
+			if err != nil {
+				return false, err
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f || f >= float64(math.MaxUint32) {
 				return false, vm.throwNewError("RangeError", "Invalid array length")
+			}
+			if (vm.arena.CellFlagsOf(off) & arrFlagLengthNonWritable) != 0 {
+				return false, nil
 			}
 			newLen := uint32(f)
 			curLen := vm.arena.ArrayLen(off)
 			if newLen < curLen {
-				vm.arena.SetArrayLen(off, newLen)
-			} else if newLen > curLen {
-				if err := vm.arraySet(off, newLen-1, value.Hole()); err != nil {
-					return false, err
+				if !vm.arrayShrinkLength(off, newLen) {
+					return false, nil
 				}
+			} else if newLen > curLen {
+				vm.arena.SetArrayLen(off, newLen)
 			}
 			return true, nil
 		}
 		if idx, ok := parseArrayIndex(keyStr); ok {
-			if idx >= vm.arena.ArrayLen(off) && (vm.arena.CellFlagsOf(off)&arrFlagNonExtensible) != 0 {
-				return false, nil
+			if idx >= vm.arena.ArrayLen(off) {
+				if (vm.arena.CellFlagsOf(off) & (arrFlagNonExtensible | arrFlagLengthNonWritable)) != 0 {
+					return false, nil
+				}
+			} else if _, has := vm.arena.ArrayHasDenseElem(off, idx); !has {
+				if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
+					return false, nil
+				}
 			}
 			return true, vm.arraySet(off, idx, val)
 		}
-		return false, nil
+		if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
+			return false, nil
+		}
+		return true, vm.objectSet(off, keyAtom, val)
 	}
 	return false, nil
 }
@@ -3504,10 +3810,9 @@ func (vm *VM) setElem(obj, key, val value.Value) error {
 		if n >= 0 {
 			switch vm.arena.CellKindOf(off) {
 			case arena.KindArray:
-				if uint32(n) >= vm.arena.ArrayLen(off) && (vm.arena.CellFlagsOf(off)&arrFlagNonExtensible) != 0 {
-					return vm.throwNewError("TypeError", "Cannot add property, object is not extensible")
+				if vm.arena.ArrayPropTable(off) == arena.NullOffset && (vm.arena.CellFlagsOf(off)&(arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 {
+					return vm.arraySet(off, uint32(n), val)
 				}
-				return vm.arraySet(off, uint32(n), val)
 			case arena.KindObject:
 				if (vm.arena.CellFlagsOf(off) & objFlagTypedArray) != 0 {
 					vm.typedArraySetElem(off, uint32(n), val)
@@ -3553,6 +3858,15 @@ func (vm *VM) deletePropertyAtom(obj value.Value, keyAtom uint32) (bool, error) 
 	}
 	switch vm.arena.CellKindOf(off) {
 	case arena.KindObject, arena.KindClosure:
+		if (vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
+			uK := vm.pinOff(&keyAtom)
+			var err error
+			off, err = vm.ensureClosureMeta(off)
+			uK()
+			if err != nil {
+				return false, err
+			}
+		}
 		if _, fl, ok := vm.arena.ObjectGetEntry(off, keyAtom); ok {
 			if (fl & arena.PropFlagConfigurable) == 0 {
 				return false, vm.throwNewError("TypeError", fmt.Sprintf("Cannot delete property '%s'", vm.keyAtomLabel(keyAtom)))
@@ -3561,9 +3875,20 @@ func (vm *VM) deletePropertyAtom(obj value.Value, keyAtom uint32) (bool, error) 
 		}
 		return true, nil
 	case arena.KindArray:
+		if keyAtom == vm.atoms.length {
+			return false, vm.throwNewError("TypeError", "Cannot delete property 'length'")
+		}
+		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
+			if _, fl, ok := vm.arena.ObjectGetEntry(off, keyAtom); ok {
+				if (fl & arena.PropFlagConfigurable) == 0 {
+					return false, vm.throwNewError("TypeError", fmt.Sprintf("Cannot delete property '%s'", vm.keyAtomLabel(keyAtom)))
+				}
+				vm.arena.ObjectDelete(off, keyAtom)
+			}
+		}
 		if vm.arena.CellKindOf(keyAtom) == arena.KindString {
 			if idx, ok := parseArrayIndex(vm.arena.ReadString(keyAtom)); ok && idx < vm.arena.ArrayLen(off) {
-				return true, vm.arraySet(off, idx, value.Hole())
+				vm.arena.ArrayClearDenseElem(off, idx)
 			}
 		}
 		return true, nil
@@ -3653,7 +3978,14 @@ func (vm *VM) newIteratorObject(kind int32, target value.Value, idx int32, extra
 	defer uT()
 	uE := vm.pinVal(&extra)
 	defer uE()
-	objOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	proto := vm.getWellKnown(wkIteratorProto)
+	if kind == iterKindAsyncFromSync {
+		proto = vm.getWellKnown(wkAsyncIteratorProto)
+	}
+	if proto == arena.NullOffset {
+		proto = vm.arena.GetRoot(arena.RootObjectProto)
+	}
+	objOff, err := vm.allocObject(proto)
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -3674,7 +4006,150 @@ func (vm *VM) newIteratorObject(kind int32, target value.Value, idx int32, extra
 			return value.Undefined(), err
 		}
 	}
+	nextWK := wkIterNextFn
+	if kind == iterKindAsyncFromSync {
+		nextWK = wkAsyncIterNextFn
+	}
+	if nextOff := vm.getWellKnown(nextWK); nextOff != arena.NullOffset {
+		nextAtom, err := vm.internString("next")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.objectDefineProp(objOff, nextAtom, value.ObjectRef(nextOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return value.Undefined(), err
+		}
+	}
+	switch kind {
+	case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop, iterKindIterFlatMap, iterKindCustom:
+		if retOff := vm.getWellKnown(wkIterReturnFn); retOff != arena.NullOffset {
+			retAtom, err := vm.internString("return")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if err := vm.objectDefineProp(objOff, retAtom, value.ObjectRef(retOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+				return value.Undefined(), err
+			}
+		}
+	}
 	return value.ObjectRef(objOff), nil
+}
+
+func (vm *VM) iterStepRaw(iterVal value.Value) (value.Value, bool, error) {
+	if !iterVal.IsObject() {
+		return value.Undefined(), true, vm.throwNewError("TypeError", "Iterator is not an object")
+	}
+	uIt := vm.pinVal(&iterVal)
+	defer uIt()
+	off := iterVal.RefOffset()
+	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
+		kv, _ := vm.objectGetName(off, slotIterKind)
+		if kv.AsInt32() != iterKindCustom {
+			return vm.iterNext(iterVal)
+		}
+		target, _ := vm.objectGetName(off, slotIterTarget)
+		iterVal = target
+	}
+	nextFn, err := vm.getProp(iterVal, "next")
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if !vm.isCallable(nextFn) {
+		return value.Undefined(), true, vm.throwNewError("TypeError", "Iterator .next is not a function")
+	}
+	resObj, err := vm.callValue(nextFn, iterVal, nil)
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if !resObj.IsObject() {
+		return value.Undefined(), true, vm.throwNewError("TypeError", "Iterator result is not an object")
+	}
+	uR := vm.pinVal(&resObj)
+	defer uR()
+	doneVal, err := vm.getProp(resObj, "done")
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if vm.isTruthy(doneVal) {
+		return value.Undefined(), true, nil
+	}
+	vVal, err := vm.getProp(resObj, "value")
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	return vVal, false, nil
+}
+
+func (vm *VM) iterCloseBestEffort(iterVal value.Value) {
+	if !iterVal.IsObject() {
+		return
+	}
+	uIt := vm.pinVal(&iterVal)
+	defer uIt()
+	off := iterVal.RefOffset()
+	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
+		kv, _ := vm.objectGetName(off, slotIterKind)
+		switch kv.AsInt32() {
+		case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop, iterKindIterFlatMap:
+			_, _ = vm.iterHelperReturn(iterVal)
+			return
+		case iterKindCustom:
+			target, _ := vm.objectGetName(off, slotIterTarget)
+			iterVal = target
+		}
+	}
+	retFn, err := vm.getProp(iterVal, "return")
+	if err == nil && vm.isCallable(retFn) {
+		_, _ = vm.callValue(retFn, iterVal, nil)
+	}
+}
+
+func (vm *VM) iterHelperReturn(itVal value.Value) (value.Value, error) {
+	if !itVal.IsObject() || (vm.arena.CellFlagsOf(itVal.RefOffset())&objFlagIter) == 0 {
+		return value.Undefined(), vm.throwNewError("TypeError", "Iterator helper return called on incompatible receiver")
+	}
+	uIt := vm.pinVal(&itVal)
+	defer uIt()
+	off := itVal.RefOffset()
+	kindVal, _ := vm.objectGetName(off, slotIterKind)
+	idxVal, _ := vm.objectGetName(off, slotIterIndex)
+	target, _ := vm.objectGetName(off, slotIterTarget)
+	extra, _ := vm.objectGetName(off, slotIterExtra)
+	uT := vm.pinVal(&target)
+	defer uT()
+	uE := vm.pinVal(&extra)
+	defer uE()
+
+	if kindVal.AsInt32() == iterKindCustom {
+		if target.IsObject() {
+			retFn, err := vm.getProp(target, "return")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !retFn.IsUndefined() && !retFn.IsNull() {
+				if !vm.isCallable(retFn) {
+					return value.Undefined(), vm.throwNewError("TypeError", "Iterator .return is not a function")
+				}
+				return vm.callValue(retFn, target, nil)
+			}
+		}
+		return vm.makeIterResult(value.Undefined(), true)
+	}
+
+	if idxVal.AsInt32() >= 0 {
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+		if kindVal.AsInt32() == iterKindIterFlatMap && extra.IsObject() && vm.arena.CellKindOf(extra.RefOffset()) == arena.KindArray {
+			inner := vm.arena.ArrayGet(extra.RefOffset(), 1)
+			if inner.IsObject() {
+				vm.iterCloseBestEffort(inner)
+			}
+		}
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+		if target.IsObject() {
+			vm.iterCloseBestEffort(target)
+		}
+	}
+	return vm.makeIterResult(value.Undefined(), true)
 }
 
 func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
@@ -3688,6 +4163,9 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 	target, _ := vm.objectGetName(off, slotIterTarget)
 	idxVal, _ := vm.objectGetName(off, slotIterIndex)
 	idx := idxVal.AsInt32()
+	if idx < 0 {
+		return value.Undefined(), true, nil
+	}
 
 	switch kindVal.AsInt32() {
 	case iterKindArray, iterKindKeysArray, iterKindMatchAll:
@@ -3699,10 +4177,80 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			return value.Undefined(), true, nil
 		}
 		v := vm.arena.ArrayGet(target.RefOffset(), uint32(idx))
+		if v.IsHole() {
+			v = value.Undefined()
+		}
 		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
 			return value.Undefined(), true, err
 		}
 		return v, false, nil
+
+	case iterKindArrayKeys:
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		var arrLen int32
+		if target.IsObject() && vm.arena.CellKindOf(target.RefOffset()) == arena.KindArray {
+			arrLen = int32(vm.arena.ArrayLen(target.RefOffset()))
+		} else {
+			lenVal, err := vm.getPropertyAtom(target, vm.atoms.length)
+			if err != nil {
+				return value.Undefined(), true, err
+			}
+			arrLen = vm.toInt32(lenVal)
+		}
+		if arrLen < 0 || idx >= arrLen {
+			return value.Undefined(), true, nil
+		}
+		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
+			return value.Undefined(), true, err
+		}
+		return value.Int32(idx), false, nil
+
+	case iterKindArrayEntries:
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		isArr := target.IsObject() && vm.arena.CellKindOf(target.RefOffset()) == arena.KindArray
+		var arrLen int32
+		if isArr {
+			arrLen = int32(vm.arena.ArrayLen(target.RefOffset()))
+		} else {
+			lenVal, err := vm.getPropertyAtom(target, vm.atoms.length)
+			if err != nil {
+				return value.Undefined(), true, err
+			}
+			arrLen = vm.toInt32(lenVal)
+		}
+		if arrLen < 0 || idx >= arrLen {
+			return value.Undefined(), true, nil
+		}
+		var el value.Value
+		if isArr {
+			el = vm.arena.ArrayGet(target.RefOffset(), uint32(idx))
+			if el.IsHole() {
+				el = value.Undefined()
+			}
+		} else {
+			var err error
+			el, err = vm.getElem(target, value.Int32(idx))
+			if err != nil {
+				return value.Undefined(), true, err
+			}
+		}
+		uEl := vm.pinVal(&el)
+		pairOff, err := vm.allocArray(2)
+		uEl()
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		uP := vm.pinOff(&pairOff)
+		_ = vm.arraySet(pairOff, 0, value.Int32(idx))
+		_ = vm.arraySet(pairOff, 1, el)
+		err = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1))
+		uP()
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		return value.ObjectRef(pairOff), false, nil
 
 	case iterKindArrayLike:
 		uTarget := vm.pinVal(&target)
@@ -3727,6 +4275,9 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		return v, false, nil
 
 	case iterKindString:
+		if !target.IsString() {
+			return value.Undefined(), true, nil
+		}
 		s := vm.arena.ReadString(target.RefOffset())
 		if int(idx) >= len(s) {
 			return value.Undefined(), true, nil
@@ -3748,7 +4299,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		}
 		vaOff := entriesVal.RefOffset()
 		vaLen := int32(vm.arena.ValueArrayLen(vaOff))
-		for idx < vaLen {
+		for idx+1 < vaLen {
 			k := vm.arena.ValueArrayGet(vaOff, uint32(idx))
 			v := vm.arena.ValueArrayGet(vaOff, uint32(idx+1))
 			idx += 2
@@ -3846,6 +4397,232 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			return value.Undefined(), true, err
 		}
 		return v, false, nil
+
+	case iterKindTypedArrayKeys:
+		taLen := vm.typedArrayLen(target.RefOffset())
+		if idx >= taLen {
+			return value.Undefined(), true, nil
+		}
+		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
+			return value.Undefined(), true, err
+		}
+		return value.Int32(idx), false, nil
+
+	case iterKindTypedArrayEntries:
+		taLen := vm.typedArrayLen(target.RefOffset())
+		if idx >= taLen {
+			return value.Undefined(), true, nil
+		}
+		v := vm.typedArrayGetElem(target.RefOffset(), uint32(idx))
+		uV := vm.pinVal(&v)
+		pairOff, err := vm.allocArray(2)
+		uV()
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		uP := vm.pinOff(&pairOff)
+		_ = vm.arraySet(pairOff, 0, value.Int32(idx))
+		_ = vm.arraySet(pairOff, 1, v)
+		err = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1))
+		uP()
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		return value.ObjectRef(pairOff), false, nil
+
+	case iterKindIterMap:
+		if idx < 0 || !target.IsObject() {
+			return value.Undefined(), true, nil
+		}
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		mapper, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		uM := vm.pinVal(&mapper)
+		defer uM()
+		v, done, err := vm.iterStepRaw(target)
+		if err != nil {
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+			return value.Undefined(), true, err
+		}
+		if done {
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+			return value.Undefined(), true, nil
+		}
+		uV := vm.pinVal(&v)
+		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
+			uV()
+			return value.Undefined(), true, err
+		}
+		res, err := vm.callValue(mapper, value.Undefined(), []value.Value{v, value.Int32(idx)})
+		uV()
+		if err != nil {
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+			vm.iterCloseBestEffort(target)
+			return value.Undefined(), true, err
+		}
+		return res, false, nil
+
+	case iterKindIterFilter:
+		if idx < 0 || !target.IsObject() {
+			return value.Undefined(), true, nil
+		}
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		pred, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		uP := vm.pinVal(&pred)
+		defer uP()
+		cur := idx
+		for {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), true, err
+			}
+			v, done, err := vm.iterStepRaw(target)
+			if err != nil {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				return value.Undefined(), true, err
+			}
+			if done {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				return value.Undefined(), true, nil
+			}
+			uV := vm.pinVal(&v)
+			okVal, err := vm.callValue(pred, value.Undefined(), []value.Value{v, value.Int32(cur)})
+			uV()
+			cur++
+			if err != nil {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				vm.iterCloseBestEffort(target)
+				return value.Undefined(), true, err
+			}
+			if vm.isTruthy(okVal) {
+				uVRet := vm.pinVal(&v)
+				err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(cur))
+				uVRet()
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+				return v, false, nil
+			}
+		}
+
+	case iterKindIterTake:
+		if idx < 0 || !target.IsObject() {
+			return value.Undefined(), true, nil
+		}
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		remVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		rem := remVal.AsFloat64()
+		if rem <= 0 {
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+			vm.iterCloseBestEffort(target)
+			return value.Undefined(), true, nil
+		}
+		if !math.IsInf(rem, 1) {
+			if err := vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Number(rem-1)); err != nil {
+				return value.Undefined(), true, err
+			}
+		}
+		v, done, err := vm.iterStepRaw(target)
+		if err != nil || done {
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+			return value.Undefined(), true, err
+		}
+		return v, false, nil
+
+	case iterKindIterDrop:
+		if idx < 0 || !target.IsObject() {
+			return value.Undefined(), true, nil
+		}
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		remVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		rem := remVal.AsFloat64()
+		for rem > 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), true, err
+			}
+			_, done, err := vm.iterStepRaw(target)
+			if err != nil || done {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				return value.Undefined(), true, err
+			}
+			if !math.IsInf(rem, 1) {
+				rem--
+			}
+		}
+		if err := vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Number(0)); err != nil {
+			return value.Undefined(), true, err
+		}
+		v, done, err := vm.iterStepRaw(target)
+		if err != nil || done {
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+			return value.Undefined(), true, err
+		}
+		return v, false, nil
+
+	case iterKindIterFlatMap:
+		if idx < 0 || !target.IsObject() {
+			return value.Undefined(), true, nil
+		}
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		stateArrVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		if !stateArrVal.IsObject() || vm.arena.CellKindOf(stateArrVal.RefOffset()) != arena.KindArray {
+			return value.Undefined(), true, nil
+		}
+		uState := vm.pinVal(&stateArrVal)
+		defer uState()
+		cur := idx
+		for {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), true, err
+			}
+			inner := vm.arena.ArrayGet(stateArrVal.RefOffset(), 1)
+			if !inner.IsUndefined() {
+				iv, idone, ierr := vm.iterStepRaw(inner)
+				if ierr != nil {
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+					_ = vm.arraySet(stateArrVal.RefOffset(), 1, value.Undefined())
+					vm.iterCloseBestEffort(target)
+					return value.Undefined(), true, ierr
+				}
+				if !idone {
+					return iv, false, nil
+				}
+				_ = vm.arraySet(stateArrVal.RefOffset(), 1, value.Undefined())
+			}
+			v, done, err := vm.iterStepRaw(target)
+			if err != nil || done {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				return value.Undefined(), true, err
+			}
+			mapper := vm.arena.ArrayGet(stateArrVal.RefOffset(), 0)
+			uM := vm.pinVal(&mapper)
+			mapped, err := vm.callValue(mapper, value.Undefined(), []value.Value{v, value.Int32(cur)})
+			uM()
+			cur++
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(cur))
+			if err != nil {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				vm.iterCloseBestEffort(target)
+				return value.Undefined(), true, err
+			}
+			uMapped := vm.pinVal(&mapped)
+			var innerIter value.Value
+			if mapped.IsObject() {
+				innerIter, err = vm.createIterator(mapped)
+			} else {
+				err = vm.throwNewError("TypeError", "Iterator.prototype.flatMap mapper must return an iterable")
+			}
+			uMapped()
+			if err != nil {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				vm.iterCloseBestEffort(target)
+				return value.Undefined(), true, err
+			}
+			_ = vm.arraySet(stateArrVal.RefOffset(), 1, innerIter)
+		}
 
 	case iterKindURLParamsEntries, iterKindURLParamsKeys, iterKindURLParamsValues:
 		pv, ok := vm.objectGetName(target.RefOffset(), slotURLParams)

@@ -396,6 +396,7 @@ func (a *Arena) traceCell(off uint32, markOff func(uint32), markVal func(value.V
 	case KindArray:
 		markOff(a.getU32(off + arrProtoOff))
 		markOff(a.getU32(off + arrElemsOff))
+		markOff(a.getU32(off + arrPropTableOff))
 	case KindBoxCell:
 		markVal(a.getVal(off + boxValOff))
 	case KindFuncTemplate:
@@ -478,6 +479,7 @@ func (a *Arena) updateCell(off uint32, remap func(uint32) uint32, remapVal func(
 	case KindArray:
 		a.putU32(off+arrProtoOff, remap(a.getU32(off+arrProtoOff)))
 		a.putU32(off+arrElemsOff, remap(a.getU32(off+arrElemsOff)))
+		a.putU32(off+arrPropTableOff, remap(a.getU32(off+arrPropTableOff)))
 	case KindBoxCell:
 		a.putVal(off+boxValOff, remapVal(a.getVal(off+boxValOff)))
 	case KindFuncTemplate:

@@ -172,6 +172,8 @@ func (vm *VM) newURLSearchParams(pairs []string, ownerURL value.Value) (uint32, 
 
 func (vm *VM) initURLSearchParamsStdlib() error {
 	p := vm.getWellKnown(wkURLSearchParamsProto)
+	uP := vm.pinOff(&p)
+	defer uP()
 
 	if err := vm.setGetter(p, "size", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		if !vm.isURLSearchParams(thisVal) {
@@ -425,7 +427,7 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		return err
 	}
 
-	ctorOff, err := vm.registerNative("URLSearchParams", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtor("URLSearchParams", 0, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor URLSearchParams requires 'new'")
 		}
@@ -586,6 +588,8 @@ func (vm *VM) urlSave(thisVal value.Value, u *url.URL) error {
 
 func (vm *VM) initURLStdlib() error {
 	up := vm.getWellKnown(wkURLProto)
+	uUP := vm.pinOff(&up)
+	defer uUP()
 
 	strGetter := func(name string, extract func(*url.URL) string) error {
 		return vm.setGetter(up, name, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
@@ -794,7 +798,7 @@ func (vm *VM) initURLStdlib() error {
 		return err
 	}
 
-	ctorOff, err := vm.registerNative("URL", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtor("URL", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor URL requires 'new'")
 		}

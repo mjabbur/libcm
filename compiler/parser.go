@@ -108,8 +108,10 @@ type parser struct {
 	cfStack    []*cfEntry
 	tempSeq    int
 	classStack []*classContext
-	superStack []superContext
-	module     *ModuleMeta
+	superStack  []superContext
+	module      *ModuleMeta
+	inParams    bool
+	inFieldInit bool
 }
 
 func (p *parser) pushCF(e *cfEntry) {
@@ -191,6 +193,49 @@ func (p *parser) isIdentOrKeyword() bool {
 	return p.cur.Kind == TokIdent || p.cur.Kind.IsKeyword()
 }
 
+// isContextual reports whether p.cur is an unescaped identifier matching kw.
+func (p *parser) isContextual(kw string) bool {
+	return p.cur.Kind == TokIdent && !p.cur.Escaped && p.cur.Lit == kw
+}
+
+var strictReservedWords = map[string]struct{}{
+	"implements": {},
+	"interface":  {},
+	"package":    {},
+	"private":    {},
+	"protected":  {},
+	"public":     {},
+	"static":     {},
+}
+
+func isStrictBindingForbidden(name string) bool {
+	return name == "eval" || name == "arguments"
+}
+
+// isValidIdent reports whether p.cur is a valid ECMAScript Identifier
+// (i.e. TokIdent whose decoded name is not a ReservedWord or strict-mode FutureReservedWord).
+func (p *parser) isValidIdent() bool {
+	if p.cur.Kind != TokIdent {
+		return false
+	}
+	if p.cur.Escaped {
+		if _, isKW := keywords[p.cur.Lit]; isKW {
+			return false
+		}
+	}
+	if _, isStrictRW := strictReservedWords[p.cur.Lit]; isStrictRW {
+		return false
+	}
+	return true
+}
+
+func (p *parser) requireValidIdent() error {
+	if !p.isValidIdent() {
+		return p.syntaxErr(fmt.Sprintf("unexpected reserved word %q", p.cur.Lit))
+	}
+	return nil
+}
+
 func (p *parser) consumeOptionalSemi() error {
 	if p.cur.Kind == TokSemi {
 		return p.advance()
@@ -233,16 +278,40 @@ func (p *parser) newTempName() string {
 }
 
 func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, error) {
+	if isStrictBindingForbidden(name) {
+		return nil, p.syntaxErr(fmt.Sprintf("unexpected %q in strict mode", name))
+	}
 	targetScopeID := scopeID
 	if kind == varVar {
+		// Check enclosing lexical scopes within the same function for conflicting
+		// let/const/class/block-function declarations (ES Early Error: VarDeclaredNames
+		// must not overlap LexicallyDeclaredNames of enclosing blocks), and record
+		// varCrossed so subsequent lexical declarations in those blocks are also caught.
+		for sid := scopeID; sid > 0; sid = p.fn.scopes[sid].parentID {
+			s := p.fn.scopes[sid]
+			if existing, ok := s.decls[name]; ok {
+				if existing.kind == varLet || existing.kind == varConst || existing.kind == varFunc {
+					return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
+				}
+			}
+			if s.varCrossed == nil {
+				s.varCrossed = make(map[string]struct{})
+			}
+			s.varCrossed[name] = struct{}{}
+		}
 		targetScopeID = 0 // hoist var to enclosing function scope
 	}
 	sc := p.fn.scopes[targetScopeID]
+	if targetScopeID > 0 && (kind == varLet || kind == varConst || kind == varFunc) {
+		if _, crossed := sc.varCrossed[name]; crossed {
+			return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
+		}
+	}
 	if existing, ok := sc.decls[name]; ok {
-		if kind == varVar && existing.kind == varVar {
+		if kind == varVar && (existing.kind == varVar || existing.kind == varParam) {
 			return existing, nil
 		}
-		if kind == varFunc && (existing.kind == varFunc || existing.kind == varVar) {
+		if kind == varFunc && targetScopeID == 0 && (existing.kind == varFunc || existing.kind == varVar || existing.kind == varParam) {
 			return existing, nil
 		}
 		return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
@@ -292,15 +361,28 @@ func (p *parser) emitInitName(name string, scopeID int, decl *varDecl, line uint
 	}
 }
 
-// parseStmt parses a single statement. When captureResult is true (top-level
-// ModeScript), expression statements store their result into `$result`.
+// parseStmt parses a single statement or declaration (StatementListItem).
+// When captureResult is true (top-level ModeScript), expression statements
+// store their result into `$result`.
 func (p *parser) parseStmt(captureResult bool) error {
+	return p.parseStmtEx(captureResult, true)
+}
+
+// parseStmtEx parses a statement. When allowDecl is false (single-statement
+// positions such as if/else/while/do/for/label), lexical, class, and function
+// declarations are rejected as ECMAScript compile-time Early Errors.
+func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 	switch p.cur.Kind {
 	case TokSemi:
 		return p.advance()
 	case TokLBrace:
 		return p.parseBlockStmt()
-	case TokConst, TokLet, TokVar:
+	case TokConst, TokLet:
+		if !allowDecl {
+			return p.syntaxErr("lexical declaration cannot appear in a single-statement context")
+		}
+		return p.parseVarDeclStmt()
+	case TokVar:
 		return p.parseVarDeclStmt()
 	case TokIf:
 		return p.parseIfStmt()
@@ -323,16 +405,31 @@ func (p *parser) parseStmt(captureResult bool) error {
 	case TokTry:
 		return p.parseTryStmt()
 	case TokFunction:
+		if !allowDecl {
+			return p.syntaxErr("function declaration cannot appear in a single-statement context")
+		}
 		return p.parseFuncDecl(false)
 	case TokWith:
 		return p.unsupportedErr("'with' statement is not supported")
 	case TokImport:
-		return p.parseImportDecl()
+		// `import(...)` and `import.meta` are ExpressionStatements, not ImportDeclarations.
+		cp := p.checkpoint()
+		if err := p.advance(); err != nil {
+			return err
+		}
+		isExpr := p.cur.Kind == TokLParen || p.cur.Kind == TokDot
+		p.restore(cp)
+		if !isExpr {
+			return p.parseImportDecl()
+		}
 	case TokExport:
 		return p.parseExportDecl()
 	case TokEnum:
 		return p.unsupportedErr("TypeScript 'enum' is not supported")
 	case TokClass:
+		if !allowDecl {
+			return p.syntaxErr("class declaration cannot appear in a single-statement context")
+		}
 		return p.parseClassDecl()
 	case TokDebugger:
 		if err := p.advance(); err != nil {
@@ -345,7 +442,7 @@ func (p *parser) parseStmt(captureResult bool) error {
 		if err := p.advance(); err != nil {
 			return err
 		}
-		if p.cur.Kind == TokIdent && p.cur.Lit == "using" && !p.cur.LineTerminatorBefore {
+		if p.isContextual("using") && !p.cur.LineTerminatorBefore {
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -355,15 +452,19 @@ func (p *parser) parseStmt(captureResult bool) error {
 		}
 		p.restore(cp)
 	case TokIdent:
-		// Contextual keywords at statement start:
+		// Contextual keywords at statement start (unescaped only):
 		// async function, interface, type, declare, namespace, using, or label:
-		switch p.cur.Lit {
+		if !p.cur.Escaped {
+			switch p.cur.Lit {
 		case "async":
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return err
 			}
 			if p.cur.Kind == TokFunction && !p.cur.LineTerminatorBefore {
+				if !allowDecl {
+					return p.syntaxErr("async function declaration cannot appear in a single-statement context")
+				}
 				return p.parseFuncDecl(true)
 			}
 			p.restore(cp)
@@ -432,7 +533,11 @@ func (p *parser) parseStmt(captureResult bool) error {
 			}
 			p.restore(cp)
 		}
+		}
 		// Check for labeled statement: `ident: stmt` (supports stacked labels `a: b: stmt`)
+		if !p.isValidIdent() {
+			return p.syntaxErr(fmt.Sprintf("unexpected reserved word %q", p.cur.Lit))
+		}
 		cp := p.checkpoint()
 		label := p.cur.Lit
 		if err := p.advance(); err != nil {
@@ -449,7 +554,7 @@ func (p *parser) parseStmt(captureResult bool) error {
 				}
 			}
 			// Collect any immediately stacked labels (`a: b: for (...)` or `a: b: { ... }`)
-			for p.cur.Kind == TokIdent {
+			for p.isValidIdent() {
 				cp2 := p.checkpoint()
 				nextLabel := p.cur.Lit
 				if err := p.advance(); err != nil {
@@ -487,7 +592,7 @@ func (p *parser) parseStmt(captureResult bool) error {
 			default:
 				ctx := &cfEntry{kind: cfLabel, labels: labels, continuePC: -1, finallyPC: -1}
 				p.pushCF(ctx)
-				err := p.parseStmt(captureResult)
+				err := p.parseStmtEx(captureResult, false)
 				p.popCF()
 				if err != nil {
 					return err
@@ -567,6 +672,9 @@ func (p *parser) parseVarDeclList(kind varKind, allowIn bool) error {
 				return err
 			}
 		case TokIdent:
+			if err := p.requireValidIdent(); err != nil {
+				return err
+			}
 			name := p.cur.Lit
 			if err := p.advance(); err != nil {
 				return err
@@ -671,6 +779,9 @@ func (p *parser) parseDestructuringDecl(kind varKind, allowIn bool) error {
 func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 	switch p.cur.Kind {
 	case TokIdent:
+		if err := p.requireValidIdent(); err != nil {
+			return err
+		}
 		name := p.cur.Lit
 		tokLine := p.cur.Line
 		if err := p.advance(); err != nil {
@@ -683,6 +794,9 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 			}
 			p.emitInitName(name, p.curScopeID, decl, tokLine)
 		} else {
+			if isStrictBindingForbidden(name) {
+				return p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", name))
+			}
 			p.emitSetName(name, p.curScopeID, tokLine)
 			p.fn.emitOp(OpPop, tokLine)
 		}
@@ -729,9 +843,7 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 					return err
 				}
 				if p.cur.Kind == TokComma {
-					if err := p.advance(); err != nil {
-						return err
-					}
+					return p.syntaxErr("rest element may not have a trailing comma")
 				}
 				break
 			}
@@ -770,13 +882,14 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				p.fn.emitOp(OpDup2, propLine)
 				p.fn.emitOp(OpPop, propLine) // [obj, restObj, obj]
 				p.fn.emitOp(OpObjectSpread, propLine)
+				if p.cur.Kind == TokLBracket || p.cur.Kind == TokLBrace {
+					return p.syntaxErr("rest element in object destructuring must be an identifier")
+				}
 				if err := p.emitBindPattern(kind, isDecl, propLine); err != nil {
 					return err
 				}
 				if p.cur.Kind == TokComma {
-					if err := p.advance(); err != nil {
-						return err
-					}
+					return p.syntaxErr("rest element may not have a trailing comma")
 				}
 				break
 			}
@@ -805,7 +918,7 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				switch p.cur.Kind {
 				case TokIdent:
 					propName = p.cur.Lit
-					isShorthandCandidate = true
+					isShorthandCandidate = p.isValidIdent()
 				case TokString, TokNumber:
 					propName = p.cur.Lit
 				default:
@@ -857,6 +970,9 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 						}
 						p.emitInitName(propName, p.curScopeID, decl, propLine)
 					} else {
+						if isStrictBindingForbidden(propName) {
+							return p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", propName))
+						}
 						p.emitSetName(propName, p.curScopeID, propLine)
 						p.fn.emitOp(OpPop, propLine)
 					}
@@ -883,6 +999,9 @@ func (p *parser) emitBindElementWithDefault(kind varKind, isDecl bool, line uint
 	patCP := p.checkpoint()
 	switch p.cur.Kind {
 	case TokIdent:
+		if err := p.requireValidIdent(); err != nil {
+			return err
+		}
 		if err := p.advance(); err != nil {
 			return err
 		}
@@ -937,7 +1056,7 @@ func (p *parser) parseIfStmt() error {
 		return err
 	}
 	elseJump := p.fn.emitJump(OpJumpIfFalse, line)
-	if err := p.parseStmt(false); err != nil {
+	if err := p.parseStmtEx(false, false); err != nil {
 		return err
 	}
 	if p.cur.Kind == TokElse {
@@ -946,7 +1065,7 @@ func (p *parser) parseIfStmt() error {
 		if err := p.advance(); err != nil {
 			return err
 		}
-		if err := p.parseStmt(false); err != nil {
+		if err := p.parseStmtEx(false, false); err != nil {
 			return err
 		}
 		p.fn.patchJump(endJump)
@@ -976,7 +1095,7 @@ func (p *parser) parseWhileStmt(labels []string) error {
 		return err
 	}
 	exitJump := p.fn.emitJump(OpJumpIfFalse, line)
-	if err := p.parseStmt(false); err != nil {
+	if err := p.parseStmtEx(false, false); err != nil {
 		return err
 	}
 	backJump := p.fn.emitJump(OpJump, line)
@@ -998,7 +1117,7 @@ func (p *parser) parseDoWhileStmt(labels []string) error {
 	p.pushCF(ctx)
 	defer p.popCF()
 
-	if err := p.parseStmt(false); err != nil {
+	if err := p.parseStmtEx(false, false); err != nil {
 		return err
 	}
 	for _, j := range ctx.continueJumps {
@@ -1062,6 +1181,9 @@ func (p *parser) parseForStmt(labels []string) error {
 		// Skip pattern
 		switch p.cur.Kind {
 		case TokIdent:
+			if err := p.requireValidIdent(); err != nil {
+				return err
+			}
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -1079,7 +1201,7 @@ func (p *parser) parseForStmt(labels []string) error {
 		if err := p.skipTypeAnnotation(); err != nil {
 			return err
 		}
-		if (p.cur.Kind == TokIdent && p.cur.Lit == "of") || p.cur.Kind == TokIn {
+		if p.isContextual("of") || p.cur.Kind == TokIn {
 			isForIn := p.cur.Kind == TokIn
 			if isForAwait && isForIn {
 				return p.syntaxErr("'for await' cannot be used with 'in'")
@@ -1127,7 +1249,7 @@ func (p *parser) parseForStmt(labels []string) error {
 					return err
 				}
 			}
-			if (p.cur.Kind == TokIdent && p.cur.Lit == "of") || p.cur.Kind == TokIn {
+			if p.isContextual("of") || p.cur.Kind == TokIn {
 				isForIn := p.cur.Kind == TokIn
 				if isForAwait && isForIn {
 					return p.syntaxErr("'for await' cannot be used with 'in'")
@@ -1204,7 +1326,7 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	}
 	p.restore(bodyCP)
 
-	if err := p.parseStmt(false); err != nil {
+	if err := p.parseStmtEx(false, false); err != nil {
 		return err
 	}
 	p.popScope()
@@ -1263,7 +1385,7 @@ func (p *parser) parseClassicForTail(labels []string, line uint32, reboxLet bool
 	p.pushCF(ctx)
 	defer p.popCF()
 
-	if err := p.parseStmt(false); err != nil {
+	if err := p.parseStmtEx(false, false); err != nil {
 		return err
 	}
 	endBodyCP := p.checkpoint()
@@ -1409,6 +1531,9 @@ func (p *parser) parseBreakStmt() error {
 	}
 	var label string
 	if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
+		if err := p.requireValidIdent(); err != nil {
+			return err
+		}
 		label = p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
@@ -1451,6 +1576,9 @@ func (p *parser) parseContinueStmt() error {
 	}
 	var label string
 	if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
+		if err := p.requireValidIdent(); err != nil {
+			return err
+		}
 		label = p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
@@ -1488,7 +1616,7 @@ func (p *parser) parseContinueStmt() error {
 
 func (p *parser) parseReturnStmt() error {
 	line := p.cur.Line
-	if p.fn.parent == nil && p.opts.Mode == ModeScript {
+	if p.fn.parent == nil && p.opts.Mode != ModeAsyncFunction {
 		return p.syntaxErr("illegal 'return' statement outside of a function")
 	}
 	if err := p.advance(); err != nil {
@@ -1642,7 +1770,7 @@ func (p *parser) parseFuncDecl(isAsync bool) error {
 			return err
 		}
 	}
-	if p.cur.Kind != TokIdent {
+	if !p.isValidIdent() {
 		return p.syntaxErr("expected function name")
 	}
 	name := p.cur.Lit
@@ -1681,6 +1809,8 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 	parentScope := p.curScopeID
 	parentCF := p.cfStack
 	parentSuper := p.superStack
+	parentInParams := p.inParams
+	parentInFieldInit := p.inFieldInit
 
 	child := newFuncProto(name, parentFn)
 	child.IsAsync = isAsync
@@ -1697,6 +1827,10 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 	p.fn = child
 	p.curScopeID = 0
 	p.cfStack = nil
+	p.inParams = false
+	if !isArrow {
+		p.inFieldInit = false
+	}
 	if !keepSuper {
 		p.superStack = nil
 	}
@@ -1705,14 +1839,20 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 		p.curScopeID = parentScope
 		p.cfStack = parentCF
 		p.superStack = parentSuper
+		p.inParams = parentInParams
+		p.inFieldInit = parentInFieldInit
 	}()
 
 	// Optional TS generic type parameters `<T, K extends keyof T>`
 	p.trySkipTypeParams()
 
 	// Parameter list
+	hasNonSimpleParam := false
 	if isArrow && p.cur.Kind == TokIdent {
 		// Single unparenthesized arrow parameter: `x => ...`
+		if err := p.requireValidIdent(); err != nil {
+			return 0, err
+		}
 		paramName := p.cur.Lit
 		if err := p.advance(); err != nil {
 			return 0, err
@@ -1721,8 +1861,11 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 			return 0, err
 		}
 		child.ParamCount = 1
+		child.ExpectedArgs = 1
 	} else {
-		if err := p.parseParamList(child); err != nil {
+		var err error
+		hasNonSimpleParam, err = p.parseParamList(child)
+		if err != nil {
 			return 0, err
 		}
 	}
@@ -1738,7 +1881,18 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 			return 0, err
 		}
 		if p.cur.Kind == TokLBrace {
-			if err := p.parseBlockStmt(); err != nil {
+			if err := p.advance(); err != nil {
+				return 0, err
+			}
+			if err := p.checkDirectivePrologue(hasNonSimpleParam); err != nil {
+				return 0, err
+			}
+			for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+				if err := p.parseStmt(false); err != nil {
+					return 0, err
+				}
+			}
+			if err := p.expect(TokRBrace); err != nil {
 				return 0, err
 			}
 			child.emitOp(OpReturnUndef, p.cur.Line)
@@ -1751,6 +1905,9 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 		}
 	} else {
 		if err := p.expect(TokLBrace); err != nil {
+			return 0, err
+		}
+		if err := p.checkDirectivePrologue(hasNonSimpleParam); err != nil {
 			return 0, err
 		}
 		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
@@ -1767,24 +1924,30 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 	return childIdx, nil
 }
 
-func (p *parser) parseParamList(fn *FuncProto) error {
+func (p *parser) parseParamList(fn *FuncProto) (bool, error) {
 	if err := p.expect(TokLParen); err != nil {
-		return err
+		return false, err
 	}
+	prevInParams := p.inParams
+	p.inParams = true
+	defer func() { p.inParams = prevInParams }()
 	var paramCount uint16
+	var expectedArgs uint16
+	seenDefault := false
+	hasNonSimple := false
 	for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
 		line := p.cur.Line
 		// TypeScript `this: Type` fake first parameter — erase completely!
 		if p.cur.Kind == TokThis {
 			if err := p.advance(); err != nil {
-				return err
+				return false, err
 			}
 			if err := p.skipTypeAnnotation(); err != nil {
-				return err
+				return false, err
 			}
 			if p.cur.Kind == TokComma {
 				if err := p.advance(); err != nil {
-					return err
+					return false, err
 				}
 				continue
 			}
@@ -1794,16 +1957,17 @@ func (p *parser) parseParamList(fn *FuncProto) error {
 		isRest := false
 		if p.cur.Kind == TokEllipsis {
 			isRest = true
+			hasNonSimple = true
 			if err := p.advance(); err != nil {
-				return err
+				return false, err
 			}
 		}
 
 		// Optional TS parameter accessibility/readonly modifiers (e.g. `constructor(public readonly x: number)`)
-		for !isRest && p.cur.Kind == TokIdent && (p.cur.Lit == "public" || p.cur.Lit == "private" || p.cur.Lit == "protected" || p.cur.Lit == "readonly" || p.cur.Lit == "override") {
+		for !isRest && p.cur.Kind == TokIdent && !p.cur.Escaped && (p.cur.Lit == "public" || p.cur.Lit == "private" || p.cur.Lit == "protected" || p.cur.Lit == "readonly" || p.cur.Lit == "override") {
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
-				return err
+				return false, err
 			}
 			if p.cur.Kind == TokIdent {
 				continue
@@ -1814,21 +1978,24 @@ func (p *parser) parseParamList(fn *FuncProto) error {
 
 		switch p.cur.Kind {
 		case TokIdent:
+			if err := p.requireValidIdent(); err != nil {
+				return false, err
+			}
 			name := p.cur.Lit
 			if err := p.advance(); err != nil {
-				return err
+				return false, err
 			}
 			if p.cur.Kind == TokQuestion { // TS optional param `x?: T`
 				if err := p.advance(); err != nil {
-					return err
+					return false, err
 				}
 			}
 			if err := p.skipTypeAnnotation(); err != nil {
-				return err
+				return false, err
 			}
 			decl, err := p.declareVar(name, varParam, 0)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if isRest {
 				fn.HasRestParam = true
@@ -1837,10 +2004,12 @@ func (p *parser) parseParamList(fn *FuncProto) error {
 			}
 			if p.cur.Kind == TokAssign {
 				if isRest {
-					return p.syntaxErr("rest parameter may not have a default initializer")
+					return false, p.syntaxErr("rest parameter may not have a default initializer")
 				}
+				seenDefault = true
+				hasNonSimple = true
 				if err := p.advance(); err != nil {
-					return err
+					return false, err
 				}
 				// Default parameter: if param === undefined { param = defaultExpr }
 				p.emitGetName(name, 0, line)
@@ -1848,17 +2017,20 @@ func (p *parser) parseParamList(fn *FuncProto) error {
 				p.fn.emitOp(OpStrictEq, line)
 				skipDef := p.fn.emitJump(OpJumpIfFalse, line)
 				if err := p.parseAssignExpr(true); err != nil {
-					return err
+					return false, err
 				}
 				p.emitInitName(name, 0, decl, line)
 				p.fn.patchJump(skipDef)
+			} else if !isRest && !seenDefault {
+				expectedArgs++
 			}
 
 		case TokLBrace, TokLBracket:
+			hasNonSimple = true
 			// Destructuring parameter: bind from a hidden synthetic parameter slot!
 			tmpName := p.newTempName()
 			if _, err := p.declareVar(tmpName, varParam, 0); err != nil {
-				return err
+				return false, err
 			}
 			if isRest {
 				fn.HasRestParam = true
@@ -1868,25 +2040,29 @@ func (p *parser) parseParamList(fn *FuncProto) error {
 			patCP := p.checkpoint()
 			if p.cur.Kind == TokLBrace {
 				if err := p.skipBalanced(TokLBrace, TokRBrace); err != nil {
-					return err
+					return false, err
 				}
 			} else {
 				if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
-					return err
+					return false, err
 				}
 			}
 			if p.cur.Kind == TokQuestion {
 				if err := p.advance(); err != nil {
-					return err
+					return false, err
 				}
 			}
 			if err := p.skipTypeAnnotation(); err != nil {
-				return err
+				return false, err
 			}
 			p.emitGetName(tmpName, 0, line)
 			if p.cur.Kind == TokAssign {
+				if isRest {
+					return false, p.syntaxErr("rest parameter may not have a default initializer")
+				}
+				seenDefault = true
 				if err := p.advance(); err != nil {
-					return err
+					return false, err
 				}
 				p.fn.emitOp(OpDup, line)
 				p.fn.emitOp(OpPushUndef, line)
@@ -1894,31 +2070,78 @@ func (p *parser) parseParamList(fn *FuncProto) error {
 				skipDef := p.fn.emitJump(OpJumpIfFalse, line)
 				p.fn.emitOp(OpPop, line)
 				if err := p.parseAssignExpr(true); err != nil {
-					return err
+					return false, err
 				}
 				p.fn.patchJump(skipDef)
+			} else if !isRest && !seenDefault {
+				expectedArgs++
 			}
 			afterParamCP := p.checkpoint()
 			p.restore(patCP)
 			if err := p.emitBindPattern(varLet, true, line); err != nil {
-				return err
+				return false, err
 			}
 			p.restore(afterParamCP)
 
 		default:
-			return p.syntaxErr("expected parameter name or destructuring pattern")
+			return false, p.syntaxErr("expected parameter name or destructuring pattern")
 		}
 
 		if p.cur.Kind == TokComma {
+			if isRest {
+				return false, p.syntaxErr("rest parameter must be last formal parameter")
+			}
 			if err := p.advance(); err != nil {
-				return err
+				return false, err
 			}
 			continue
 		}
 		break
 	}
 	fn.ParamCount = paramCount
-	return p.expect(TokRParen)
+	fn.ExpectedArgs = expectedArgs
+	if err := p.expect(TokRParen); err != nil {
+		return false, err
+	}
+	return hasNonSimple, nil
+}
+
+// checkDirectivePrologue checks whether a function body's leading Directive
+// Prologue contains a `"use strict"` directive when hasNonSimpleParam is true.
+func (p *parser) checkDirectivePrologue(hasNonSimpleParam bool) error {
+	if !hasNonSimpleParam {
+		return nil
+	}
+	cp := p.checkpoint()
+	defer p.restore(cp)
+	for p.cur.Kind == TokString {
+		lit := p.cur.Lit
+		escaped := p.cur.Escaped
+		if err := p.advance(); err != nil {
+			return nil
+		}
+		if p.cur.Kind == TokSemi {
+			if err := p.advance(); err != nil {
+				return nil
+			}
+		} else if p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF && !p.cur.LineTerminatorBefore {
+			break
+		}
+		if !escaped && lit == "use strict" {
+			return p.syntaxErr("illegal 'use strict' directive in function with non-simple parameter list")
+		}
+	}
+	return nil
+}
+
+func (p *parser) validateAccessorParams(fn *FuncProto, isGet, isSet bool) error {
+	if isGet && (fn.ParamCount != 0 || fn.HasRestParam) {
+		return p.syntaxErr("getter must not have any formal parameters")
+	}
+	if isSet && (fn.ParamCount != 1 || fn.HasRestParam) {
+		return p.syntaxErr("setter must have exactly one formal parameter")
+	}
+	return nil
 }
 
 // validateRegExp enforces fail-closed rejection of JS-only regex features

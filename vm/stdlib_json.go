@@ -21,7 +21,7 @@ func (vm *VM) initJSONStdlib() error {
 	uJ := vm.pinOff(&jsonOff)
 	defer uJ()
 
-	if err := vm.setMethod(jsonOff, "parse", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(jsonOff, "parse", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Undefined(), vm.throwNewError("SyntaxError", "Unexpected end of JSON input")
 		}
@@ -34,7 +34,7 @@ func (vm *VM) initJSONStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(jsonOff, "stringify", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(jsonOff, "stringify", 3, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Undefined(), nil
 		}
@@ -72,6 +72,9 @@ func (vm *VM) initJSONStdlib() error {
 			if rk == arena.KindArray {
 				hasAllowList = true
 				n := vm.arena.ArrayLen(replacer.RefOffset())
+				if err := vm.checkArrayAllocLimit(uint64(n), 16); err != nil {
+					return value.Undefined(), err
+				}
 				seen := make(map[string]bool, n)
 				for i := uint32(0); i < n; i++ {
 					el := vm.arena.ArrayGet(replacer.RefOffset(), i)
@@ -111,8 +114,15 @@ func (vm *VM) initJSONStdlib() error {
 		return err
 	}
 
-	g := vm.arena.GetRoot(arena.RootGlobalObject)
-	return vm.objectSetName(g, "JSON", value.ObjectRef(jsonOff))
+	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+		uTag := vm.pinOff(&tagSym)
+		if sOff, err := vm.internString("JSON"); err == nil {
+			_ = vm.objectDefineProp(jsonOff, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
+		}
+		uTag()
+	}
+
+	return vm.defineGlobal("JSON", value.ObjectRef(jsonOff))
 }
 
 func (vm *VM) stringifyValue(
@@ -528,6 +538,9 @@ func (vm *VM) valueToGoRec(v value.Value, depth int, budget *int, visiting map[u
 
 	if k == arena.KindArray {
 		n := vm.arena.ArrayLen(off)
+		if err := vm.checkArrayAllocLimit(uint64(n), 16); err != nil {
+			return nil, err
+		}
 		out := make([]any, n)
 		*budget -= 2
 		for i := uint32(0); i < n; i++ {

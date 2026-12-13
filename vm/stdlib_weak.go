@@ -203,7 +203,7 @@ func (vm *VM) initWeakStdlib() error {
 	if err := setToStringTag(wmProto, "WeakMap"); err != nil {
 		return err
 	}
-	if err := vm.setMethod(wmProto, "get", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(wmProto, "get", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.get")
 		if err != nil {
 			return value.Undefined(), err
@@ -219,7 +219,7 @@ func (vm *VM) initWeakStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(wmProto, "set", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(wmProto, "set", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
 		if _, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.set"); err != nil {
@@ -242,7 +242,7 @@ func (vm *VM) initWeakStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(wmProto, "has", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(wmProto, "has", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.has")
 		if err != nil {
 			return value.Undefined(), err
@@ -255,7 +255,7 @@ func (vm *VM) initWeakStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(wmProto, "delete", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(wmProto, "delete", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.delete")
 		if err != nil {
 			return value.Undefined(), err
@@ -268,7 +268,7 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 
-	wmCtor, err := vm.registerNative("WeakMap", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	wmCtor, err := vm.registerNativeCtor("WeakMap", 0, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor WeakMap requires 'new'")
 		}
@@ -340,13 +340,13 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkWeakMapCtor, wmCtor)
-	if err := vm.objectSetName(wmCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkWeakMapProto))); err != nil {
+	if err := vm.objectDefineProp(wmCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkWeakMapProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.getWellKnown(wkWeakMapProto), "constructor", value.ObjectRef(wmCtor)); err != nil {
+	if err := vm.objectDefineProp(vm.getWellKnown(wkWeakMapProto), vm.atoms.constructor, value.ObjectRef(wmCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "WeakMap", value.ObjectRef(wmCtor)); err != nil {
+	if err := vm.defineGlobal("WeakMap", value.ObjectRef(wmCtor)); err != nil {
 		return err
 	}
 
@@ -355,7 +355,7 @@ func (vm *VM) initWeakStdlib() error {
 	if err := setToStringTag(wsProto, "WeakSet"); err != nil {
 		return err
 	}
-	if err := vm.setMethod(wsProto, "add", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(wsProto, "add", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
 		if _, err := vm.getWeakCell(thisVal, arena.KindWeakSet, "WeakSet.prototype.add"); err != nil {
@@ -375,7 +375,7 @@ func (vm *VM) initWeakStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(wsProto, "has", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(wsProto, "has", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakSet, "WeakSet.prototype.has")
 		if err != nil {
 			return value.Undefined(), err
@@ -387,7 +387,7 @@ func (vm *VM) initWeakStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(wsProto, "delete", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(wsProto, "delete", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakSet, "WeakSet.prototype.delete")
 		if err != nil {
 			return value.Undefined(), err
@@ -400,7 +400,7 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 
-	wsCtor, err := vm.registerNative("WeakSet", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	wsCtor, err := vm.registerNativeCtor("WeakSet", 0, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor WeakSet requires 'new'")
 		}
@@ -448,13 +448,13 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkWeakSetCtor, wsCtor)
-	if err := vm.objectSetName(wsCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkWeakSetProto))); err != nil {
+	if err := vm.objectDefineProp(wsCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkWeakSetProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.getWellKnown(wkWeakSetProto), "constructor", value.ObjectRef(wsCtor)); err != nil {
+	if err := vm.objectDefineProp(vm.getWellKnown(wkWeakSetProto), vm.atoms.constructor, value.ObjectRef(wsCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "WeakSet", value.ObjectRef(wsCtor)); err != nil {
+	if err := vm.defineGlobal("WeakSet", value.ObjectRef(wsCtor)); err != nil {
 		return err
 	}
 
@@ -473,7 +473,7 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 
-	wrCtor, err := vm.registerNative("WeakRef", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	wrCtor, err := vm.registerNativeCtor("WeakRef", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor WeakRef requires 'new'")
 		}
@@ -504,13 +504,13 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkWeakRefCtor, wrCtor)
-	if err := vm.objectSetName(wrCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkWeakRefProto))); err != nil {
+	if err := vm.objectDefineProp(wrCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkWeakRefProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.getWellKnown(wkWeakRefProto), "constructor", value.ObjectRef(wrCtor)); err != nil {
+	if err := vm.objectDefineProp(vm.getWellKnown(wkWeakRefProto), vm.atoms.constructor, value.ObjectRef(wrCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "WeakRef", value.ObjectRef(wrCtor)); err != nil {
+	if err := vm.defineGlobal("WeakRef", value.ObjectRef(wrCtor)); err != nil {
 		return err
 	}
 
@@ -519,7 +519,7 @@ func (vm *VM) initWeakStdlib() error {
 	if err := setToStringTag(frProto, "FinalizationRegistry"); err != nil {
 		return err
 	}
-	if err := vm.setMethod(frProto, "register", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(frProto, "register", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
 		cellOff, err := vm.getWeakCell(thisVal, arena.KindFinalizationRegistry, "FinalizationRegistry.prototype.register")
@@ -569,7 +569,7 @@ func (vm *VM) initWeakStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(frProto, "unregister", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(frProto, "unregister", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		cellOff, err := vm.getWeakCell(thisVal, arena.KindFinalizationRegistry, "FinalizationRegistry.prototype.unregister")
 		if err != nil {
 			return value.Undefined(), err
@@ -582,7 +582,7 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 
-	frCtor, err := vm.registerNative("FinalizationRegistry", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	frCtor, err := vm.registerNativeCtor("FinalizationRegistry", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor FinalizationRegistry requires 'new'")
 		}
@@ -613,13 +613,13 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 	vm.setWellKnown(wkFinalizationRegistryCtor, frCtor)
-	if err := vm.objectSetName(frCtor, "prototype", value.ObjectRef(vm.getWellKnown(wkFinalizationRegistryProto))); err != nil {
+	if err := vm.objectDefineProp(frCtor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkFinalizationRegistryProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.getWellKnown(wkFinalizationRegistryProto), "constructor", value.ObjectRef(frCtor)); err != nil {
+	if err := vm.objectDefineProp(vm.getWellKnown(wkFinalizationRegistryProto), vm.atoms.constructor, value.ObjectRef(frCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return err
 	}
-	if err := vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "FinalizationRegistry", value.ObjectRef(frCtor)); err != nil {
+	if err := vm.defineGlobal("FinalizationRegistry", value.ObjectRef(frCtor)); err != nil {
 		return err
 	}
 	return nil

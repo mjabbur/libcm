@@ -78,7 +78,7 @@ func (p *parser) parseImportDecl() error {
 	}
 
 	// Erase `import type ...` (TypeScript type-only import).
-	if p.cur.Kind == TokIdent && p.cur.Lit == "type" && !p.cur.LineTerminatorBefore {
+	if p.isContextual("type") && !p.cur.LineTerminatorBefore {
 		cp := p.checkpoint()
 		if err := p.advance(); err != nil {
 			return err
@@ -86,7 +86,7 @@ func (p *parser) parseImportDecl() error {
 		// Distinguish `import type from "m"` (default import named `type`)
 		// from `import type { A } from "m"` / `import type Foo from "m"` / `import type * as ns from "m"`.
 		isTypeOnly := p.cur.Kind == TokLBrace || p.cur.Kind == TokStar ||
-			(p.cur.Kind == TokIdent && p.cur.Lit != "from")
+			(p.cur.Kind == TokIdent && (p.cur.Escaped || p.cur.Lit != "from"))
 		if isTypeOnly {
 			for p.cur.Kind != TokEOF && p.cur.Kind != TokSemi {
 				if p.cur.Kind == TokLBrace {
@@ -95,7 +95,7 @@ func (p *parser) parseImportDecl() error {
 					}
 					continue
 				}
-				if p.cur.Kind == TokIdent && p.cur.Lit == "from" {
+				if p.isContextual("from") {
 					if err := p.advance(); err != nil {
 						return err
 					}
@@ -156,13 +156,13 @@ func (p *parser) parseImportDecl() error {
 		if err := p.advance(); err != nil {
 			return err
 		}
-		if p.cur.Kind != TokIdent || p.cur.Lit != "as" {
+		if !p.isContextual("as") {
 			return p.syntaxErr("expected 'as' after '*' in import declaration")
 		}
 		if err := p.advance(); err != nil {
 			return err
 		}
-		if p.cur.Kind != TokIdent {
+		if !p.isValidIdent() {
 			return p.syntaxErr("expected identifier after 'as' in namespace import")
 		}
 		localName := p.cur.Lit
@@ -180,17 +180,17 @@ func (p *parser) parseImportDecl() error {
 		}
 		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
 			// Support inline TS `import { type Foo, bar } from "..."`
-			if p.cur.Kind == TokIdent && p.cur.Lit == "type" {
+			if p.isContextual("type") {
 				cp := p.checkpoint()
 				if err := p.advance(); err != nil {
 					return err
 				}
-				if p.isModuleNameToken() && p.cur.Lit != "as" {
+				if p.isModuleNameToken() && !p.isContextual("as") {
 					// Type-only specifier: skip optional `as Alias` and comma.
 					if err := p.advance(); err != nil {
 						return err
 					}
-					if p.cur.Kind == TokIdent && p.cur.Lit == "as" {
+					if p.isContextual("as") {
 						if err := p.advance(); err != nil {
 							return err
 						}
@@ -213,20 +213,25 @@ func (p *parser) parseImportDecl() error {
 			}
 			impName := p.cur.Lit
 			localName := impName
+			localValidIdent := p.isValidIdent()
 			if err := p.advance(); err != nil {
 				return err
 			}
-			if p.cur.Kind == TokIdent && p.cur.Lit == "as" {
+			if p.isContextual("as") {
 				if err := p.advance(); err != nil {
 					return err
 				}
-				if p.cur.Kind != TokIdent {
+				if !p.isValidIdent() {
 					return p.syntaxErr("expected local identifier after 'as' in import")
 				}
 				localName = p.cur.Lit
+				localValidIdent = true
 				if err := p.advance(); err != nil {
 					return err
 				}
+			}
+			if !localValidIdent {
+				return p.syntaxErr(fmt.Sprintf("unexpected reserved word %q in import binding", localName))
 			}
 			entries = append(entries, ImportEntry{
 				Kind:       ImportNamed,
@@ -246,7 +251,7 @@ func (p *parser) parseImportDecl() error {
 		}
 	}
 
-	if p.cur.Kind != TokIdent || p.cur.Lit != "from" {
+	if !p.isContextual("from") {
 		return p.syntaxErr("expected 'from' in import declaration")
 	}
 	if err := p.advance(); err != nil {
@@ -290,11 +295,11 @@ func (p *parser) parseExportDecl() error {
 	}
 
 	// TypeScript erasure: `export interface ...`
-	if p.cur.Kind == TokIdent && p.cur.Lit == "interface" && !p.cur.LineTerminatorBefore {
+	if p.isContextual("interface") && !p.cur.LineTerminatorBefore {
 		return p.skipInterfaceDecl()
 	}
 	// TypeScript erasure: `export type ...`
-	if p.cur.Kind == TokIdent && p.cur.Lit == "type" && !p.cur.LineTerminatorBefore {
+	if p.isContextual("type") && !p.cur.LineTerminatorBefore {
 		cp := p.checkpoint()
 		if err := p.advance(); err != nil {
 			return err
@@ -307,7 +312,7 @@ func (p *parser) parseExportDecl() error {
 					}
 					continue
 				}
-				if p.cur.Kind == TokIdent && p.cur.Lit == "from" {
+				if p.isContextual("from") {
 					if err := p.advance(); err != nil {
 						return err
 					}
@@ -345,7 +350,7 @@ func (p *parser) parseExportDecl() error {
 			return err
 		}
 		var nsName string
-		if p.cur.Kind == TokIdent && p.cur.Lit == "as" {
+		if p.isContextual("as") {
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -357,7 +362,7 @@ func (p *parser) parseExportDecl() error {
 				return err
 			}
 		}
-		if p.cur.Kind != TokIdent || p.cur.Lit != "from" {
+		if !p.isContextual("from") {
 			return p.syntaxErr("expected 'from' in 'export *'")
 		}
 		if err := p.advance(); err != nil {
@@ -392,22 +397,23 @@ func (p *parser) parseExportDecl() error {
 			return err
 		}
 		type rawSpec struct {
-			local  string
-			export string
+			local           string
+			export          string
+			localValidIdent bool
 		}
 		var specs []rawSpec
 		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
 			// Inline TS `export { type Foo, bar }`
-			if p.cur.Kind == TokIdent && p.cur.Lit == "type" {
+			if p.isContextual("type") {
 				cp := p.checkpoint()
 				if err := p.advance(); err != nil {
 					return err
 				}
-				if p.isModuleNameToken() && p.cur.Lit != "as" {
+				if p.isModuleNameToken() && !p.isContextual("as") {
 					if err := p.advance(); err != nil {
 						return err
 					}
-					if p.cur.Kind == TokIdent && p.cur.Lit == "as" {
+					if p.isContextual("as") {
 						if err := p.advance(); err != nil {
 							return err
 						}
@@ -429,10 +435,11 @@ func (p *parser) parseExportDecl() error {
 			}
 			localName := p.cur.Lit
 			exportName := localName
+			localValidIdent := p.isValidIdent()
 			if err := p.advance(); err != nil {
 				return err
 			}
-			if p.cur.Kind == TokIdent && p.cur.Lit == "as" {
+			if p.isContextual("as") {
 				if err := p.advance(); err != nil {
 					return err
 				}
@@ -444,7 +451,7 @@ func (p *parser) parseExportDecl() error {
 					return err
 				}
 			}
-			specs = append(specs, rawSpec{local: localName, export: exportName})
+			specs = append(specs, rawSpec{local: localName, export: exportName, localValidIdent: localValidIdent})
 			if p.cur.Kind == TokComma {
 				if err := p.advance(); err != nil {
 					return err
@@ -456,7 +463,7 @@ func (p *parser) parseExportDecl() error {
 		if err := p.expect(TokRBrace); err != nil {
 			return err
 		}
-		if p.cur.Kind == TokIdent && p.cur.Lit == "from" {
+		if p.isContextual("from") {
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -478,6 +485,9 @@ func (p *parser) parseExportDecl() error {
 			}
 		} else {
 			for _, sp := range specs {
+				if !sp.localValidIdent {
+					return p.syntaxErr(fmt.Sprintf("unexpected reserved word %q in export", sp.local))
+				}
 				m.Exports = append(m.Exports, ExportEntry{
 					Kind:       ExportLocal,
 					ExportName: sp.export,
@@ -504,7 +514,7 @@ func (p *parser) parseExportDecl() error {
 			return err
 		}
 	case TokIdent:
-		if p.cur.Lit == "async" {
+		if p.isContextual("async") {
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return err

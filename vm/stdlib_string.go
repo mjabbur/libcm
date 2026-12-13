@@ -19,6 +19,8 @@ func (vm *VM) requireString(v value.Value, method string) (string, error) {
 
 func (vm *VM) initStringStdlib() error {
 	sp := vm.arena.GetRoot(arena.RootStringProto)
+	uSP := vm.pinOff(&sp)
+	defer uSP()
 
 	if err := vm.setMethod(sp, "toString", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "toString")
@@ -34,7 +36,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "slice", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "slice", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "slice")
 		if err != nil {
 			return value.Undefined(), err
@@ -62,7 +64,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "substring", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "substring", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "substring")
 		if err != nil {
 			return value.Undefined(), err
@@ -102,7 +104,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "split", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "split", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "split")
 		if err != nil {
 			return value.Undefined(), err
@@ -251,7 +253,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "startsWith", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "startsWith", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "startsWith")
 		if err != nil {
 			return value.Undefined(), err
@@ -276,7 +278,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "endsWith", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "endsWith", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "endsWith")
 		if err != nil {
 			return value.Undefined(), err
@@ -301,7 +303,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "includes", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "includes", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "includes")
 		if err != nil {
 			return value.Undefined(), err
@@ -326,7 +328,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "indexOf", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "indexOf", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "indexOf")
 		if err != nil {
 			return value.Undefined(), err
@@ -359,7 +361,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "lastIndexOf", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "lastIndexOf", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "lastIndexOf")
 		if err != nil {
 			return value.Undefined(), err
@@ -397,19 +399,19 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "replace", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "replace", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.stringReplace(thisVal, args, false)
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "replaceAll", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "replaceAll", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.stringReplace(thisVal, args, true)
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "match", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "match", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "match")
 		if err != nil {
 			return value.Undefined(), err
@@ -460,7 +462,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "matchAll", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "matchAll", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "matchAll")
 		if err != nil {
 			return value.Undefined(), err
@@ -496,19 +498,19 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "padStart", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "padStart", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.stringPad(thisVal, args, true)
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "padEnd", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "padEnd", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.stringPad(thisVal, args, false)
 	}); err != nil {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "repeat", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "repeat", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "repeat")
 		if err != nil {
 			return value.Undefined(), err
@@ -542,7 +544,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "charCodeAt", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "charCodeAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "charCodeAt")
 		if err != nil {
 			return value.Undefined(), err
@@ -560,7 +562,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "codePointAt", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "codePointAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "codePointAt")
 		if err != nil {
 			return value.Undefined(), err
@@ -591,7 +593,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(sp, "at", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(sp, "at", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s, err := vm.requireString(thisVal, "at")
 		if err != nil {
 			return value.Undefined(), err
@@ -616,9 +618,168 @@ func (vm *VM) initStringStdlib() error {
 	}); err != nil {
 		return err
 	}
+	if err := vm.setMethodLen(sp, "codePointAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.codePointAt called on null or undefined")
+		}
+		s, err := vm.toStringVal(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		pos := 0
+		if len(args) > 0 && !args[0].IsUndefined() {
+			f, err := vm.toNumberVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !math.IsNaN(f) {
+				if math.IsInf(f, 1) {
+					return value.Undefined(), nil
+				}
+				if math.IsInf(f, -1) {
+					return value.Undefined(), nil
+				}
+				pos = int(math.Trunc(f))
+			}
+		}
+		u16 := utf16.Encode([]rune(s))
+		if pos < 0 || pos >= len(u16) {
+			return value.Undefined(), nil
+		}
+		first := u16[pos]
+		if first >= 0xD800 && first <= 0xDBFF && pos+1 < len(u16) {
+			second := u16[pos+1]
+			if second >= 0xDC00 && second <= 0xDFFF {
+				cp := utf16.DecodeRune(rune(first), rune(second))
+				return value.Int32(int32(cp)), nil
+			}
+		}
+		return value.Int32(int32(first)), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(sp, "isWellFormed", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.isWellFormed called on null or undefined")
+		}
+		s, err := vm.toStringVal(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		for _, r := range s {
+			if r >= 0xD800 && r <= 0xDFFF {
+				return value.Bool(false), nil
+			}
+		}
+		return value.Bool(true), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(sp, "toWellFormed", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.toWellFormed called on null or undefined")
+		}
+		s, err := vm.toStringVal(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		off, err := vm.allocString(strings.ToValidUTF8(s, "\uFFFD"))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(sp, "localeCompare", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.localeCompare called on null or undefined")
+		}
+		a, err := vm.toStringVal(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		var b string
+		if len(args) > 0 {
+			b, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+		} else {
+			b = "undefined"
+		}
+		if a < b {
+			return value.Int32(-1), nil
+		}
+		if a > b {
+			return value.Int32(1), nil
+		}
+		return value.Int32(0), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(sp, "toLocaleLowerCase", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.toLocaleLowerCase called on null or undefined")
+		}
+		s, err := vm.toStringVal(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		off, err := vm.allocString(strings.ToLower(s))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(sp, "toLocaleUpperCase", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.toLocaleUpperCase called on null or undefined")
+		}
+		s, err := vm.toStringVal(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		off, err := vm.allocString(strings.ToUpper(s))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(sp, "normalize", 0, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.normalize called on null or undefined")
+		}
+		s, err := vm.toStringVal(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) > 0 && !args[0].IsUndefined() {
+			form, err := vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			switch form {
+			case "NFC", "NFD", "NFKC", "NFKD":
+			default:
+				return value.Undefined(), vm.throwNewError("RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")
+			}
+		}
+		off, err := vm.allocString(s)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
 
 	// String constructor/function + static String.fromCharCode.
-	ctorOff, err := vm.registerNative("String", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtor("String", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			off, err := vm.internString("")
 			if err != nil {
@@ -649,10 +810,13 @@ func (vm *VM) initStringStdlib() error {
 	vm.setWellKnown(wkStringCtor, ctorOff)
 	uCtor := vm.pinOff(&ctorOff)
 	defer uCtor()
-	if err := vm.objectSetName(ctorOff, "prototype", value.ObjectRef(vm.arena.GetRoot(arena.RootStringProto))); err != nil {
+	if err := vm.objectDefineProp(ctorOff, vm.atoms.prototype, value.ObjectRef(vm.arena.GetRoot(arena.RootStringProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.setMethod(ctorOff, "fromCharCode", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.objectDefineProp(vm.arena.GetRoot(arena.RootStringProto), vm.atoms.constructor, value.ObjectRef(ctorOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(ctorOff, "fromCharCode", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		u16 := make([]uint16, len(args))
 		for i, a := range args {
 			u16[i] = uint16(vm.toUint32(a))
@@ -665,9 +829,28 @@ func (vm *VM) initStringStdlib() error {
 	}); err != nil {
 		return err
 	}
+	if err := vm.setMethodLen(ctorOff, "fromCodePoint", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		var sb strings.Builder
+		for _, a := range args {
+			f, err := vm.toNumberVal(a)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f > 0x10FFFF {
+				return value.Undefined(), vm.throwNewError("RangeError", "Invalid code point")
+			}
+			sb.WriteRune(rune(int32(f)))
+		}
+		off, err := vm.allocString(sb.String())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
 
-	g := vm.arena.GetRoot(arena.RootGlobalObject)
-	return vm.objectSetName(g, "String", value.ObjectRef(ctorOff))
+	return vm.defineGlobal("String", value.ObjectRef(ctorOff))
 }
 
 func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (value.Value, error) {

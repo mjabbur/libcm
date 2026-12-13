@@ -423,6 +423,18 @@ func (vm *VM) initBigIntStdlib() error {
 	}
 
 	// [Symbol.toStringTag] = "BigInt"
+	if err := vm.setMethodLen(bp, "toLocaleString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsBigInt() {
+			return value.Undefined(), vm.throwNewError("TypeError", "BigInt.prototype.toLocaleString requires that 'this' be a BigInt")
+		}
+		sOff, err := vm.allocString(vm.bigIntToString(thisVal, 10))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(sOff), nil
+	}); err != nil {
+		return err
+	}
 	tagSym := vm.getWellKnown(wkSymToStringTag)
 	if tagSym != arena.NullOffset {
 		uTag := vm.pinOff(&tagSym)
@@ -438,7 +450,7 @@ func (vm *VM) initBigIntStdlib() error {
 		}
 	}
 
-	ctorOff, err := vm.registerNative("BigInt", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtor("BigInt", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "BigInt is not a constructor")
 		}
@@ -482,10 +494,13 @@ func (vm *VM) initBigIntStdlib() error {
 	uCtor := vm.pinOff(&ctorOff)
 	defer uCtor()
 
-	if err := vm.objectSetName(ctorOff, "prototype", value.ObjectRef(vm.getWellKnown(wkBigIntProto))); err != nil {
+	if err := vm.objectDefineProp(ctorOff, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkBigIntProto)), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.setMethod(ctorOff, "asUintN", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.objectDefineProp(vm.getWellKnown(wkBigIntProto), vm.atoms.constructor, value.ObjectRef(ctorOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(ctorOff, "asUintN", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) < 2 || !args[1].IsBigInt() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert to a BigInt")
 		}
@@ -509,7 +524,7 @@ func (vm *VM) initBigIntStdlib() error {
 	}); err != nil {
 		return err
 	}
-	if err := vm.setMethod(ctorOff, "asIntN", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(ctorOff, "asIntN", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) < 2 || !args[1].IsBigInt() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert to a BigInt")
 		}
@@ -546,6 +561,5 @@ func (vm *VM) initBigIntStdlib() error {
 		return err
 	}
 
-	g := vm.arena.GetRoot(arena.RootGlobalObject)
-	return vm.objectSetName(g, "BigInt", value.ObjectRef(ctorOff))
+	return vm.defineGlobal("BigInt", value.ObjectRef(ctorOff))
 }

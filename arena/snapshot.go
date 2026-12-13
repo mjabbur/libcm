@@ -416,7 +416,8 @@ func validateCellRefs(live []byte, starts map[uint32]struct{}, off uint32, kind 
 	case KindArray:
 		proto := binary.LittleEndian.Uint32(live[off+arrProtoOff : off+arrProtoOff+4])
 		elems := binary.LittleEndian.Uint32(live[off+arrElemsOff : off+arrElemsOff+4])
-		if !isCellRefValid(live, starts, proto, KindInvalid) || !isCellRefValid(live, starts, elems, KindValueArray) {
+		pt := binary.LittleEndian.Uint32(live[off+arrPropTableOff : off+arrPropTableOff+4])
+		if !isCellRefValid(live, starts, proto, KindInvalid) || !isCellRefValid(live, starts, elems, KindValueArray) || !isCellRefValid(live, starts, pt, KindPropTable) {
 			return fmt.Errorf("%w: invalid ref in KindArray at %d", libcm.ErrSnapshotCorrupt, off)
 		}
 	case KindBoxCell:

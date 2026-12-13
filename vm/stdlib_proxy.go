@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -40,9 +39,20 @@ func (vm *VM) isConstructor(v value.Value) bool {
 	case arena.KindClosure:
 		tmplOff, _, _ := vm.arena.ClosureHandles(off)
 		proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
-		return !proto.IsArrow && !proto.IsAsync && !proto.IsGenerator
+		return !proto.IsArrow && !proto.IsAsync && !proto.IsGenerator && !proto.IsMethod
 	case arena.KindObject:
-		return (vm.arena.CellFlagsOf(off) & objFlagNativeFn) != 0
+		if (vm.arena.CellFlagsOf(off) & objFlagNativeFn) == 0 {
+			return false
+		}
+		if target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); hasBound {
+			return vm.isConstructor(target)
+		}
+		nidVal, ok := vm.arena.ObjectGet(off, vm.atoms.slotNativeID)
+		if !ok || !nidVal.IsInt32() {
+			return false
+		}
+		nid := int(nidVal.AsInt32())
+		return nid >= 0 && nid < len(vm.natives) && vm.natives[nid].isCtor
 	case arena.KindProxy:
 		return (vm.arena.CellFlagsOf(off) & proxyFlagConstructor) != 0
 	default:
@@ -858,6 +868,15 @@ func (vm *VM) deletePropertyBool(obj, key value.Value) (bool, error) {
 	}
 	switch vm.arena.CellKindOf(off) {
 	case arena.KindObject, arena.KindClosure:
+		if (vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
+			uK := vm.pinOff(&keyAtom)
+			var err error
+			off, err = vm.ensureClosureMeta(off)
+			uK()
+			if err != nil {
+				return false, err
+			}
+		}
 		if _, fl, ok := vm.arena.ObjectGetEntry(off, keyAtom); ok {
 			if (fl & arena.PropFlagConfigurable) == 0 {
 				return false, nil
@@ -866,9 +885,20 @@ func (vm *VM) deletePropertyBool(obj, key value.Value) (bool, error) {
 		}
 		return true, nil
 	case arena.KindArray:
+		if keyAtom == vm.atoms.length {
+			return false, nil
+		}
+		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
+			if _, fl, ok := vm.arena.ObjectGetEntry(off, keyAtom); ok {
+				if (fl & arena.PropFlagConfigurable) == 0 {
+					return false, nil
+				}
+				vm.arena.ObjectDelete(off, keyAtom)
+			}
+		}
 		if vm.arena.CellKindOf(keyAtom) == arena.KindString {
 			if idx, ok := parseArrayIndex(vm.arena.ReadString(keyAtom)); ok && idx < vm.arena.ArrayLen(off) {
-				return true, vm.arraySet(off, idx, value.Hole())
+				vm.arena.ArrayClearDenseElem(off, idx)
 			}
 		}
 		return true, nil
@@ -887,21 +917,37 @@ func (vm *VM) ownKeysList(obj value.Value) ([]value.Value, error) {
 	case arena.KindProxy:
 		return vm.proxyOwnKeys(off)
 	case arena.KindArray:
-		n := vm.arena.ArrayLen(off)
-		out := make([]value.Value, 0, int(n)+1)
+		names := vm.arrayOwnStringKeys(off, false, true)
+		var symKeys []uint32
+		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
+			symKeys = vm.arena.ObjectSymbolKeys(off)
+		}
+		out := make([]value.Value, 0, len(names)+len(symKeys))
 		savedPins := len(vm.pinnedVals)
 		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-		for i := uint32(0); i < n; i++ {
-			sOff, err := vm.internString(strconv.FormatUint(uint64(i), 10))
+		for _, ks := range names {
+			sOff, err := vm.internString(ks)
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, value.StringRef(sOff))
 			vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
 		}
-		out = append(out, value.StringRef(vm.atoms.length))
+		for _, sk := range symKeys {
+			if (vm.arena.CellFlagsOf(sk) & arena.SymFlagPrivate) == 0 {
+				out = append(out, value.SymbolRef(sk))
+				vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
+			}
+		}
 		return out, nil
 	case arena.KindObject, arena.KindClosure:
+		if vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
+			var err error
+			off, err = vm.ensureClosureMeta(off)
+			if err != nil {
+				return nil, err
+			}
+		}
 		strKeys := vm.arena.ObjectKeys(off)
 		symKeys := vm.arena.ObjectSymbolKeys(off)
 		out := make([]value.Value, 0, len(strKeys)+len(symKeys))
@@ -1062,6 +1108,13 @@ func (vm *VM) preventExtensionsVal(obj value.Value) (bool, error) {
 	}
 	uO := vm.pinOff(&off)
 	defer uO()
+	if ck == arena.KindClosure || (ck == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) {
+		var err error
+		off, err = vm.ensureClosureMeta(off)
+		if err != nil {
+			return false, err
+		}
+	}
 	if err := vm.objectSetName(off, slotNonExtensible, value.Bool(true)); err != nil {
 		return false, err
 	}
@@ -1072,7 +1125,7 @@ func (vm *VM) preventExtensionsVal(obj value.Value) (bool, error) {
 
 func (vm *VM) initProxyReflectStdlib() error {
 	// Proxy constructor
-	proxyCtor, err := vm.registerNative("Proxy", func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	proxyCtor, err := vm.registerNativeCtor("Proxy", 2, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor Proxy requires 'new'")
 		}
@@ -1092,7 +1145,7 @@ func (vm *VM) initProxyReflectStdlib() error {
 	uProxyCtor := vm.pinOff(&proxyCtor)
 	defer uProxyCtor()
 
-	if err := vm.setMethod(proxyCtor, "revocable", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(proxyCtor, "revocable", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) < 2 {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot create proxy with a non-object as target or handler")
 		}
@@ -1130,8 +1183,7 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	g := vm.arena.GetRoot(arena.RootGlobalObject)
-	if err := vm.objectSetName(g, "Proxy", value.ObjectRef(proxyCtor)); err != nil {
+	if err := vm.defineGlobal("Proxy", value.ObjectRef(proxyCtor)); err != nil {
 		return err
 	}
 
@@ -1155,15 +1207,15 @@ func (vm *VM) initProxyReflectStdlib() error {
 		}
 	}
 
-	requireObj := func(args []value.Value, method string) (value.Value, error) {
+	requireObj := func(vm *VM, args []value.Value, method string) (value.Value, error) {
 		if len(args) == 0 || !args[0].IsObject() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Reflect."+method+" called on non-object")
 		}
 		return args[0], nil
 	}
 
-	if err := vm.setMethod(reflectObj, "get", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "get")
+	if err := vm.setMethodLen(reflectObj, "get", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "get")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1180,8 +1232,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "set", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "set")
+	if err := vm.setMethodLen(reflectObj, "set", 3, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "set")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1205,8 +1257,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "has", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "has")
+	if err := vm.setMethodLen(reflectObj, "has", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "has")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1223,8 +1275,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "deleteProperty", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "deleteProperty")
+	if err := vm.setMethodLen(reflectObj, "deleteProperty", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "deleteProperty")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1241,7 +1293,7 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "apply", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(reflectObj, "apply", 3, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 || !vm.isCallable(args[0]) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Reflect.apply: target is not a function")
 		}
@@ -1269,7 +1321,7 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "construct", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(reflectObj, "construct", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 || !vm.isConstructor(args[0]) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Reflect.construct: target is not a constructor")
 		}
@@ -1300,8 +1352,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "ownKeys", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "ownKeys")
+	if err := vm.setMethodLen(reflectObj, "ownKeys", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "ownKeys")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1318,8 +1370,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "getOwnPropertyDescriptor", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "getOwnPropertyDescriptor")
+	if err := vm.setMethodLen(reflectObj, "getOwnPropertyDescriptor", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "getOwnPropertyDescriptor")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1332,8 +1384,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "defineProperty", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "defineProperty")
+	if err := vm.setMethodLen(reflectObj, "defineProperty", 3, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "defineProperty")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1353,8 +1405,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "getPrototypeOf", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "getPrototypeOf")
+	if err := vm.setMethodLen(reflectObj, "getPrototypeOf", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "getPrototypeOf")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1363,8 +1415,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "setPrototypeOf", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "setPrototypeOf")
+	if err := vm.setMethodLen(reflectObj, "setPrototypeOf", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "setPrototypeOf")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1381,8 +1433,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "isExtensible", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "isExtensible")
+	if err := vm.setMethodLen(reflectObj, "isExtensible", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "isExtensible")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1395,8 +1447,8 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(reflectObj, "preventExtensions", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		target, err := requireObj(args, "preventExtensions")
+	if err := vm.setMethodLen(reflectObj, "preventExtensions", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		target, err := requireObj(vm, args, "preventExtensions")
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1409,6 +1461,5 @@ func (vm *VM) initProxyReflectStdlib() error {
 		return err
 	}
 
-	g = vm.arena.GetRoot(arena.RootGlobalObject)
-	return vm.objectSetName(g, "Reflect", value.ObjectRef(reflectObj))
+	return vm.defineGlobal("Reflect", value.ObjectRef(reflectObj))
 }
