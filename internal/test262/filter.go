@@ -49,7 +49,6 @@ var SkipFlags = []string{
 var skipFeaturesExact = map[string]struct{}{
 	"SharedArrayBuffer":               {},
 	"Float16Array":                    {},
-	"ResizableArrayBuffer":            {},
 	"decorators":                      {},
 	"explicit-resource-management":    {},
 	"source-phase-imports":            {},

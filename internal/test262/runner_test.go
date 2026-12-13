@@ -489,3 +489,100 @@ Test262Error.prototype.toString = function () { return "Test262Error: " + this.m
 		}
 	}
 }
+
+func TestRunnerDynamicImportResolverRootedAndFailClosed(t *testing.T) {
+	if libcm.DefaultConfig().ModuleResolver != nil {
+		t.Fatal("libcm.DefaultConfig().ModuleResolver must remain nil (fail-closed)")
+	}
+
+	outerDir := t.TempDir()
+	outsideFile := filepath.Join(outerDir, "secret.js")
+	if err := os.WriteFile(outsideFile, []byte("export const secret = 42;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := filepath.Join(outerDir, "corpus")
+	harnessDir := filepath.Join(root, "harness")
+	testDir := filepath.Join(root, "test", "language", "expressions", "dynamic-import", "nested")
+	if err := os.MkdirAll(harnessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(testDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(harnessDir, "sta.js"), []byte("function Test262Error(m){this.message=m||'';}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(harnessDir, "assert.js"), []byte("function assert(x,m){if(!x)throw new Test262Error(m||'assert');}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Relative fixture + parent fixture + nested static import inside fixture.
+	if err := os.WriteFile(filepath.Join(root, "test", "language", "expressions", "dynamic-import", "parent_FIXTURE.js"), []byte("export const base = 40;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(testDir, "child_FIXTURE.js"), []byte("import { base } from '../parent_FIXTURE.js'; export const value = base + 2;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(testDir, "bad_syntax_FIXTURE.js"), []byte("export const x = ;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink inside corpus pointing outside root must be rejected.
+	_ = os.Symlink(outsideFile, filepath.Join(testDir, "escape_symlink_FIXTURE.js"))
+
+	testSrc := fmt.Sprintf(`/*---
+flags: [async]
+---*/
+(async function () {
+  const ns = await import('./child_FIXTURE.js');
+  assert(ns.value === 42, 'nested relative import failed');
+
+  let syntaxRejected = false;
+  try {
+    await import('./bad_syntax_FIXTURE.js');
+  } catch (e) {
+    syntaxRejected = (e instanceof SyntaxError);
+  }
+  assert(syntaxRejected, 'syntax error in fixture must reject with SyntaxError');
+
+  let traversalRejected = false;
+  try {
+    await import('../../../../../../secret.js');
+  } catch (e) {
+    traversalRejected = String(e).indexOf('module resolution failed') !== -1;
+  }
+  assert(traversalRejected, 'path traversal outside root must reject');
+
+  let absRejected = false;
+  try {
+    await import(%q);
+  } catch (e) {
+    absRejected = String(e).indexOf('module resolution failed') !== -1;
+  }
+  assert(absRejected, 'absolute path outside root must reject');
+})().then($DONE, $DONE);
+`, outsideFile)
+
+	if err := os.WriteFile(filepath.Join(testDir, "resolve-check.js"), []byte(testSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runner, err := NewRunner(Options{Root: root, Workers: 1})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	report, err := runner.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	if report.Executed != 1 || report.Passed != 1 || report.Failed != 0 {
+		t.Fatalf("unexpected report: %+v (top failures: %+v)", report, report.TopFailures())
+	}
+
+	// Verify symlink escape fails closed at resolver level.
+	resFn := runner.moduleResolver()
+	if _, _, err := resFn("./escape_symlink_FIXTURE.js", "test/language/expressions/dynamic-import/nested/resolve-check.js"); err == nil {
+		t.Fatal("expected symlink escaping test262 root to fail")
+	}
+}

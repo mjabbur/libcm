@@ -311,6 +311,17 @@ func (vm *VM) arrayLikeLen(thisVal *value.Value, method string) (int64, bool, er
 	if thisVal.IsObject() && vm.arena.CellKindOf(thisVal.RefOffset()) == arena.KindArray {
 		return int64(vm.arena.ArrayLen(thisVal.RefOffset())), true, nil
 	}
+	if !thisVal.IsObject() && !thisVal.IsString() {
+		proto := vm.primitiveProtoOff(*thisVal)
+		if proto == arena.NullOffset {
+			proto = vm.arena.GetRoot(arena.RootObjectProto)
+		}
+		boxOff, err := vm.allocObject(proto)
+		if err != nil {
+			return 0, false, err
+		}
+		*thisVal = value.ObjectRef(boxOff)
+	}
 	lenVal, err := vm.getPropertyAtom(*thisVal, vm.atoms.length)
 	if err != nil {
 		return 0, false, err
@@ -412,7 +423,9 @@ func (vm *VM) arrayLikeSet(thisVal *value.Value, isArr bool, idx int64, val valu
 		if vm.arena.ArrayPropTable(off) == arena.NullOffset &&
 			(fl&(objFlagFrozen|arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 &&
 			(idx < sparseDenseIndexLimit || idx <= int64(vm.arena.ArrayDenseLen(off))+1024) {
-			return vm.arraySet(off, uint32(idx), val)
+			if _, has := vm.arena.ArrayHasDenseElem(off, uint32(idx)); has || !vm.arrayProtoChainHasIndexProp(off) {
+				return vm.arraySet(off, uint32(idx), val)
+			}
 		}
 	}
 	return vm.setElem(*thisVal, value.NumberOrInt32(float64(idx)), val)
@@ -964,6 +977,7 @@ func (vm *VM) initArrayStdlib() error {
 			fl := vm.arena.CellFlagsOf(off)
 			if vm.arena.ArrayPropTable(off) == arena.NullOffset &&
 				(fl&(objFlagFrozen|arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 &&
+				!vm.arrayProtoChainHasIndexProp(off) &&
 				n+argCount <= math.MaxUint32 && n+argCount < sparseDenseIndexLimit {
 				for _, a := range args {
 					if _, err := vm.arrayPush(thisVal.RefOffset(), a); err != nil {
@@ -1422,6 +1436,57 @@ func (vm *VM) initArrayStdlib() error {
 				return vm.throwNewError("TypeError", "Invalid array length")
 			}
 			baseOut := outIdx
+			if item.IsObject() && vm.arena.CellKindOf(item.RefOffset()) == arena.KindObject &&
+				(vm.arena.CellFlagsOf(item.RefOffset())&objFlagTypedArray) != 0 {
+				tlen := int64(vm.typedArrayLen(item.RefOffset()))
+				denseEnd := an
+				if tlen < denseEnd {
+					denseEnd = tlen
+				}
+				if isPlainArr && baseOut+denseEnd <= math.MaxUint32 && baseOut+denseEnd < sparseDenseIndexLimit {
+					for i := int64(0); i < denseEnd; i++ {
+						if err := vm.chargeFuel(1); err != nil {
+							return err
+						}
+						el, err := vm.typedArrayGetElem(item.RefOffset(), uint32(i))
+						if err != nil {
+							return err
+						}
+						if err := vm.arraySet(resVal.RefOffset(), uint32(baseOut+i), el); err != nil {
+							return err
+						}
+					}
+					for i := denseEnd; i < an; i++ {
+						if an-i > sparseSkipThreshold {
+							nextIdx, found, canSkip := vm.nextSparseIndex(item, i, an)
+							if canSkip {
+								if !found {
+									break
+								}
+								i = nextIdx
+							}
+						}
+						if err := vm.chargeFuel(1); err != nil {
+							return err
+						}
+						has, err := vm.arrayLikeHas(&item, isArrItem, i)
+						if err != nil {
+							return err
+						}
+						if has {
+							el, err := vm.arrayLikeGet(&item, isArrItem, i)
+							if err != nil {
+								return err
+							}
+							if err := vm.createDataPropOrThrow(resVal, isPlainArr, baseOut+i, el); err != nil {
+								return err
+							}
+						}
+					}
+					outIdx = baseOut + an
+					return nil
+				}
+			}
 			for i := int64(0); i < an; i++ {
 				if an-i > sparseSkipThreshold {
 					nextIdx, found, canSkip := vm.nextSparseIndex(item, i, an)

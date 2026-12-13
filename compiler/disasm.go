@@ -82,7 +82,7 @@ func disassembleFunc(b *strings.Builder, fn *FuncProto, path string) {
 		case FmtU16:
 			v := readU16(code, pc+1)
 			switch op {
-			case OpPushConst, OpGetGlobal, OpSetGlobal, OpDeclareGlobal,
+			case OpPushConst, OpGetGlobal, OpGetGlobalSoft, OpSetGlobal, OpDeclareGlobal,
 				OpGetProp, OpSetProp, OpDeleteProp, OpGetPropOpt, OpDefineMethod:
 				fmt.Fprintf(b, " %d (%s)", v, constPreview(fn, v))
 			case OpNewClosure:

@@ -7,6 +7,16 @@ import (
 	"github.com/mjabbur/libcm/value"
 )
 
+func (vm *VM) thisSymbolValue(v value.Value, method string) (value.Value, error) {
+	if v.IsSymbol() {
+		return v, nil
+	}
+	if prim, ok := vm.unboxPrimitive(v); ok && prim.IsSymbol() {
+		return prim, nil
+	}
+	return value.Undefined(), vm.throwNewError("TypeError", "Symbol.prototype."+method+" requires that 'this' be a Symbol")
+}
+
 func (vm *VM) symbolDescriptionString(symOff uint32) (string, bool) {
 	if (vm.arena.CellFlagsOf(symOff) & arena.SymFlagHasDesc) == 0 {
 		return "", false
@@ -94,10 +104,11 @@ func (vm *VM) initSymbolStdlib() error {
 
 	// Symbol.prototype.description (getter)
 	descGetter, err := vm.registerNative("get description", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsSymbol() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Symbol.prototype.description requires that 'this' be a Symbol")
+		symVal, err := vm.thisSymbolValue(thisVal, "description")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		symOff := thisVal.RefOffset()
+		symOff := symVal.RefOffset()
 		if (vm.arena.CellFlagsOf(symOff) & arena.SymFlagHasDesc) == 0 {
 			return value.Undefined(), nil
 		}
@@ -124,10 +135,11 @@ func (vm *VM) initSymbolStdlib() error {
 
 	// Symbol.prototype.toString()
 	if err := vm.setMethod(sp, "toString", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsSymbol() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Symbol.prototype.toString requires that 'this' be a Symbol")
+		symVal, err := vm.thisSymbolValue(thisVal, "toString")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		sOff, err := vm.allocString(vm.symbolToString(thisVal.RefOffset()))
+		sOff, err := vm.allocString(vm.symbolToString(symVal.RefOffset()))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -138,10 +150,7 @@ func (vm *VM) initSymbolStdlib() error {
 
 	// Symbol.prototype.valueOf()
 	if err := vm.setMethod(sp, "valueOf", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsSymbol() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Symbol.prototype.valueOf requires that 'this' be a Symbol")
-		}
-		return thisVal, nil
+		return vm.thisSymbolValue(thisVal, "valueOf")
 	}); err != nil {
 		return err
 	}
@@ -414,7 +423,27 @@ func (vm *VM) initIteratorStdlib() error {
 		if len(args) == 0 || !vm.isCallable(args[0]) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.map requires a callable mapper")
 		}
-		return vm.newIteratorObject(iterKindIterMap, thisVal, 0, args[0])
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		mapper := args[0]
+		uMap := vm.pinVal(&mapper)
+		defer uMap()
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		itObj, err := vm.newIteratorObject(iterKindIterMap, thisVal, 0, mapper)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinVal(&itObj)
+		defer uObj()
+		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
+			return value.Undefined(), err
+		}
+		return itObj, nil
 	}); err != nil {
 		return err
 	}
@@ -426,7 +455,27 @@ func (vm *VM) initIteratorStdlib() error {
 		if len(args) == 0 || !vm.isCallable(args[0]) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.filter requires a callable predicate")
 		}
-		return vm.newIteratorObject(iterKindIterFilter, thisVal, 0, args[0])
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		pred := args[0]
+		uPred := vm.pinVal(&pred)
+		defer uPred()
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		itObj, err := vm.newIteratorObject(iterKindIterFilter, thisVal, 0, pred)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinVal(&itObj)
+		defer uObj()
+		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
+			return value.Undefined(), err
+		}
+		return itObj, nil
 	}); err != nil {
 		return err
 	}
@@ -441,7 +490,22 @@ func (vm *VM) initIteratorStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		return vm.newIteratorObject(iterKindIterTake, thisVal, 0, value.Number(lim))
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		itObj, err := vm.newIteratorObject(iterKindIterTake, thisVal, 0, value.Number(lim))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinVal(&itObj)
+		defer uObj()
+		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
+			return value.Undefined(), err
+		}
+		return itObj, nil
 	}); err != nil {
 		return err
 	}
@@ -456,7 +520,22 @@ func (vm *VM) initIteratorStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		return vm.newIteratorObject(iterKindIterDrop, thisVal, 0, value.Number(lim))
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		itObj, err := vm.newIteratorObject(iterKindIterDrop, thisVal, 0, value.Number(lim))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinVal(&itObj)
+		defer uObj()
+		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
+			return value.Undefined(), err
+		}
+		return itObj, nil
 	}); err != nil {
 		return err
 	}
@@ -473,7 +552,13 @@ func (vm *VM) initIteratorStdlib() error {
 		mapper := args[0]
 		uMap := vm.pinVal(&mapper)
 		defer uMap()
-		stateOff, err := vm.allocArray(2)
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		stateOff, err := vm.allocArray(3)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -481,7 +566,17 @@ func (vm *VM) initIteratorStdlib() error {
 		defer uS()
 		_ = vm.arraySet(stateOff, 0, mapper)
 		_ = vm.arraySet(stateOff, 1, value.Undefined())
-		return vm.newIteratorObject(iterKindIterFlatMap, thisVal, 0, value.ObjectRef(stateOff))
+		_ = vm.arraySet(stateOff, 2, value.Undefined())
+		itObj, err := vm.newIteratorObject(iterKindIterFlatMap, thisVal, 0, value.ObjectRef(stateOff))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinVal(&itObj)
+		defer uObj()
+		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
+			return value.Undefined(), err
+		}
+		return itObj, nil
 	}); err != nil {
 		return err
 	}
@@ -492,6 +587,12 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
 		arrOff, err := vm.allocArray(4)
 		if err != nil {
 			return value.Undefined(), err
@@ -502,7 +603,7 @@ func (vm *VM) initIteratorStdlib() error {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			v, done, err := vm.iterStepRaw(thisVal)
+			v, done, err := vm.iterStepWithNext(thisVal, nextFn)
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -530,12 +631,18 @@ func (vm *VM) initIteratorStdlib() error {
 		fn := args[0]
 		uFn := vm.pinVal(&fn)
 		defer uFn()
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
 		var cnt int32
 		for {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			v, done, err := vm.iterStepRaw(thisVal)
+			v, done, err := vm.iterStepWithNext(thisVal, nextFn)
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -565,12 +672,18 @@ func (vm *VM) initIteratorStdlib() error {
 		fn := args[0]
 		uFn := vm.pinVal(&fn)
 		defer uFn()
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
 		var acc value.Value
 		var cnt int32
 		if len(args) >= 2 {
 			acc = args[1]
 		} else {
-			v, done, err := vm.iterStepRaw(thisVal)
+			v, done, err := vm.iterStepWithNext(thisVal, nextFn)
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -586,7 +699,7 @@ func (vm *VM) initIteratorStdlib() error {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			v, done, err := vm.iterStepRaw(thisVal)
+			v, done, err := vm.iterStepWithNext(thisVal, nextFn)
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -618,12 +731,18 @@ func (vm *VM) initIteratorStdlib() error {
 		pred := args[0]
 		uPred := vm.pinVal(&pred)
 		defer uPred()
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
 		var cnt int32
 		for {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			v, done, err := vm.iterStepRaw(thisVal)
+			v, done, err := vm.iterStepWithNext(thisVal, nextFn)
 			if err != nil {
 				return value.Undefined(), err
 			}

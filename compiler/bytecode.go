@@ -74,13 +74,15 @@ const (
 	OpSetUpvalue    // [u16 idx] (val) -> val
 	OpInitUpvalue   // [u16 idx] (val) -> ()
 	OpGetGlobal     // [u16 nameIdx] -> val
+	OpGetGlobalSoft // [u16 nameIdx] -> val (or undefined if undeclared; for typeof)
 	OpSetGlobal     // [u16 nameIdx] (val) -> val
 	OpDeclareGlobal // [u16 nameIdx] (val) -> ()
 
 	// Phase-1 unresolved name placeholders (rewritten by resolve.go)
-	OpGetName  // [u16 refIdx]
-	OpSetName  // [u16 refIdx]
-	OpInitName // [u16 refIdx]
+	OpGetName     // [u16 refIdx]
+	OpGetNameSoft // [u16 refIdx] (rewritten to OpGetLocal/OpGetUpvalue/OpGetGlobalSoft)
+	OpSetName     // [u16 refIdx]
+	OpInitName    // [u16 refIdx]
 
 	// Properties & elements
 	OpGetProp      // [u16 nameIdx] (obj) -> val
@@ -194,6 +196,17 @@ const (
 	OpBuildTemplate // [u16 constSlotIdx, u16 segCount] (cooked0, raw0, ...) -> tplObj
 	OpToPropertyKey // (val) -> string/symbol key via ToPropertyKey
 
+	// Wave 4D: Spread new, new.target, delete super, ToPropertyKey-once elem, numeric update
+	OpNewSpread   // (ctor, argsArr) -> obj
+	OpNewTarget   // () -> newTarget
+	OpThrowRefErr // () -> throws ReferenceError (unsupported reference to super)
+	OpGetElemKeep // (obj, rawKey) -> (obj, propKey, val)
+	OpToNumeric   // (val) -> number/bigint (via ToNumeric)
+	OpUnitInc     // (numeric) -> numeric + 1
+	OpUnitDec       // (numeric) -> numeric - 1
+	OpCopyParamVars // () -> () (copies shadowed param slots into body var scope)
+	OpSetFuncNameKey // (key, val) -> (key, val) (SetFunctionName from runtime property key)
+
 	opMax
 )
 
@@ -244,9 +257,11 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpSetUpvalue:       {"SET_UPVALUE", FmtU16},
 	OpInitUpvalue:      {"INIT_UPVALUE", FmtU16},
 	OpGetGlobal:        {"GET_GLOBAL", FmtU16},
+	OpGetGlobalSoft:    {"GET_GLOBAL_SOFT", FmtU16},
 	OpSetGlobal:        {"SET_GLOBAL", FmtU16},
 	OpDeclareGlobal:    {"DECLARE_GLOBAL", FmtU16},
 	OpGetName:          {"GET_NAME", FmtU16},
+	OpGetNameSoft:      {"GET_NAME_SOFT", FmtU16},
 	OpSetName:          {"SET_NAME", FmtU16},
 	OpInitName:         {"INIT_NAME", FmtU16},
 	OpGetProp:          {"GET_PROP", FmtU16},
@@ -341,6 +356,15 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpRequireObj:         {"REQUIRE_OBJ", FmtNone},
 	OpBuildTemplate:      {"BUILD_TEMPLATE", FmtU16U16},
 	OpToPropertyKey:      {"TO_PROPERTY_KEY", FmtNone},
+	OpNewSpread:          {"NEW_SPREAD", FmtNone},
+	OpNewTarget:          {"NEW_TARGET", FmtNone},
+	OpThrowRefErr:        {"THROW_REF_ERR", FmtNone},
+	OpGetElemKeep:        {"GET_ELEM_KEEP", FmtNone},
+	OpToNumeric:          {"TO_NUMERIC", FmtNone},
+	OpUnitInc:            {"UNIT_INC", FmtNone},
+	OpUnitDec:            {"UNIT_DEC", FmtNone},
+	OpCopyParamVars:      {"COPY_PARAM_VARS", FmtNone},
+	OpSetFuncNameKey:     {"SET_FUNC_NAME_KEY", FmtNone},
 }
 
 // Info returns the static metadata for op.
@@ -430,6 +454,13 @@ type LineEntry struct {
 	Line uint32
 }
 
+// ParamVarCopy maps a parameter slot to a body var slot with the same name
+// when formal parameters have expressions (separate parameter/body var scopes).
+type ParamVarCopy struct {
+	ParamSlot uint16
+	BodySlot  uint16
+}
+
 // FuncProto is the compiled bytecode prototype for a script, function, arrow, or generator.
 type FuncProto struct {
 	ProtoID        uint32 // deterministic pre-order ID assigned at compile time
@@ -452,8 +483,9 @@ type FuncProto struct {
 	Upvalues       []UpvalueDesc
 	CapturedLocals []bool // true for each local slot captured by a child closure
 	LocalTDZ       []bool // true for each lexical (let/const) local slot starting in TDZ
-	LineTable      []LineEntry
-	ChildFuncs     []*FuncProto
+	LineTable         []LineEntry
+	ChildFuncs        []*FuncProto
+	ParamToBodyCopies []ParamVarCopy
 
 	// Unexported Phase-1 metadata used by resolve.go and cleared after resolution.
 	constStrMap   map[string]uint16

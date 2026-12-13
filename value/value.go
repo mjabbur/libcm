@@ -11,7 +11,11 @@
 // and is safe for the garbage collector to trace without initialization.
 package value
 
-import "math"
+import (
+	"math"
+	"strconv"
+	"strings"
+)
 
 // Value is a 64-bit NaN-boxed JavaScript/internal runtime value.
 type Value uint64
@@ -308,4 +312,32 @@ func (v Value) SameValueZero(other Value) bool {
 		return a == b
 	}
 	return v == other
+}
+
+// FormatNumber formats a float64 following ECMAScript Number::toString rules.
+func FormatNumber(f float64) string {
+	if math.IsNaN(f) {
+		return "NaN"
+	}
+	if math.IsInf(f, 1) {
+		return "Infinity"
+	}
+	if math.IsInf(f, -1) {
+		return "-Infinity"
+	}
+	if f == 0 {
+		return "0"
+	}
+	if math.Trunc(f) == f && f >= -9007199254740991 && f <= 9007199254740991 {
+		return strconv.FormatInt(int64(f), 10)
+	}
+	abs := math.Abs(f)
+	if abs >= 1e-6 && abs < 1e21 {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	s := strconv.FormatFloat(f, 'e', -1, 64)
+	if idx := strings.IndexByte(s, 'e'); idx >= 0 && idx+3 < len(s) && s[idx+2] == '0' {
+		s = s[:idx+2] + s[idx+3:]
+	}
+	return s
 }

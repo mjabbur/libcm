@@ -269,6 +269,12 @@ func (vm *VM) opBigIntAdd(a, b value.Value) (value.Value, error) {
 	}, a, b)
 }
 
+func (vm *VM) opBigIntUnit(a value.Value, delta int64) (value.Value, error) {
+	uA := vm.pinVal(&a)
+	defer uA()
+	return vm.allocBigInt(new(big.Int).Add(vm.valueToBigInt(a), big.NewInt(delta)))
+}
+
 func (vm *VM) opBigIntSub(a, b value.Value) (value.Value, error) {
 	return vm.bigIntBinaryOp(func(x, y *big.Int) (*big.Int, error) {
 		return new(big.Int).Sub(x, y), nil
@@ -417,7 +423,13 @@ func (vm *VM) opBigIntShr(a, b value.Value) (value.Value, error) {
 // ---- BigInt Stdlib ----
 
 func (vm *VM) parseBigIntBitWidth(v value.Value) (int64, error) {
-	f := vm.toNumber(v)
+	if v.IsUndefined() {
+		return 0, nil
+	}
+	f, err := vm.toNumberVal(v)
+	if err != nil {
+		return 0, err
+	}
 	if math.IsNaN(f) {
 		return 0, nil
 	}
@@ -432,24 +444,45 @@ func (vm *VM) parseBigIntBitWidth(v value.Value) (int64, error) {
 	return int64(f), nil
 }
 
+func (vm *VM) thisBigIntValue(v value.Value, method string) (value.Value, error) {
+	if v.IsBigInt() {
+		return v, nil
+	}
+	if prim, ok := vm.unboxPrimitive(v); ok && prim.IsBigInt() {
+		return prim, nil
+	}
+	return value.Undefined(), vm.throwNewError("TypeError", "BigInt.prototype."+method+" requires that 'this' be a BigInt")
+}
+
 func (vm *VM) initBigIntStdlib() error {
 	bp := vm.getWellKnown(wkBigIntProto)
 	uBP := vm.pinOff(&bp)
 	defer uBP()
 
 	if err := vm.setMethod(bp, "toString", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsBigInt() {
-			return value.Undefined(), vm.throwNewError("TypeError", "BigInt.prototype.toString requires that 'this' be a BigInt")
+		biVal, err := vm.thisBigIntValue(thisVal, "toString")
+		if err != nil {
+			return value.Undefined(), err
 		}
 		radix := 10
 		if len(args) > 0 && !args[0].IsUndefined() {
-			r := vm.toNumber(args[0])
-			if math.IsNaN(r) || math.IsInf(r, 0) || math.Trunc(r) < 2 || math.Trunc(r) > 36 {
+			uThis := vm.pinVal(&biVal)
+			r, err := vm.toNumberVal(args[0])
+			uThis()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if math.IsNaN(r) {
+				r = 0
+			} else if !math.IsInf(r, 0) {
+				r = math.Trunc(r)
+			}
+			if math.IsInf(r, 0) || r < 2 || r > 36 {
 				return value.Undefined(), vm.throwNewError("RangeError", "toString() radix argument must be between 2 and 36")
 			}
-			radix = int(math.Trunc(r))
+			radix = int(r)
 		}
-		off, err := vm.allocString(vm.bigIntToString(thisVal, radix))
+		off, err := vm.allocString(vm.bigIntToString(biVal, radix))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -459,20 +492,18 @@ func (vm *VM) initBigIntStdlib() error {
 	}
 
 	if err := vm.setMethod(bp, "valueOf", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsBigInt() {
-			return value.Undefined(), vm.throwNewError("TypeError", "BigInt.prototype.valueOf requires that 'this' be a BigInt")
-		}
-		return thisVal, nil
+		return vm.thisBigIntValue(thisVal, "valueOf")
 	}); err != nil {
 		return err
 	}
 
 	// [Symbol.toStringTag] = "BigInt"
 	if err := vm.setMethodLen(bp, "toLocaleString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsBigInt() {
-			return value.Undefined(), vm.throwNewError("TypeError", "BigInt.prototype.toLocaleString requires that 'this' be a BigInt")
+		biVal, err := vm.thisBigIntValue(thisVal, "toLocaleString")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		sOff, err := vm.allocString(vm.bigIntToString(thisVal, 10))
+		sOff, err := vm.allocString(vm.bigIntToString(biVal, 10))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -503,28 +534,32 @@ func (vm *VM) initBigIntStdlib() error {
 		if len(args) > 0 {
 			arg = args[0]
 		}
-		if arg.IsBigInt() {
-			return arg, nil
+		prim, err := vm.toPrimitive(arg, "number")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		if arg.IsBool() {
-			if arg.AsBool() {
+		if prim.IsBigInt() {
+			return prim, nil
+		}
+		if prim.IsBool() {
+			if prim.AsBool() {
 				return vm.allocBigInt(big.NewInt(1))
 			}
 			return vm.allocBigInt(new(big.Int))
 		}
-		if arg.IsInt32() {
-			return vm.allocBigInt(big.NewInt(int64(arg.AsInt32())))
+		if prim.IsInt32() {
+			return vm.allocBigInt(big.NewInt(int64(prim.AsInt32())))
 		}
-		if arg.IsFloat() {
-			f := arg.AsFloat64()
+		if prim.IsFloat() {
+			f := prim.AsFloat64()
 			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
 				return value.Undefined(), vm.throwNewError("RangeError", "The number cannot be converted to a BigInt because it is not an integer")
 			}
 			bi, _ := new(big.Float).SetFloat64(f).Int(nil)
 			return vm.allocBigInt(bi)
 		}
-		if arg.IsString() {
-			bi, ok := vm.parseBigIntString(vm.arena.ReadString(arg.RefOffset()))
+		if prim.IsString() {
+			bi, ok := vm.parseBigIntString(vm.arena.ReadString(prim.RefOffset()))
 			if !ok {
 				return value.Undefined(), vm.throwNewError("SyntaxError", "Cannot convert string to a BigInt")
 			}
@@ -546,17 +581,27 @@ func (vm *VM) initBigIntStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(ctorOff, "asUintN", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if len(args) < 2 || !args[1].IsBigInt() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert to a BigInt")
+		var bitsArg, biArg value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			bitsArg = args[0]
 		}
-		bits, err := vm.parseBigIntBitWidth(args[0])
+		if len(args) > 1 {
+			biArg = args[1]
+		}
+		uBi := vm.pinVal(&biArg)
+		defer uBi()
+		bits, err := vm.parseBigIntBitWidth(bitsArg)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		biVal, err := vm.toBigIntVal(biArg)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		if bits == 0 {
 			return vm.allocBigInt(new(big.Int))
 		}
-		x := vm.valueToBigInt(args[1])
+		x := vm.valueToBigInt(biVal)
 		if x.Sign() >= 0 && int64(x.BitLen()) <= bits {
 			return vm.allocBigInt(x)
 		}
@@ -570,17 +615,27 @@ func (vm *VM) initBigIntStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(ctorOff, "asIntN", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if len(args) < 2 || !args[1].IsBigInt() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert to a BigInt")
+		var bitsArg, biArg value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			bitsArg = args[0]
 		}
-		bits, err := vm.parseBigIntBitWidth(args[0])
+		if len(args) > 1 {
+			biArg = args[1]
+		}
+		uBi := vm.pinVal(&biArg)
+		defer uBi()
+		bits, err := vm.parseBigIntBitWidth(bitsArg)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		biVal, err := vm.toBigIntVal(biArg)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		if bits == 0 {
 			return vm.allocBigInt(new(big.Int))
 		}
-		x := vm.valueToBigInt(args[1])
+		x := vm.valueToBigInt(biVal)
 		if x.Sign() >= 0 {
 			if int64(x.BitLen()) < bits {
 				return vm.allocBigInt(x)

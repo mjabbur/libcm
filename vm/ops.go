@@ -131,12 +131,17 @@ func (vm *VM) initFrame(
 		}
 	}
 
-	// Arrow functions inherit lexical `this` from the last slot of their upvalue array.
+	// Arrow functions inherit lexical `this` and `new.target` from the last two slots of their upvalue array.
+	newTarget := value.Undefined()
 	if proto.IsArrow && closureOff != arena.NullOffset {
 		_, uvOff, _ := vm.arena.ClosureHandles(closureOff)
 		if uvOff != arena.NullOffset {
 			uvLen := vm.arena.ValueArrayLen(uvOff)
-			if uvLen > uint32(len(proto.Upvalues)) {
+			uvBase := uint32(len(proto.Upvalues))
+			if uvLen >= uvBase+2 {
+				thisVal = vm.arena.ValueArrayGet(uvOff, uvBase)
+				newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+			} else if uvLen > uvBase {
 				thisVal = vm.arena.ValueArrayGet(uvOff, uvLen-1)
 			}
 		}
@@ -153,6 +158,7 @@ func (vm *VM) initFrame(
 		locals:      locals,
 		isNew:       isNew,
 		newObj:      newObj,
+		newTarget:   newTarget,
 		suspendID:   -1,
 	}, nil
 }
@@ -186,6 +192,24 @@ func (vm *VM) allocArgumentsObject(args []value.Value) (value.Value, error) {
 			return value.Undefined(), err
 		}
 	}
+	if throwFn := vm.getWellKnown(wkThrowTypeErrorFn); throwFn != arena.NullOffset {
+		accOff, err := vm.allocAccessor(throwFn, throwFn)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uAcc := vm.pinOff(&accOff)
+		calleeAtom, err := vm.internString("callee")
+		if err != nil {
+			uAcc()
+			return value.Undefined(), err
+		}
+		err = vm.objectDefineProp(objOff, calleeAtom, value.InternalRef(accOff), arena.PropFlagAccessor)
+		uAcc()
+		if err != nil {
+			return value.Undefined(), err
+		}
+	}
+	_ = vm.objectSetName(objOff, slotArguments, value.Bool(true))
 	return value.ObjectRef(objOff), nil
 }
 
@@ -426,7 +450,7 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			_, uvOff, _ := vm.arena.ClosureHandles(f.closureOff)
 			boxRef := vm.arena.ValueArrayGet(uvOff, uint32(idx))
 			vm.arena.BoxSet(boxRef.RefOffset(), val)
-		case compiler.OpGetGlobal:
+		case compiler.OpGetGlobal, compiler.OpGetGlobalSoft:
 			nameIdx := readU16(code, f.pc)
 			f.pc += 2
 			nameVal := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx))
@@ -443,6 +467,8 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
 			if v, ok := vm.arena.ObjectGet(globalOff, nameOff); ok {
 				vm.stack = append(vm.stack, v)
+			} else if op == compiler.OpGetGlobalSoft {
+				vm.stack = append(vm.stack, value.Undefined())
 			} else {
 				execErr = vm.throwNewError("ReferenceError", fmt.Sprintf("%s is not defined", nameStr))
 			}
@@ -507,6 +533,28 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 				break
 			}
 			res, err := vm.getElem(obj, key)
+			if err != nil {
+				execErr = err
+			} else {
+				vm.stack = append(vm.stack, res)
+			}
+		case compiler.OpGetElemKeep:
+			key := vm.stack[len(vm.stack)-1]
+			obj := vm.stack[len(vm.stack)-2]
+			if obj.IsNull() || obj.IsUndefined() {
+				execErr = vm.throwNewError("TypeError", "Cannot read properties of null or undefined")
+				break
+			}
+			uObj := vm.pinVal(&obj)
+			ka, err := vm.propKeyAtom(key)
+			uObj()
+			if err != nil {
+				execErr = err
+				break
+			}
+			propKey := vm.keyAtomToValue(ka)
+			vm.stack[len(vm.stack)-1] = propKey
+			res, err := vm.getElem(obj, propKey)
 			if err != nil {
 				execErr = err
 			} else {
@@ -584,188 +632,57 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			} else {
 				vm.stack = append(vm.stack, res)
 			}
-		case compiler.OpSub:
+		case compiler.OpSub, compiler.OpMul, compiler.OpDiv, compiler.OpMod, compiler.OpExp:
 			bv := vm.stack[len(vm.stack)-1]
 			av := vm.stack[len(vm.stack)-2]
 			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsObject() {
-				uB := vm.pinVal(&bv)
-				av, execErr = vm.toPrimitive(av, "number")
-				uB()
-				if execErr != nil {
-					break
-				}
-			}
-			if bv.IsObject() {
-				uA := vm.pinVal(&av)
-				bv, execErr = vm.toPrimitive(bv, "number")
-				uA()
-				if execErr != nil {
-					break
-				}
+			av, bv, execErr = vm.toNumericPair(av, bv)
+			if execErr != nil {
+				break
 			}
 			if av.IsBigInt() || bv.IsBigInt() {
 				if !av.IsBigInt() || !bv.IsBigInt() {
 					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntSub(av, bv); err != nil {
-					execErr = err
-				} else {
+					break
+				}
+				var res value.Value
+				switch op {
+				case compiler.OpSub:
+					res, execErr = vm.opBigIntSub(av, bv)
+				case compiler.OpMul:
+					res, execErr = vm.opBigIntMul(av, bv)
+				case compiler.OpDiv:
+					res, execErr = vm.opBigIntDiv(av, bv)
+				case compiler.OpMod:
+					res, execErr = vm.opBigIntMod(av, bv)
+				case compiler.OpExp:
+					res, execErr = vm.opBigIntExp(av, bv)
+				}
+				if execErr == nil {
 					vm.stack = append(vm.stack, res)
 				}
-			} else if af, err := vm.toNumberVal(av); err != nil {
-				execErr = err
-			} else if bf, err := vm.toNumberVal(bv); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.NumberOrInt32(af-bf))
+				break
 			}
-		case compiler.OpMul:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsObject() {
-				uB := vm.pinVal(&bv)
-				av, execErr = vm.toPrimitive(av, "number")
-				uB()
-				if execErr != nil {
-					break
-				}
+			af, bf := av.AsFloat64(), bv.AsFloat64()
+			var res float64
+			switch op {
+			case compiler.OpSub:
+				res = af - bf
+			case compiler.OpMul:
+				res = af * bf
+			case compiler.OpDiv:
+				res = af / bf
+			case compiler.OpMod:
+				res = math.Mod(af, bf)
+			case compiler.OpExp:
+				res = jsPow(af, bf)
 			}
-			if bv.IsObject() {
-				uA := vm.pinVal(&av)
-				bv, execErr = vm.toPrimitive(bv, "number")
-				uA()
-				if execErr != nil {
-					break
-				}
-			}
-			if av.IsBigInt() || bv.IsBigInt() {
-				if !av.IsBigInt() || !bv.IsBigInt() {
-					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntMul(av, bv); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
-			} else if af, err := vm.toNumberVal(av); err != nil {
-				execErr = err
-			} else if bf, err := vm.toNumberVal(bv); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.NumberOrInt32(af*bf))
-			}
-		case compiler.OpDiv:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsObject() {
-				uB := vm.pinVal(&bv)
-				av, execErr = vm.toPrimitive(av, "number")
-				uB()
-				if execErr != nil {
-					break
-				}
-			}
-			if bv.IsObject() {
-				uA := vm.pinVal(&av)
-				bv, execErr = vm.toPrimitive(bv, "number")
-				uA()
-				if execErr != nil {
-					break
-				}
-			}
-			if av.IsBigInt() || bv.IsBigInt() {
-				if !av.IsBigInt() || !bv.IsBigInt() {
-					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntDiv(av, bv); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
-			} else if af, err := vm.toNumberVal(av); err != nil {
-				execErr = err
-			} else if bf, err := vm.toNumberVal(bv); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.NumberOrInt32(af/bf))
-			}
-		case compiler.OpMod:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsObject() {
-				uB := vm.pinVal(&bv)
-				av, execErr = vm.toPrimitive(av, "number")
-				uB()
-				if execErr != nil {
-					break
-				}
-			}
-			if bv.IsObject() {
-				uA := vm.pinVal(&av)
-				bv, execErr = vm.toPrimitive(bv, "number")
-				uA()
-				if execErr != nil {
-					break
-				}
-			}
-			if av.IsBigInt() || bv.IsBigInt() {
-				if !av.IsBigInt() || !bv.IsBigInt() {
-					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntMod(av, bv); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
-			} else if af, err := vm.toNumberVal(av); err != nil {
-				execErr = err
-			} else if bf, err := vm.toNumberVal(bv); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.NumberOrInt32(math.Mod(af, bf)))
-			}
-		case compiler.OpExp:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsObject() {
-				uB := vm.pinVal(&bv)
-				av, execErr = vm.toPrimitive(av, "number")
-				uB()
-				if execErr != nil {
-					break
-				}
-			}
-			if bv.IsObject() {
-				uA := vm.pinVal(&av)
-				bv, execErr = vm.toPrimitive(bv, "number")
-				uA()
-				if execErr != nil {
-					break
-				}
-			}
-			if av.IsBigInt() || bv.IsBigInt() {
-				if !av.IsBigInt() || !bv.IsBigInt() {
-					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntExp(av, bv); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
-			} else if af, err := vm.toNumberVal(av); err != nil {
-				execErr = err
-			} else if bf, err := vm.toNumberVal(bv); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.NumberOrInt32(jsPow(af, bf)))
-			}
+			vm.stack = append(vm.stack, value.NumberOrInt32(res))
 		case compiler.OpNeg:
 			av := vm.stack[len(vm.stack)-1]
-			if av.IsObject() {
-				av, execErr = vm.toPrimitive(av, "number")
-				if execErr != nil {
-					break
-				}
+			av, execErr = vm.toNumeric(av)
+			if execErr != nil {
+				break
 			}
 			if av.IsBigInt() {
 				res, err := vm.opBigIntNeg(av)
@@ -774,10 +691,8 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 				} else {
 					vm.stack[len(vm.stack)-1] = res
 				}
-			} else if af, err := vm.toNumberVal(av); err != nil {
-				execErr = err
 			} else {
-				vm.stack[len(vm.stack)-1] = value.NumberOrInt32(-af)
+				vm.stack[len(vm.stack)-1] = value.NumberOrInt32(-av.AsFloat64())
 			}
 		case compiler.OpPos:
 			av := vm.stack[len(vm.stack)-1]
@@ -794,11 +709,37 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			} else {
 				vm.stack[len(vm.stack)-1] = value.NumberOrInt32(af)
 			}
+		case compiler.OpToNumeric:
+			av := vm.stack[len(vm.stack)-1]
+			av, execErr = vm.toNumeric(av)
+			if execErr == nil {
+				vm.stack[len(vm.stack)-1] = av
+			}
+		case compiler.OpUnitInc, compiler.OpUnitDec:
+			av := vm.stack[len(vm.stack)-1]
+			delta := int64(1)
+			if op == compiler.OpUnitDec {
+				delta = -1
+			}
+			if av.IsBigInt() {
+				res, err := vm.opBigIntUnit(av, delta)
+				if err != nil {
+					execErr = err
+				} else {
+					vm.stack[len(vm.stack)-1] = res
+				}
+			} else {
+				vm.stack[len(vm.stack)-1] = value.NumberOrInt32(av.AsFloat64() + float64(delta))
+			}
 		case compiler.OpNot:
 			a := vm.stack[len(vm.stack)-1]
 			vm.stack[len(vm.stack)-1] = value.Bool(!vm.isTruthy(a))
 		case compiler.OpBitNot:
 			av := vm.stack[len(vm.stack)-1]
+			av, execErr = vm.toNumeric(av)
+			if execErr != nil {
+				break
+			}
 			if av.IsBigInt() {
 				res, err := vm.opBigIntBitNot(av)
 				if err != nil {
@@ -809,88 +750,53 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			} else {
 				vm.stack[len(vm.stack)-1] = value.Int32(^vm.toInt32(av))
 			}
-		case compiler.OpBitAnd:
+		case compiler.OpBitAnd, compiler.OpBitOr, compiler.OpBitXor, compiler.OpShl, compiler.OpShr, compiler.OpUShr:
 			bv := vm.stack[len(vm.stack)-1]
 			av := vm.stack[len(vm.stack)-2]
 			vm.stack = vm.stack[:len(vm.stack)-2]
+			av, bv, execErr = vm.toNumericPair(av, bv)
+			if execErr != nil {
+				break
+			}
 			if av.IsBigInt() || bv.IsBigInt() {
+				if op == compiler.OpUShr {
+					execErr = vm.throwNewError("TypeError", "BigInts have no unsigned right shift, use >> instead")
+					break
+				}
 				if !av.IsBigInt() || !bv.IsBigInt() {
 					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntBitAnd(av, bv); err != nil {
-					execErr = err
-				} else {
+					break
+				}
+				var res value.Value
+				switch op {
+				case compiler.OpBitAnd:
+					res, execErr = vm.opBigIntBitAnd(av, bv)
+				case compiler.OpBitOr:
+					res, execErr = vm.opBigIntBitOr(av, bv)
+				case compiler.OpBitXor:
+					res, execErr = vm.opBigIntBitXor(av, bv)
+				case compiler.OpShl:
+					res, execErr = vm.opBigIntShl(av, bv)
+				case compiler.OpShr:
+					res, execErr = vm.opBigIntShr(av, bv)
+				}
+				if execErr == nil {
 					vm.stack = append(vm.stack, res)
 				}
-			} else {
+				break
+			}
+			switch op {
+			case compiler.OpBitAnd:
 				vm.stack = append(vm.stack, value.Int32(vm.toInt32(av)&vm.toInt32(bv)))
-			}
-		case compiler.OpBitOr:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsBigInt() || bv.IsBigInt() {
-				if !av.IsBigInt() || !bv.IsBigInt() {
-					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntBitOr(av, bv); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
-			} else {
+			case compiler.OpBitOr:
 				vm.stack = append(vm.stack, value.Int32(vm.toInt32(av)|vm.toInt32(bv)))
-			}
-		case compiler.OpBitXor:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsBigInt() || bv.IsBigInt() {
-				if !av.IsBigInt() || !bv.IsBigInt() {
-					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntBitXor(av, bv); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
-			} else {
+			case compiler.OpBitXor:
 				vm.stack = append(vm.stack, value.Int32(vm.toInt32(av)^vm.toInt32(bv)))
-			}
-		case compiler.OpShl:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsBigInt() || bv.IsBigInt() {
-				if !av.IsBigInt() || !bv.IsBigInt() {
-					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntShl(av, bv); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
-			} else {
+			case compiler.OpShl:
 				vm.stack = append(vm.stack, value.Int32(vm.toInt32(av)<<(vm.toUint32(bv)&0x1F)))
-			}
-		case compiler.OpShr:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsBigInt() || bv.IsBigInt() {
-				if !av.IsBigInt() || !bv.IsBigInt() {
-					execErr = vm.throwNewError("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
-				} else if res, err := vm.opBigIntShr(av, bv); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
-			} else {
+			case compiler.OpShr:
 				vm.stack = append(vm.stack, value.Int32(vm.toInt32(av)>>(vm.toUint32(bv)&0x1F)))
-			}
-		case compiler.OpUShr:
-			bv := vm.stack[len(vm.stack)-1]
-			av := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			if av.IsBigInt() || bv.IsBigInt() {
-				execErr = vm.throwNewError("TypeError", "BigInts have no unsigned right shift, use >> instead")
-			} else {
+			case compiler.OpUShr:
 				vm.stack = append(vm.stack, value.NumberOrInt32(float64(vm.toUint32(av)>>(vm.toUint32(bv)&0x1F))))
 			}
 		case compiler.OpStrictEq:
@@ -1184,6 +1090,35 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			}
 			vm.stack = vm.stack[:base]
 			execErr = vm.invokeCallable(ctor, value.Undefined(), args, true)
+		case compiler.OpNewSpread:
+			argsArr := vm.stack[len(vm.stack)-1]
+			ctor := vm.stack[len(vm.stack)-2]
+			vm.stack = vm.stack[:len(vm.stack)-2]
+			var args []value.Value
+			if argsArr.IsObject() && vm.arena.CellKindOf(argsArr.RefOffset()) == arena.KindArray {
+				n := vm.arena.ArrayLen(argsArr.RefOffset())
+				args = make([]value.Value, n)
+				for i := uint32(0); i < n; i++ {
+					args[i] = vm.arena.ArrayGet(argsArr.RefOffset(), i)
+				}
+			}
+			execErr = vm.invokeCallable(ctor, value.Undefined(), args, true)
+		case compiler.OpNewTarget:
+			vm.stack = append(vm.stack, f.newTarget)
+		case compiler.OpThrowRefErr:
+			execErr = vm.throwNewError("ReferenceError", "Unsupported reference to 'super'")
+		case compiler.OpCopyParamVars:
+			for _, cp := range f.proto.ParamToBodyCopies {
+				val := f.locals[cp.ParamSlot]
+				if int(cp.ParamSlot) < len(f.proto.CapturedLocals) && f.proto.CapturedLocals[cp.ParamSlot] && val.IsInternal() {
+					val = vm.arena.BoxGet(val.RefOffset())
+				}
+				if int(cp.BodySlot) < len(f.proto.CapturedLocals) && f.proto.CapturedLocals[cp.BodySlot] && f.locals[cp.BodySlot].IsInternal() {
+					vm.arena.BoxSet(f.locals[cp.BodySlot].RefOffset(), val)
+				} else {
+					f.locals[cp.BodySlot] = val
+				}
+			}
 		case compiler.OpGetAsyncIter:
 			iterable := vm.stack[len(vm.stack)-1]
 			vm.stack = vm.stack[:len(vm.stack)-1]
@@ -1299,6 +1234,20 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			val := vm.stack[len(vm.stack)-1]
 			nameStr := f.proto.Consts[cidx].Str
 			execErr = vm.setAnonymousFuncName(val, nameStr)
+		case compiler.OpSetFuncNameKey:
+			val := vm.stack[len(vm.stack)-1]
+			key := vm.stack[len(vm.stack)-2]
+			nameStr := ""
+			if key.IsString() {
+				nameStr = vm.arena.ReadString(key.RefOffset())
+			} else if key.IsSymbol() {
+				if desc, ok := vm.symbolDescriptionString(key.RefOffset()); ok {
+					nameStr = "[" + desc + "]"
+				}
+			}
+			if nameStr != "" {
+				execErr = vm.setAnonymousFuncName(val, nameStr)
+			}
 		case compiler.OpObjectRest:
 			exclArr := vm.stack[len(vm.stack)-1]
 			srcObj := vm.stack[len(vm.stack)-2]
@@ -1874,15 +1823,15 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 	childProtoID := uint16(f.protoBaseID + childProto.ProtoID)
 
 	uvCount := uint32(len(childProto.Upvalues))
-	extraArrowThis := uint32(0)
+	extraArrowSlots := uint32(0)
 	if childProto.IsArrow {
-		extraArrowThis = 1
+		extraArrowSlots = 2
 	}
 
 	var uvOff uint32
-	if uvCount+extraArrowThis > 0 {
+	if uvCount+extraArrowSlots > 0 {
 		var err error
-		uvOff, err = vm.allocValueArray(uvCount + extraArrowThis)
+		uvOff, err = vm.allocValueArray(uvCount + extraArrowSlots)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1898,6 +1847,7 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 		}
 		if childProto.IsArrow {
 			vm.arena.ValueArraySet(uvOff, uvCount, f.thisVal)
+			vm.arena.ValueArraySet(uvOff, uvCount+1, f.newTarget)
 		}
 	}
 
@@ -2028,7 +1978,9 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 		if err != nil {
 			return err
 		}
-		frame.newTarget = newTarget
+		if !proto.IsArrow {
+			frame.newTarget = newTarget
+		}
 		vm.frames = append(vm.frames, frame)
 		return nil
 	}
@@ -2346,22 +2298,41 @@ func (vm *VM) toUint32(v value.Value) uint32 {
 }
 
 func formatJSNumber(f float64) string {
-	if math.IsNaN(f) {
-		return "NaN"
+	return value.FormatNumber(f)
+}
+
+func (vm *VM) toNumeric(v value.Value) (value.Value, error) {
+	if v.IsObject() {
+		var err error
+		v, err = vm.toPrimitive(v, "number")
+		if err != nil {
+			return value.Undefined(), err
+		}
 	}
-	if math.IsInf(f, 1) {
-		return "Infinity"
+	if v.IsSymbol() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert a Symbol value to a number")
 	}
-	if math.IsInf(f, -1) {
-		return "-Infinity"
+	if v.IsBigInt() {
+		return v, nil
 	}
-	if f == 0 {
-		return "0"
+	return value.NumberOrInt32(vm.toNumber(v)), nil
+}
+
+func (vm *VM) toNumericPair(a, b value.Value) (value.Value, value.Value, error) {
+	uB := vm.pinVal(&b)
+	var err error
+	a, err = vm.toNumeric(a)
+	uB()
+	if err != nil {
+		return value.Undefined(), value.Undefined(), err
 	}
-	if math.Trunc(f) == f && f >= -9007199254740991 && f <= 9007199254740991 {
-		return strconv.FormatInt(int64(f), 10)
+	uA := vm.pinVal(&a)
+	b, err = vm.toNumeric(b)
+	uA()
+	if err != nil {
+		return value.Undefined(), value.Undefined(), err
 	}
-	return strconv.FormatFloat(f, 'g', -1, 64)
+	return a, b, nil
 }
 
 func (vm *VM) toStringNoAlloc(v value.Value) string {
@@ -3169,6 +3140,13 @@ func (vm *VM) lookupProtoChainEntry(proto uint32, keyAtom uint32) (value.Value, 
 				return v, fl, true
 			}
 		}
+		if ck == arena.KindArray && vm.arena.CellKindOf(keyAtom) == arena.KindString {
+			if idx, ok := vm.arena.StringParseArrayIndex(keyAtom); ok {
+				if v, has := vm.arena.ArrayHasDenseElem(proto, idx); has {
+					return v, arena.PropFlagDefault, true
+				}
+			}
+		}
 		proto = vm.protoOf(proto)
 	}
 	return value.Undefined(), 0, false
@@ -3658,6 +3636,25 @@ func (vm *VM) setPropertyAtom(obj value.Value, keyAtom uint32, val value.Value) 
 			return nil
 		}
 		if idx, ok := parseArrayIndex(keyStr); ok {
+			_, hasOwn := vm.arena.ArrayHasDenseElem(off, idx)
+			if !hasOwn {
+				if pVal, pFl, found := vm.lookupProtoChainEntry(vm.protoOf(off), keyAtom); found {
+					if (pFl & arena.PropFlagAccessor) != 0 {
+						var setter uint32
+						if pVal.IsInternal() {
+							_, setter = vm.arena.AccessorHandles(pVal.RefOffset())
+						}
+						if setter == arena.NullOffset {
+							return vm.throwNewError("TypeError", fmt.Sprintf("Cannot set property %s which has only a getter", vm.keyAtomLabel(keyAtom)))
+						}
+						_, err := vm.callValue(value.ObjectRef(setter), obj, []value.Value{val})
+						return err
+					}
+					if (pFl & arena.PropFlagWritable) == 0 {
+						return vm.throwNewError("TypeError", fmt.Sprintf("Cannot assign to read only property '%s'", vm.keyAtomLabel(keyAtom)))
+					}
+				}
+			}
 			if idx >= vm.arena.ArrayLen(off) {
 				if (vm.arena.CellFlagsOf(off) & arrFlagLengthNonWritable) != 0 {
 					return vm.throwNewError("TypeError", "Cannot add property, array length is not writable")
@@ -3665,12 +3662,28 @@ func (vm *VM) setPropertyAtom(obj value.Value, keyAtom uint32, val value.Value) 
 				if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
 					return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", keyStr))
 				}
-			} else if _, has := vm.arena.ArrayHasDenseElem(off, idx); !has {
+			} else if !hasOwn {
 				if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
 					return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", keyStr))
 				}
 			}
 			return vm.arraySet(off, idx, val)
+		}
+		if pVal, pFl, found := vm.lookupProtoChainEntry(vm.protoOf(off), keyAtom); found {
+			if (pFl & arena.PropFlagAccessor) != 0 {
+				var setter uint32
+				if pVal.IsInternal() {
+					_, setter = vm.arena.AccessorHandles(pVal.RefOffset())
+				}
+				if setter == arena.NullOffset {
+					return vm.throwNewError("TypeError", fmt.Sprintf("Cannot set property %s which has only a getter", vm.keyAtomLabel(keyAtom)))
+				}
+				_, err := vm.callValue(value.ObjectRef(setter), obj, []value.Value{val})
+				return err
+			}
+			if (pFl & arena.PropFlagWritable) == 0 {
+				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot assign to read only property '%s'", vm.keyAtomLabel(keyAtom)))
+			}
 		}
 		if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
 			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", keyStr))
@@ -3935,7 +3948,9 @@ func (vm *VM) setElem(obj, key, val value.Value) error {
 			switch vm.arena.CellKindOf(off) {
 			case arena.KindArray:
 				if vm.arena.ArrayPropTable(off) == arena.NullOffset && (vm.arena.CellFlagsOf(off)&(arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 {
-					return vm.arraySet(off, uint32(n), val)
+					if _, has := vm.arena.ArrayHasDenseElem(off, uint32(n)); has || !vm.arrayProtoChainHasIndexProp(off) {
+						return vm.arraySet(off, uint32(n), val)
+					}
 				}
 			case arena.KindObject:
 				if (vm.arena.CellFlagsOf(off) & objFlagTypedArray) != 0 {
@@ -4179,6 +4194,69 @@ func (vm *VM) newIteratorObject(kind int32, target value.Value, idx int32, extra
 		}
 	}
 	return value.ObjectRef(objOff), nil
+}
+
+func (vm *VM) getIteratorDirect(iterVal value.Value) (value.Value, error) {
+	if !iterVal.IsObject() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Iterator is not an object")
+	}
+	uIt := vm.pinVal(&iterVal)
+	defer uIt()
+	off := iterVal.RefOffset()
+	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
+		kv, _ := vm.objectGetName(off, slotIterKind)
+		if kv.AsInt32() == iterKindCustom {
+			target, _ := vm.objectGetName(off, slotIterTarget)
+			iterVal = target
+		}
+	}
+	return vm.getProp(iterVal, "next")
+}
+
+func (vm *VM) iterStepWithNext(iterVal, nextFn value.Value) (value.Value, bool, error) {
+	if !iterVal.IsObject() {
+		return value.Undefined(), true, vm.throwNewError("TypeError", "Iterator is not an object")
+	}
+	uIt := vm.pinVal(&iterVal)
+	defer uIt()
+	uFn := vm.pinVal(&nextFn)
+	defer uFn()
+	off := iterVal.RefOffset()
+	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
+		kv, _ := vm.objectGetName(off, slotIterKind)
+		if kv.AsInt32() != iterKindCustom {
+			if nextFn.IsObject() && nextFn.RefOffset() == vm.getWellKnown(wkIterNextFn) {
+				return vm.iterNext(iterVal)
+			}
+		} else {
+			target, _ := vm.objectGetName(off, slotIterTarget)
+			iterVal = target
+		}
+	}
+	if !vm.isCallable(nextFn) {
+		return value.Undefined(), true, vm.throwNewError("TypeError", "Iterator .next is not a function")
+	}
+	resObj, err := vm.callValue(nextFn, iterVal, nil)
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if !resObj.IsObject() {
+		return value.Undefined(), true, vm.throwNewError("TypeError", "Iterator result is not an object")
+	}
+	uR := vm.pinVal(&resObj)
+	defer uR()
+	doneVal, err := vm.getProp(resObj, "done")
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if vm.isTruthy(doneVal) {
+		return value.Undefined(), true, nil
+	}
+	vVal, err := vm.getProp(resObj, "value")
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	return vVal, false, nil
 }
 
 func (vm *VM) iterStepRaw(iterVal value.Value) (value.Value, bool, error) {
@@ -4535,8 +4613,11 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		return value.Undefined(), true, nil
 
 	case iterKindTypedArray:
-		taLen := vm.typedArrayLen(target.RefOffset())
-		if idx >= taLen {
+		_, _, _, taLenU, oob := vm.typedArrayOutOfBounds(target.RefOffset())
+		if oob {
+			return value.Undefined(), false, vm.throwNewError("TypeError", "TypedArray is detached or out-of-bounds")
+		}
+		if idx >= int32(taLenU) {
 			return value.Undefined(), true, nil
 		}
 		v, err := vm.typedArrayGetElem(target.RefOffset(), uint32(idx))
@@ -4552,8 +4633,11 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		return v, false, nil
 
 	case iterKindTypedArrayKeys:
-		taLen := vm.typedArrayLen(target.RefOffset())
-		if idx >= taLen {
+		_, _, _, taLenU, oob := vm.typedArrayOutOfBounds(target.RefOffset())
+		if oob {
+			return value.Undefined(), false, vm.throwNewError("TypeError", "TypedArray is detached or out-of-bounds")
+		}
+		if idx >= int32(taLenU) {
 			return value.Undefined(), true, nil
 		}
 		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
@@ -4562,8 +4646,11 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		return value.Int32(idx), false, nil
 
 	case iterKindTypedArrayEntries:
-		taLen := vm.typedArrayLen(target.RefOffset())
-		if idx >= taLen {
+		_, _, _, taLenU, oob := vm.typedArrayOutOfBounds(target.RefOffset())
+		if oob {
+			return value.Undefined(), false, vm.throwNewError("TypeError", "TypedArray is detached or out-of-bounds")
+		}
+		if idx >= int32(taLenU) {
 			return value.Undefined(), true, nil
 		}
 		v, err := vm.typedArrayGetElem(target.RefOffset(), uint32(idx))
@@ -4595,7 +4682,15 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		mapper, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
 		uM := vm.pinVal(&mapper)
 		defer uM()
-		v, done, err := vm.iterStepRaw(target)
+		nextFn, hasNext := vm.objectGetName(itVal.RefOffset(), slotIterNext)
+		var v value.Value
+		var done bool
+		var err error
+		if hasNext {
+			v, done, err = vm.iterStepWithNext(target, nextFn)
+		} else {
+			v, done, err = vm.iterStepRaw(target)
+		}
 		if err != nil {
 			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
 			return value.Undefined(), true, err
@@ -4627,12 +4722,22 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		pred, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
 		uP := vm.pinVal(&pred)
 		defer uP()
+		nextFn, hasNext := vm.objectGetName(itVal.RefOffset(), slotIterNext)
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
 		cur := idx
 		for {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), true, err
 			}
-			v, done, err := vm.iterStepRaw(target)
+			var v value.Value
+			var done bool
+			var err error
+			if hasNext {
+				v, done, err = vm.iterStepWithNext(target, nextFn)
+			} else {
+				v, done, err = vm.iterStepRaw(target)
+			}
 			if err != nil {
 				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
 				return value.Undefined(), true, err
@@ -4679,7 +4784,15 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 				return value.Undefined(), true, err
 			}
 		}
-		v, done, err := vm.iterStepRaw(target)
+		nextFn, hasNext := vm.objectGetName(itVal.RefOffset(), slotIterNext)
+		var v value.Value
+		var done bool
+		var err error
+		if hasNext {
+			v, done, err = vm.iterStepWithNext(target, nextFn)
+		} else {
+			v, done, err = vm.iterStepRaw(target)
+		}
 		if err != nil || done {
 			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
 			return value.Undefined(), true, err
@@ -4694,11 +4807,20 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		defer uTarget()
 		remVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
 		rem := remVal.AsFloat64()
+		nextFn, hasNext := vm.objectGetName(itVal.RefOffset(), slotIterNext)
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
 		for rem > 0 {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), true, err
 			}
-			_, done, err := vm.iterStepRaw(target)
+			var done bool
+			var err error
+			if hasNext {
+				_, done, err = vm.iterStepWithNext(target, nextFn)
+			} else {
+				_, done, err = vm.iterStepRaw(target)
+			}
 			if err != nil || done {
 				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
 				return value.Undefined(), true, err
@@ -4710,7 +4832,14 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		if err := vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Number(0)); err != nil {
 			return value.Undefined(), true, err
 		}
-		v, done, err := vm.iterStepRaw(target)
+		var v value.Value
+		var done bool
+		var err error
+		if hasNext {
+			v, done, err = vm.iterStepWithNext(target, nextFn)
+		} else {
+			v, done, err = vm.iterStepRaw(target)
+		}
 		if err != nil || done {
 			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
 			return value.Undefined(), true, err
@@ -4729,6 +4858,9 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		}
 		uState := vm.pinVal(&stateArrVal)
 		defer uState()
+		nextFn, hasNext := vm.objectGetName(itVal.RefOffset(), slotIterNext)
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
 		cur := idx
 		for {
 			if err := vm.chargeFuel(1); err != nil {
@@ -4736,10 +4868,19 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			}
 			inner := vm.arena.ArrayGet(stateArrVal.RefOffset(), 1)
 			if !inner.IsUndefined() {
-				iv, idone, ierr := vm.iterStepRaw(inner)
+				innerNext := vm.arena.ArrayGet(stateArrVal.RefOffset(), 2)
+				var iv value.Value
+				var idone bool
+				var ierr error
+				if !innerNext.IsUndefined() {
+					iv, idone, ierr = vm.iterStepWithNext(inner, innerNext)
+				} else {
+					iv, idone, ierr = vm.iterStepRaw(inner)
+				}
 				if ierr != nil {
 					_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
 					_ = vm.arraySet(stateArrVal.RefOffset(), 1, value.Undefined())
+					_ = vm.arraySet(stateArrVal.RefOffset(), 2, value.Undefined())
 					vm.iterCloseBestEffort(target)
 					return value.Undefined(), true, ierr
 				}
@@ -4747,8 +4888,16 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 					return iv, false, nil
 				}
 				_ = vm.arraySet(stateArrVal.RefOffset(), 1, value.Undefined())
+				_ = vm.arraySet(stateArrVal.RefOffset(), 2, value.Undefined())
 			}
-			v, done, err := vm.iterStepRaw(target)
+			var v value.Value
+			var done bool
+			var err error
+			if hasNext {
+				v, done, err = vm.iterStepWithNext(target, nextFn)
+			} else {
+				v, done, err = vm.iterStepRaw(target)
+			}
 			if err != nil || done {
 				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
 				return value.Undefined(), true, err
@@ -4777,7 +4926,16 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 				vm.iterCloseBestEffort(target)
 				return value.Undefined(), true, err
 			}
+			uInner := vm.pinVal(&innerIter)
+			innerNext, err := vm.getIteratorDirect(innerIter)
+			uInner()
+			if err != nil {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				vm.iterCloseBestEffort(target)
+				return value.Undefined(), true, err
+			}
 			_ = vm.arraySet(stateArrVal.RefOffset(), 1, innerIter)
+			_ = vm.arraySet(stateArrVal.RefOffset(), 2, innerNext)
 		}
 
 	case iterKindURLParamsEntries, iterKindURLParamsKeys, iterKindURLParamsValues:
@@ -5037,14 +5195,7 @@ func (vm *VM) spreadIntoObject(dstStackIdx int, src value.Value) error {
 		}
 		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindObject, arena.KindClosure:
-		keys := vm.arena.ObjectKeysEnumerable(srcOff)
-		keyNames := make([]string, 0, len(keys))
-		for _, k := range keys {
-			ks := vm.arena.ReadString(k)
-			if !isInternalKey(ks) {
-				keyNames = append(keyNames, ks)
-			}
-		}
+		keyNames := vm.objectEnumStringKeys(srcOff)
 		for _, ks := range keyNames {
 			keyAtom, err := vm.internString(ks)
 			if err != nil {

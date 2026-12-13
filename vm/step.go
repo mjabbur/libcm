@@ -323,6 +323,9 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 		vm.scriptProtoBase = uint32(len(vm.protos))
 		return 0, false, nil
 	}
+	if unit.Filename != "" && unit.Main.ModuleID == "" {
+		setModuleIDTree(unit.Main, unit.Filename)
+	}
 
 	var protoID uint16
 	if cu.registered && int(cu.protoID) < len(vm.protos) && vm.protos[cu.protoID] == unit.Main && vm.getTemplateOff(cu.protoID) != arena.NullOffset {

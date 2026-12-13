@@ -59,7 +59,6 @@ func TestClassifyTestFeatures(t *testing.T) {
 		"Temporal",
 		"SharedArrayBuffer",
 		"Float16Array",
-		"ResizableArrayBuffer",
 		"decorators",
 		"explicit-resource-management",
 		"regexp-lookbehind",

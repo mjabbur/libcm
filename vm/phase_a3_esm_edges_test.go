@@ -551,3 +551,87 @@ func TestPhaseA3ESMEdgesGCStress(t *testing.T) {
 		t.Fatalf("expected gc-stress-ok, got %v", goVal)
 	}
 }
+
+func TestPhaseA3ESMDynamicImportReferrerAndErrorHandling(t *testing.T) {
+	files := map[string]string{
+		"dir/sub.js":            `export const v = "from-dir-sub";`,
+		"dir/syntax_bad.js":     `export const broken = ;`,
+		"dir/errored_throw.js":  `throw new Error("boom-once");`,
+		"dir/errored_string.js": `throw "raw-string-boom";`,
+	}
+	resolver := func(specifier, referrer string) (string, string, error) {
+		key := specifier
+		if specifier == "./sub.js" && referrer == "dir/entry.js" {
+			key = "dir/sub.js"
+		} else if specifier == "./syntax_bad.js" && referrer == "dir/entry.js" {
+			key = "dir/syntax_bad.js"
+		} else if specifier == "./errored_throw.js" && referrer == "dir/entry.js" {
+			key = "dir/errored_throw.js"
+		} else if specifier == "./errored_string.js" && referrer == "dir/entry.js" {
+			key = "dir/errored_string.js"
+		}
+		src, ok := files[key]
+		if !ok {
+			return "", "", fmt.Errorf("not found: %s from %s", specifier, referrer)
+		}
+		return key, src, nil
+	}
+
+	v := newTestVMWithGC(t, resolver)
+	// Script mode (no static import/export) with nested arrow/async callers must preserve Filename as ModuleID referrer.
+	src := `
+		let results = {};
+		const arrowImport = () => import("./sub.js");
+		async function run() {
+			const ns = await arrowImport();
+			results.sub = ns.v;
+
+			try {
+				await import("./syntax_bad.js");
+				results.syntaxErr = "resolved";
+			} catch (e) {
+				results.syntaxErr = e instanceof SyntaxError ? "SyntaxError" : e.name;
+			}
+
+			// Errored module must reject identically on first and second import, even across GC.
+			for (let i = 0; i < 2; i++) {
+				try {
+					await import("./errored_throw.js");
+					results["throw" + i] = "resolved";
+				} catch (e) {
+					results["throw" + i] = (e instanceof Error && e.message === "boom-once") ? "ok" : String(e);
+				}
+				gc();
+			}
+
+			try {
+				await import("./errored_string.js");
+			} catch (e) {
+				results.strThrow = e;
+			}
+		}
+		run();
+		results;
+	`
+	if err := v.Start(src, compiler.CompileOptions{Mode: compiler.ModeScript, Filename: "dir/entry.js"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	st, val, err := v.Step()
+	if err != nil || st != vm.StatusDone {
+		t.Fatalf("Step failed: st=%v err=%v", st, err)
+	}
+	goVal, _ := v.ValueToGo(val)
+	m := goVal.(map[string]any)
+	if m["sub"] != "from-dir-sub" {
+		t.Fatalf("referrer propagation failed: %#v", m)
+	}
+	if m["syntaxErr"] != "SyntaxError" {
+		t.Fatalf("expected SyntaxError on dynamic import compile error, got %#v", m)
+	}
+	if m["throw0"] != "ok" || m["throw1"] != "ok" {
+		t.Fatalf("expected errored module to reject twice with same Error, got %#v", m)
+	}
+	if m["strThrow"] != "raw-string-boom" {
+		t.Fatalf("expected raw thrown string preserved, got %#v", m)
+	}
+}

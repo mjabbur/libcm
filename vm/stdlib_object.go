@@ -158,6 +158,19 @@ func (vm *VM) initObjectStdlib() error {
 					tag = "Promise"
 				case fl&objFlagGenerator != 0:
 					tag = "Generator"
+				default:
+					if prim, ok := vm.unboxPrimitive(thisVal); ok {
+						switch {
+						case prim.IsNumber():
+							tag = "Number"
+						case prim.IsBool():
+							tag = "Boolean"
+						case prim.IsString():
+							tag = "String"
+						}
+					} else if _, isArgs := vm.objectGetName(thisVal.RefOffset(), slotArguments); isArgs {
+						tag = "Arguments"
+					}
 				}
 			}
 		}
@@ -202,6 +215,89 @@ func (vm *VM) initObjectStdlib() error {
 	}); err != nil {
 		return err
 	}
+	for _, isSetter := range []bool{false, true} {
+		isSet := isSetter
+		lookupName := "__lookupGetter__"
+		defName := "__defineGetter__"
+		if isSet {
+			lookupName = "__lookupSetter__"
+			defName = "__defineSetter__"
+		}
+		if err := vm.setMethodLen(op, lookupName, 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			obj, err := vm.toObject(thisVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			var key value.Value = value.Undefined()
+			if len(args) > 0 {
+				key = args[0]
+			}
+			uObj := vm.pinVal(&obj)
+			ka, err := vm.propKeyAtom(key)
+			uObj()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			for cur := obj.RefOffset(); cur != arena.NullOffset; cur = vm.protoOf(cur) {
+				if vm.arena.CellKindOf(cur) == arena.KindProxy {
+					desc, err := vm.proxyGetOwnPropertyDescriptor(cur, vm.keyAtomToValue(ka))
+					if err != nil {
+						return value.Undefined(), err
+					}
+					if desc.IsObject() {
+						field := "get"
+						if isSet {
+							field = "set"
+						}
+						return vm.getProp(desc, field)
+					}
+					continue
+				}
+				if v, fl, ok := vm.arena.ObjectGetEntry(cur, ka); ok {
+					if (fl&arena.PropFlagAccessor) != 0 && v.IsInternal() {
+						gOff, sOff := vm.arena.AccessorHandles(v.RefOffset())
+						fnOff := gOff
+						if isSet {
+							fnOff = sOff
+						}
+						if fnOff != arena.NullOffset {
+							return value.ObjectRef(fnOff), nil
+						}
+					}
+					return value.Undefined(), nil
+				}
+			}
+			return value.Undefined(), nil
+		}); err != nil {
+			return err
+		}
+		if err := vm.setMethodLen(op, defName, 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			obj, err := vm.toObject(thisVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			var key, fnVal value.Value = value.Undefined(), value.Undefined()
+			if len(args) > 0 {
+				key = args[0]
+			}
+			if len(args) > 1 {
+				fnVal = args[1]
+			}
+			if !vm.isCallable(fnVal) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Expecting a function")
+			}
+			var fl uint16 = 2
+			if isSet {
+				fl |= 1
+			}
+			if err := vm.execDefineAccessor(obj, key, fnVal, fl); err != nil {
+				return value.Undefined(), err
+			}
+			return value.Undefined(), nil
+		}); err != nil {
+			return err
+		}
+	}
 
 	ctorOff, err := vm.registerNativeCtor("Object", 1, func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if len(args) == 0 || args[0].IsNull() || args[0].IsUndefined() {
@@ -211,7 +307,7 @@ func (vm *VM) initObjectStdlib() error {
 			}
 			return value.ObjectRef(off), nil
 		}
-		return args[0], nil
+		return vm.toObject(args[0])
 	})
 	if err != nil {
 		return err
@@ -1107,14 +1203,7 @@ func (vm *VM) objectOwnKeysArray(obj value.Value) (value.Value, error) {
 			}
 		}
 	case arena.KindObject, arena.KindClosure:
-		keys := vm.arena.ObjectKeysEnumerable(obj.RefOffset())
-		names := make([]string, 0, len(keys))
-		for _, k := range keys {
-			ks := vm.arena.ReadString(k)
-			if !isInternalKey(ks) {
-				names = append(names, ks)
-			}
-		}
+		names := vm.objectEnumStringKeys(obj.RefOffset())
 		for _, ks := range names {
 			sOff, err := vm.internString(ks)
 			if err != nil {
@@ -1177,14 +1266,7 @@ func (vm *VM) objectOwnValuesArray(obj value.Value) (value.Value, error) {
 			}
 		}
 	case arena.KindObject, arena.KindClosure:
-		keys := vm.arena.ObjectKeysEnumerable(obj.RefOffset())
-		names := make([]string, 0, len(keys))
-		for _, k := range keys {
-			ks := vm.arena.ReadString(k)
-			if !isInternalKey(ks) {
-				names = append(names, ks)
-			}
-		}
+		names := vm.objectEnumStringKeys(obj.RefOffset())
 		for _, ks := range names {
 			ka, err := vm.internString(ks)
 			if err != nil {
@@ -1284,14 +1366,7 @@ func (vm *VM) objectOwnEntriesArray(obj value.Value) (value.Value, error) {
 			}
 		}
 	case arena.KindObject, arena.KindClosure:
-		keys := vm.arena.ObjectKeysEnumerable(obj.RefOffset())
-		names := make([]string, 0, len(keys))
-		for _, k := range keys {
-			ks := vm.arena.ReadString(k)
-			if !isInternalKey(ks) {
-				names = append(names, ks)
-			}
-		}
+		names := vm.objectEnumStringKeys(obj.RefOffset())
 		for _, ks := range names {
 			ka, err := vm.internString(ks)
 			if err != nil {
@@ -2208,5 +2283,101 @@ func (vm *VM) arrayOwnStringKeys(arrOff uint32, enumOnly bool, includeLength boo
 	}
 	out = append(out, nonIdx...)
 	return out
+}
+
+func (vm *VM) unboxPrimitive(v value.Value) (value.Value, bool) {
+	if !v.IsObject() || vm.arena.CellKindOf(v.RefOffset()) != arena.KindObject {
+		return value.Undefined(), false
+	}
+	return vm.objectGetName(v.RefOffset(), slotPrimitiveVal)
+}
+
+func (vm *VM) toObject(v value.Value) (value.Value, error) {
+	if v.IsNull() || v.IsUndefined() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+	}
+	if v.IsObject() {
+		return v, nil
+	}
+	uV := vm.pinVal(&v)
+	defer uV()
+	var proto uint32
+	switch {
+	case v.IsNumber():
+		proto = vm.getWellKnown(wkNumberProto)
+	case v.IsBool():
+		proto = vm.getWellKnown(wkBooleanProto)
+	case v.IsString():
+		proto = vm.arena.GetRoot(arena.RootStringProto)
+	case v.IsSymbol():
+		proto = vm.getWellKnown(wkSymbolProto)
+	case v.IsBigInt():
+		proto = vm.getWellKnown(wkBigIntProto)
+	default:
+		proto = vm.arena.GetRoot(arena.RootObjectProto)
+	}
+	objOff, err := vm.allocObject(proto)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+	if err := vm.objectSetName(objOff, slotPrimitiveVal, v); err != nil {
+		return value.Undefined(), err
+	}
+	if v.IsString() {
+		s := vm.arena.ReadString(v.RefOffset())
+		n := utf16Len(s)
+		if err := vm.objectDefineProp(objOff, vm.atoms.length, value.Int32(int32(n)), 0); err != nil {
+			return value.Undefined(), err
+		}
+		for i := 0; i < n; i++ {
+			ch, ok := utf16CharAt(s, i)
+			if !ok {
+				break
+			}
+			chOff, err := vm.allocString(ch)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uCh := vm.pinOff(&chOff)
+			kAtom, err := vm.internString(strconv.Itoa(i))
+			if err != nil {
+				uCh()
+				return value.Undefined(), err
+			}
+			err = vm.objectDefineProp(objOff, kAtom, value.StringRef(chOff), arena.PropFlagEnumerable)
+			uCh()
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+	}
+	return value.ObjectRef(objOff), nil
+}
+
+// objectEnumStringKeys returns own enumerable non-internal string keys of objOff
+// in ECMAScript OrdinaryOwnPropertyKeys order (ascending array indices, then insertion order).
+func (vm *VM) objectEnumStringKeys(objOff uint32) []string {
+	keys := vm.arena.ObjectKeysEnumerable(objOff)
+	var indices []uint32
+	var nonIdx []string
+	for _, k := range keys {
+		ks := vm.arena.ReadString(k)
+		if isInternalKey(ks) {
+			continue
+		}
+		if idx, ok := parseArrayIndex(ks); ok {
+			indices = append(indices, idx)
+		} else {
+			nonIdx = append(nonIdx, ks)
+		}
+	}
+	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
+	out := make([]string, 0, len(indices)+len(nonIdx))
+	for _, idx := range indices {
+		out = append(out, strconv.FormatUint(uint64(idx), 10))
+	}
+	return append(out, nonIdx...)
 }
 

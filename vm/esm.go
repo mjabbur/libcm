@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/compiler"
 	"github.com/mjabbur/libcm/value"
@@ -556,6 +557,22 @@ func (vm *VM) allocModuleHoistedClosure(m *moduleRecord, childIdx uint16) (value
 	return value.ObjectRef(closOff), nil
 }
 
+func (vm *VM) recordModuleEvalError(m *moduleRecord, err error) {
+	m.state = modStateError
+	var sig jsThrowSignal
+	var re *RuntimeError
+	switch {
+	case errors.As(err, &sig):
+		m.evalErrVal = sig.val
+		m.hasErrVal = true
+	case errors.As(err, &re) && (re.Thrown != 0 || re.Message == "0" || (re.Name == "" && re.Message == "")):
+		m.evalErrVal = re.Thrown
+		m.hasErrVal = true
+	default:
+		m.evalErr = err
+	}
+}
+
 // evaluateModule executes m and its static dependencies in DFS post-order.
 // Cyclic dependencies observe modStateEvaluating and return immediately without recursion.
 func (vm *VM) evaluateModule(m *moduleRecord) error {
@@ -572,14 +589,7 @@ func (vm *VM) evaluateModule(m *moduleRecord) error {
 	m.state = modStateEvaluating
 	for _, dep := range m.depOrder {
 		if err := vm.evaluateModule(dep); err != nil {
-			m.state = modStateError
-			var sig jsThrowSignal
-			if errors.As(err, &sig) {
-				m.evalErrVal = sig.val
-				m.hasErrVal = true
-			} else {
-				m.evalErr = err
-			}
+			vm.recordModuleEvalError(m, err)
 			return err
 		}
 	}
@@ -601,14 +611,7 @@ func (vm *VM) evaluateModule(m *moduleRecord) error {
 	_, err := vm.runLoop(stopDepth)
 	m.locals = nil
 	if err != nil {
-		m.state = modStateError
-		var sig jsThrowSignal
-		if errors.As(err, &sig) {
-			m.evalErrVal = sig.val
-			m.hasErrVal = true
-		} else {
-			m.evalErr = err
-		}
+		vm.recordModuleEvalError(m, err)
 		return err
 	}
 
@@ -704,10 +707,32 @@ func (vm *VM) opImportDynamic(specVal value.Value, referrer string) (value.Value
 			return value.Undefined(), e
 		}
 		var sig jsThrowSignal
+		var re *RuntimeError
 		var reason value.Value
-		if errors.As(e, &sig) {
+		switch {
+		case errors.As(e, &sig):
 			reason = sig.val
-		} else {
+		case errors.As(e, &re):
+			if re.Thrown != 0 || re.Message == "0" || (re.Name == "" && re.Message == "") {
+				reason = re.Thrown
+			} else {
+				kind := re.Name
+				if kind == "" {
+					kind = "Error"
+				}
+				var err2 error
+				reason, err2 = vm.newErrorObject(kind, re.Message)
+				if err2 != nil {
+					return value.Undefined(), err2
+				}
+			}
+		case errors.Is(e, libcm.ErrSyntax):
+			var err2 error
+			reason, err2 = vm.newErrorObject("SyntaxError", e.Error())
+			if err2 != nil {
+				return value.Undefined(), err2
+			}
+		default:
 			var err2 error
 			reason, err2 = vm.newErrorObject("Error", e.Error())
 			if err2 != nil {

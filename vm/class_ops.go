@@ -19,6 +19,12 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 	if err != nil {
 		return err
 	}
+	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
+		_ = curVal
+		if (curFl & arena.PropFlagConfigurable) == 0 {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
+		}
+	}
 	flags := arena.PropFlagLive
 	if flBits&1 != 0 {
 		flags |= arena.PropFlagEnumerable
@@ -49,6 +55,12 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 
 	isSetter := (flBits & 1) != 0
 	isEnum := (flBits & 2) != 0
+	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
+		_ = curVal
+		if (curFl & arena.PropFlagConfigurable) == 0 {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
+		}
+	}
 	flags := arena.PropFlagLive | arena.PropFlagAccessor | arena.PropFlagConfigurable
 	if isEnum {
 		flags |= arena.PropFlagEnumerable
@@ -56,8 +68,13 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 
 	// Merge with an existing accessor on the same key if present.
 	var gOff, sOff uint32
-	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found && (curFl&arena.PropFlagAccessor) != 0 && curVal.IsInternal() {
-		gOff, sOff = vm.arena.AccessorHandles(curVal.RefOffset())
+	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
+		if (curFl & arena.PropFlagConfigurable) == 0 {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
+		}
+		if (curFl&arena.PropFlagAccessor) != 0 && curVal.IsInternal() {
+			gOff, sOff = vm.arena.AccessorHandles(curVal.RefOffset())
+		}
 	}
 	if isSetter {
 		sOff = fnVal.RefOffset()

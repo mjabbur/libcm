@@ -17,7 +17,7 @@ func assertNoUnresolvedNames(t *testing.T, fn *compiler.FuncProto) {
 	for pc := 0; pc < len(code); {
 		op := compiler.Opcode(code[pc])
 		switch op {
-		case compiler.OpGetName, compiler.OpSetName, compiler.OpInitName:
+		case compiler.OpGetName, compiler.OpGetNameSoft, compiler.OpSetName, compiler.OpInitName:
 			t.Fatalf("unresolved placeholder opcode %s in func %q at pc=%04x", op, fn.Name, pc)
 		}
 		sz := op.InstSize()
@@ -665,8 +665,8 @@ func TestUpdateExprNumericCoercion(t *testing.T) {
 			}
 			assertNoUnresolvedNames(t, unit.Main)
 			ops := opcodesOf(unit.Main)
-			if !hasOpcodeSubseq(ops, compiler.OpPos) {
-				t.Fatalf("expected OpPos coercion in %s, got ops=%v", tc.name, ops)
+			if !hasOpcodeSubseq(ops, compiler.OpToNumeric) {
+				t.Fatalf("expected OpToNumeric coercion in %s, got ops=%v", tc.name, ops)
 			}
 		})
 	}

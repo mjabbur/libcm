@@ -32,10 +32,15 @@ func (vm *VM) registerNativeKind(name string, kind NativeKind, fn nativeFn) (uin
 }
 
 func (vm *VM) registerInternalNativeID(name string) int32 {
+	return vm.registerInternalNativeIDLen(name, 0)
+}
+
+func (vm *VM) registerInternalNativeIDLen(name string, length int32) int32 {
 	id := int32(len(vm.natives))
 	vm.natives = append(vm.natives, nativeEntry{
-		name: name,
-		kind: NativeStdlib,
+		name:   name,
+		length: length,
+		kind:   NativeStdlib,
 		fn: func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
 			return value.Undefined(), nil
 		},
@@ -371,6 +376,8 @@ func (vm *VM) initStdlib() error {
 	vm.rejectNativeID = vm.registerInternalNativeID("reject")
 	vm.finallyPassNativeID = vm.registerInternalNativeID("finallyPass")
 	vm.revokeProxyNativeID = vm.registerInternalNativeID("revokeProxy")
+	vm.capExecNativeID = vm.registerInternalNativeIDLen("", 2)
+	vm.combElemNativeID = vm.registerInternalNativeIDLen("", 1)
 	vm.stdlibNativeCount = uint32(len(vm.natives))
 
 	// Reset fuel counter after stdlib bootstrap so user script gets its full FuelLimit.
@@ -392,6 +399,32 @@ func (vm *VM) initFunctionProto() error {
 	}
 	if err := vm.objectDefineProp(fp, vm.atoms.name, value.StringRef(vm.atoms.empty), arena.PropFlagConfigurable); err != nil {
 		return err
+	}
+	throwTypeErrFn, err := vm.registerNative("", func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		return value.Undefined(), vm.throwNewError("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
+	})
+	if err != nil {
+		return err
+	}
+	vm.setWellKnown(wkThrowTypeErrorFn, throwTypeErrFn)
+	uTTE := vm.pinOff(&throwTypeErrFn)
+	defer uTTE()
+	for _, pname := range []string{"caller", "arguments"} {
+		accOff, err := vm.allocAccessor(throwTypeErrFn, throwTypeErrFn)
+		if err != nil {
+			return err
+		}
+		uAcc := vm.pinOff(&accOff)
+		ka, err := vm.internString(pname)
+		if err != nil {
+			uAcc()
+			return err
+		}
+		err = vm.objectDefineProp(fp, ka, value.InternalRef(accOff), arena.PropFlagAccessor|arena.PropFlagConfigurable)
+		uAcc()
+		if err != nil {
+			return err
+		}
 	}
 	if err := vm.setMethodLen(fp, "toString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		if !vm.isCallable(thisVal) {

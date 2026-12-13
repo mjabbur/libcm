@@ -175,6 +175,17 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 			_, _, constsOff, _ = vm.arena.FuncTemplateHandles(tmplOff)
 		}
 	}
+	newTarget := value.Undefined()
+	if proto.IsArrow && sf.ClosureOff != arena.NullOffset {
+		_, uvOff, _ := vm.arena.ClosureHandles(sf.ClosureOff)
+		if uvOff != arena.NullOffset {
+			uvLen := vm.arena.ValueArrayLen(uvOff)
+			uvBase := uint32(len(proto.Upvalues))
+			if uvLen >= uvBase+2 {
+				newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+			}
+		}
+	}
 	vm.frames = append(vm.frames, callFrame{
 		proto:       proto,
 		protoBaseID: sf.ProtoBaseID,
@@ -184,6 +195,7 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 		baseSP:      baseSP,
 		thisVal:     sf.ThisVal,
 		locals:      sf.Locals,
+		newTarget:   newTarget,
 		suspendID:   sf.ID,
 	})
 	if len(sf.OperandStack) > 0 {
@@ -553,6 +565,18 @@ func (vm *VM) execYieldStar(iterable value.Value) error {
 		it, err := vm.createAsyncIterator(iterable)
 		if err != nil {
 			return err
+		}
+		if !vm.isAsyncFromSyncIter(it) {
+			uIt := vm.pinVal(&it)
+			nextMethod, err := vm.getProp(it, "next")
+			uIt()
+			if err != nil {
+				return err
+			}
+			it, err = vm.newIteratorObject(iterKindAsyncDelegate, it, 0, nextMethod)
+			if err != nil {
+				return err
+			}
 		}
 		sf.DelegatedAsyncIter = it
 		sf.DelegateReqMode = genResumeNext
@@ -1318,8 +1342,11 @@ func (vm *VM) finishAsyncGenYield(sfID int32, reqPID int32, state promiseState, 
 // startAsyncGenDelegateStep forwards one outer request (next/return/throw) to the
 // async iterator an async generator is delegating to and awaits the inner result.
 func (vm *VM) startAsyncGenDelegateStep(sf *SuspendedFrame, mode genResumeMode, arg value.Value) error {
-	stepVal, err := vm.asyncDelegateStep(sf.DelegatedAsyncIter, mode, arg)
+	stepVal, err := vm.asyncDelegateStep(sf, mode, arg)
 	if err != nil {
+		if errors.Is(err, errAsyncDelegatePendingClose) {
+			return nil
+		}
 		return vm.rethrowIntoAsyncGen(sf, err)
 	}
 	uStep := vm.pinVal(&stepVal)
@@ -1341,20 +1368,31 @@ func (vm *VM) startAsyncGenDelegateStep(sf *SuspendedFrame, mode genResumeMode, 
 	return nil
 }
 
+var errAsyncDelegatePendingClose = errors.New("async delegate pending close")
+
+func (vm *VM) finishAsyncGenThrowClose(sfID int32, state promiseState, val value.Value) error {
+	if int(sfID) < 0 || int(sfID) >= len(vm.suspended) || vm.suspended[sfID] == nil {
+		return nil
+	}
+	sf := vm.suspended[sfID]
+	if sf.Kind != SuspendAsyncGenerator || sf.State != SuspendSuspended {
+		return nil
+	}
+	if state == promiseRejected {
+		return vm.throwIntoAsyncGen(sf, val)
+	}
+	return vm.rethrowIntoAsyncGen(sf, vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method"))
+}
+
 // asyncDelegateStep invokes the delegated iterator method selected by mode. A
 // missing .return()/.throw() is reported the way IteratorClose requires: .return()
-// completes the delegation with the request value, .throw() throws a TypeError.
-func (vm *VM) asyncDelegateStep(iter value.Value, mode genResumeMode, arg value.Value) (value.Value, error) {
+// completes the delegation with the request value, .throw() closes and throws a TypeError.
+func (vm *VM) asyncDelegateStep(sf *SuspendedFrame, mode genResumeMode, arg value.Value) (value.Value, error) {
+	iter := sf.DelegatedAsyncIter
 	uIter := vm.pinVal(&iter)
 	defer uIter()
 	uArg := vm.pinVal(&arg)
 	defer uArg()
-
-	// Sync iterables are wrapped by createAsyncIterator as iterKindAsyncFromSync
-	// internal iterators, whose single step entry point is asyncIterNext.
-	if mode == genResumeNext && vm.isAsyncFromSyncIter(iter) {
-		return vm.asyncIterNext(iter)
-	}
 
 	name := "next"
 	switch mode {
@@ -1363,23 +1401,39 @@ func (vm *VM) asyncDelegateStep(iter value.Value, mode genResumeMode, arg value.
 	case genResumeThrow:
 		name = "throw"
 	}
-	atom, err := vm.internString(name)
-	if err != nil {
-		return value.Undefined(), err
+
+	// Sync iterables are wrapped by createAsyncIterator as iterKindAsyncFromSync
+	// internal iterators: delegate directly to the underlying sync iterator.
+	if vm.isAsyncFromSyncIter(iter) {
+		syncIter, _ := vm.objectGetName(iter.RefOffset(), slotIterTarget)
+		cachedNext, _ := vm.objectGetName(iter.RefOffset(), slotIterExtra)
+		return vm.asyncFromSyncStep(syncIter, name, cachedNext, arg, true)
 	}
-	method, err := vm.getPropertyAtom(iter, atom)
-	if err != nil {
-		return value.Undefined(), err
+
+	var cachedNext value.Value
+	if vm.isAsyncDelegateRecord(iter) {
+		cachedNext, _ = vm.objectGetName(iter.RefOffset(), slotIterExtra)
+		iter, _ = vm.objectGetName(iter.RefOffset(), slotIterTarget)
+	}
+
+	var method value.Value
+	if mode == genResumeNext && !cachedNext.IsUndefined() {
+		method = cachedNext
+	} else {
+		atom, err := vm.internString(name)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		method, err = vm.getPropertyAtom(iter, atom)
+		if err != nil {
+			return value.Undefined(), err
+		}
 	}
 	if mode == genResumeNext || (!method.IsUndefined() && !method.IsNull()) {
 		if !vm.isCallable(method) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Async iterator method is not a function")
 		}
-		var callArgs []value.Value
-		if mode != genResumeNext || !arg.IsUndefined() {
-			callArgs = []value.Value{arg}
-		}
-		return vm.callValue(method, iter, callArgs)
+		return vm.callValue(method, iter, []value.Value{arg})
 	}
 	if mode == genResumeReturn {
 		resObj, err := vm.makeIterResult(arg, true)
@@ -1388,6 +1442,33 @@ func (vm *VM) asyncDelegateStep(iter value.Value, mode genResumeMode, arg value.
 		}
 		_, pVal, err := vm.promiseResolveValue(resObj)
 		return pVal, err
+	}
+	// Missing .throw(): per ES262 15.5.5, perform AsyncIteratorClose before throwing TypeError.
+	retAtom, err := vm.internString("return")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	retMethod, err := vm.getPropertyAtom(iter, retAtom)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if !retMethod.IsUndefined() && !retMethod.IsNull() {
+		if !vm.isCallable(retMethod) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Iterator .return is not a function")
+		}
+		retVal, err := vm.callValue(retMethod, iter, nil)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		retPID, _, err := vm.promiseResolveValue(retVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		vm.attachReaction(retPID, promiseReaction{
+			kind:         reactAsyncGenThrowClose,
+			asyncFrameID: sf.ID,
+		})
+		return value.Undefined(), errAsyncDelegatePendingClose
 	}
 	return value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
 }
@@ -1402,6 +1483,18 @@ func (vm *VM) isAsyncFromSyncIter(v value.Value) bool {
 	}
 	kv, ok := vm.objectGetName(off, slotIterKind)
 	return ok && kv.IsInt32() && kv.AsInt32() == iterKindAsyncFromSync
+}
+
+func (vm *VM) isAsyncDelegateRecord(v value.Value) bool {
+	if !v.IsObject() {
+		return false
+	}
+	off := v.RefOffset()
+	if vm.arena.CellKindOf(off) != arena.KindObject || (vm.arena.CellFlagsOf(off)&objFlagIter) == 0 {
+		return false
+	}
+	kv, ok := vm.objectGetName(off, slotIterKind)
+	return ok && kv.IsInt32() && kv.AsInt32() == iterKindAsyncDelegate
 }
 
 // finishAsyncGenDelegate continues yield* delegation once the awaited inner step settles.
@@ -1571,7 +1664,102 @@ func (vm *VM) createAsyncIterator(iterable value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), err
 	}
-	return vm.newIteratorObject(iterKindAsyncFromSync, syncIter, 0, value.Undefined())
+	if syncIter.IsObject() && vm.arena.CellKindOf(syncIter.RefOffset()) == arena.KindObject && (vm.arena.CellFlagsOf(syncIter.RefOffset())&objFlagIter) != 0 {
+		if kv, ok := vm.objectGetName(syncIter.RefOffset(), slotIterKind); ok && kv.AsInt32() == iterKindCustom {
+			syncIter, _ = vm.objectGetName(syncIter.RefOffset(), slotIterTarget)
+		}
+	}
+	uSync := vm.pinVal(&syncIter)
+	nextMethod, err := vm.getProp(syncIter, "next")
+	uSync()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	return vm.newIteratorObject(iterKindAsyncFromSync, syncIter, 0, nextMethod)
+}
+
+func (vm *VM) asyncFromSyncStep(syncIter value.Value, methodName string, cachedNext value.Value, arg value.Value, hasArg bool) (value.Value, error) {
+	uSync := vm.pinVal(&syncIter)
+	defer uSync()
+	uArg := vm.pinVal(&arg)
+	defer uArg()
+	uNext := vm.pinVal(&cachedNext)
+	defer uNext()
+
+	var method value.Value
+	if methodName == "next" && !cachedNext.IsUndefined() {
+		method = cachedNext
+	} else {
+		atom, err := vm.internString(methodName)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		method, err = vm.getPropertyAtom(syncIter, atom)
+		if err != nil {
+			return value.Undefined(), err
+		}
+	}
+	if methodName != "next" && (method.IsUndefined() || method.IsNull()) {
+		if methodName == "return" {
+			resObj, err := vm.makeIterResult(arg, true)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			_, pVal, err := vm.promiseResolveValue(resObj)
+			return pVal, err
+		}
+		if err := vm.iterClose(syncIter, true); err != nil {
+			return value.Undefined(), err
+		}
+		return value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
+	}
+	if !vm.isCallable(method) {
+		return value.Undefined(), vm.throwNewError("TypeError", "Iterator method is not a function")
+	}
+	var callArgs []value.Value
+	if hasArg {
+		callArgs = []value.Value{arg}
+	}
+	resObj, err := vm.callValue(method, syncIter, callArgs)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if !resObj.IsObject() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
+	}
+	uRes := vm.pinVal(&resObj)
+	defer uRes()
+	doneVal, err := vm.getProp(resObj, "done")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	done := vm.isTruthy(doneVal)
+	v, err := vm.getProp(resObj, "value")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uV := vm.pinVal(&v)
+	outPID, outPVal, err := vm.newPromise()
+	uV()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uOut := vm.pinVal(&outPVal)
+	valPID, _, err := vm.promiseResolveValue(v)
+	uOut()
+	if err != nil {
+		if !done && !isFatalVMError(err) {
+			vm.closeSyncIterBestEffort(syncIter)
+		}
+		return value.Undefined(), err
+	}
+	vm.attachReaction(valPID, promiseReaction{
+		kind:        reactAsyncFromSync,
+		childPID:    outPID,
+		onFulfilled: syncIter,
+		onRejected:  value.Bool(done),
+	})
+	return outPVal, nil
 }
 
 func (vm *VM) asyncIterNext(itVal value.Value) (value.Value, error) {
@@ -1585,42 +1773,8 @@ func (vm *VM) asyncIterNext(itVal value.Value) (value.Value, error) {
 	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
 		if kv, ok := vm.objectGetName(off, slotIterKind); ok && kv.AsInt32() == iterKindAsyncFromSync {
 			syncIter, _ := vm.objectGetName(off, slotIterTarget)
-			v, done, err := vm.iterNext(syncIter)
-			if err != nil {
-				return value.Undefined(), err
-			}
-			if done {
-				resObj, err := vm.makeIterResult(value.Undefined(), true)
-				if err != nil {
-					return value.Undefined(), err
-				}
-				_, pVal, err := vm.promiseResolveValue(resObj)
-				return pVal, err
-			}
-			// Await each yielded sync value before producing {value, done: false}.
-			uSync := vm.pinVal(&syncIter)
-			defer uSync()
-			uV := vm.pinVal(&v)
-			outPID, outPVal, err := vm.newPromise()
-			uV()
-			if err != nil {
-				return value.Undefined(), err
-			}
-			uOut := vm.pinVal(&outPVal)
-			valPID, _, err := vm.promiseResolveValue(v)
-			uOut()
-			if err != nil {
-				if !isFatalVMError(err) {
-					vm.closeSyncIterBestEffort(syncIter)
-				}
-				return value.Undefined(), err
-			}
-			vm.attachReaction(valPID, promiseReaction{
-				kind:        reactAsyncFromSync,
-				childPID:    outPID,
-				onFulfilled: syncIter,
-			})
-			return outPVal, nil
+			cachedNext, _ := vm.objectGetName(off, slotIterExtra)
+			return vm.asyncFromSyncStep(syncIter, "next", cachedNext, value.Undefined(), false)
 		}
 	}
 

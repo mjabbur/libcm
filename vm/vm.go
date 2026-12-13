@@ -207,6 +207,8 @@ const (
 	wkSymUnscopables
 	wkBigInt64ArrayProto
 	wkBigUint64ArrayProto
+	// Wave 4D: %ThrowTypeError% singleton
+	wkThrowTypeErrorFn
 	wkCount
 )
 
@@ -222,6 +224,7 @@ const (
 	slotIterTarget   = "\x00itarget"
 	slotIterIndex    = "\x00iidx"
 	slotIterExtra    = "\x00iextra"
+	slotIterNext     = "\x00inext"
 	slotFuncName     = "\x00fname"
 	slotFuncLength   = "\x00flen"
 	slotBoundTarget = "\x00btarget"
@@ -232,6 +235,7 @@ const (
 	slotGenID           = "\x00gid"
 	slotAsyncGenQueue   = "\x00agq"
 	slotBufData         = "\x00bdata"
+	slotBufMaxLen       = "\x00bmax"
 	slotViewBuf         = "\x00vbuf"
 	slotViewOff         = "\x00voff"
 	slotViewLen         = "\x00vlen"
@@ -242,6 +246,8 @@ const (
 	slotWeakData        = "\x00wdata"
 	slotRevokeProxy     = "\x00rproxy"
 	slotNonExtensible   = "\x00noext"
+	slotPrimitiveVal    = "\x00prim"
+	slotArguments       = "\x00args"
 )
 
 // Iterator kinds stored in slotIterKind.
@@ -271,6 +277,7 @@ const (
 	iterKindIterTake
 	iterKindIterDrop
 	iterKindIterFlatMap
+	iterKindAsyncDelegate
 )
 
 const (
@@ -424,7 +431,8 @@ type VM struct {
 	gcRootsBuf []uint32
 
 	// Instruction counter for periodic safepoint GC checks.
-	stepCount uint32
+	stepCount            uint32
+	arrayProtoIndexDirty bool
 
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
 	promises             []*promiseRecord
@@ -449,6 +457,10 @@ type VM struct {
 	rejectNativeID      int32
 	finallyPassNativeID int32
 	revokeProxyNativeID int32
+	capExecNativeID        int32
+	combElemNativeID       int32
+	promiseThenNativeID    int32
+	promiseResolveNativeID int32
 	scriptHash          [32]byte
 	scriptMode          compiler.CompileMode
 	scriptProtoBase     uint32
@@ -1407,6 +1419,13 @@ func (vm *VM) objectSet(objOff, keyAtom uint32, val value.Value) error {
 		vm.collectGC()
 		err = vm.arena.ObjectSet(objOff, keyAtom, val)
 	}
+	if err == nil && (objOff == vm.arena.GetRoot(arena.RootArrayProto) || objOff == vm.arena.GetRoot(arena.RootObjectProto)) && objOff != arena.NullOffset {
+		if vm.arena.CellKindOf(keyAtom) == arena.KindString {
+			if _, ok := vm.arena.StringParseArrayIndex(keyAtom); ok {
+				vm.arrayProtoIndexDirty = true
+			}
+		}
+	}
 	return err
 }
 
@@ -1424,6 +1443,13 @@ func (vm *VM) objectDefineProp(objOff, keyAtom uint32, val value.Value, flags ui
 	if errors.Is(err, libcm.ErrOutOfMemory) {
 		vm.collectGC()
 		err = vm.arena.ObjectDefineProp(objOff, keyAtom, val, flags)
+	}
+	if err == nil && (objOff == vm.arena.GetRoot(arena.RootArrayProto) || objOff == vm.arena.GetRoot(arena.RootObjectProto)) && objOff != arena.NullOffset {
+		if vm.arena.CellKindOf(keyAtom) == arena.KindString {
+			if _, ok := vm.arena.StringParseArrayIndex(keyAtom); ok {
+				vm.arrayProtoIndexDirty = true
+			}
+		}
 	}
 	return err
 }
@@ -1512,7 +1538,23 @@ func (vm *VM) arraySet(arrOff, idx uint32, val value.Value) error {
 		vm.collectGC()
 		err = vm.arena.ArraySet(arrOff, idx, val)
 	}
+	if err == nil && arrOff == vm.arena.GetRoot(arena.RootArrayProto) && arrOff != arena.NullOffset {
+		vm.arrayProtoIndexDirty = true
+	}
 	return err
+}
+
+func (vm *VM) arrayProtoChainHasIndexProp(arrOff uint32) bool {
+	p := vm.protoOf(arrOff)
+	if p == arena.NullOffset {
+		return false
+	}
+	arrProto := vm.arena.GetRoot(arena.RootArrayProto)
+	objProto := vm.arena.GetRoot(arena.RootObjectProto)
+	if p == arrProto && vm.protoOf(p) == objProto && vm.protoOf(objProto) == arena.NullOffset {
+		return vm.arrayProtoIndexDirty
+	}
+	return true
 }
 
 // ---- Error Creation Helpers ----

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"regexp"
 
 	"github.com/mjabbur/libcm"
@@ -891,6 +892,42 @@ func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCe
 	viewLenAtom := hotAtoms[34]
 	viewKindAtom := hotAtoms[35]
 
+	// Locate optional slotBufMaxLen string atom without allocating into newArena.
+	bufMaxLenAtom := arena.NullOffset
+	for off := uint32(0); off < newArena.UsedBytes(); {
+		sz := newArena.CellSizeOf(off)
+		if newArena.CellKindOf(off) == arena.KindString && newArena.ReadString(off) == slotBufMaxLen {
+			bufMaxLenAtom = off
+			break
+		}
+		off += sz
+	}
+
+	readBufMaxLen := func(bufOff uint32) (maxLen uint64, resizable bool, ok bool) {
+		if bufMaxLenAtom == arena.NullOffset {
+			return 0, false, true
+		}
+		mv, hasMax := newArena.ObjectGet(bufOff, bufMaxLenAtom)
+		if !hasMax {
+			return 0, false, true
+		}
+		if mv.IsInt32() {
+			n := mv.AsInt32()
+			if n < 0 {
+				return 0, true, false
+			}
+			return uint64(n), true, true
+		}
+		if mv.IsNumber() {
+			f := mv.AsFloat64()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(maxSafeInteger) {
+				return 0, true, false
+			}
+			return uint64(f), true, true
+		}
+		return 0, true, false
+	}
+
 	for off := uint32(0); off < newArena.UsedBytes(); {
 		sz := newArena.CellSizeOf(off)
 		if newArena.CellKindOf(off) == arena.KindObject {
@@ -898,8 +935,19 @@ func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCe
 
 			bufDataVal, hasBufData := newArena.ObjectGet(off, bufDataAtom)
 			if hasBufData || (flags&objFlagArrayBuffer) != 0 {
-				if !hasBufData || !bufDataVal.IsInternal() || !validCell(bufDataVal.RefOffset(), arena.KindByteArray) {
+				if !hasBufData {
+					return fmt.Errorf("%w: Object at %d missing slotBufData", libcm.ErrSnapshotCorrupt, off)
+				}
+				detached := bufDataVal.IsNull()
+				if !detached && (!bufDataVal.IsInternal() || !validCell(bufDataVal.RefOffset(), arena.KindByteArray)) {
 					return fmt.Errorf("%w: Object at %d has invalid slotBufData", libcm.ErrSnapshotCorrupt, off)
+				}
+				maxLen, resizable, ok := readBufMaxLen(off)
+				if !ok {
+					return fmt.Errorf("%w: ArrayBuffer at %d has invalid slotBufMaxLen", libcm.ErrSnapshotCorrupt, off)
+				}
+				if resizable && !detached && uint64(newArena.ByteArrayLen(bufDataVal.RefOffset())) > maxLen {
+					return fmt.Errorf("%w: ArrayBuffer at %d byteLength exceeds slotBufMaxLen", libcm.ErrSnapshotCorrupt, off)
 				}
 			}
 
@@ -913,21 +961,32 @@ func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCe
 					return fmt.Errorf("%w: View object at %d slotViewBuf %d is not an ArrayBuffer", libcm.ErrSnapshotCorrupt, off, bufOff)
 				}
 				baVal, hasBA := newArena.ObjectGet(bufOff, bufDataAtom)
-				if !hasBA || !baVal.IsInternal() || !validCell(baVal.RefOffset(), arena.KindByteArray) {
-					return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d without valid ByteArray", libcm.ErrSnapshotCorrupt, off, bufOff)
+				if !hasBA {
+					return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d without slotBufData", libcm.ErrSnapshotCorrupt, off, bufOff)
 				}
-				bufByteLen := newArena.ByteArrayLen(baVal.RefOffset())
+				bufDetached := baVal.IsNull()
+				var bufByteLen uint32
+				if !bufDetached {
+					if !baVal.IsInternal() || !validCell(baVal.RefOffset(), arena.KindByteArray) {
+						return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d without valid ByteArray", libcm.ErrSnapshotCorrupt, off, bufOff)
+					}
+					bufByteLen = newArena.ByteArrayLen(baVal.RefOffset())
+				}
+				bufMaxLen, bufResizable, ok := readBufMaxLen(bufOff)
+				if !ok {
+					return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d with invalid slotBufMaxLen", libcm.ErrSnapshotCorrupt, off, bufOff)
+				}
 
 				offVal, hasOff := newArena.ObjectGet(off, viewOffAtom)
 				lenVal, hasLen := newArena.ObjectGet(off, viewLenAtom)
-				if !hasOff || !offVal.IsInt32() || offVal.AsInt32() < 0 || !hasLen || !lenVal.IsInt32() || lenVal.AsInt32() < 0 {
+				if !hasOff || !offVal.IsInt32() || offVal.AsInt32() < 0 || !hasLen || !lenVal.IsInt32() || lenVal.AsInt32() < viewLenAuto {
 					return fmt.Errorf("%w: View object at %d has invalid slotViewOff/slotViewLen", libcm.ErrSnapshotCorrupt, off)
 				}
 				viewOff := uint64(uint32(offVal.AsInt32()))
-				viewLen := uint64(uint32(lenVal.AsInt32()))
+				rawLen := lenVal.AsInt32()
 
 				kindVal, hasKind := newArena.ObjectGet(off, viewKindAtom)
-				var viewByteLen uint64
+				var elemSize uint64 = 1
 				if (flags&objFlagTypedArray) != 0 || hasKind {
 					if !hasKind || !kindVal.IsInt32() {
 						return fmt.Errorf("%w: TypedArray at %d missing/invalid slotViewKind", libcm.ErrSnapshotCorrupt, off)
@@ -936,13 +995,18 @@ func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCe
 					if k < taUint8 || k > taBigUint64 {
 						return fmt.Errorf("%w: TypedArray at %d invalid kind %d", libcm.ErrSnapshotCorrupt, off, k)
 					}
-					viewByteLen = viewLen * uint64(taSpecByKind(k).elemSize)
-				} else {
-					viewByteLen = viewLen
+					elemSize = uint64(taSpecByKind(k).elemSize)
 				}
-				if viewOff+viewByteLen > uint64(bufByteLen) {
-					return fmt.Errorf("%w: View object at %d range [%d+%d] exceeds ArrayBuffer len %d",
-						libcm.ErrSnapshotCorrupt, off, viewOff, viewByteLen, bufByteLen)
+				if rawLen >= 0 && !bufDetached {
+					viewByteLen := uint64(uint32(rawLen)) * elemSize
+					limit := uint64(bufByteLen)
+					if bufResizable {
+						limit = bufMaxLen
+					}
+					if viewOff+viewByteLen > limit {
+						return fmt.Errorf("%w: View object at %d range [%d+%d] exceeds ArrayBuffer limit %d",
+							libcm.ErrSnapshotCorrupt, off, viewOff, viewByteLen, limit)
+					}
 				}
 			}
 

@@ -14,6 +14,9 @@ func (vm *VM) requireString(v value.Value, method string) (string, error) {
 	if v.IsNull() || v.IsUndefined() {
 		return "", vm.throwNewError("TypeError", "String.prototype."+method+" called on null or undefined")
 	}
+	if prim, ok := vm.unboxPrimitive(v); ok && prim.IsString() {
+		return vm.arena.ReadString(prim.RefOffset()), nil
+	}
 	return vm.toStringNoAlloc(v), nil
 }
 
@@ -23,15 +26,24 @@ func (vm *VM) initStringStdlib() error {
 	defer uSP()
 
 	if err := vm.setMethod(sp, "toString", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		s, err := vm.requireString(thisVal, "toString")
-		if err != nil {
-			return value.Undefined(), err
+		if thisVal.IsString() {
+			return thisVal, nil
 		}
-		off, err := vm.allocString(s)
-		if err != nil {
-			return value.Undefined(), err
+		if prim, ok := vm.unboxPrimitive(thisVal); ok && prim.IsString() {
+			return prim, nil
 		}
-		return value.StringRef(off), nil
+		return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.toString requires that 'this' be a String")
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethod(sp, "valueOf", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsString() {
+			return thisVal, nil
+		}
+		if prim, ok := vm.unboxPrimitive(thisVal); ok && prim.IsString() {
+			return prim, nil
+		}
+		return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.valueOf requires that 'this' be a String")
 	}); err != nil {
 		return err
 	}
@@ -779,30 +791,35 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	// String constructor/function + static String.fromCharCode.
-	ctorOff, err := vm.registerNativeCtor("String", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtor("String", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		var strVal value.Value
 		if len(args) == 0 {
 			off, err := vm.internString("")
 			if err != nil {
 				return value.Undefined(), err
 			}
-			return value.StringRef(off), nil
-		}
-		if args[0].IsSymbol() {
+			strVal = value.StringRef(off)
+		} else if !isNew && args[0].IsSymbol() {
 			off, err := vm.allocString(vm.symbolToString(args[0].RefOffset()))
 			if err != nil {
 				return value.Undefined(), err
 			}
-			return value.StringRef(off), nil
+			strVal = value.StringRef(off)
+		} else {
+			s, err := vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			off, err := vm.allocString(s)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			strVal = value.StringRef(off)
 		}
-		s, err := vm.toStringVal(args[0])
-		if err != nil {
-			return value.Undefined(), err
+		if isNew {
+			return vm.toObject(strVal)
 		}
-		off, err := vm.allocString(s)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		return value.StringRef(off), nil
+		return strVal, nil
 	})
 	if err != nil {
 		return err

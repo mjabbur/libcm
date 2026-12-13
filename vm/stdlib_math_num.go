@@ -17,14 +17,35 @@ const (
 	jsEpsilon        = 2.220446049250313e-16
 )
 
+func (vm *VM) thisNumberValue(v value.Value, method string) (float64, error) {
+	if v.IsNumber() {
+		return v.AsFloat64(), nil
+	}
+	if prim, ok := vm.unboxPrimitive(v); ok && prim.IsNumber() {
+		return prim.AsFloat64(), nil
+	}
+	return 0, vm.throwNewError("TypeError", "Number.prototype."+method+" requires that 'this' be a Number")
+}
+
+func (vm *VM) thisBoolValue(v value.Value, method string) (bool, error) {
+	if v.IsBool() {
+		return v.AsBool(), nil
+	}
+	if prim, ok := vm.unboxPrimitive(v); ok && prim.IsBool() {
+		return prim.AsBool(), nil
+	}
+	return false, vm.throwNewError("TypeError", "Boolean.prototype."+method+" requires that 'this' be a Boolean")
+}
+
 func (vm *VM) initMathNumStdlib() error {
 	// ---- Number.prototype ----
 	np := vm.getWellKnown(wkNumberProto)
 	uNP := vm.pinOff(&np)
 	defer uNP()
 	if err := vm.setMethod(np, "toFixed", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsNumber() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toFixed requires a number")
+		f, err := vm.thisNumberValue(thisVal, "toFixed")
+		if err != nil {
+			return value.Undefined(), err
 		}
 		digits := 0
 		if len(args) > 0 && !args[0].IsUndefined() {
@@ -33,7 +54,6 @@ func (vm *VM) initMathNumStdlib() error {
 		if digits < 0 || digits > 100 {
 			return value.Undefined(), vm.throwNewError("RangeError", "toFixed() digits argument must be between 0 and 100")
 		}
-		f := thisVal.AsFloat64()
 		var s string
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			s = formatJSNumber(f)
@@ -49,8 +69,9 @@ func (vm *VM) initMathNumStdlib() error {
 		return err
 	}
 	if err := vm.setMethod(np, "toString", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsNumber() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toString requires a number")
+		f, err := vm.thisNumberValue(thisVal, "toString")
+		if err != nil {
+			return value.Undefined(), err
 		}
 		radix := 10
 		if len(args) > 0 && !args[0].IsUndefined() {
@@ -59,7 +80,6 @@ func (vm *VM) initMathNumStdlib() error {
 		if radix < 2 || radix > 36 {
 			return value.Undefined(), vm.throwNewError("RangeError", "toString() radix argument must be between 2 and 36")
 		}
-		f := thisVal.AsFloat64()
 		var s string
 		if radix == 10 || math.IsNaN(f) || math.IsInf(f, 0) {
 			s = formatJSNumber(f)
@@ -75,10 +95,10 @@ func (vm *VM) initMathNumStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(np, "toExponential", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsNumber() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toExponential requires that 'this' be a Number")
+		f, err := vm.thisNumberValue(thisVal, "toExponential")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		f := thisVal.AsFloat64()
 		prec := -1
 		if len(args) > 0 && !args[0].IsUndefined() {
 			fd, err := vm.toNumberVal(args[0])
@@ -118,10 +138,10 @@ func (vm *VM) initMathNumStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(np, "toPrecision", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsNumber() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toPrecision requires that 'this' be a Number")
+		f, err := vm.thisNumberValue(thisVal, "toPrecision")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		f := thisVal.AsFloat64()
 		if len(args) == 0 || args[0].IsUndefined() {
 			off, err := vm.allocString(formatJSNumber(f))
 			if err != nil {
@@ -168,10 +188,11 @@ func (vm *VM) initMathNumStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(np, "toLocaleString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsNumber() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Number.prototype.toLocaleString requires that 'this' be a Number")
+		f, err := vm.thisNumberValue(thisVal, "toLocaleString")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		off, err := vm.allocString(formatJSNumber(thisVal.AsFloat64()))
+		off, err := vm.allocString(formatJSNumber(f))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -179,22 +200,36 @@ func (vm *VM) initMathNumStdlib() error {
 	}); err != nil {
 		return err
 	}
-
-	// ---- Number constructor/function + statics ----
-	numCtor, err := vm.registerNativeCtor("Number", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if len(args) == 0 {
-			return value.Int32(0), nil
-		}
-		v := args[0]
-		if v.IsBigInt() {
-			f, _ := vm.valueToBigInt(v).Float64()
-			return value.NumberOrInt32(f), nil
-		}
-		f, err := vm.toNumberVal(v)
+	if err := vm.setMethodLen(np, "valueOf", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		f, err := vm.thisNumberValue(thisVal, "valueOf")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		return value.NumberOrInt32(f), nil
+	}); err != nil {
+		return err
+	}
+
+	// ---- Number constructor/function + statics ----
+	numCtor, err := vm.registerNativeCtor("Number", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		res := value.Int32(0)
+		if len(args) > 0 {
+			v := args[0]
+			if v.IsBigInt() {
+				f, _ := vm.valueToBigInt(v).Float64()
+				res = value.NumberOrInt32(f)
+			} else {
+				f, err := vm.toNumberVal(v)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				res = value.NumberOrInt32(f)
+			}
+		}
+		if isNew {
+			return vm.toObject(res)
+		}
+		return res, nil
 	})
 	if err != nil {
 		return err
@@ -208,12 +243,12 @@ func (vm *VM) initMathNumStdlib() error {
 	if err := vm.objectDefineProp(vm.getWellKnown(wkNumberProto), vm.atoms.constructor, value.ObjectRef(numCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return err
 	}
-	_ = vm.objectSetName(numCtor, "MAX_SAFE_INTEGER", value.Number(jsMaxSafeInteger))
-	_ = vm.objectSetName(numCtor, "MIN_SAFE_INTEGER", value.Number(jsMinSafeInteger))
-	_ = vm.objectSetName(numCtor, "EPSILON", value.Number(jsEpsilon))
-	_ = vm.objectSetName(numCtor, "NaN", value.Number(math.NaN()))
-	_ = vm.objectSetName(numCtor, "POSITIVE_INFINITY", value.Number(math.Inf(1)))
-	_ = vm.objectSetName(numCtor, "NEGATIVE_INFINITY", value.Number(math.Inf(-1)))
+	_ = vm.defineBuiltinProp(numCtor, "MAX_SAFE_INTEGER", value.Number(jsMaxSafeInteger), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(numCtor, "MIN_SAFE_INTEGER", value.Number(jsMinSafeInteger), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(numCtor, "EPSILON", value.Number(jsEpsilon), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(numCtor, "NaN", value.Number(math.NaN()), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(numCtor, "POSITIVE_INFINITY", value.Number(math.Inf(1)), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(numCtor, "NEGATIVE_INFINITY", value.Number(math.Inf(-1)), arena.PropFlagLive)
 
 	if err := vm.setMethodLen(numCtor, "isNaN", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 || !args[0].IsNumber() {
@@ -336,11 +371,12 @@ func (vm *VM) initMathNumStdlib() error {
 	uBP := vm.pinOff(&bp)
 	defer uBP()
 	if err := vm.setMethodLen(bp, "toString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsBool() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Boolean.prototype.toString requires that 'this' be a Boolean")
+		b, err := vm.thisBoolValue(thisVal, "toString")
+		if err != nil {
+			return value.Undefined(), err
 		}
 		s := "false"
-		if thisVal.AsBool() {
+		if b {
 			s = "true"
 		}
 		off, err := vm.internString(s)
@@ -352,18 +388,24 @@ func (vm *VM) initMathNumStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(bp, "valueOf", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsBool() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Boolean.prototype.valueOf requires that 'this' be a Boolean")
+		b, err := vm.thisBoolValue(thisVal, "valueOf")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		return thisVal, nil
+		return value.Bool(b), nil
 	}); err != nil {
 		return err
 	}
-	boolCtor, err := vm.registerNativeCtor("Boolean", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if len(args) == 0 {
-			return value.Bool(false), nil
+	boolCtor, err := vm.registerNativeCtor("Boolean", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+		b := false
+		if len(args) > 0 {
+			b = vm.isTruthy(args[0])
 		}
-		return value.Bool(vm.isTruthy(args[0])), nil
+		res := value.Bool(b)
+		if isNew {
+			return vm.toObject(res)
+		}
+		return res, nil
 	})
 	if err != nil {
 		return err
@@ -386,8 +428,8 @@ func (vm *VM) initMathNumStdlib() error {
 	vm.setWellKnown(wkMathObj, mathOff)
 	uMath := vm.pinOff(&mathOff)
 	defer uMath()
-	_ = vm.objectSetName(mathOff, "PI", value.Number(math.Pi))
-	_ = vm.objectSetName(mathOff, "E", value.Number(math.E))
+	_ = vm.defineBuiltinProp(mathOff, "PI", value.Number(math.Pi), arena.PropFlagLive)
+	_ = vm.defineBuiltinProp(mathOff, "E", value.Number(math.E), arena.PropFlagLive)
 	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
 		if sOff, err := vm.internString("Math"); err == nil {
 			_ = vm.objectDefineProp(mathOff, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)

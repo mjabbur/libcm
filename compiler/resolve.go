@@ -177,6 +177,24 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 		}
 	}
 	fn.LocalCount = uint16(slot)
+	if len(fn.scopes) > 1 {
+		for _, sc := range fn.scopes[1:] {
+			if !sc.isFuncScope {
+				continue
+			}
+			for _, d := range sc.declOrder {
+				if d.kind != varVar {
+					continue
+				}
+				if pd, ok := fn.scopes[0].decls[d.name]; ok && pd.kind == varParam {
+					fn.ParamToBodyCopies = append(fn.ParamToBodyCopies, ParamVarCopy{
+						ParamSlot: pd.slot,
+						BodySlot:  d.slot,
+					})
+				}
+			}
+		}
+	}
 	if slot > 0 {
 		fn.CapturedLocals = make([]bool, slot)
 		fn.LocalTDZ = make([]bool, slot)
@@ -382,7 +400,7 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 		}
 
 		switch op {
-		case OpGetName:
+		case OpGetName, OpGetNameSoft:
 			refIdx := readU16(oldCode, oldPC+1)
 			ref := fn.nameRefs[refIdx]
 			kind, idx, _, err := resolveName(fn, ref.scopeID, ref.name)
@@ -400,7 +418,11 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 				if err != nil {
 					return err
 				}
-				appendU16(OpGetGlobal, cidx)
+				if op == OpGetNameSoft {
+					appendU16(OpGetGlobalSoft, cidx)
+				} else {
+					appendU16(OpGetGlobal, cidx)
+				}
 			}
 
 		case OpSetName:

@@ -71,12 +71,14 @@ func (p *parser) parseClassDecl() error {
 
 // parseClassExpr parses `class [Name] [<T>] [extends Base] [implements ...] { ... }`.
 func (p *parser) parseClassExpr() error {
+	inferredName := p.pendingClassName
+	p.pendingClassName = ""
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'class'
 		return err
 	}
 	name := ""
-	if p.cur.Kind == TokIdent {
+	if p.isIdentToken() {
 		if err := p.requireValidIdent(); err != nil {
 			return err
 		}
@@ -88,7 +90,7 @@ func (p *parser) parseClassExpr() error {
 			return err
 		}
 	}
-	return p.parseClassTail(name, true, line)
+	return p.parseClassTailEx(name, true, inferredName, line)
 }
 
 func isTSClassModifier(lit string) bool {
@@ -247,6 +249,13 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 			break
 		}
 
+		if isStatic && !isDeclare && !isAbstract && p.cur.Kind == TokLBrace {
+			if err := p.skipBalanced(TokLBrace, TokRBrace); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
+
 		// async / * / get / set
 		if p.isContextual("async") {
 			cp2 := p.checkpoint()
@@ -307,7 +316,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 			if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
 				return nil, false, err
 			}
-		} else if p.cur.Kind == TokIdent || p.cur.Kind == TokString || p.cur.Kind == TokNumber || p.cur.Kind.IsKeyword() {
+		} else if p.cur.Kind == TokIdent || p.cur.Kind == TokString || p.cur.Kind == TokNumber || p.cur.Kind == TokBigInt || p.cur.Kind.IsKeyword() {
 			if err := p.advance(); err != nil {
 				return nil, false, err
 			}
@@ -347,6 +356,10 @@ type classMemberRec struct {
 }
 
 func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
+	return p.parseClassTailEx(name, isExpr, "", line)
+}
+
+func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string, line uint32) error {
 	// Optional TS generic type parameters `class Box<T>`
 	p.trySkipTypeParams()
 
@@ -537,6 +550,54 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 			break
 		}
 
+		if isStatic && !isDeclare && !isAbstract && p.cur.Kind == TokLBrace {
+			if err := ensureStaticInit(); err != nil {
+				return err
+			}
+			savedFn := p.fn
+			savedScope := p.curScopeID
+			savedCF := p.cfStack
+			savedStaticBlock := p.inStaticBlock
+			savedFieldInit := p.inFieldInit
+
+			p.fn = staticInitFn
+			p.curScopeID = 0
+			p.cfStack = nil
+			p.inStaticBlock = true
+			p.inFieldInit = false
+			p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: clsVar})
+			p.pushScope(false)
+
+			err := func() error {
+				if err := p.expect(TokLBrace); err != nil {
+					return err
+				}
+				for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+					if err := p.parseStmt(false); err != nil {
+						return err
+					}
+				}
+				sc := p.fn.scopes[p.curScopeID]
+				if sc.hasHoisted && len(p.fn.Code) == sc.entryPC {
+					p.fn.emitOp(OpPushUndef, p.cur.Line)
+					p.fn.emitOp(OpPop, p.cur.Line)
+				}
+				return p.expect(TokRBrace)
+			}()
+
+			p.popScope()
+			p.popSuperCtx()
+			p.fn = savedFn
+			p.curScopeID = savedScope
+			p.cfStack = savedCF
+			p.inStaticBlock = savedStaticBlock
+			p.inFieldInit = savedFieldInit
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
 		// Parse `async` / `*` / `get` / `set`
 		if p.isContextual("async") {
 			cp := p.checkpoint()
@@ -606,7 +667,25 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 				return err
 			}
 			p.emitInitName(compKeyVar, classScopeID, ckDecl, mLine)
-		case p.cur.Kind == TokIdent || p.cur.Kind == TokString || p.cur.Kind == TokNumber || p.cur.Kind.IsKeyword():
+		case p.cur.Kind == TokNumber:
+			var err error
+			propName, err = propNameFromNumber(p.cur.Lit)
+			if err != nil {
+				return p.syntaxErr(err.Error())
+			}
+			if err := p.advance(); err != nil {
+				return err
+			}
+		case p.cur.Kind == TokBigInt:
+			var ok bool
+			propName, ok = propNameFromBigInt(p.cur.Lit)
+			if !ok {
+				return p.syntaxErr(fmt.Sprintf("invalid BigInt literal %qn", p.cur.Lit))
+			}
+			if err := p.advance(); err != nil {
+				return err
+			}
+		case p.cur.Kind == TokIdent || p.cur.Kind == TokString || p.cur.Kind.IsKeyword():
 			propName = p.cur.Lit
 			if err := p.advance(); err != nil {
 				return err
@@ -837,7 +916,12 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 			}
 			prevInFieldInit := p.inFieldInit
 			p.inFieldInit = true
+			isAnon := !isComputed && p.isAnonymousFunctionExpr()
+			if !isComputed && p.cur.Kind == TokClass {
+				p.pendingClassName = propName
+			}
 			err := p.parseAssignExpr(true)
+			p.pendingClassName = ""
 			p.inFieldInit = prevInFieldInit
 			if err != nil {
 				p.popSuperCtx()
@@ -845,6 +929,15 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 				p.curScopeID = savedScope
 				p.cfStack = savedCF
 				return err
+			}
+			if isAnon {
+				if err := p.emitSetFuncName(propName, mLine); err != nil {
+					p.popSuperCtx()
+					p.fn = savedFn
+					p.curScopeID = savedScope
+					p.cfStack = savedCF
+					return err
+				}
 			}
 		} else {
 			p.fn.emitOp(OpPushUndef, mLine)
@@ -934,6 +1027,15 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 		p.fn.emitOp(OpPop, m.line)
 	}
 
+	// Apply inferred name on anonymous class expression before static initializers run.
+	if isExpr && name == "" && inferredName != "" {
+		p.emitGetName(clsVar, classScopeID, line)
+		if err := p.emitSetFuncName(inferredName, line); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPop, line)
+	}
+
 	// Run static field initializers with `this = ctor`.
 	if staticInitFn != nil {
 		staticInitFn.emitOp(OpReturnUndef, line)
@@ -972,14 +1074,20 @@ func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstIn
 	p.cfStack = nil
 	parentInParams := p.inParams
 	parentInFieldInit := p.inFieldInit
+	parentInStaticBlock := p.inStaticBlock
+	parentArrowAwaitParams := p.inArrowAwaitParams
 	p.inParams = false
 	p.inFieldInit = false
+	p.inStaticBlock = false
+	p.inArrowAwaitParams = false
 	defer func() {
 		p.fn = parentFn
 		p.curScopeID = parentScope
 		p.cfStack = parentCF
 		p.inParams = parentInParams
 		p.inFieldInit = parentInFieldInit
+		p.inStaticBlock = parentInStaticBlock
+		p.inArrowAwaitParams = parentArrowAwaitParams
 	}()
 
 	p.trySkipTypeParams()
@@ -1010,10 +1118,17 @@ func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstIn
 	if err := p.checkDirectivePrologue(hasNonSimpleParam); err != nil {
 		return 0, err
 	}
+	if hasNonSimpleParam {
+		child.emitOp(OpCopyParamVars, line)
+		p.pushScope(true)
+	}
 	for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
 		if err := p.parseStmt(false); err != nil {
 			return 0, err
 		}
+	}
+	if hasNonSimpleParam {
+		p.popScope()
 	}
 	if err := p.expect(TokRBrace); err != nil {
 		return 0, err
@@ -1043,14 +1158,20 @@ func (p *parser) synthesizeDefaultCtor(className string, hasSuper, hasInstInit b
 	p.cfStack = nil
 	parentInParams := p.inParams
 	parentInFieldInit := p.inFieldInit
+	parentInStaticBlock := p.inStaticBlock
+	parentArrowAwaitParams := p.inArrowAwaitParams
 	p.inParams = false
 	p.inFieldInit = false
+	p.inStaticBlock = false
+	p.inArrowAwaitParams = false
 	defer func() {
 		p.fn = parentFn
 		p.curScopeID = parentScope
 		p.cfStack = parentCF
 		p.inParams = parentInParams
 		p.inFieldInit = parentInFieldInit
+		p.inStaticBlock = parentInStaticBlock
+		p.inArrowAwaitParams = parentArrowAwaitParams
 	}()
 
 	if hasSuper {

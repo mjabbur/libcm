@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -63,10 +64,12 @@ type Result struct {
 
 // Runner executes Test262 tests against a shared libcm BaseImage.
 type Runner struct {
-	root    string
-	filter  string
-	limit   int
-	workers int
+	root     string
+	rootAbs  string
+	rootReal string
+	filter   string
+	limit    int
+	workers  int
 
 	image   *vm.BaseImage
 	harness *harnessCache
@@ -89,13 +92,23 @@ func NewRunner(opts Options) (*Runner, error) {
 	if workers <= 0 {
 		workers = 1
 	}
+	rootAbs, err := filepath.Abs(opts.Root)
+	if err != nil {
+		rootAbs = filepath.Clean(opts.Root)
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		rootReal = rootAbs
+	}
 	return &Runner{
-		root:    opts.Root,
-		filter:  opts.Filter,
-		limit:   opts.Limit,
-		workers: workers,
-		image:   image,
-		harness: newHarnessCache(opts.Root),
+		root:     opts.Root,
+		rootAbs:  rootAbs,
+		rootReal: rootReal,
+		filter:   opts.Filter,
+		limit:    opts.Limit,
+		workers:  workers,
+		image:    image,
+		harness:  newHarnessCache(opts.Root),
 	}, nil
 }
 
@@ -294,6 +307,71 @@ type execResult struct {
 	phaseString string
 }
 
+// moduleResolver returns a Test262-corpus-rooted ModuleResolver for dynamic import().
+func (r *Runner) moduleResolver() libcm.ModuleResolver {
+	rootAbs := r.rootAbs
+	if rootAbs == "" {
+		var err error
+		rootAbs, err = filepath.Abs(r.root)
+		if err != nil {
+			rootAbs = filepath.Clean(r.root)
+		}
+	}
+	rootReal := r.rootReal
+	if rootReal == "" {
+		var err error
+		rootReal, err = filepath.EvalSymlinks(rootAbs)
+		if err != nil {
+			rootReal = rootAbs
+		}
+	}
+	return func(specifier, referrer string) (string, string, error) {
+		if specifier == "" {
+			return "", "", fmt.Errorf("test262: empty module specifier")
+		}
+		var resolvedPath string
+		if specifier == "." || specifier == ".." || strings.HasPrefix(specifier, "./") || strings.HasPrefix(specifier, "../") {
+			baseDir := filepath.Dir(filepath.FromSlash(referrer))
+			if !filepath.IsAbs(baseDir) {
+				baseDir = filepath.Join(rootAbs, baseDir)
+			}
+			resolvedPath = filepath.Join(baseDir, filepath.FromSlash(specifier))
+		} else if !filepath.IsAbs(specifier) {
+			resolvedPath = filepath.Join(rootAbs, filepath.FromSlash(specifier))
+		} else {
+			resolvedPath = filepath.Clean(specifier)
+		}
+
+		absResolved, err := filepath.Abs(resolvedPath)
+		if err != nil {
+			return "", "", err
+		}
+		if !isWithinRoot(rootAbs, absResolved) {
+			return "", "", fmt.Errorf("test262: module specifier %q escapes root", specifier)
+		}
+		resolvedReal, err := filepath.EvalSymlinks(absResolved)
+		if err != nil {
+			return "", "", err
+		}
+		if !isWithinRoot(rootReal, resolvedReal) {
+			return "", "", fmt.Errorf("test262: module specifier %q escapes root", specifier)
+		}
+		data, err := os.ReadFile(resolvedReal)
+		if err != nil {
+			return "", "", err
+		}
+		return resolvedReal, string(data), nil
+	}
+}
+
+func isWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // exec compiles and runs one assembled script in a freshly cloned VM.
 func (r *Runner) exec(c Case, fm Frontmatter, script string) execResult {
 	er := execResult{asyncFlag: fm.HasFlag("async"), moduleFlag: fm.HasFlag("module"), negative: fm.Negative}
@@ -302,6 +380,7 @@ func (r *Runner) exec(c Case, fm Frontmatter, script string) execResult {
 	cfg.MemoryLimitBytes = testMemoryLimitBytes
 	cfg.FuelLimit = testFuelLimit
 	cfg.MaxCallDepth = testMaxCallDepth
+	cfg.ModuleResolver = r.moduleResolver()
 
 	v, err := vm.NewFromBase(r.image, cfg)
 	if err != nil {
@@ -335,9 +414,22 @@ func (r *Runner) exec(c Case, fm Frontmatter, script string) execResult {
 	}
 
 	// A minimal host `$262` object keeps harness includes that merely probe the
-	// host object from failing with a ReferenceError. Members that would require
-	// eval/realms/atomics are deliberately absent.
+	// host object from failing with a ReferenceError, and exposes
+	// `detachArrayBuffer` for detached-buffer conformance tests. Members that
+	// would require eval/realms/atomics are deliberately absent.
 	if obj, oerr := v.NewObject(); oerr == nil {
+		if detachFn, derr := v.NewHostFunc("detachArrayBuffer", func(v *vm.VM, args []value.Value) (value.Value, error) {
+			var ab value.Value = value.Undefined()
+			if len(args) > 0 {
+				ab = args[0]
+			}
+			if err := v.DetachArrayBuffer(ab); err != nil {
+				return value.Undefined(), err
+			}
+			return value.Undefined(), nil
+		}); derr == nil {
+			_ = v.ObjectSet(obj, "detachArrayBuffer", detachFn)
+		}
 		_ = v.SetGlobal("$262", obj)
 	}
 
