@@ -227,12 +227,21 @@ func (r *Runner) executeCase(c Case) Result {
 		return res
 	}
 
-	script, err := r.buildSource(fm, body)
-	if err != nil {
-		return failResult(res, "harness:"+normalizeSignature(err.Error()), err.Error())
+	var harness, script string
+	if fm.HasFlag("module") {
+		harness, err = r.buildHarness(fm)
+		if err != nil {
+			return failResult(res, "harness:"+normalizeSignature(err.Error()), err.Error())
+		}
+		script = body
+	} else {
+		script, err = r.buildSource(fm, body)
+		if err != nil {
+			return failResult(res, "harness:"+normalizeSignature(err.Error()), err.Error())
+		}
 	}
 
-	er := r.exec(c, fm, script)
+	er := r.exec(c, fm, harness, script)
 	res.FuelUsed = er.fuelUsed
 
 	outcome, sig, detail := classifyResult(fm, er)
@@ -251,6 +260,105 @@ func failResult(res Result, sig, detail string) Result {
 	res.Signature = sig
 	res.Detail = truncate(detail, maxDetailBytes)
 	return res
+}
+
+// buildHarness assembles only the mandatory harness files and `includes`
+// (without the test body), used to populate globalThis before executing a
+// `flag:module` test as an isolated ES module.
+func (r *Runner) buildHarness(fm Frontmatter) (string, error) {
+	var b strings.Builder
+	b.Grow(4096)
+	b.WriteString("\"use strict\";\n")
+	var exports []string
+	appendFile := func(name string) error {
+		if name == "fnGlobalObject.js" {
+			b.WriteString("function fnGlobalObject() { return globalThis; }\n")
+			exports = append(exports, "fnGlobalObject")
+			return nil
+		}
+		text, err := r.harness.read(name)
+		if err != nil {
+			return err
+		}
+		b.WriteString(text)
+		if !strings.HasSuffix(text, "\n") {
+			b.WriteString("\n")
+		}
+		exports = append(exports, extractHarnessDefines(text)...)
+		return nil
+	}
+	for _, name := range []string{"assert.js", "sta.js"} {
+		if err := appendFile(name); err != nil {
+			return "", err
+		}
+	}
+	for _, name := range fm.Includes {
+		if err := appendFile(name); err != nil {
+			return "", err
+		}
+	}
+	// Expose harness-defined bindings on globalThis so isolated ES modules can
+	// access assert, Test262Error, $DONOTEVALUATE, verifyProperty, etc.
+	seen := make(map[string]struct{}, len(exports))
+	for _, sym := range exports {
+		if sym == "" {
+			continue
+		}
+		if _, dup := seen[sym]; dup {
+			continue
+		}
+		seen[sym] = struct{}{}
+		b.WriteString("if (typeof ")
+		b.WriteString(sym)
+		b.WriteString(" !== \"undefined\") { globalThis.")
+		b.WriteString(sym)
+		b.WriteString(" = ")
+		b.WriteString(sym)
+		b.WriteString("; }\n")
+	}
+	return b.String(), nil
+}
+
+// extractHarnessDefines parses the `defines:` list from a Test262 harness file's
+// YAML frontmatter so those symbols can be exported onto globalThis for modules.
+func extractHarnessDefines(src string) []string {
+	yaml, _, ok := SplitFrontmatter(src)
+	if !ok {
+		return nil
+	}
+	var out []string
+	lines := strings.Split(yaml, "\n")
+	inDefines := false
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if inDefines {
+			if strings.HasPrefix(trimmed, "- ") {
+				sym := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+				if sym != "" {
+					out = append(out, sym)
+				}
+				continue
+			}
+			if trimmed != "" && !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") {
+				inDefines = false
+			}
+		}
+		if strings.HasPrefix(trimmed, "defines:") {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "defines:"))
+			if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
+				inner := strings.TrimSpace(rest[1 : len(rest)-1])
+				for _, part := range strings.Split(inner, ",") {
+					sym := strings.TrimSpace(part)
+					if sym != "" {
+						out = append(out, sym)
+					}
+				}
+			} else if rest == "" {
+				inDefines = true
+			}
+		}
+	}
+	return out
 }
 
 // buildSource assembles the executable script: an optional strict-mode
@@ -372,8 +480,9 @@ func isWithinRoot(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// exec compiles and runs one assembled script in a freshly cloned VM.
-func (r *Runner) exec(c Case, fm Frontmatter, script string) execResult {
+// exec compiles and runs one assembled script (or module with preloaded harness)
+// in a freshly cloned VM.
+func (r *Runner) exec(c Case, fm Frontmatter, harness, script string) execResult {
 	er := execResult{asyncFlag: fm.HasFlag("async"), moduleFlag: fm.HasFlag("module"), negative: fm.Negative}
 
 	cfg := libcm.DefaultConfig()
@@ -433,7 +542,46 @@ func (r *Runner) exec(c Case, fm Frontmatter, script string) execResult {
 		_ = v.SetGlobal("$262", obj)
 	}
 
-	if err := v.Start(script, compiler.CompileOptions{Mode: compiler.ModeScript, Filename: c.Path}); err != nil {
+	if er.moduleFlag && harness != "" {
+		if err := v.Start(harness, compiler.CompileOptions{Mode: compiler.ModeScript, Filename: "harness"}); err != nil {
+			er.vmInitErr = err
+			return er
+		}
+		if _, _, serr := v.Step(); serr != nil {
+			er.vmInitErr = serr
+			return er
+		}
+	}
+
+	mode := compiler.ModeScript
+	filename := c.Path
+	if er.moduleFlag {
+		mode = compiler.ModeModule
+		if c.AbsPath != "" {
+			if realPath, rerr := filepath.EvalSymlinks(c.AbsPath); rerr == nil {
+				filename = realPath
+			} else {
+				filename = c.AbsPath
+			}
+		}
+	}
+
+	if err := v.Start(script, compiler.CompileOptions{Mode: mode, Filename: filename}); err != nil {
+		var re *vm.RuntimeError
+		if errors.As(err, &re) {
+			er.compiledOK = true
+			er.runErr = err
+			er.runtimeErr = re
+			er.thrownText = safeToString(v, re.Thrown)
+			er.fuelUsed = v.FuelUsed()
+			return er
+		}
+		if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) {
+			er.compiledOK = true
+			er.runErr = err
+			er.fuelUsed = v.FuelUsed()
+			return er
+		}
 		er.compileErr = err
 		return er
 	}
@@ -612,6 +760,9 @@ func classifyNegative(fm Frontmatter, er execResult) (Outcome, string, string) {
 			return OutcomeFail, "negative-runtime:unsupported-syntax-not-" + want,
 				"expected a runtime " + want + "; libcm rejected the construct statically: " + er.compileErr.Error()
 		case errors.Is(er.compileErr, libcm.ErrSyntax):
+			if neg.Phase == "resolution" && want == "SyntaxError" {
+				return OutcomePass, "", ""
+			}
 			return OutcomeFail, "negative-runtime:syntax-error-not-" + want,
 				"expected a runtime " + want + "; libcm raised a parse-time SyntaxError instead: " + er.compileErr.Error()
 		default:

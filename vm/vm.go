@@ -223,6 +223,17 @@ const (
 	wkGeneratorFunctionProto
 	wkAsyncGeneratorFunctionProto
 	wkAsyncFunctionProto
+	// Wave 6B: %WrapForValidIteratorPrototype%, %IteratorHelperPrototype%, %RegExpStringIteratorPrototype%, Symbol.match/matchAll
+	wkWrapForValidIteratorProto
+	wkIteratorHelperProto
+	wkWrapIterNextFn
+	wkRegExpStringIteratorProto
+	wkSymMatch
+	wkSymMatchAll
+	// Wave 6D: Symbol.replace/search/split
+	wkSymReplace
+	wkSymSearch
+	wkSymSplit
 	wkCount
 )
 
@@ -250,6 +261,7 @@ const (
 	slotAsyncGenQueue   = "\x00agq"
 	slotBufData         = "\x00bdata"
 	slotBufMaxLen       = "\x00bmax"
+	slotBufImmutable    = "\x00bimm"
 	slotViewBuf         = "\x00vbuf"
 	slotViewOff         = "\x00voff"
 	slotViewLen         = "\x00vlen"
@@ -293,6 +305,9 @@ const (
 	iterKindIterDrop
 	iterKindIterFlatMap
 	iterKindAsyncDelegate
+	iterKindWrap
+	iterKindConcat
+	iterKindRegExpMatchAll
 )
 
 const (
@@ -312,11 +327,12 @@ const (
 type nativeFn func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error)
 
 type nativeEntry struct {
-	name   string
-	kind   NativeKind
-	isCtor bool
-	length int32
-	fn     nativeFn
+	name             string
+	kind             NativeKind
+	isCtor           bool
+	handlesNewTarget bool
+	length           int32
+	fn               nativeFn
 }
 
 type callFrame struct {
@@ -1114,6 +1130,7 @@ func (vm *VM) collectGC() {
 			continue
 		}
 		addOff(m.nsObjOff)
+		addOff(m.nsBoxOff)
 		addOff(m.constsOff)
 		addVal(m.evalErrVal)
 		for _, lv := range m.locals {
@@ -1262,6 +1279,9 @@ func (vm *VM) collectGC() {
 			}
 			if m.nsObjOff != arena.NullOffset {
 				m.nsObjOff = remap(m.nsObjOff)
+			}
+			if m.nsBoxOff != arena.NullOffset {
+				m.nsBoxOff = remap(m.nsBoxOff)
 			}
 			if m.constsOff != arena.NullOffset {
 				m.constsOff = remap(m.constsOff)
@@ -1522,10 +1542,8 @@ func (vm *VM) objectGetName(objOff uint32, name string) (value.Value, bool) {
 	if atom, ok := vm.lookupHotAtom(name); ok && atom != arena.NullOffset {
 		return vm.arena.ObjectGet(objOff, atom)
 	}
-	u := vm.pinOff(&objOff)
-	defer u()
-	keyAtom, err := vm.internString(name)
-	if err != nil {
+	keyAtom, ok := vm.arena.FindInternedString(name)
+	if !ok {
 		return value.Undefined(), false
 	}
 	return vm.arena.ObjectGet(objOff, keyAtom)
@@ -1551,6 +1569,10 @@ func (vm *VM) arraySet(arrOff, idx uint32, val value.Value) error {
 	if err := vm.chargeFuel(1); err != nil {
 		return err
 	}
+	return vm.arraySetNoFuel(arrOff, idx, val)
+}
+
+func (vm *VM) arraySetNoFuel(arrOff, idx uint32, val value.Value) error {
 	u1 := vm.pinOff(&arrOff)
 	defer u1()
 	u2 := vm.pinVal(&val)

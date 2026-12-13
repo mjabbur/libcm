@@ -43,7 +43,7 @@ func TestClassifyTestFlags(t *testing.T) {
 		}
 	}
 	// Flags that must NOT skip.
-	for _, flag := range []string{"onlyStrict", "async", "generated"} {
+	for _, flag := range []string{"onlyStrict", "async", "generated", "module"} {
 		fm := Frontmatter{Flags: []string{flag}}
 		if reason, skip := ClassifyTest("test/language/x.js", fm, "var a = 1;"); skip {
 			t.Fatalf("flag %q should not skip (reason %q)", flag, reason)
@@ -148,10 +148,10 @@ func TestClassifyTestPrecedence(t *testing.T) {
 }
 
 func TestClassifyTestNegativeResolution(t *testing.T) {
-	fm := Frontmatter{Negative: &NegativeSpec{Phase: "resolution", Type: "SyntaxError"}}
-	reason, skip := ClassifyTest("test/language/modules/x.js", fm, "import x from 'y';")
-	if !skip || reason != "phase:resolution" {
-		t.Fatalf("reason = %q skip = %v", reason, skip)
+	fm := Frontmatter{Flags: []string{"module"}, Negative: &NegativeSpec{Phase: "resolution", Type: "SyntaxError"}}
+	reason, skip := ClassifyTest("test/language/module-code/x.js", fm, "import x from 'y';")
+	if skip {
+		t.Fatalf("resolution-phase module negative should execute, got skip reason %q", reason)
 	}
 }
 

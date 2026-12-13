@@ -892,13 +892,21 @@ func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCe
 	viewLenAtom := hotAtoms[34]
 	viewKindAtom := hotAtoms[35]
 
-	// Locate optional slotBufMaxLen string atom without allocating into newArena.
+	// Locate optional slotBufMaxLen and slotBufImmutable string atoms without allocating into newArena.
 	bufMaxLenAtom := arena.NullOffset
+	bufImmutableAtom := arena.NullOffset
 	for off := uint32(0); off < newArena.UsedBytes(); {
 		sz := newArena.CellSizeOf(off)
-		if newArena.CellKindOf(off) == arena.KindString && newArena.ReadString(off) == slotBufMaxLen {
-			bufMaxLenAtom = off
-			break
+		if newArena.CellKindOf(off) == arena.KindString {
+			s := newArena.ReadString(off)
+			if s == slotBufMaxLen {
+				bufMaxLenAtom = off
+			} else if s == slotBufImmutable {
+				bufImmutableAtom = off
+			}
+			if bufMaxLenAtom != arena.NullOffset && bufImmutableAtom != arena.NullOffset {
+				break
+			}
 		}
 		off += sz
 	}
@@ -948,6 +956,19 @@ func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCe
 				}
 				if resizable && !detached && uint64(newArena.ByteArrayLen(bufDataVal.RefOffset())) > maxLen {
 					return fmt.Errorf("%w: ArrayBuffer at %d byteLength exceeds slotBufMaxLen", libcm.ErrSnapshotCorrupt, off)
+				}
+				if bufImmutableAtom != arena.NullOffset {
+					if iv, hasImm := newArena.ObjectGet(off, bufImmutableAtom); hasImm {
+						if !iv.IsBool() || !iv.AsBool() {
+							return fmt.Errorf("%w: ArrayBuffer at %d has invalid slotBufImmutable", libcm.ErrSnapshotCorrupt, off)
+						}
+						if detached {
+							return fmt.Errorf("%w: immutable ArrayBuffer at %d cannot be detached", libcm.ErrSnapshotCorrupt, off)
+						}
+						if resizable {
+							return fmt.Errorf("%w: immutable ArrayBuffer at %d cannot be resizable", libcm.ErrSnapshotCorrupt, off)
+						}
+					}
 				}
 			}
 

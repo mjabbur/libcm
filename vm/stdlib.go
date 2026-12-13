@@ -25,6 +25,12 @@ func (vm *VM) registerNativeCtor(name string, length int32, fn nativeFn) (uint32
 	return vm.newNativeObjectLen(name, id, length)
 }
 
+func (vm *VM) registerNativeCtorWithNewTarget(name string, length int32, fn nativeFn) (uint32, error) {
+	id := int32(len(vm.natives))
+	vm.natives = append(vm.natives, nativeEntry{name: name, kind: NativeStdlib, isCtor: true, handlesNewTarget: true, length: length, fn: fn})
+	return vm.newNativeObjectLen(name, id, length)
+}
+
 func (vm *VM) registerNativeKind(name string, kind NativeKind, fn nativeFn) (uint32, error) {
 	id := int32(len(vm.natives))
 	vm.natives = append(vm.natives, nativeEntry{name: name, kind: kind, length: 0, fn: fn})
@@ -197,6 +203,9 @@ func (vm *VM) initStdlib() error {
 		wkStringIteratorProto,
 		wkMapIteratorProto,
 		wkSetIteratorProto,
+		wkWrapForValidIteratorProto,
+		wkIteratorHelperProto,
+		wkRegExpStringIteratorProto,
 	} {
 		if err := allocProto(wkIter, vm.getWellKnown(wkIteratorProto)); err != nil {
 			return err
@@ -587,7 +596,7 @@ func (vm *VM) initFunctionProto() error {
 		defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
 
 		// ES262 20.2.3.2 steps 5-11: compute bound length and name from Target.
-		var boundLen int32
+		var boundLen float64
 		hasLen, err := vm.objectHasOwn(thisVal, value.StringRef(vm.atoms.length))
 		if err != nil {
 			return value.Undefined(), err
@@ -597,20 +606,15 @@ func (vm *VM) initFunctionProto() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if tLen.IsInt32() {
-				l := int(tLen.AsInt32()) - len(rest)
-				if l > 0 {
-					boundLen = int32(l)
-				}
-			} else if tLen.IsNumber() {
+			if tLen.IsNumber() {
 				f := tLen.AsFloat64()
 				if !math.IsNaN(f) {
 					if math.IsInf(f, 1) {
-						boundLen = math.MaxInt32
+						boundLen = f
 					} else if !math.IsInf(f, -1) {
-						l := int(math.Trunc(f)) - len(rest)
+						l := math.Trunc(f) - float64(len(rest))
 						if l > 0 {
-							boundLen = int32(l)
+							boundLen = l
 						}
 					}
 				}
@@ -625,14 +629,14 @@ func (vm *VM) initFunctionProto() error {
 			boundName += vm.arena.ReadString(tNameVal.RefOffset())
 		}
 
-		boundOff, err := vm.newNativeObjectLen(boundName, vm.boundNativeID, boundLen)
+		boundOff, err := vm.newNativeObjectLen(boundName, vm.boundNativeID, 0)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		savedOffs := len(vm.pinnedOffs)
 		vm.pinnedOffs = append(vm.pinnedOffs, &boundOff)
 		defer func() { vm.pinnedOffs = vm.pinnedOffs[:savedOffs] }()
-		if err := vm.objectDefineProp(boundOff, vm.atoms.length, value.Int32(boundLen), arena.PropFlagConfigurable); err != nil {
+		if err := vm.objectDefineProp(boundOff, vm.atoms.length, value.NumberOrInt32(boundLen), arena.PropFlagConfigurable); err != nil {
 			return value.Undefined(), err
 		}
 		bNameOff, err := vm.internString(boundName)

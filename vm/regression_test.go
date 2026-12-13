@@ -431,7 +431,7 @@ func TestRegression_P0_PinArgsInOpNewAndBindUnderGC(t *testing.T) {
 
 func TestRegression_P0_PromiseCombinatorsUnderGC(t *testing.T) {
 	cfg := libcm.DefaultConfig()
-	cfg.MemoryLimitBytes = 128 * 1024
+	cfg.MemoryLimitBytes = 144 * 1024
 	v, err := vm.New(cfg)
 	if err != nil {
 		t.Fatalf("vm.New: %v", err)

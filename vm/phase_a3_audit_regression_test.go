@@ -37,8 +37,8 @@ func TestPhaseA3Audit_NewFromBaseWithESM(t *testing.T) {
 		import { count, inc } from "./math.js";
 		const before = count;
 		const after = inc();
-		({ before, after, live: count });
-	`, compiler.CompileOptions{Mode: compiler.ModeScript, Filename: "entry.js"})
+		return ({ before, after, live: count });
+	`, compiler.CompileOptions{Mode: compiler.ModeAsyncFunction, Filename: "entry.js"})
 	if err != nil {
 		t.Fatalf("EvalJSON static ESM on NewFromBase: %v", err)
 	}

@@ -314,13 +314,13 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 		resArrVal := vm.arena.ArrayGet(stateVal.RefOffset(), 0)
 		uRes := vm.pinVal(&resArrVal)
 		defer uRes()
-		if mode == 1 || mode == 2 {
+		if mode == 1 || mode == 2 || mode == 5 || mode == 6 {
 			objOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
 			if err != nil {
 				return value.Undefined(), true, err
 			}
 			uO := vm.pinOff(&objOff)
-			if mode == 1 {
+			if mode == 1 || mode == 5 {
 				sOff, err := vm.internString("fulfilled")
 				if err != nil {
 					uO()
@@ -372,6 +372,18 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 				}
 				capRej := vm.arena.ArrayGet(stateVal.RefOffset(), 2)
 				_, err = vm.callValue(capRej, value.Undefined(), []value.Value{aggErr})
+				return value.Undefined(), true, err
+			}
+			if mode == 4 || mode == 5 || mode == 6 {
+				keysArrVal := vm.arena.ArrayGet(stateVal.RefOffset(), 4)
+				resObj, err := vm.createKeyedPromiseCombinatorResultObject(keysArrVal, resArrVal)
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+				uRO := vm.pinVal(&resObj)
+				defer uRO()
+				capRes := vm.arena.ArrayGet(stateVal.RefOffset(), 1)
+				_, err = vm.callValue(capRes, value.Undefined(), []value.Value{resObj})
 				return value.Undefined(), true, err
 			}
 			capRes := vm.arena.ArrayGet(stateVal.RefOffset(), 1)
@@ -1694,6 +1706,20 @@ func (vm *VM) initPromiseStdlib() error {
 		return err
 	}
 
+	// Promise.allKeyed(promises)
+	if err := vm.setMethodLen(ctorOff, "allKeyed", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return vm.promiseKeyedCombinatorCall(thisVal, args, false)
+	}); err != nil {
+		return err
+	}
+
+	// Promise.allSettledKeyed(promises)
+	if err := vm.setMethodLen(ctorOff, "allSettledKeyed", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return vm.promiseKeyedCombinatorCall(thisVal, args, true)
+	}); err != nil {
+		return err
+	}
+
 	vm.setWellKnown(wkPromiseCtor, ctorOff)
 	return vm.defineGlobal("Promise", value.ObjectRef(ctorOff))
 }
@@ -2170,6 +2196,319 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 					}
 				}
 			}
+		}
+	}
+	return pVal, nil
+}
+
+// createKeyedPromiseCombinatorResultObject implements CreateKeyedPromiseCombinatorResultObject(entries):
+// returns a null-prototype object populated with writable/enumerable/configurable data properties
+// in the exact key order recorded during PerformPromiseAllKeyed.
+func (vm *VM) createKeyedPromiseCombinatorResultObject(keysArrVal, valuesArrVal value.Value) (value.Value, error) {
+	uK := vm.pinVal(&keysArrVal)
+	defer uK()
+	uV := vm.pinVal(&valuesArrVal)
+	defer uV()
+
+	objOff, err := vm.allocObject(arena.NullOffset)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+
+	n := vm.arena.ArrayLen(keysArrVal.RefOffset())
+	for i := uint32(0); i < n; i++ {
+		key := vm.arena.ArrayGet(keysArrVal.RefOffset(), i)
+		val := vm.arena.ArrayGet(valuesArrVal.RefOffset(), i)
+		uKey := vm.pinVal(&key)
+		uVal := vm.pinVal(&val)
+		keyAtom, err := vm.propKeyAtom(key)
+		if err != nil {
+			uVal()
+			uKey()
+			return value.Undefined(), err
+		}
+		err = vm.objectDefineProp(objOff, keyAtom, val, arena.PropFlagLive|arena.PropFlagWritable|arena.PropFlagEnumerable|arena.PropFlagConfigurable)
+		uVal()
+		uKey()
+		if err != nil {
+			return value.Undefined(), err
+		}
+	}
+	return value.ObjectRef(objOff), nil
+}
+
+// promiseKeyedCombinatorCall implements Promise.allKeyed (settled == false) and
+// Promise.allSettledKeyed (settled == true) per TC39 await-dictionary.
+func (vm *VM) promiseKeyedCombinatorCall(thisVal value.Value, args []value.Value, settled bool) (value.Value, error) {
+	uThis := vm.pinVal(&thisVal)
+	defer uThis()
+	var promises value.Value = value.Undefined()
+	if len(args) > 0 {
+		promises = args[0]
+	}
+	uPromises := vm.pinVal(&promises)
+	defer uPromises()
+
+	// Step 1-2: Let promiseCapability be ? NewPromiseCapability(C).
+	pVal, capResolve, capReject, pid, err := vm.newPromiseCapability(thisVal)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uP := vm.pinVal(&pVal)
+	defer uP()
+	uRes := vm.pinVal(&capResolve)
+	defer uRes()
+	uRej := vm.pinVal(&capReject)
+	defer uRej()
+
+	ifAbruptReject := func(e error) (value.Value, error) {
+		if isFatalVMError(e) {
+			return value.Undefined(), e
+		}
+		var sig jsThrowSignal
+		if errors.As(e, &sig) {
+			if pid >= 0 {
+				vm.rejectPromise(pid, sig.val)
+				return pVal, nil
+			}
+			if _, rejErr := vm.callValue(capReject, value.Undefined(), []value.Value{sig.val}); rejErr != nil {
+				return value.Undefined(), rejErr
+			}
+			return pVal, nil
+		}
+		return value.Undefined(), e
+	}
+
+	// Step 3-4: Let promiseResolve be Completion(GetPromiseResolve(C)); IfAbruptRejectPromise.
+	promiseResolve, err := vm.getProp(thisVal, "resolve")
+	if err != nil {
+		return ifAbruptReject(err)
+	}
+	if !vm.isCallable(promiseResolve) {
+		return ifAbruptReject(vm.throwNewError("TypeError", "Promise resolve is not a function"))
+	}
+	uPR := vm.pinVal(&promiseResolve)
+	defer uPR()
+
+	// Step 5: If promises is not an Object, reject capability with TypeError.
+	if !promises.IsObject() {
+		return ifAbruptReject(vm.throwNewError("TypeError", "Promise keyed combinator argument must be an object"))
+	}
+
+	// PerformPromiseAllKeyed:
+	// Step 1: Let allKeys be ? promises.[[OwnPropertyKeys]]().
+	allKeysOff, err := vm.allocArray(4)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	allKeysVal := value.ObjectRef(allKeysOff)
+	uAK := vm.pinVal(&allKeysVal)
+	defer uAK()
+
+	rawKeys, err := vm.ownKeysList(promises)
+	if err != nil {
+		return ifAbruptReject(err)
+	}
+	savedPins := len(vm.pinnedVals)
+	for i := range rawKeys {
+		vm.pinnedVals = append(vm.pinnedVals, &rawKeys[i])
+	}
+	for i := range rawKeys {
+		if _, err := vm.arrayPush(allKeysVal.RefOffset(), rawKeys[i]); err != nil {
+			vm.pinnedVals = vm.pinnedVals[:savedPins]
+			return value.Undefined(), err
+		}
+	}
+	vm.pinnedVals = vm.pinnedVals[:savedPins]
+
+	// Step 2-4: keys, values, remainingElementsCount = 1.
+	keysOff, err := vm.allocArray(4)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	keysArrVal := value.ObjectRef(keysOff)
+	uKA := vm.pinVal(&keysArrVal)
+	defer uKA()
+
+	valuesOff, err := vm.allocArray(4)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	valuesArrVal := value.ObjectRef(valuesOff)
+	uVA := vm.pinVal(&valuesArrVal)
+	defer uVA()
+
+	stateOff, err := vm.allocArray(5)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uSO := vm.pinOff(&stateOff)
+	if _, err := vm.arrayPush(stateOff, valuesArrVal); err != nil {
+		uSO()
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateOff, capResolve); err != nil {
+		uSO()
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateOff, capReject); err != nil {
+		uSO()
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateOff, value.Int32(1)); err != nil {
+		uSO()
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateOff, keysArrVal); err != nil {
+		uSO()
+		return value.Undefined(), err
+	}
+	stateVal := value.ObjectRef(stateOff)
+	uSO()
+	uSV := vm.pinVal(&stateVal)
+	defer uSV()
+
+	var idx uint32
+	totalKeys := vm.arena.ArrayLen(allKeysVal.RefOffset())
+	for k := uint32(0); k < totalKeys; k++ {
+		if err := vm.chargeFuel(1); err != nil {
+			return value.Undefined(), err
+		}
+		key := vm.arena.ArrayGet(allKeysVal.RefOffset(), k)
+		uKey := vm.pinVal(&key)
+
+		// Step 6a: Let desc be ? promises.[[GetOwnProperty]](key).
+		desc, err := vm.getOwnPropertyDescriptorObj(promises, key)
+		if err != nil {
+			uKey()
+			return ifAbruptReject(err)
+		}
+		if !desc.IsObject() {
+			uKey()
+			continue
+		}
+		enumVal, ok := vm.objectGetName(desc.RefOffset(), "enumerable")
+		if !ok || !vm.isTruthy(enumVal) {
+			uKey()
+			continue
+		}
+
+		// Step 6b.i: Let value be ? Get(promises, key).
+		val, err := vm.getPropertyWithReceiver(promises, key, promises)
+		if err != nil {
+			uKey()
+			return ifAbruptReject(err)
+		}
+		uVal := vm.pinVal(&val)
+
+		// Step 6b.ii-iii: Append key to keys; append undefined to values.
+		if _, err := vm.arrayPush(keysArrVal.RefOffset(), key); err != nil {
+			uVal()
+			uKey()
+			return value.Undefined(), err
+		}
+		if _, err := vm.arrayPush(valuesArrVal.RefOffset(), value.Undefined()); err != nil {
+			uVal()
+			uKey()
+			return value.Undefined(), err
+		}
+		uKey()
+
+		// Step 6b.iv: Let nextPromise be ? Call(promiseResolve, constructor, « value »).
+		nextPromise, err := vm.callValue(promiseResolve, thisVal, []value.Value{val})
+		uVal()
+		if err != nil {
+			return ifAbruptReject(err)
+		}
+		uNP := vm.pinVal(&nextPromise)
+
+		// Step 6b.v-viii: Create element callbacks and increment remainingElementsCount.
+		gateOff, err := vm.allocBoxCell(value.Bool(false))
+		if err != nil {
+			uNP()
+			return value.Undefined(), err
+		}
+		uG := vm.pinOff(&gateOff)
+		var onFul, onRej value.Value
+		if settled {
+			onFul, err = vm.makeCombElemFunc(stateVal, idx, 5, gateOff)
+			if err != nil {
+				uG()
+				uNP()
+				return value.Undefined(), err
+			}
+			uOF := vm.pinVal(&onFul)
+			onRej, err = vm.makeCombElemFunc(stateVal, idx, 6, gateOff)
+			uOF()
+			uG()
+			if err != nil {
+				uNP()
+				return value.Undefined(), err
+			}
+		} else {
+			onFul, err = vm.makeCombElemFunc(stateVal, idx, 4, gateOff)
+			uG()
+			if err != nil {
+				uNP()
+				return value.Undefined(), err
+			}
+			onRej = capReject
+		}
+		uOF := vm.pinVal(&onFul)
+		uOR := vm.pinVal(&onRej)
+
+		curRem := vm.arena.ArrayGet(stateVal.RefOffset(), 3).AsInt32()
+		if err := vm.arraySet(stateVal.RefOffset(), 3, value.Int32(curRem+1)); err != nil {
+			uOR()
+			uOF()
+			uNP()
+			return value.Undefined(), err
+		}
+
+		// Step 6b.ix: Perform ? Invoke(nextPromise, "then", « onFulfilled, onRejected »).
+		thenFn, err := vm.getProp(nextPromise, "then")
+		if err != nil {
+			uOR()
+			uOF()
+			uNP()
+			return ifAbruptReject(err)
+		}
+		if !vm.isCallable(thenFn) {
+			uOR()
+			uOF()
+			uNP()
+			return ifAbruptReject(vm.throwNewError("TypeError", "then is not a function"))
+		}
+		_, err = vm.callValue(thenFn, nextPromise, []value.Value{onFul, onRej})
+		uOR()
+		uOF()
+		uNP()
+		if err != nil {
+			return ifAbruptReject(err)
+		}
+		idx++
+	}
+
+	// Step 7-8: Decrement remainingElementsCount; if 0, build result object and resolve.
+	rem := vm.arena.ArrayGet(stateVal.RefOffset(), 3).AsInt32() - 1
+	if err := vm.arraySet(stateVal.RefOffset(), 3, value.Int32(rem)); err != nil {
+		return value.Undefined(), err
+	}
+	if rem == 0 {
+		resObj, err := vm.createKeyedPromiseCombinatorResultObject(keysArrVal, valuesArrVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRO := vm.pinVal(&resObj)
+		defer uRO()
+		if pid >= 0 {
+			if err := vm.resolvePromise(pid, resObj); err != nil {
+				return value.Undefined(), err
+			}
+		} else if _, err := vm.callValue(capResolve, value.Undefined(), []value.Value{resObj}); err != nil {
+			return ifAbruptReject(err)
 		}
 	}
 	return pVal, nil

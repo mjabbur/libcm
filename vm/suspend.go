@@ -920,14 +920,27 @@ func (vm *VM) initGeneratorStdlib() error {
 		}
 	}
 
-	if err := vm.setMethod(proto, "next", resumeMethod(genResumeNext, "next")); err != nil {
+	if err := vm.setMethodLen(proto, "next", 1, resumeMethod(genResumeNext, "next")); err != nil {
 		return err
 	}
-	if err := vm.setMethod(proto, "return", resumeMethod(genResumeReturn, "return")); err != nil {
+	if err := vm.setMethodLen(proto, "return", 1, resumeMethod(genResumeReturn, "return")); err != nil {
 		return err
 	}
-	if err := vm.setMethod(proto, "throw", resumeMethod(genResumeThrow, "throw")); err != nil {
+	if err := vm.setMethodLen(proto, "throw", 1, resumeMethod(genResumeThrow, "throw")); err != nil {
 		return err
+	}
+	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+		uTag := vm.pinOff(&tagSym)
+		sOff, err := vm.internString("Generator")
+		if err != nil {
+			uTag()
+			return err
+		}
+		err = vm.objectDefineProp(proto, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
+		uTag()
+		if err != nil {
+			return err
+		}
 	}
 
 	return vm.initAsyncGeneratorStdlib()
@@ -1565,10 +1578,25 @@ func (vm *VM) initAsyncGeneratorStdlib() error {
 	uProto := vm.pinOff(&proto)
 	defer uProto()
 
-	if err := vm.setMethod(proto, "next", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	rejectBadReceiver := func(vm *VM, method string) (value.Value, error) {
+		pid, pVal, err := vm.newPromise()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uP := vm.pinVal(&pVal)
+		errObj, err := vm.newErrorObject("TypeError", "AsyncGenerator.prototype."+method+" called on incompatible receiver")
+		uP()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		vm.rejectPromise(pid, errObj)
+		return pVal, nil
+	}
+
+	if err := vm.setMethodLen(proto, "next", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		gid, ok := vm.getAsyncGeneratorID(thisVal)
 		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "AsyncGenerator.prototype.next called on incompatible receiver")
+			return rejectBadReceiver(vm, "next")
 		}
 		arg := value.Undefined()
 		if len(args) > 0 {
@@ -1579,10 +1607,10 @@ func (vm *VM) initAsyncGeneratorStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(proto, "return", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(proto, "return", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		gid, ok := vm.getAsyncGeneratorID(thisVal)
 		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "AsyncGenerator.prototype.return called on incompatible receiver")
+			return rejectBadReceiver(vm, "return")
 		}
 		arg := value.Undefined()
 		if len(args) > 0 {
@@ -1593,10 +1621,10 @@ func (vm *VM) initAsyncGeneratorStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(proto, "throw", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if err := vm.setMethodLen(proto, "throw", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		gid, ok := vm.getAsyncGeneratorID(thisVal)
 		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "AsyncGenerator.prototype.throw called on incompatible receiver")
+			return rejectBadReceiver(vm, "throw")
 		}
 		arg := value.Undefined()
 		if len(args) > 0 {
@@ -1616,6 +1644,20 @@ func (vm *VM) initAsyncGeneratorStdlib() error {
 			return err
 		}
 		if err := vm.objectDefineProp(proto, asyncIterSym, value.ObjectRef(fnOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
+	}
+
+	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+		uTag := vm.pinOff(&tagSym)
+		sOff, err := vm.internString("AsyncGenerator")
+		if err != nil {
+			uTag()
+			return err
+		}
+		err = vm.objectDefineProp(proto, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
+		uTag()
+		if err != nil {
 			return err
 		}
 	}

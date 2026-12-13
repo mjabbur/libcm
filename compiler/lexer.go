@@ -186,6 +186,7 @@ type Token struct {
 	Col                  uint32 // 1-based column number
 	LineTerminatorBefore bool   // true if a line terminator preceded this token
 	Escaped              bool   // true if identifier contained a Unicode escape sequence
+	HasLoneSurrogate     bool   // true if string literal contained an unpaired UTF-16 surrogate
 }
 
 const maxTemplateDepth = 32
@@ -729,6 +730,7 @@ func (l *Lexer) scanString(pos int, line, col uint32, lineTerm bool) (Token, err
 	for l.state.pos < len(l.src) {
 		ch := l.peek()
 		if ch == quote {
+			rawEnd := l.state.pos
 			l.advance()
 			return Token{
 				Kind:                 TokString,
@@ -737,6 +739,7 @@ func (l *Lexer) scanString(pos int, line, col uint32, lineTerm bool) (Token, err
 				Line:                 line,
 				Col:                  col,
 				LineTerminatorBefore: lineTerm,
+				HasLoneSurrogate:     rawStringHasLoneSurrogate(l.src[pos+1 : rawEnd]),
 			}, nil
 		}
 		if ch == '\n' || ch == '\r' {
@@ -752,6 +755,68 @@ func (l *Lexer) scanString(pos int, line, col uint32, lineTerm bool) (Token, err
 		sb.WriteByte(l.advance())
 	}
 	return Token{}, fmt.Errorf("%w: unterminated string literal at line %d:%d", libcm.ErrSyntax, line, col)
+}
+
+// rawStringHasLoneSurrogate reports whether a raw JS string literal body (without
+// surrounding quotes) encodes an unpaired UTF-16 surrogate code unit (0xD800..0xDFFF).
+func rawStringHasLoneSurrogate(raw string) bool {
+	if !strings.Contains(raw, `\u`) {
+		return false
+	}
+	pendingHigh := false
+	i := 0
+	for i < len(raw) {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			if raw[i+1] == 'u' {
+				var cp uint64
+				var ok bool
+				var next int
+				if i+2 < len(raw) && raw[i+2] == '{' {
+					closeIdx := strings.IndexByte(raw[i+3:], '}')
+					if closeIdx >= 0 {
+						v, err := strconv.ParseUint(raw[i+3:i+3+closeIdx], 16, 32)
+						if err == nil {
+							cp, ok, next = v, true, i+3+closeIdx+1
+						}
+					}
+				} else if i+6 <= len(raw) {
+					v, err := strconv.ParseUint(raw[i+2:i+6], 16, 16)
+					if err == nil {
+						cp, ok, next = v, true, i+6
+					}
+				}
+				if ok {
+					if cp >= 0xD800 && cp <= 0xDBFF {
+						if pendingHigh {
+							return true
+						}
+						pendingHigh = true
+					} else if cp >= 0xDC00 && cp <= 0xDFFF {
+						if !pendingHigh {
+							return true
+						}
+						pendingHigh = false
+					} else {
+						if pendingHigh {
+							return true
+						}
+					}
+					i = next
+					continue
+				}
+			}
+			if pendingHigh {
+				return true
+			}
+			i += 2
+			continue
+		}
+		if pendingHigh {
+			return true
+		}
+		i++
+	}
+	return pendingHigh
 }
 
 func (l *Lexer) scanTemplate(pos int, line, col uint32, lineTerm bool, continuation bool) (Token, error) {

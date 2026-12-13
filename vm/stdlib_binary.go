@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -183,6 +184,56 @@ func (vm *VM) isArrayBufferResizable(bufOff uint32) bool {
 	return ok
 }
 
+func (vm *VM) isArrayBufferImmutable(bufOff uint32) bool {
+	v, ok := vm.objectGetName(bufOff, slotBufImmutable)
+	return ok && v.IsBool() && v.AsBool()
+}
+
+func (vm *VM) isTypedArrayImmutable(taOff uint32) bool {
+	if v, ok := vm.objectGetName(taOff, slotViewBuf); ok && v.IsObject() {
+		return vm.isArrayBufferImmutable(v.RefOffset())
+	}
+	return false
+}
+
+func (vm *VM) protoChainHasImmutableTypedArray(protoOff uint32) bool {
+	for depth := 0; protoOff != arena.NullOffset && depth < 128; depth++ {
+		if vm.arena.CellKindOf(protoOff) == arena.KindObject &&
+			(vm.arena.CellFlagsOf(protoOff)&objFlagTypedArray) != 0 &&
+			vm.isTypedArrayImmutable(protoOff) {
+			return true
+		}
+		protoOff = vm.protoOf(protoOff)
+	}
+	return false
+}
+
+// canonicalNumericIndexString implements ES2025 CanonicalNumericIndexString(argument).
+// Returns (uint32Index, isValidUint32, isCanonicalNumeric).
+func canonicalNumericIndexString(s string) (uint32, bool, bool) {
+	if s == "" {
+		return 0, false, false
+	}
+	if idx, ok := parseArrayIndex(s); ok {
+		return idx, true, true
+	}
+	if s == "-0" || s == "NaN" || s == "Infinity" || s == "-Infinity" {
+		return 0, false, true
+	}
+	c0 := s[0]
+	if (c0 < '0' || c0 > '9') && c0 != '-' {
+		return 0, false, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false, false
+	}
+	if formatJSNumber(f) == s {
+		return 0, false, true
+	}
+	return 0, false, false
+}
+
 func (vm *VM) arrayBufferMaxByteLength(bufOff uint32) uint64 {
 	if vm.isArrayBufferDetached(bufOff) {
 		return 0
@@ -199,6 +250,9 @@ func (vm *VM) arrayBufferMaxByteLength(bufOff uint32) uint64 {
 }
 
 func (vm *VM) detachArrayBuffer(bufOff uint32) error {
+	if vm.isArrayBufferImmutable(bufOff) {
+		return vm.throwNewError("TypeError", "Cannot detach an immutable ArrayBuffer")
+	}
 	return vm.objectSetName(bufOff, slotBufData, value.Null())
 }
 
@@ -223,7 +277,20 @@ func (vm *VM) newResizableArrayBuffer(byteLen uint32, maxByteLen uint64) (uint32
 	return objOff, nil
 }
 
-func (vm *VM) arrayBufferCopyAndDetach(thisVal value.Value, args []value.Value, preserveResizability bool) (value.Value, error) {
+func (vm *VM) newImmutableArrayBuffer(byteLen uint32) (uint32, error) {
+	objOff, err := vm.newArrayBuffer(byteLen)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+	if err := vm.objectSetName(objOff, slotBufImmutable, value.Bool(true)); err != nil {
+		return arena.NullOffset, err
+	}
+	return objOff, nil
+}
+
+func (vm *VM) arrayBufferCopyAndDetach(thisVal value.Value, args []value.Value, preserveResizability, makeImmutable bool) (value.Value, error) {
 	if !vm.isArrayBuffer(thisVal) {
 		return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer transfer called on incompatible receiver")
 	}
@@ -243,8 +310,11 @@ func (vm *VM) arrayBufferCopyAndDetach(thisVal value.Value, args []value.Value, 
 	if vm.isArrayBufferDetached(thisVal.RefOffset()) {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot transfer a detached ArrayBuffer")
 	}
+	if vm.isArrayBufferImmutable(thisVal.RefOffset()) {
+		return value.Undefined(), vm.throwNewError("TypeError", "Cannot transfer an immutable ArrayBuffer")
+	}
 
-	makeResizable := preserveResizability && vm.isArrayBufferResizable(thisVal.RefOffset())
+	makeResizable := !makeImmutable && preserveResizability && vm.isArrayBufferResizable(thisVal.RefOffset())
 	var newMaxByteLen uint64
 	if makeResizable {
 		newMaxByteLen = vm.arrayBufferMaxByteLength(thisVal.RefOffset())
@@ -258,7 +328,9 @@ func (vm *VM) arrayBufferCopyAndDetach(thisVal value.Value, args []value.Value, 
 
 	var newBuf uint32
 	var err error
-	if makeResizable {
+	if makeImmutable {
+		newBuf, err = vm.newImmutableArrayBuffer(uint32(newByteLen))
+	} else if makeResizable {
 		newBuf, err = vm.newResizableArrayBuffer(uint32(newByteLen), newMaxByteLen)
 	} else {
 		newBuf, err = vm.newArrayBuffer(uint32(newByteLen))
@@ -277,6 +349,20 @@ func (vm *VM) arrayBufferCopyAndDetach(thisVal value.Value, args []value.Value, 
 		return value.Undefined(), err
 	}
 	return value.ObjectRef(newBuf), nil
+}
+
+func (vm *VM) getPrototypeFromNewTarget(newTarget value.Value, defaultWK uint32) (uint32, error) {
+	if !newTarget.IsObject() {
+		return vm.getWellKnown(defaultWK), nil
+	}
+	pv, err := vm.getPropertyAtom(newTarget, vm.atoms.prototype)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	if pv.IsObject() {
+		return pv.RefOffset(), nil
+	}
+	return vm.getWellKnown(defaultWK), nil
 }
 
 func (vm *VM) newArrayBuffer(byteLen uint32) (uint32, error) {
@@ -432,6 +518,20 @@ func (vm *VM) validateTypedArray(thisVal value.Value, method string) (uint32, er
 	return thisVal.RefOffset(), nil
 }
 
+func (vm *VM) validateTypedArrayForWrite(thisVal value.Value, method string) (uint32, error) {
+	if !vm.isTypedArray(thisVal) {
+		return arena.NullOffset, vm.throwNewError("TypeError", method+" called on incompatible receiver")
+	}
+	_, bufOff, _, _, oob := vm.typedArrayOutOfBounds(thisVal.RefOffset())
+	if bufOff != arena.NullOffset && vm.isArrayBufferImmutable(bufOff) {
+		return arena.NullOffset, vm.throwNewError("TypeError", method+" called on TypedArray backed by an immutable ArrayBuffer")
+	}
+	if oob {
+		return arena.NullOffset, vm.throwNewError("TypeError", method+" called on detached or out-of-bounds TypedArray")
+	}
+	return thisVal.RefOffset(), nil
+}
+
 func (vm *VM) typedArrayInfo(taOff uint32) (kind int32, bufOff uint32, byteOff uint32, elemLen uint32) {
 	kind, bufOff, byteOff, elemLen, _ = vm.typedArrayOutOfBounds(taOff)
 	return
@@ -470,6 +570,9 @@ func (vm *VM) typedArrayGetElem(taOff uint32, idx uint32) (value.Value, error) {
 }
 
 func (vm *VM) typedArraySetElem(taOff uint32, idx uint32, val value.Value) error {
+	if vm.isTypedArrayImmutable(taOff) {
+		return vm.throwNewError("TypeError", "Cannot modify a TypedArray backed by an immutable ArrayBuffer")
+	}
 	uTA := vm.pinOff(&taOff)
 	defer uTA()
 	uVal := vm.pinVal(&val)
@@ -799,6 +902,9 @@ func (vm *VM) dataViewSetRange(thisVal value.Value, args []value.Value, size uin
 	if !vm.isDataView(thisVal) {
 		return nil, 0, nil, false, vm.throwNewError("TypeError", "Method called on incompatible receiver (not a DataView)")
 	}
+	if v, ok := vm.objectGetName(thisVal.RefOffset(), slotViewBuf); ok && v.IsObject() && vm.isArrayBufferImmutable(v.RefOffset()) {
+		return nil, 0, nil, false, vm.throwNewError("TypeError", "Cannot modify a DataView backed by an immutable ArrayBuffer")
+	}
 	uThis := vm.pinVal(&thisVal)
 	defer uThis()
 
@@ -911,6 +1017,15 @@ func (vm *VM) initArrayBufferStdlib() error {
 		return err
 	}
 
+	if err := vm.setGetter(abp, "immutable", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !vm.isArrayBuffer(thisVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "get ArrayBuffer.prototype.immutable called on incompatible receiver")
+		}
+		return value.Bool(vm.isArrayBufferImmutable(thisVal.RefOffset())), nil
+	}); err != nil {
+		return err
+	}
+
 	if err := vm.setMethodLen(abp, "resize", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if !vm.isArrayBuffer(thisVal) {
 			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer.prototype.resize called on incompatible receiver")
@@ -960,13 +1075,88 @@ func (vm *VM) initArrayBufferStdlib() error {
 	}
 
 	if err := vm.setMethodLen(abp, "transfer", 0, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		return vm.arrayBufferCopyAndDetach(thisVal, args, true)
+		return vm.arrayBufferCopyAndDetach(thisVal, args, true, false)
 	}); err != nil {
 		return err
 	}
 
 	if err := vm.setMethodLen(abp, "transferToFixedLength", 0, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		return vm.arrayBufferCopyAndDetach(thisVal, args, false)
+		return vm.arrayBufferCopyAndDetach(thisVal, args, false, false)
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(abp, "transferToImmutable", 0, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return vm.arrayBufferCopyAndDetach(thisVal, args, false, true)
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(abp, "sliceToImmutable", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if !vm.isArrayBuffer(thisVal) {
+			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer.prototype.sliceToImmutable called on incompatible receiver")
+		}
+		if vm.isArrayBufferDetached(thisVal.RefOffset()) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot slice a detached ArrayBuffer")
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		var arg0, arg1 value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			arg0 = args[0]
+		}
+		if len(args) > 1 {
+			arg1 = args[1]
+		}
+		uArg0 := vm.pinVal(&arg0)
+		defer uArg0()
+		uArg1 := vm.pinVal(&arg1)
+		defer uArg1()
+
+		length := int64(vm.arrayBufferByteLength(thisVal.RefOffset()))
+		start := int64(0)
+		end := length
+		if !arg0.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg0)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			start = clampSliceIdx(f, length)
+		}
+		if !arg1.IsUndefined() {
+			f, err := vm.toIntegerOrInfinity(arg1)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			end = clampSliceIdx(f, length)
+		}
+		if vm.isArrayBufferDetached(thisVal.RefOffset()) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot slice a detached ArrayBuffer")
+		}
+		currentLen := int64(vm.arrayBufferByteLength(thisVal.RefOffset()))
+		if currentLen < end {
+			return value.Undefined(), vm.throwNewError("RangeError", "ArrayBuffer shrunk below resolved end")
+		}
+		newLen := end - start
+		if newLen < 0 {
+			newLen = 0
+		}
+		if uint64(newLen) > maxAllocByteLen {
+			return value.Undefined(), vm.throwNewError("RangeError", "Invalid array buffer length")
+		}
+		newBuf, err := vm.newImmutableArrayBuffer(uint32(newLen))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNew := vm.pinOff(&newBuf)
+		defer uNew()
+
+		src := vm.arrayBufferSlice(thisVal.RefOffset())
+		dst := vm.arrayBufferSlice(newBuf)
+		if newLen > 0 {
+			copy(dst[:newLen], src[start:start+newLen])
+		}
+		return value.ObjectRef(newBuf), nil
 	}); err != nil {
 		return err
 	}
@@ -1047,6 +1237,9 @@ func (vm *VM) initArrayBufferStdlib() error {
 		if vm.isArrayBufferDetached(newVal.RefOffset()) {
 			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer species constructor returned a detached ArrayBuffer")
 		}
+		if vm.isArrayBufferImmutable(newVal.RefOffset()) {
+			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer species constructor returned an immutable ArrayBuffer")
+		}
 		if newVal.RefOffset() == thisVal.RefOffset() {
 			return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer species constructor returned the same ArrayBuffer")
 		}
@@ -1086,10 +1279,12 @@ func (vm *VM) initArrayBufferStdlib() error {
 		}
 	}
 
-	ctorOff, err := vm.registerNativeCtor("ArrayBuffer", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtorWithNewTarget("ArrayBuffer", 1, func(vm *VM, newTarget value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor ArrayBuffer requires 'new'")
 		}
+		uNT := vm.pinVal(&newTarget)
+		defer uNT()
 		var lenArg value.Value = value.Undefined()
 		if len(args) > 0 {
 			lenArg = args[0]
@@ -1126,7 +1321,18 @@ func (vm *VM) initArrayBufferStdlib() error {
 			}
 		}
 
-		if hasMax && (byteLen > maxByteLen || maxByteLen > maxAllocByteLen) {
+		if hasMax && byteLen > maxByteLen {
+			return value.Undefined(), vm.throwNewError("RangeError", "ArrayBuffer maxByteLength is invalid")
+		}
+
+		protoOff, err := vm.getPrototypeFromNewTarget(newTarget, wkArrayBufferProto)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uProto := vm.pinOff(&protoOff)
+		defer uProto()
+
+		if hasMax && maxByteLen > maxAllocByteLen {
 			return value.Undefined(), vm.throwNewError("RangeError", "ArrayBuffer maxByteLength is invalid")
 		}
 		if byteLen > maxAllocByteLen {
@@ -1141,6 +1347,7 @@ func (vm *VM) initArrayBufferStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
+		vm.arena.SetObjectProto(bufOff, protoOff)
 		return value.ObjectRef(bufOff), nil
 	})
 	if err != nil {
@@ -1413,7 +1620,7 @@ func (vm *VM) initTypedArrayStdlib() error {
 	}
 
 	if err := vm.setMethodLen(tap, "set", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.set"); err != nil {
+		if _, err := vm.validateTypedArrayForWrite(thisVal, "%TypedArray%.prototype.set"); err != nil {
 			return value.Undefined(), err
 		}
 		if len(args) == 0 {
@@ -1519,7 +1726,7 @@ func (vm *VM) initTypedArrayStdlib() error {
 	}
 
 	if err := vm.setMethodLen(tap, "fill", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.fill"); err != nil {
+		if _, err := vm.validateTypedArrayForWrite(thisVal, "%TypedArray%.prototype.fill"); err != nil {
 			return value.Undefined(), err
 		}
 		uThis := vm.pinVal(&thisVal)
@@ -2284,7 +2491,7 @@ func (vm *VM) initTypedArrayStdlib() error {
 	}
 
 	if err := vm.setMethodLen(tap, "reverse", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.reverse"); err != nil {
+		if _, err := vm.validateTypedArrayForWrite(thisVal, "%TypedArray%.prototype.reverse"); err != nil {
 			return value.Undefined(), err
 		}
 		n := uint32(vm.typedArrayLen(thisVal.RefOffset()))
@@ -2446,7 +2653,10 @@ func (vm *VM) initTypedArrayStdlib() error {
 	}
 
 	if err := vm.setMethodLen(tap, "sort", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.sort"); err != nil {
+		if len(args) > 0 && !args[0].IsUndefined() && !vm.isCallable(args[0]) {
+			return value.Undefined(), vm.throwNewError("TypeError", "The comparison function must be either a function or undefined")
+		}
+		if _, err := vm.validateTypedArrayForWrite(thisVal, "%TypedArray%.prototype.sort"); err != nil {
 			return value.Undefined(), err
 		}
 		uThis := vm.pinVal(&thisVal)
@@ -2607,7 +2817,7 @@ func (vm *VM) initTypedArrayStdlib() error {
 	}
 
 	if err := vm.setMethodLen(tap, "copyWithin", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.copyWithin"); err != nil {
+		if _, err := vm.validateTypedArrayForWrite(thisVal, "%TypedArray%.prototype.copyWithin"); err != nil {
 			return value.Undefined(), err
 		}
 		uThis := vm.pinVal(&thisVal)
@@ -2870,8 +3080,8 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		if !vm.isTypedArray(outObj) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Constructor did not return a TypedArray")
+		if _, err := vm.validateTypedArrayForWrite(outObj, "%TypedArray%.from"); err != nil {
+			return value.Undefined(), err
 		}
 		uOut := vm.pinVal(&outObj)
 		defer uOut()
@@ -2907,8 +3117,8 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		if !vm.isTypedArray(outObj) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Constructor did not return a TypedArray")
+		if _, err := vm.validateTypedArrayForWrite(outObj, "%TypedArray%.of"); err != nil {
+			return value.Undefined(), err
 		}
 		uOut := vm.pinVal(&outObj)
 		defer uOut()
@@ -3046,7 +3256,10 @@ func (vm *VM) typedArraySpeciesCreate(exemplar value.Value, defaultKind int32, a
 	if !vm.isTypedArray(outVal) {
 		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species constructor did not return a TypedArray")
 	}
-	_, _, _, outLen, outOOB := vm.typedArrayOutOfBounds(outVal.RefOffset())
+	_, outBufOff, _, outLen, outOOB := vm.typedArrayOutOfBounds(outVal.RefOffset())
+	if outBufOff != arena.NullOffset && vm.isArrayBufferImmutable(outBufOff) {
+		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is backed by an immutable ArrayBuffer")
+	}
 	if outOOB {
 		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is detached or out of bounds")
 	}
@@ -3660,13 +3873,15 @@ func (vm *VM) initDataViewStdlib() error {
 		}
 	}
 
-	ctorOff, err := vm.registerNativeCtor("DataView", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	ctorOff, err := vm.registerNativeCtorWithNewTarget("DataView", 1, func(vm *VM, newTarget value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor DataView requires 'new'")
 		}
 		if len(args) == 0 || !vm.isArrayBuffer(args[0]) {
 			return value.Undefined(), vm.throwNewError("TypeError", "First argument to DataView constructor must be an ArrayBuffer")
 		}
+		uNT := vm.pinVal(&newTarget)
+		defer uNT()
 		bufVal := args[0]
 		uBuf := vm.pinVal(&bufVal)
 		defer uBuf()
@@ -3692,36 +3907,52 @@ func (vm *VM) initDataViewStdlib() error {
 			return value.Undefined(), vm.throwNewError("RangeError", "Start offset is outside the bounds of the buffer")
 		}
 
-		if lenArg.IsUndefined() {
-			if vm.isArrayBufferResizable(bufVal.RefOffset()) {
-				dvOff, err := vm.newDataViewRaw(bufVal.RefOffset(), uint32(offset), viewLenAuto)
-				if err != nil {
-					return value.Undefined(), err
-				}
-				return value.ObjectRef(dvOff), nil
-			}
-			dvOff, err := vm.newDataView(bufVal.RefOffset(), uint32(offset), uint32(bufLen-offset))
+		hasLen := !lenArg.IsUndefined()
+		var viewByteLen uint64
+		if hasLen {
+			viewByteLen, err = vm.toIndex(lenArg)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			return value.ObjectRef(dvOff), nil
+			if offset > bufLen || viewByteLen > bufLen-offset {
+				return value.Undefined(), vm.throwNewError("RangeError", "Invalid DataView length")
+			}
 		}
 
-		viewByteLen, err := vm.toIndex(lenArg)
+		// ES2025 25.3.2.1 step 10: OrdinaryCreateFromConstructor(NewTarget, "%DataView.prototype%").
+		protoOff, err := vm.getPrototypeFromNewTarget(newTarget, wkDataViewProto)
 		if err != nil {
 			return value.Undefined(), err
 		}
+		uProto := vm.pinOff(&protoOff)
+		defer uProto()
+
+		// Steps 11-14: Re-validate detachment and bounds after custom prototype access.
 		if vm.isArrayBufferDetached(bufVal.RefOffset()) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot construct DataView from a detached ArrayBuffer")
 		}
 		bufLen = uint64(vm.arrayBufferByteLength(bufVal.RefOffset()))
-		if offset > bufLen || viewByteLen > bufLen-offset {
-			return value.Undefined(), vm.throwNewError("RangeError", "Invalid DataView length")
+		if offset > bufLen {
+			return value.Undefined(), vm.throwNewError("RangeError", "Start offset is outside the bounds of the buffer")
 		}
-		dvOff, err := vm.newDataView(bufVal.RefOffset(), uint32(offset), uint32(viewByteLen))
+
+		var dvOff uint32
+		if !hasLen {
+			if vm.isArrayBufferResizable(bufVal.RefOffset()) {
+				dvOff, err = vm.newDataViewRaw(bufVal.RefOffset(), uint32(offset), viewLenAuto)
+			} else {
+				dvOff, err = vm.newDataView(bufVal.RefOffset(), uint32(offset), uint32(bufLen-offset))
+			}
+		} else {
+			if viewByteLen > bufLen-offset {
+				return value.Undefined(), vm.throwNewError("RangeError", "Invalid DataView length")
+			}
+			dvOff, err = vm.newDataView(bufVal.RefOffset(), uint32(offset), uint32(viewByteLen))
+		}
 		if err != nil {
 			return value.Undefined(), err
 		}
+		vm.arena.SetObjectProto(dvOff, protoOff)
 		return value.ObjectRef(dvOff), nil
 	})
 	if err != nil {

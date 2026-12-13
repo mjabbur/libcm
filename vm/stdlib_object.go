@@ -1636,6 +1636,35 @@ func (vm *VM) getOwnPropertyDescriptorObj(obj, key value.Value) (value.Value, er
 				}
 				return value.Undefined(), nil
 			}
+			if ck == arena.KindObject && (vm.arena.CellFlagsOf(obj.RefOffset())&objFlagTypedArray) != 0 && vm.arena.CellKindOf(keyAtom) == arena.KindString {
+				if idx, isUint32, isCanon := canonicalNumericIndexString(vm.arena.ReadString(keyAtom)); isCanon {
+					if !isUint32 {
+						return value.Undefined(), nil
+					}
+					_, bufOff, _, elemLen, oob := vm.typedArrayOutOfBounds(obj.RefOffset())
+					if oob || idx >= elemLen {
+						return value.Undefined(), nil
+					}
+					val, err := vm.typedArrayGetElem(obj.RefOffset(), idx)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					uV := vm.pinVal(&val)
+					defer uV()
+					descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+					if err != nil {
+						return value.Undefined(), err
+					}
+					uD := vm.pinOff(&descOff)
+					defer uD()
+					mutable := bufOff == arena.NullOffset || !vm.isArrayBufferImmutable(bufOff)
+					_ = vm.objectSetName(descOff, "value", val)
+					_ = vm.objectSetName(descOff, "writable", value.Bool(mutable))
+					_ = vm.objectSetName(descOff, "enumerable", value.Bool(true))
+					_ = vm.objectSetName(descOff, "configurable", value.Bool(mutable))
+					return value.ObjectRef(descOff), nil
+				}
+			}
 			if (ck == arena.KindClosure || (ck == arena.KindObject && (vm.arena.CellFlagsOf(obj.RefOffset())&objFlagNativeFn) != 0)) && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
 				uKA := vm.pinOff(&keyAtom)
 				_, err := vm.ensureClosureMeta(obj.RefOffset())
@@ -1821,6 +1850,60 @@ func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReje
 	isDataDesc := hasVal || hasWrit
 	if isAccessorDesc && isDataDesc {
 		return false, vm.throwNewError("TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+	}
+
+	if ck == arena.KindObject && (vm.arena.CellFlagsOf(obj.RefOffset())&objFlagTypedArray) != 0 && vm.arena.CellKindOf(keyAtom) == arena.KindString {
+		if idx, isUint32, isCanon := canonicalNumericIndexString(vm.arena.ReadString(keyAtom)); isCanon {
+			if !isUint32 {
+				return reject("Cannot define invalid integer index on TypedArray")
+			}
+			_, bufOff, _, elemLen, oob := vm.typedArrayOutOfBounds(obj.RefOffset())
+			if oob || idx >= elemLen {
+				return reject("Cannot define out-of-bounds index on TypedArray")
+			}
+			if bufOff != arena.NullOffset && vm.isArrayBufferImmutable(bufOff) {
+				if isAccessorDesc {
+					return reject("Cannot redefine immutable TypedArray element as accessor")
+				}
+				if hasConf && confBool {
+					return reject("Cannot redefine non-configurable property")
+				}
+				if hasEnum && !enumBool {
+					return reject("Cannot redefine non-configurable property")
+				}
+				if hasWrit && writBool {
+					return reject("Cannot redefine non-writable property")
+				}
+				if hasVal {
+					curVal, err := vm.typedArrayGetElem(obj.RefOffset(), idx)
+					if err != nil {
+						return false, err
+					}
+					if !vm.sameValue(curVal, valField) {
+						return reject("Cannot redefine non-writable property")
+					}
+				}
+				return true, nil
+			}
+			if isAccessorDesc {
+				return reject("Cannot define accessor property on TypedArray integer index")
+			}
+			if hasConf && !confBool {
+				return reject("Cannot define non-configurable property on TypedArray integer index")
+			}
+			if hasEnum && !enumBool {
+				return reject("Cannot define non-enumerable property on TypedArray integer index")
+			}
+			if hasWrit && !writBool {
+				return reject("Cannot define non-writable property on TypedArray integer index")
+			}
+			if hasVal {
+				if err := vm.typedArraySetElem(obj.RefOffset(), idx, valField); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
+		}
 	}
 
 	if (vm.arena.CellFlagsOf(obj.RefOffset()) & objFlagFrozen) != 0 {

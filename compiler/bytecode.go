@@ -27,6 +27,10 @@ const (
 	// ModeAsyncFunction compiles the source as an async function body
 	// (supporting top-level await and return, as used by agent codemode scripts).
 	ModeAsyncFunction
+
+	// ModeModule compiles the source as an ECMAScript static ES Module
+	// (strict mode, top-level `this === undefined`, isolated module scope).
+	ModeModule
 )
 
 // CompileOptions configures compilation behavior.
@@ -743,7 +747,7 @@ func BytecodeABIDigest() [32]byte {
 	h := sha256.New()
 	var buf [8]byte
 	h.Write([]byte(CompilerABIVersion))
-	h.Write([]byte{0, byte(ModeScript), byte(ModeAsyncFunction), byte(opMax)})
+	h.Write([]byte{0, byte(ModeScript), byte(ModeAsyncFunction), byte(ModeModule), byte(opMax)})
 	for op := Opcode(0); op < opMax; op++ {
 		info := op.Info()
 		buf[0] = byte(op)

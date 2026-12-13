@@ -22,13 +22,16 @@ func (p *parser) addModuleDep(spec string) {
 	m.Dependencies = append(m.Dependencies, spec)
 }
 
-// isKeywordOrIdent returns true if the current token is an identifier or keyword
+// isModuleNameToken returns true if the current token is an identifier or keyword
 // that can legally appear as an exported/imported module property name (e.g. `default`).
 func (p *parser) isModuleNameToken() bool {
-	if p.cur.Kind == TokIdent {
-		return true
-	}
-	return p.cur.Kind >= TokBreak && p.cur.Kind <= TokYield
+	return p.cur.Kind == TokIdent || p.cur.Kind.IsKeyword()
+}
+
+// isModuleExportNameToken returns true if the current token is a ModuleExportName
+// (IdentifierName or StringLiteral per ES2022 arbitrary module namespace identifier names).
+func (p *parser) isModuleExportNameToken() bool {
+	return p.isModuleNameToken() || p.cur.Kind == TokString
 }
 
 // parseDynamicImportExpr parses `import(specifierExpr)` and emits OpImportDynamic.
@@ -70,7 +73,7 @@ func (p *parser) parseDynamicImportExpr() error {
 // parseImportDecl parses static ES `import` declarations while preserving
 // TypeScript `import type ...` erasure.
 func (p *parser) parseImportDecl() error {
-	if p.fn.parent != nil || p.curScopeID != 0 {
+	if p.fn.parent != nil || p.curScopeID != 0 || p.stmtDepth != 1 {
 		return p.syntaxErr("'import' declarations may only appear at the top level")
 	}
 	if err := p.advance(); err != nil { // consume 'import'
@@ -114,6 +117,10 @@ func (p *parser) parseImportDecl() error {
 			return p.consumeOptionalSemi()
 		}
 		p.restore(cp)
+	}
+
+	if p.opts.Mode == ModeScript {
+		return p.syntaxErr("'import' declarations may only appear in modules")
 	}
 
 	// Side-effect import: `import "spec";`
@@ -208,12 +215,16 @@ func (p *parser) parseImportDecl() error {
 				p.restore(cp)
 			}
 
-			if !p.isModuleNameToken() {
+			if !p.isModuleExportNameToken() {
 				return p.syntaxErr(fmt.Sprintf("expected import binding name, got %q", p.cur.Lit))
 			}
+			isStrName := p.cur.Kind == TokString
 			impName := p.cur.Lit
+			if isStrName && p.cur.HasLoneSurrogate {
+				return p.syntaxErr("module export name string must not contain lone surrogates")
+			}
 			localName := impName
-			localValidIdent := p.isValidIdent()
+			localValidIdent := !isStrName && p.isValidIdent()
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -229,6 +240,8 @@ func (p *parser) parseImportDecl() error {
 				if err := p.advance(); err != nil {
 					return err
 				}
+			} else if isStrName {
+				return p.syntaxErr("string literal import name requires 'as' binding")
 			}
 			if !localValidIdent {
 				return p.syntaxErr(fmt.Sprintf("unexpected reserved word %q in import binding", localName))
@@ -287,7 +300,7 @@ func (p *parser) parseImportDecl() error {
 // parseExportDecl parses static ES `export` declarations while preserving
 // TypeScript `export type ...` and `export interface ...` erasure.
 func (p *parser) parseExportDecl() error {
-	if p.fn.parent != nil || p.curScopeID != 0 {
+	if p.fn.parent != nil || p.curScopeID != 0 || p.stmtDepth != 1 {
 		return p.syntaxErr("'export' declarations may only appear at the top level")
 	}
 	if err := p.advance(); err != nil { // consume 'export'
@@ -337,6 +350,10 @@ func (p *parser) parseExportDecl() error {
 		return p.skipTypeAliasDecl()
 	}
 
+	if p.opts.Mode != ModeModule {
+		return p.syntaxErr("'export' declarations may only appear in modules")
+	}
+
 	m := p.ensureModule()
 
 	// `export default ...`
@@ -350,14 +367,19 @@ func (p *parser) parseExportDecl() error {
 			return err
 		}
 		var nsName string
+		hasNSName := false
 		if p.isContextual("as") {
 			if err := p.advance(); err != nil {
 				return err
 			}
-			if !p.isModuleNameToken() {
+			if !p.isModuleExportNameToken() {
 				return p.syntaxErr("expected identifier after 'as' in 'export * as'")
 			}
+			if p.cur.Kind == TokString && p.cur.HasLoneSurrogate {
+				return p.syntaxErr("module export name string must not contain lone surrogates")
+			}
 			nsName = p.cur.Lit
+			hasNSName = true
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -376,7 +398,7 @@ func (p *parser) parseExportDecl() error {
 			return err
 		}
 		p.addModuleDep(spec)
-		if nsName != "" {
+		if hasNSName {
 			m.Exports = append(m.Exports, ExportEntry{
 				Kind:       ExportStarAs,
 				ExportName: nsName,
@@ -430,12 +452,16 @@ func (p *parser) parseExportDecl() error {
 				}
 				p.restore(cp)
 			}
-			if !p.isModuleNameToken() {
+			if !p.isModuleExportNameToken() {
 				return p.syntaxErr(fmt.Sprintf("expected export name, got %q", p.cur.Lit))
 			}
+			isLocalStr := p.cur.Kind == TokString
 			localName := p.cur.Lit
+			if isLocalStr && p.cur.HasLoneSurrogate {
+				return p.syntaxErr("module export name string must not contain lone surrogates")
+			}
 			exportName := localName
-			localValidIdent := p.isValidIdent()
+			localValidIdent := !isLocalStr && p.isValidIdent()
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -443,8 +469,11 @@ func (p *parser) parseExportDecl() error {
 				if err := p.advance(); err != nil {
 					return err
 				}
-				if !p.isModuleNameToken() {
+				if !p.isModuleExportNameToken() {
 					return p.syntaxErr("expected export alias after 'as'")
+				}
+				if p.cur.Kind == TokString && p.cur.HasLoneSurrogate {
+					return p.syntaxErr("module export name string must not contain lone surrogates")
 				}
 				exportName = p.cur.Lit
 				if err := p.advance(); err != nil {
@@ -590,20 +619,15 @@ func (p *parser) parseExportDefault() error {
 			})
 			return nil
 		}
-		decl, err := p.declareVar("*default*", varConst, 0)
-		if err != nil {
+		if err := p.parseAnonDefaultFuncDecl(false, line); err != nil {
 			return err
 		}
-		if err := p.parseFuncExpr(false); err != nil {
-			return err
-		}
-		p.emitInitName("*default*", 0, decl, line)
 		m.Exports = append(m.Exports, ExportEntry{
 			Kind:       ExportLocal,
 			ExportName: "default",
 			LocalName:  "*default*",
 		})
-		return p.consumeOptionalSemi()
+		return nil
 	}
 
 	// `export default async function [name](...) { ... }`
@@ -638,20 +662,15 @@ func (p *parser) parseExportDefault() error {
 				})
 				return nil
 			}
-			decl, err := p.declareVar("*default*", varConst, 0)
-			if err != nil {
+			if err := p.parseAnonDefaultFuncDecl(true, line); err != nil {
 				return err
 			}
-			if err := p.parseFuncExpr(true); err != nil {
-				return err
-			}
-			p.emitInitName("*default*", 0, decl, line)
 			m.Exports = append(m.Exports, ExportEntry{
 				Kind:       ExportLocal,
 				ExportName: "default",
 				LocalName:  "*default*",
 			})
-			return p.consumeOptionalSemi()
+			return nil
 		}
 		p.restore(cp)
 	}
@@ -680,7 +699,9 @@ func (p *parser) parseExportDefault() error {
 		if err != nil {
 			return err
 		}
+		p.pendingClassName = "default"
 		if err := p.parseClassExpr(); err != nil {
+			p.pendingClassName = ""
 			return err
 		}
 		p.emitInitName("*default*", 0, decl, line)
@@ -689,7 +710,7 @@ func (p *parser) parseExportDefault() error {
 			ExportName: "default",
 			LocalName:  "*default*",
 		})
-		return p.consumeOptionalSemi()
+		return nil
 	}
 
 	// `export default <AssignExpr>;`
@@ -697,8 +718,19 @@ func (p *parser) parseExportDefault() error {
 	if err != nil {
 		return err
 	}
+	prevCodeLen := len(p.fn.Code)
+	p.pendingClassName = "default"
 	if err := p.parseAssignExpr(true); err != nil {
+		p.pendingClassName = ""
 		return err
+	}
+	p.pendingClassName = ""
+	// SetFunctionName(value, "default") for anonymous function/arrow definitions.
+	if len(p.fn.Code) == prevCodeLen+3 && Opcode(p.fn.Code[prevCodeLen]) == OpNewClosure {
+		childIdx := readU16(p.fn.Code, prevCodeLen+1)
+		if int(childIdx) < len(p.fn.ChildFuncs) && p.fn.ChildFuncs[childIdx].Name == "" {
+			p.fn.ChildFuncs[childIdx].Name = "default"
+		}
 	}
 	p.emitInitName("*default*", 0, decl, line)
 	m.Exports = append(m.Exports, ExportEntry{
@@ -707,4 +739,36 @@ func (p *parser) parseExportDefault() error {
 		LocalName:  "*default*",
 	})
 	return p.consumeOptionalSemi()
+}
+
+// parseAnonDefaultFuncDecl compiles hoisted anonymous `export default [async] function[*] (...) { ... }`
+// with function name "default" and hoisted module binding "*default*".
+func (p *parser) parseAnonDefaultFuncDecl(isAsync bool, line uint32) error {
+	if err := p.advance(); err != nil { // consume 'function'
+		return err
+	}
+	isGen := false
+	if p.cur.Kind == TokStar {
+		isGen = true
+		if err := p.advance(); err != nil {
+			return err
+		}
+	}
+	if _, err := p.declareVar("*default*", varFunc, 0); err != nil {
+		return err
+	}
+	childIdx, err := p.parseFuncBody("default", isAsync, isGen, false)
+	if err != nil {
+		return err
+	}
+	sc := p.fn.scopes[0]
+	sc.hasHoisted = true
+	p.fn.hoistedFuncs = append(p.fn.hoistedFuncs, hoistedFunc{
+		scopeID:  0,
+		entryPC:  sc.entryPC,
+		childIdx: childIdx,
+		name:     "*default*",
+		line:     line,
+	})
+	return nil
 }

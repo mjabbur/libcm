@@ -34,6 +34,7 @@ type moduleRecord struct {
 	exportBoxIdx  map[string]int
 	exportBoxList []uint32
 	nsObjOff      uint32
+	nsBoxOff      uint32
 	evalErr       error
 	evalErrVal    value.Value
 	hasErrVal     bool
@@ -76,7 +77,7 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 	}
 
 	unit, err := compiler.Compile(source, compiler.CompileOptions{
-		Mode:     compiler.ModeScript,
+		Mode:     compiler.ModeModule,
 		Filename: resolvedID,
 	})
 	if err != nil {
@@ -101,6 +102,7 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 		exportBoxes:  make(map[string]uint32),
 		exportBoxIdx: make(map[string]int),
 		nsObjOff:     arena.NullOffset,
+		nsBoxOff:     arena.NullOffset,
 		evalErrVal:   value.Undefined(),
 	}
 	vm.modules[resolvedID] = mod
@@ -200,6 +202,11 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 			return err
 		}
 		m.nsObjOff = nsOff
+		nsBoxOff, err := vm.allocBoxCell(value.ObjectRef(m.nsObjOff))
+		if err != nil {
+			return err
+		}
+		m.nsBoxOff = nsBoxOff
 
 		// Define non-writable, non-enumerable, non-configurable [Symbol.toStringTag] = "Module".
 		tagSym := vm.getWellKnown(wkSymToStringTag)
@@ -250,11 +257,7 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 				m.addExportBox(exp.ExportName, boxOff)
 			case compiler.ExportStarAs:
 				target := m.deps[exp.Specifier]
-				boxOff, err := vm.allocBoxCell(value.ObjectRef(target.nsObjOff))
-				if err != nil {
-					return err
-				}
-				m.addExportBox(exp.ExportName, boxOff)
+				m.addExportBox(exp.ExportName, target.nsBoxOff)
 			}
 		}
 	}
@@ -285,7 +288,11 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 				}
 				boxOff, ok, err := vm.resolveExportBox(target, name, make(map[*moduleRecord]bool))
 				if err != nil {
-					return err
+					// Ambiguous star re-exports are omitted from namespace objects per ES262 §16.2.1.6.3;
+					// explicit imports of the ambiguous name still throw SyntaxError via resolveExportBox.
+					ambiguous[name] = true
+					delete(starBindings, name)
+					continue
 				}
 				if !ok {
 					continue
@@ -322,11 +329,7 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 					continue
 				case compiler.ImportNamespace:
 					target := m.deps[imp.Specifier]
-					boxOff, err := vm.allocBoxCell(value.ObjectRef(target.nsObjOff))
-					if err != nil {
-						return err
-					}
-					m.locals[imp.LocalSlot] = value.InternalRef(boxOff)
+					m.locals[imp.LocalSlot] = value.InternalRef(target.nsBoxOff)
 				case compiler.ImportNamed:
 					target := m.deps[imp.Specifier]
 					boxOff, ok, err := vm.resolveExportBox(target, imp.ImportName, make(map[*moduleRecord]bool))
@@ -431,12 +434,8 @@ func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[*
 					}
 					if imp.Kind == compiler.ImportNamespace {
 						target := m.deps[imp.Specifier]
-						boxOff, err := vm.allocBoxCell(value.ObjectRef(target.nsObjOff))
-						if err != nil {
-							return arena.NullOffset, false, err
-						}
-						m.addExportBox(exportName, boxOff)
-						return boxOff, true, nil
+						m.addExportBox(exportName, target.nsBoxOff)
+						return target.nsBoxOff, true, nil
 					}
 				}
 			}
@@ -446,12 +445,8 @@ func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[*
 		}
 		if exp.Kind == compiler.ExportStarAs && exp.ExportName == exportName {
 			target := m.deps[exp.Specifier]
-			boxOff, err := vm.allocBoxCell(value.ObjectRef(target.nsObjOff))
-			if err != nil {
-				return arena.NullOffset, false, err
-			}
-			m.addExportBox(exportName, boxOff)
-			return boxOff, true, nil
+			m.addExportBox(exportName, target.nsBoxOff)
+			return target.nsBoxOff, true, nil
 		}
 	}
 	if exportName != "default" {
@@ -643,7 +638,13 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoBaseID uint32
 		exportBoxes:  make(map[string]uint32),
 		exportBoxIdx: make(map[string]int),
 		nsObjOff:     arena.NullOffset,
+		nsBoxOff:     arena.NullOffset,
 		evalErrVal:   value.Undefined(),
+	}
+	// Register entryMod in vm.modules so cyclic imports back to the entry module
+	// resolve to the same record instead of recompiling a duplicate.
+	if referrer != "" {
+		vm.modules[referrer] = entryMod
 	}
 	// Root entryMod temporarily in vm.modList during instantiation/dep evaluation so GC tracks its locals.
 	entryIdx := len(vm.modList)
@@ -674,6 +675,10 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoBaseID uint32
 		}
 		return nil, err
 	}
+
+	// Mark entryMod as evaluating before running dependencies so cyclic deps
+	// back to entryMod observe modStateEvaluating instead of re-entering.
+	entryMod.state = modStateEvaluating
 
 	// Evaluate all static dependencies in DFS post-order before the entry script runs.
 	for _, dep := range entryMod.depOrder {

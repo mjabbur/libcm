@@ -46,8 +46,12 @@ func TestCorpusEndToEnd(t *testing.T) {
 				t.Fatalf("vm.New: %v", err)
 			}
 
+			mode := compiler.ModeScript
+			if tc.ID == "16_fail_closed_runtime_import_export" {
+				mode = compiler.ModeModule
+			}
 			val, err := v.EvalJSON(tc.Source, compiler.CompileOptions{
-				Mode:     compiler.ModeScript,
+				Mode:     mode,
 				Filename: tc.ID + "." + string(tc.Mode),
 			})
 

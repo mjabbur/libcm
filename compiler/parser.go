@@ -25,6 +25,9 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 	mainName := "<script>"
 	if opts.Mode == ModeAsyncFunction {
 		mainName = "<async>"
+	} else if opts.Mode == ModeModule {
+		mainName = "<module>"
+		p.ensureModule()
 	}
 	mainFn := newFuncProto(mainName, nil)
 	if opts.Mode == ModeAsyncFunction {
@@ -116,6 +119,7 @@ type parser struct {
 	inStaticBlock      bool
 	inArrowAwaitParams bool
 	pendingClassName   string
+	stmtDepth          int
 }
 
 func (p *parser) pushCF(e *cfEntry) {
@@ -360,10 +364,11 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 		}
 	}
 	if existing, ok := sc.decls[name]; ok {
+		isModuleTopLevel := p.opts.Mode == ModeModule && p.fn.parent == nil && targetScopeID == 0
 		if kind == varVar && (existing.kind == varVar || existing.kind == varParam) {
 			return existing, nil
 		}
-		if kind == varFunc && targetScopeID == 0 && (existing.kind == varFunc || existing.kind == varVar || existing.kind == varParam) {
+		if !isModuleTopLevel && kind == varFunc && targetScopeID == 0 && (existing.kind == varFunc || existing.kind == varVar || existing.kind == varParam) {
 			return existing, nil
 		}
 		return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
@@ -424,6 +429,8 @@ func (p *parser) parseStmt(captureResult bool) error {
 // positions such as if/else/while/do/for/label), lexical, class, and function
 // declarations are rejected as ECMAScript compile-time Early Errors.
 func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
+	p.stmtDepth++
+	defer func() { p.stmtDepth-- }()
 	switch p.cur.Kind {
 	case TokSemi:
 		return p.advance()

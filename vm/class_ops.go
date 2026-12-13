@@ -263,7 +263,7 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 			return value.Undefined(), err
 		}
 		// Set prototype of newly constructed object to newTarget.prototype if available.
-		if res.IsObject() && newTarget.IsObject() {
+		if !vm.natives[nid].handlesNewTarget && res.IsObject() && newTarget.IsObject() {
 			uRes := vm.pinVal(&res)
 			pv, err := vm.getPropertyAtom(newTarget, vm.atoms.prototype)
 			uRes()

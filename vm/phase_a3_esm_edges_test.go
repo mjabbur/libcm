@@ -184,9 +184,9 @@ func TestPhaseA3ESMCyclicAndDiamondCaching(t *testing.T) {
 		if (seenFromB !== "B-saw-hoisted-A") throw new Error("seenFromB=" + seenFromB);
 		if (roundTrip !== "A1") throw new Error("roundTrip=" + roundTrip);
 		if (valA !== "A2" || getAFromB() !== "A2") throw new Error("post-cycle live binding");
-		"ok";
+		return "ok";
 	`
-	res, err := v.EvalJSON(src, compiler.CompileOptions{Mode: compiler.ModeScript, Filename: "entry.js"})
+	res, err := v.EvalJSON(src, compiler.CompileOptions{Mode: compiler.ModeAsyncFunction, Filename: "entry.js"})
 	if err != nil {
 		t.Fatalf("EvalJSON failed: %v", err)
 	}
@@ -247,11 +247,11 @@ func TestPhaseA3ESMDynamicImportAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("vm.New: %v", err)
 	}
-	_, err = vNoRes.Eval(`import { x } from "./a.js"; x;`, compiler.CompileOptions{Mode: compiler.ModeScript})
+	_, err = vNoRes.Eval(`import { x } from "./a.js"; x;`, compiler.CompileOptions{Mode: compiler.ModeModule})
 	if !errors.Is(err, libcm.ErrRuntime) {
 		t.Fatalf("expected ErrRuntime for static import without resolver, got: %v", err)
 	}
-	_, err = vNoRes.Eval(`export const x = 1;`, compiler.CompileOptions{Mode: compiler.ModeScript})
+	_, err = vNoRes.Eval(`export const x = 1;`, compiler.CompileOptions{Mode: compiler.ModeModule})
 	if !errors.Is(err, libcm.ErrRuntime) {
 		t.Fatalf("expected ErrRuntime for static export without resolver, got: %v", err)
 	}
@@ -273,12 +273,12 @@ func TestPhaseA3ESMDynamicImportAndFailClosed(t *testing.T) {
 
 	// 3. VM.SetModuleResolver enables then disables fail-closed dynamically
 	vNoRes.SetModuleResolver(newMapResolver(files))
-	res3, err := vNoRes.EvalJSON(`import d from "./dyn.js"; d;`, compiler.CompileOptions{Mode: compiler.ModeScript})
+	res3, err := vNoRes.EvalJSON(`import d from "./dyn.js"; return d;`, compiler.CompileOptions{Mode: compiler.ModeAsyncFunction})
 	if err != nil || res3 != "dyn-default" {
 		t.Fatalf("SetModuleResolver enable failed: res=%v err=%v", res3, err)
 	}
 	vNoRes.SetModuleResolver(nil)
-	_, err = vNoRes.Eval(`import d from "./dyn.js"; d;`, compiler.CompileOptions{Mode: compiler.ModeScript})
+	_, err = vNoRes.Eval(`import d from "./dyn.js"; d;`, compiler.CompileOptions{Mode: compiler.ModeModule})
 	if !errors.Is(err, libcm.ErrRuntime) {
 		t.Fatalf("expected ErrRuntime after SetModuleResolver(nil), got: %v", err)
 	}

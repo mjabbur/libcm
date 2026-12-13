@@ -245,25 +245,36 @@ func (a *Arena) stringEqualsGo(off uint32, s string) bool {
 	return true
 }
 
+// FindInternedString looks up an already-interned string without allocating.
+func (a *Arena) FindInternedString(s string) (uint32, bool) {
+	h := fnv1aString(s)
+	tableOff := a.GetRoot(RootAtomTable)
+	if tableOff == NullOffset {
+		return NullOffset, false
+	}
+	capVal := a.ValueArrayLen(tableOff)
+	mask := capVal - 1
+	for i := uint32(0); i < capVal; i++ {
+		slot := a.ValueArrayGet(tableOff, (h+i)&mask)
+		if !slot.IsString() {
+			break
+		}
+		strOff := slot.RefOffset()
+		if a.StringHash(strOff) == h && a.stringEqualsGo(strOff, s) {
+			return strOff, true
+		}
+	}
+	return NullOffset, false
+}
+
 // InternString returns the deduplicated KindString arena offset for s, inserting
 // it into the arena-resident atom table (rooted at RootAtomTable) if absent.
 func (a *Arena) InternString(s string) (uint32, error) {
+	if strOff, ok := a.FindInternedString(s); ok {
+		return strOff, nil
+	}
 	h := fnv1aString(s)
 	tableOff := a.GetRoot(RootAtomTable)
-	if tableOff != NullOffset {
-		capVal := a.ValueArrayLen(tableOff)
-		mask := capVal - 1
-		for i := uint32(0); i < capVal; i++ {
-			slot := a.ValueArrayGet(tableOff, (h+i)&mask)
-			if !slot.IsString() {
-				break
-			}
-			strOff := slot.RefOffset()
-			if a.StringHash(strOff) == h && a.stringEqualsGo(strOff, s) {
-				return strOff, nil
-			}
-		}
-	}
 
 	// Allocate the string first so OOM never leaves a mutated atom table.
 	strOff, err := a.AllocString(s)

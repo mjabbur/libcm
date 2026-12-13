@@ -31,17 +31,13 @@ var SkipPathPrefixes = []string{
 }
 
 // SkipFlags are Test262 flags that put a test outside this harness's execution
-// model. `module` is skipped because libcm's ES module support requires a
-// host-supplied ModuleResolver; wiring one cleanly for arbitrary relative
-// imports is deferred, so module tests are counted separately in the report
-// (see the `flag:module` skip reason) instead of being silently dropped.
+// model.
 var SkipFlags = []string{
 	"noStrict",
 	"raw",
 	"CanBlockIsFalse",
 	"CanBlockIsTrue",
 	"non-deterministic",
-	"module",
 }
 
 // skipFeaturesExact is the explicit feature cut-list: features libcm does not
@@ -111,12 +107,6 @@ func ClassifyTest(relPath string, fm Frontmatter, body string) (reason string, s
 		if fm.HasFlag(flag) {
 			return "flag:" + flag, true
 		}
-	}
-	if fm.Negative != nil && fm.Negative.Phase == "resolution" {
-		// Resolution-phase negatives require module linking, which the module
-		// flag already excludes; keep the reason explicit in case a stray test
-		// omits the flag.
-		return "phase:resolution", true
 	}
 	for _, feature := range fm.Features {
 		if isCutFeature(feature) {

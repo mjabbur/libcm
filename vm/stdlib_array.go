@@ -1193,6 +1193,29 @@ func (vm *VM) initArrayStdlib() error {
 		}
 		uR := vm.pinVal(&resVal)
 		defer uR()
+		if isArr && isPlainArr && count > 0 && end <= sparseDenseIndexLimit &&
+			vm.arena.ArrayPropTable(thisVal.RefOffset()) == arena.NullOffset &&
+			!vm.arrayProtoChainHasIndexProp(thisVal.RefOffset()) {
+			if err := vm.chargeFuel(1 + uint64(count)/64); err != nil {
+				return value.Undefined(), err
+			}
+			denseLen := int64(vm.arena.ArrayDenseLen(thisVal.RefOffset()))
+			copyEnd := end
+			if denseLen < copyEnd {
+				copyEnd = denseLen
+			}
+			for i := start; i < copyEnd; i++ {
+				if v, has := vm.arena.ArrayHasDenseElem(thisVal.RefOffset(), uint32(i)); has {
+					if err := vm.arraySetNoFuel(resVal.RefOffset(), uint32(i-start), v); err != nil {
+						return value.Undefined(), err
+					}
+				}
+			}
+			if count <= math.MaxUint32 && vm.arena.ArrayLen(resVal.RefOffset()) < uint32(count) {
+				vm.arena.SetArrayLen(resVal.RefOffset(), uint32(count))
+			}
+			return resVal, nil
+		}
 		for i := start; i < end; i++ {
 			if end-i > sparseSkipThreshold {
 				nextIdx, found, canSkip := vm.nextSparseIndex(thisVal, i, end)
@@ -1459,7 +1482,7 @@ func (vm *VM) initArrayStdlib() error {
 						if err != nil {
 							return err
 						}
-						if err := vm.arraySet(resVal.RefOffset(), uint32(baseOut+i), el); err != nil {
+						if err := vm.arraySetNoFuel(resVal.RefOffset(), uint32(baseOut+i), el); err != nil {
 							return err
 						}
 					}
@@ -2491,6 +2514,23 @@ func (vm *VM) initArrayStdlib() error {
 			}
 			end = clampRelativeIndex(rel, n)
 		}
+		if isArr && end > start && end <= sparseDenseIndexLimit {
+			off := thisVal.RefOffset()
+			fl := vm.arena.CellFlagsOf(off)
+			if vm.arena.ArrayPropTable(off) == arena.NullOffset &&
+				(fl&(objFlagFrozen|arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 &&
+				!vm.arrayProtoChainHasIndexProp(off) {
+				if err := vm.chargeFuel(1 + uint64(end-start)/64); err != nil {
+					return value.Undefined(), err
+				}
+				for k := start; k < end; k++ {
+					if err := vm.arraySetNoFuel(thisVal.RefOffset(), uint32(k), fillVal); err != nil {
+						return value.Undefined(), err
+					}
+				}
+				return thisVal, nil
+			}
+		}
 		for k := start; k < end; k++ {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
@@ -3038,6 +3078,43 @@ func (vm *VM) initArrayStdlib() error {
 				return value.Undefined(), false, err
 			}
 			return value.ObjectRef(arrOff), true, nil
+		}
+
+		// Fast path: Array.from(typedArray) without mapFn and default iterator into a plain Array.
+		if !hasMap && vm.isTypedArray(src) &&
+			(!vm.isConstructor(thisVal) || (thisVal.IsObject() && thisVal.RefOffset() == vm.getWellKnown(wkArrayCtor))) {
+			if symIter := vm.getWellKnown(wkSymIterator); symIter != arena.NullOffset {
+				iterMethod, err := vm.getPropertyAtom(src, symIter)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				defaultIter, _ := vm.arena.ObjectGet(vm.getWellKnown(wkTypedArrayProto), symIter)
+				if iterMethod.IsObject() && defaultIter.IsObject() && iterMethod.RefOffset() == defaultIter.RefOffset() {
+					_, _, _, elemLen, oob := vm.typedArrayOutOfBounds(src.RefOffset())
+					if oob {
+						return value.Undefined(), vm.throwNewError("TypeError", "Cannot iterate over a detached or out-of-bounds TypedArray")
+					}
+					if err := vm.chargeFuel(1 + uint64(elemLen)/64); err != nil {
+						return value.Undefined(), err
+					}
+					arrOff, err := vm.arrayCreateWithLen(int64(elemLen))
+					if err != nil {
+						return value.Undefined(), err
+					}
+					uArr := vm.pinOff(&arrOff)
+					defer uArr()
+					for i := uint32(0); i < elemLen; i++ {
+						el, err := vm.typedArrayGetElem(src.RefOffset(), i)
+						if err != nil {
+							return value.Undefined(), err
+						}
+						if err := vm.arraySetNoFuel(arrOff, i, el); err != nil {
+							return value.Undefined(), err
+						}
+					}
+					return value.ObjectRef(arrOff), nil
+				}
+			}
 		}
 
 		// Check [Symbol.iterator] per ES262 §23.1.2.1.

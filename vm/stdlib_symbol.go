@@ -89,6 +89,26 @@ func (vm *VM) initSymbolStdlib() error {
 	if err != nil {
 		return err
 	}
+	symMatch, err := vm.allocWellKnownSymbol(wkSymMatch, "Symbol.match")
+	if err != nil {
+		return err
+	}
+	symMatchAll, err := vm.allocWellKnownSymbol(wkSymMatchAll, "Symbol.matchAll")
+	if err != nil {
+		return err
+	}
+	symReplace, err := vm.allocWellKnownSymbol(wkSymReplace, "Symbol.replace")
+	if err != nil {
+		return err
+	}
+	symSearch, err := vm.allocWellKnownSymbol(wkSymSearch, "Symbol.search")
+	if err != nil {
+		return err
+	}
+	symSplit, err := vm.allocWellKnownSymbol(wkSymSplit, "Symbol.split")
+	if err != nil {
+		return err
+	}
 	_ = symIter
 	_ = symAsyncIter
 	_ = symToStringTag
@@ -97,6 +117,11 @@ func (vm *VM) initSymbolStdlib() error {
 	_ = symIsConcatSpreadable
 	_ = symSpecies
 	_ = symUnscopables
+	_ = symMatch
+	_ = symMatchAll
+	_ = symReplace
+	_ = symSearch
+	_ = symSplit
 
 	sp := vm.getWellKnown(wkSymbolProto)
 	uSp := vm.pinOff(&sp)
@@ -152,6 +177,15 @@ func (vm *VM) initSymbolStdlib() error {
 	if err := vm.setMethod(sp, "valueOf", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		return vm.thisSymbolValue(thisVal, "valueOf")
 	}); err != nil {
+		return err
+	}
+
+	// Symbol.prototype[Symbol.toPrimitive](hint)
+	if toPrimFn, err := vm.registerNativeLen("[Symbol.toPrimitive]", 1, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		return vm.thisSymbolValue(thisVal, "[Symbol.toPrimitive]")
+	}); err != nil {
+		return err
+	} else if err := vm.objectDefineProp(sp, vm.getWellKnown(wkSymToPrimitive), value.ObjectRef(toPrimFn), arena.PropFlagConfigurable); err != nil {
 		return err
 	}
 
@@ -216,6 +250,11 @@ func (vm *VM) initSymbolStdlib() error {
 		{"isConcatSpreadable", wkSymIsConcatSpreadable},
 		{"species", wkSymSpecies},
 		{"unscopables", wkSymUnscopables},
+		{"match", wkSymMatch},
+		{"matchAll", wkSymMatchAll},
+		{"replace", wkSymReplace},
+		{"search", wkSymSearch},
+		{"split", wkSymSplit},
 	}
 	for _, ws := range wkSyms {
 		ka, err := vm.internString(ws.name)
@@ -460,6 +499,158 @@ func (vm *VM) initIteratorStdlib() error {
 		return k == iterKindSetValues || k == iterKindSetEntries
 	}); err != nil {
 		return err
+	}
+
+	// %RegExpStringIteratorPrototype%
+	{
+		reIterProto := vm.getWellKnown(wkRegExpStringIteratorProto)
+		uReIP := vm.pinOff(&reIterProto)
+		if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+			uTag := vm.pinOff(&tagSym)
+			sOff, err := vm.internString("RegExp String Iterator")
+			if err != nil {
+				uTag()
+				uReIP()
+				return err
+			}
+			err = vm.objectDefineProp(reIterProto, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
+			uTag()
+			if err != nil {
+				uReIP()
+				return err
+			}
+		}
+		err := vm.setMethodLen(reIterProto, "next", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			if !thisVal.IsObject() || vm.arena.CellKindOf(thisVal.RefOffset()) != arena.KindObject || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagIter) == 0 {
+				return value.Undefined(), vm.throwNewError("TypeError", "Method %RegExpStringIteratorPrototype%.next called on incompatible receiver")
+			}
+			kv, ok := vm.objectGetName(thisVal.RefOffset(), slotIterKind)
+			if !ok || (kv.AsInt32() != iterKindRegExpMatchAll && kv.AsInt32() != iterKindMatchAll) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Method %RegExpStringIteratorPrototype%.next called on incompatible receiver")
+			}
+			val, done, err := vm.iterNext(thisVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return vm.makeIterResult(val, done)
+		})
+		uReIP()
+		if err != nil {
+			return err
+		}
+	}
+
+	// %IteratorHelperPrototype%
+	{
+		ihp := vm.getWellKnown(wkIteratorHelperProto)
+		uIHP := vm.pinOff(&ihp)
+		if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+			uTag := vm.pinOff(&tagSym)
+			sOff, err := vm.internString("Iterator Helper")
+			if err != nil {
+				uTag()
+				uIHP()
+				return err
+			}
+			err = vm.objectDefineProp(ihp, tagSym, value.StringRef(sOff), arena.PropFlagConfigurable)
+			uTag()
+			if err != nil {
+				uIHP()
+				return err
+			}
+		}
+		nextAtom, err := vm.internString("next")
+		if err != nil {
+			uIHP()
+			return err
+		}
+		if err := vm.objectDefineProp(ihp, nextAtom, value.ObjectRef(vm.getWellKnown(wkIterNextFn)), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			uIHP()
+			return err
+		}
+		retAtom, err := vm.internString("return")
+		if err != nil {
+			uIHP()
+			return err
+		}
+		err = vm.objectDefineProp(ihp, retAtom, value.ObjectRef(vm.getWellKnown(wkIterReturnFn)), arena.PropFlagWritable|arena.PropFlagConfigurable)
+		uIHP()
+		if err != nil {
+			return err
+		}
+	}
+
+	// %WrapForValidIteratorPrototype%
+	{
+		wp := vm.getWellKnown(wkWrapForValidIteratorProto)
+		uWP := vm.pinOff(&wp)
+		requireWrapIter := func(vm *VM, thisVal value.Value, method string) (value.Value, value.Value, error) {
+			if !thisVal.IsObject() || vm.arena.CellKindOf(thisVal.RefOffset()) != arena.KindObject || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagIter) == 0 {
+				return value.Undefined(), value.Undefined(), vm.throwNewError("TypeError", "Method %WrapForValidIteratorPrototype%."+method+" called on incompatible receiver")
+			}
+			kv, ok := vm.objectGetName(thisVal.RefOffset(), slotIterKind)
+			if !ok || kv.AsInt32() != iterKindWrap {
+				return value.Undefined(), value.Undefined(), vm.throwNewError("TypeError", "Method %WrapForValidIteratorPrototype%."+method+" called on incompatible receiver")
+			}
+			target, _ := vm.objectGetName(thisVal.RefOffset(), slotIterTarget)
+			nextFn, _ := vm.objectGetName(thisVal.RefOffset(), slotIterExtra)
+			return target, nextFn, nil
+		}
+		wrapNextOff, err := vm.registerNativeLen("next", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			target, nextFn, err := requireWrapIter(vm, thisVal, "next")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uT := vm.pinVal(&target)
+			defer uT()
+			uN := vm.pinVal(&nextFn)
+			defer uN()
+			return vm.callValue(nextFn, target, nil)
+		})
+		if err != nil {
+			uWP()
+			return err
+		}
+		vm.setWellKnown(wkWrapIterNextFn, wrapNextOff)
+		uWN := vm.pinOff(&wrapNextOff)
+		nextAtom, err := vm.internString("next")
+		if err != nil {
+			uWN()
+			uWP()
+			return err
+		}
+		if err := vm.objectDefineProp(wp, nextAtom, value.ObjectRef(wrapNextOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			uWN()
+			uWP()
+			return err
+		}
+		uWN()
+		err = vm.setMethodLen(wp, "return", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			target, _, err := requireWrapIter(vm, thisVal, "return")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !target.IsObject() {
+				return vm.makeIterResult(value.Undefined(), true)
+			}
+			uT := vm.pinVal(&target)
+			defer uT()
+			retFn, err := vm.getProp(target, "return")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if retFn.IsUndefined() || retFn.IsNull() {
+				return vm.makeIterResult(value.Undefined(), true)
+			}
+			if !vm.isCallable(retFn) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Iterator .return is not a function")
+			}
+			return vm.callValue(retFn, target, nil)
+		})
+		uWP()
+		if err != nil {
+			return err
+		}
 	}
 
 	requireIterObj := func(vm *VM, v value.Value, method string) error {
@@ -934,21 +1125,75 @@ func (vm *VM) initIteratorStdlib() error {
 		uIt := vm.pinVal(&iterator)
 		defer uIt()
 
-		// Check if iterator already inherits from Iterator.prototype.
-		cur := iterator.RefOffset()
-		isIterInstance := false
-		iterProtoOff := vm.getWellKnown(wkIteratorProto)
-		for cur != arena.NullOffset {
-			if cur == iterProtoOff {
-				isIterInstance = true
-				break
-			}
-			cur = vm.protoOf(cur)
+		// ES262 GetIteratorDirect(iterator): eagerly fetch .next once.
+		nextMethod, err := vm.getProp(iterator, "next")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		if isIterInstance {
+		uNext := vm.pinVal(&nextMethod)
+		defer uNext()
+
+		// ES262 Iterator.from step 2: OrdinaryHasInstance(%Iterator%, iterator).
+		hasInst, err := vm.ordinaryHasInstance(value.ObjectRef(vm.getWellKnown(wkIteratorCtor)), iterator)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if hasInst {
 			return iterator, nil
 		}
-		return vm.newIteratorObject(iterKindCustom, iterator, 0, value.Undefined())
+		return vm.newIteratorObject(iterKindWrap, iterator, 0, nextMethod)
+	}); err != nil {
+		return err
+	}
+
+	// Iterator.concat(...items)
+	if err := vm.setMethodLen(ctorOff, "concat", 0, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+
+		symIter := vm.getWellKnown(wkSymIterator)
+		uSym := vm.pinOff(&symIter)
+		defer uSym()
+
+		va, err := vm.allocValueArray(uint32(len(args) * 2))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uVA := vm.pinOff(&va)
+		defer uVA()
+
+		for i, item := range args {
+			if !item.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "Iterator.concat requires object arguments")
+			}
+			method, err := vm.getPropertyAtom(item, symIter)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if method.IsUndefined() || method.IsNull() {
+				return value.Undefined(), vm.throwNewError("TypeError", "Argument is not iterable")
+			}
+			if !vm.isCallable(method) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Symbol.iterator is not a function")
+			}
+			vm.arena.ValueArraySet(va, uint32(i*2), item)
+			vm.arena.ValueArraySet(va, uint32(i*2+1), method)
+		}
+
+		stateArr, err := vm.allocArray(4)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uState := vm.pinOff(&stateArr)
+		defer uState()
+		_ = vm.arraySet(stateArr, 0, value.Int32(0))
+		_ = vm.arraySet(stateArr, 1, value.InternalRef(va))
+		_ = vm.arraySet(stateArr, 2, value.Undefined())
+		_ = vm.arraySet(stateArr, 3, value.Undefined())
+		return vm.newIteratorObject(iterKindConcat, value.Undefined(), 0, value.ObjectRef(stateArr))
 	}); err != nil {
 		return err
 	}

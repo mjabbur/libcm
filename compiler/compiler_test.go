@@ -63,8 +63,12 @@ func TestCorpusCompilation(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.ID, func(t *testing.T) {
+			mode := compiler.ModeScript
+			if tc.ID == "16_fail_closed_runtime_import_export" {
+				mode = compiler.ModeModule
+			}
 			opts := compiler.CompileOptions{
-				Mode:     compiler.ModeScript,
+				Mode:     mode,
 				Filename: tc.ID,
 			}
 			unit, err := compiler.Compile(tc.Source, opts)
@@ -747,7 +751,7 @@ func TestCompilerUnicodeIdentifierEscapes(t *testing.T) {
 			{"obj_literal_prop_and_method", `const o = { c\u0061se: 1, \u0069f() { return 2; } };`, compiler.ModeScript},
 			{"destructuring_prop", `const { c\u0061se: x } = { case: 42 };`, compiler.ModeScript},
 			{"class_method_and_private", `class C { c\u0061se() { return this.#\u0069f; } #\u0069f = 7; }`, compiler.ModeScript},
-			{"module_import_export_names", `import { \u0069f as x } from "./a.js"; export { x as c\u0061se };`, compiler.ModeScript},
+			{"module_import_export_names", `import { \u0069f as x } from "./a.js"; export { x as c\u0061se };`, compiler.ModeModule},
 		}
 		for _, tc := range cases {
 			tc := tc

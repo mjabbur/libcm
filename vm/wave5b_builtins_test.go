@@ -40,6 +40,9 @@ func TestWave5B_SetAlgebraMethods(t *testing.T) {
 	src := `(() => {
 		const s1 = new Set([1, 2]);
 		const s2 = new Set([2, 3]);
+		const s12 = new Set([1, 2]);
+		const s123 = new Set([1, 2, 3]);
+		const s34 = new Set([3, 4]);
 		const m1 = new Map([[2, "two"], [3, "three"]]);
 
 		const origAdd = Set.prototype.add;
@@ -56,11 +59,11 @@ func TestWave5B_SetAlgebraMethods(t *testing.T) {
 		const diff = [...s1.difference(s2)];
 		const diffMap = [...s1.difference(m1)];
 		const symDiff = [...s1.symmetricDifference(s2)];
-		const subTrue = new Set([1, 2]).isSubsetOf(new Set([1, 2, 3]));
+		const subTrue = s12.isSubsetOf(s123);
 		const subFalse = s1.isSubsetOf(s2);
-		const supTrue = new Set([1, 2, 3]).isSupersetOf(s1);
+		const supTrue = s123.isSupersetOf(s1);
 		const supFalse = s1.isSupersetOf(s2);
-		const disjTrue = new Set([1, 2]).isDisjointFrom(new Set([3, 4]));
+		const disjTrue = s12.isDisjointFrom(s34);
 		const disjFalse = s1.isDisjointFrom(m1);
 
 		Set.prototype.add = origAdd;

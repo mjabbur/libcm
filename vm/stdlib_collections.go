@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"math"
 	"regexp"
 	"strings"
@@ -400,6 +401,15 @@ func (vm *VM) initMapStdlib() error {
 	mp := vm.getWellKnown(wkMapProto)
 	uMP := vm.pinOff(&mp)
 	defer uMP()
+	if err := vm.setGetter(mp, "size", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		off, err := vm.requireMap(thisVal, "size")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.Int32(vm.mapSize(off)), nil
+	}); err != nil {
+		return err
+	}
 	_ = vm.setMethodLen(mp, "get", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireMap(thisVal, "get")
 		if err != nil {
@@ -570,12 +580,33 @@ func (vm *VM) initMapStdlib() error {
 		defer uM()
 
 		if len(args) > 0 && !args[0].IsNull() && !args[0].IsUndefined() {
+			adder, err := vm.getProp(mapVal, "set")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !vm.isCallable(adder) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Map.prototype.set is not a function")
+			}
+			uAdder := vm.pinVal(&adder)
+			defer uAdder()
 			it, err := vm.createIterator(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
 			uIt := vm.pinVal(&it)
 			defer uIt()
+			closeOnErr := func(origErr error) (value.Value, error) {
+				var sig jsThrowSignal
+				if errors.As(origErr, &sig) {
+					v := sig.val
+					uSig := vm.pinVal(&v)
+					vm.iterCloseBestEffort(it)
+					uSig()
+					return value.Undefined(), jsThrowSignal{val: v}
+				}
+				vm.iterCloseBestEffort(it)
+				return value.Undefined(), origErr
+			}
 			for {
 				entry, done, err := vm.iterNext(it)
 				if err != nil {
@@ -585,26 +616,28 @@ func (vm *VM) initMapStdlib() error {
 					break
 				}
 				if !entry.IsObject() {
-					return value.Undefined(), vm.throwNewError("TypeError", "Iterator value is not an entry object")
+					return closeOnErr(vm.throwNewError("TypeError", "Iterator value is not an entry object"))
 				}
 				uE := vm.pinVal(&entry)
 				k, err := vm.getElem(entry, value.Int32(0))
 				if err != nil {
 					uE()
-					return value.Undefined(), err
+					return closeOnErr(err)
 				}
 				uK := vm.pinVal(&k)
 				v, err := vm.getElem(entry, value.Int32(1))
 				if err != nil {
 					uK()
 					uE()
-					return value.Undefined(), err
+					return closeOnErr(err)
 				}
-				err = vm.mapSetEntry(&mapVal, k, v)
+				uV := vm.pinVal(&v)
+				_, err = vm.callValue(adder, mapVal, []value.Value{k, v})
+				uV()
 				uK()
 				uE()
 				if err != nil {
-					return value.Undefined(), err
+					return closeOnErr(err)
 				}
 			}
 		}
@@ -988,6 +1021,15 @@ func (vm *VM) initSetStdlib() error {
 	sp := vm.getWellKnown(wkSetProto)
 	uSP := vm.pinOff(&sp)
 	defer uSP()
+	if err := vm.setGetter(sp, "size", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		off, err := vm.requireSet(thisVal, "size")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.Int32(vm.setSize(off)), nil
+	}); err != nil {
+		return err
+	}
 	_ = vm.setMethodLen(sp, "add", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireSet(thisVal, "add"); err != nil {
 			return value.Undefined(), err
@@ -1510,12 +1552,33 @@ func (vm *VM) initSetStdlib() error {
 		uS := vm.pinVal(&setVal)
 		defer uS()
 		if len(args) > 0 && !args[0].IsNull() && !args[0].IsUndefined() {
+			adder, err := vm.getProp(setVal, "add")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !vm.isCallable(adder) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Set.prototype.add is not a function")
+			}
+			uAdder := vm.pinVal(&adder)
+			defer uAdder()
 			it, err := vm.createIterator(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
 			uIt := vm.pinVal(&it)
 			defer uIt()
+			closeOnErr := func(origErr error) (value.Value, error) {
+				var sig jsThrowSignal
+				if errors.As(origErr, &sig) {
+					v := sig.val
+					uSig := vm.pinVal(&v)
+					vm.iterCloseBestEffort(it)
+					uSig()
+					return value.Undefined(), jsThrowSignal{val: v}
+				}
+				vm.iterCloseBestEffort(it)
+				return value.Undefined(), origErr
+			}
 			for {
 				el, done, err := vm.iterNext(it)
 				if err != nil {
@@ -1524,8 +1587,11 @@ func (vm *VM) initSetStdlib() error {
 				if done {
 					break
 				}
-				if err := vm.setAddEntry(&setVal, el); err != nil {
-					return value.Undefined(), err
+				uEl := vm.pinVal(&el)
+				_, err = vm.callValue(adder, setVal, []value.Value{el})
+				uEl()
+				if err != nil {
+					return closeOnErr(err)
 				}
 			}
 		}
@@ -1614,10 +1680,53 @@ func (vm *VM) compileRE2(pattern, flags string) (*regexp.Regexp, error) {
 	return re, nil
 }
 
+func canonicalRegExpFlags(flags string) string {
+	const order = "dgimsuvy"
+	var sb strings.Builder
+	for i := 0; i < len(order); i++ {
+		if strings.IndexByte(flags, order[i]) >= 0 {
+			sb.WriteByte(order[i])
+		}
+	}
+	return sb.String()
+}
+
+func escapeRegExpPattern(pat string) string {
+	if pat == "" {
+		return "(?:)"
+	}
+	var sb strings.Builder
+	sb.Grow(len(pat))
+	escaped := false
+	for _, r := range pat {
+		if r == '\\' {
+			sb.WriteByte('\\')
+			escaped = !escaped
+			continue
+		}
+		if r == '/' && !escaped {
+			sb.WriteString(`\/`)
+		} else if r == '\n' {
+			sb.WriteString(`\n`)
+		} else if r == '\r' {
+			sb.WriteString(`\r`)
+		} else if r == '\u2028' {
+			sb.WriteString(`\u2028`)
+		} else if r == '\u2029' {
+			sb.WriteString(`\u2029`)
+		} else {
+			sb.WriteRune(r)
+		}
+		escaped = false
+	}
+	return sb.String()
+}
+
 func (vm *VM) newRegExpObject(pattern, flags string) (value.Value, error) {
 	if _, err := vm.compileRE2(pattern, flags); err != nil {
 		return value.Undefined(), err
 	}
+	flags = canonicalRegExpFlags(flags)
 	objOff, err := vm.allocObject(vm.getWellKnown(wkRegExpProto))
 	if err != nil {
 		return value.Undefined(), err
@@ -1654,7 +1763,7 @@ func (vm *VM) getCompiledRegExp(reOff uint32) (*regexp.Regexp, string, error) {
 	return re, flags, err
 }
 
-func (vm *VM) buildMatchArray(input string, loc []int) (value.Value, error) {
+func (vm *VM) buildMatchArray(re *regexp.Regexp, input string, loc []int) (value.Value, error) {
 	groups := len(loc) / 2
 	arrOff, err := vm.allocArray(uint32(groups))
 	if err != nil {
@@ -1685,7 +1794,7 @@ func (vm *VM) buildMatchArray(input string, loc []int) (value.Value, error) {
 	uIdx := vm.pinOff(&idxAtom)
 	defer uIdx()
 	idxU16 := byteOffsetToUTF16(input, loc[0])
-	if err := vm.objectDefineProp(arrOff, idxAtom, value.Int32(int32(idxU16)), arena.PropFlagLive); err != nil {
+	if err := vm.objectDefineProp(arrOff, idxAtom, value.Int32(int32(idxU16)), arena.PropFlagDefault); err != nil {
 		return value.Undefined(), err
 	}
 	inAtom, err := vm.internString("input")
@@ -1698,7 +1807,56 @@ func (vm *VM) buildMatchArray(input string, loc []int) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), err
 	}
-	if err := vm.objectDefineProp(arrOff, inAtom, value.StringRef(inOff), arena.PropFlagLive); err != nil {
+	if err := vm.objectDefineProp(arrOff, inAtom, value.StringRef(inOff), arena.PropFlagDefault); err != nil {
+		return value.Undefined(), err
+	}
+
+	var groupsVal value.Value = value.Undefined()
+	if re != nil {
+		names := re.SubexpNames()
+		hasNamed := false
+		for i := 1; i < len(names) && i < groups; i++ {
+			if names[i] != "" {
+				hasNamed = true
+				break
+			}
+		}
+		if hasNamed {
+			grpOff, err := vm.allocObject(arena.NullOffset)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uG := vm.pinOff(&grpOff)
+			for i := 1; i < len(names) && i < groups; i++ {
+				if names[i] == "" {
+					continue
+				}
+				val := vm.arena.ArrayGet(arrOff, uint32(i))
+				uV := vm.pinVal(&val)
+				nameAtom, err := vm.internString(names[i])
+				if err != nil {
+					uV()
+					uG()
+					return value.Undefined(), err
+				}
+				err = vm.objectDefineProp(grpOff, nameAtom, val, arena.PropFlagDefault)
+				uV()
+				if err != nil {
+					uG()
+					return value.Undefined(), err
+				}
+			}
+			groupsVal = value.ObjectRef(grpOff)
+			uG()
+		}
+	}
+	uGV := vm.pinVal(&groupsVal)
+	defer uGV()
+	grpAtom, err := vm.internString("groups")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectDefineProp(arrOff, grpAtom, groupsVal, arena.PropFlagDefault); err != nil {
 		return value.Undefined(), err
 	}
 	return value.ObjectRef(arrOff), nil
@@ -1720,7 +1878,7 @@ func (vm *VM) execRegExpOnce(re *regexp.Regexp, input string, startIdx int) (val
 			loc[i] += startIdx
 		}
 	}
-	return vm.buildMatchArray(input, loc)
+	return vm.buildMatchArray(re, input, loc)
 }
 
 func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value, error) {
@@ -1778,13 +1936,222 @@ func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value,
 			return value.Undefined(), err
 		}
 	}
-	return vm.buildMatchArray(input, loc)
+	return vm.buildMatchArray(re, input, loc)
+}
+
+func (vm *VM) regExpExecVal(rx, inputVal value.Value) (value.Value, error) {
+	uRx := vm.pinVal(&rx)
+	defer uRx()
+	uIn := vm.pinVal(&inputVal)
+	defer uIn()
+	execAtom, err := vm.internString("exec")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uEx := vm.pinOff(&execAtom)
+	execFn, err := vm.getPropertyAtom(rx, execAtom)
+	uEx()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if vm.isCallable(execFn) {
+		res, err := vm.callValue(execFn, rx, []value.Value{inputVal})
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !res.IsNull() && !res.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "RegExp exec method must return an object or null")
+		}
+		return res, nil
+	}
+	if !rx.IsObject() || vm.arena.CellKindOf(rx.RefOffset()) != arena.KindObject || (vm.arena.CellFlagsOf(rx.RefOffset())&objFlagRegExp) == 0 {
+		return value.Undefined(), vm.throwNewError("TypeError", "RegExpExec called on non-RegExp without callable exec")
+	}
+	return vm.regExpBuiltinExec(rx, vm.arena.ReadString(inputVal.RefOffset()))
+}
+
+func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []string, hasCaptures []bool, namedCaptures value.Value, repl string) (string, error) {
+	uNamed := vm.pinVal(&namedCaptures)
+	defer uNamed()
+	var sb strings.Builder
+	sb.Grow(len(repl))
+	nCaps := len(captures)
+	for i := 0; i < len(repl); i++ {
+		if repl[i] != '$' || i+1 >= len(repl) {
+			sb.WriteByte(repl[i])
+			continue
+		}
+		next := repl[i+1]
+		switch {
+		case next == '$':
+			sb.WriteByte('$')
+			i++
+		case next == '&':
+			sb.WriteString(matched)
+			i++
+		case next == '`':
+			posB, _ := utf16ToByteOffset(str, posU16)
+			sb.WriteString(str[:posB])
+			i++
+		case next == '\'':
+			tailU16 := posU16 + utf16Len(matched)
+			if tailU16 < utf16Len(str) {
+				tailB, _ := utf16ToByteOffset(str, tailU16)
+				sb.WriteString(str[tailB:])
+			}
+			i++
+		case next >= '0' && next <= '9':
+			if i+2 < len(repl) && repl[i+2] >= '0' && repl[i+2] <= '9' {
+				nn := int(next-'0')*10 + int(repl[i+2]-'0')
+				if nn >= 1 && nn <= nCaps {
+					if hasCaptures[nn-1] {
+						sb.WriteString(captures[nn-1])
+					}
+					i += 2
+					continue
+				}
+			}
+			n := int(next - '0')
+			if n >= 1 && n <= nCaps {
+				if hasCaptures[n-1] {
+					sb.WriteString(captures[n-1])
+				}
+				i++
+			} else {
+				sb.WriteByte('$')
+			}
+		case next == '<':
+			if !namedCaptures.IsObject() {
+				sb.WriteString("$<")
+				i++
+				continue
+			}
+			end := strings.IndexByte(repl[i+2:], '>')
+			if end < 0 {
+				sb.WriteString("$<")
+				i++
+				continue
+			}
+			gName := repl[i+2 : i+2+end]
+			gVal, err := vm.getProp(namedCaptures, gName)
+			if err != nil {
+				return "", err
+			}
+			if !gVal.IsUndefined() {
+				gs, err := vm.toStringVal(gVal)
+				if err != nil {
+					return "", err
+				}
+				sb.WriteString(gs)
+			}
+			i += 2 + end
+		default:
+			sb.WriteByte('$')
+		}
+	}
+	return sb.String(), nil
 }
 
 func (vm *VM) initRegExpStdlib() error {
 	rp := vm.getWellKnown(wkRegExpProto)
 	uRP := vm.pinOff(&rp)
 	defer uRP()
+
+	if err := vm.setGetter(rp, "source", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "get RegExp.prototype.source called on non-object")
+		}
+		if thisVal.RefOffset() == vm.getWellKnown(wkRegExpProto) {
+			sOff, err := vm.allocString("(?:)")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(sOff), nil
+		}
+		if (vm.arena.CellFlagsOf(thisVal.RefOffset()) & objFlagRegExp) == 0 {
+			return value.Undefined(), vm.throwNewError("TypeError", "get RegExp.prototype.source called on incompatible receiver")
+		}
+		sv, _ := vm.objectGetName(thisVal.RefOffset(), slotRegexSource)
+		esc := escapeRegExpPattern(vm.toStringNoAlloc(sv))
+		sOff, err := vm.allocString(esc)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(sOff), nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setGetter(rp, "flags", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "get RegExp.prototype.flags called on non-object")
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		flagProps := [8]struct {
+			name string
+			ch   byte
+		}{
+			{"hasIndices", 'd'},
+			{"global", 'g'},
+			{"ignoreCase", 'i'},
+			{"multiline", 'm'},
+			{"dotAll", 's'},
+			{"unicode", 'u'},
+			{"unicodeSets", 'v'},
+			{"sticky", 'y'},
+		}
+		var sb strings.Builder
+		for _, fp := range flagProps {
+			v, err := vm.getProp(thisVal, fp.name)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if vm.isTruthy(v) {
+				sb.WriteByte(fp.ch)
+			}
+		}
+		sOff, err := vm.allocString(sb.String())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(sOff), nil
+	}); err != nil {
+		return err
+	}
+
+	regExpFlagGetters := []struct {
+		name string
+		ch   byte
+	}{
+		{"hasIndices", 'd'},
+		{"global", 'g'},
+		{"ignoreCase", 'i'},
+		{"multiline", 'm'},
+		{"dotAll", 's'},
+		{"unicode", 'u'},
+		{"unicodeSets", 'v'},
+		{"sticky", 'y'},
+	}
+	for _, fg := range regExpFlagGetters {
+		fg := fg
+		if err := vm.setGetter(rp, fg.name, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			if !thisVal.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "get RegExp.prototype."+fg.name+" called on non-object")
+			}
+			if thisVal.RefOffset() == vm.getWellKnown(wkRegExpProto) {
+				return value.Undefined(), nil
+			}
+			if (vm.arena.CellFlagsOf(thisVal.RefOffset()) & objFlagRegExp) == 0 {
+				return value.Undefined(), vm.throwNewError("TypeError", "get RegExp.prototype."+fg.name+" called on incompatible receiver")
+			}
+			fv, _ := vm.objectGetName(thisVal.RefOffset(), slotRegexFlags)
+			return value.Bool(strings.IndexByte(vm.toStringNoAlloc(fv), fg.ch) >= 0), nil
+		}); err != nil {
+			return err
+		}
+	}
+
 	_ = vm.setMethod(rp, "toString", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		if !thisVal.IsObject() {
 			return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype.toString requires that 'this' be an Object")
@@ -1878,21 +2245,886 @@ func (vm *VM) initRegExpStdlib() error {
 		return vm.regExpBuiltinExec(thisVal, input)
 	})
 
-	ctorOff, err := vm.registerNativeCtor("RegExp", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+	if symMatch := vm.getWellKnown(wkSymMatch); symMatch != arena.NullOffset {
+		uSym := vm.pinOff(&symMatch)
+		matchFn, err := vm.registerNativeLen("[Symbol.match]", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			if !thisVal.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype[Symbol.match] called on non-object")
+			}
+			uT := vm.pinVal(&thisVal)
+			defer uT()
+			var argVal value.Value = value.Undefined()
+			if len(args) > 0 {
+				argVal = args[0]
+			}
+			s, err := vm.toStringVal(argVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sOff, err := vm.allocString(s)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sVal := value.StringRef(sOff)
+			uS := vm.pinVal(&sVal)
+			defer uS()
+			flagsVal, err := vm.getProp(thisVal, "flags")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			flagsStr, err := vm.toStringVal(flagsVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !strings.Contains(flagsStr, "g") {
+				return vm.regExpExecVal(thisVal, sVal)
+			}
+			fullUnicode := strings.Contains(flagsStr, "u") || strings.Contains(flagsStr, "v")
+			if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
+				return value.Undefined(), err
+			}
+			arrOff, err := vm.allocArray(0)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uA := vm.pinOff(&arrOff)
+			defer uA()
+			for {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+				res, err := vm.regExpExecVal(thisVal, sVal)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if res.IsNull() {
+					if vm.arena.ArrayLen(arrOff) == 0 {
+						return value.Null(), nil
+					}
+					return value.ObjectRef(arrOff), nil
+				}
+				uRes := vm.pinVal(&res)
+				m0, err := vm.getElem(res, value.Int32(0))
+				uRes()
+				if err != nil {
+					return value.Undefined(), err
+				}
+				mStr, err := vm.toStringVal(m0)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				mOff, err := vm.allocString(mStr)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if _, err := vm.arrayPush(arrOff, value.StringRef(mOff)); err != nil {
+					return value.Undefined(), err
+				}
+				if mStr == "" {
+					liVal, err := vm.getPropertyAtom(thisVal, vm.atoms.lastIndex)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					thisIdx, err := vm.toLengthVal(liVal)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					nextIdx := advanceStringIndexUTF16(vm.arena.ReadString(sVal.RefOffset()), thisIdx, fullUnicode)
+					if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.NumberOrInt32(float64(nextIdx))); err != nil {
+						return value.Undefined(), err
+					}
+				}
+			}
+		})
+		uSym()
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(rp, symMatch, value.ObjectRef(matchFn), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
+	}
+
+	if symMatchAll := vm.getWellKnown(wkSymMatchAll); symMatchAll != arena.NullOffset {
+		uSym := vm.pinOff(&symMatchAll)
+		matchAllFn, err := vm.registerNativeLen("[Symbol.matchAll]", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			if !thisVal.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype[Symbol.matchAll] called on non-object")
+			}
+			uT := vm.pinVal(&thisVal)
+			defer uT()
+			var argVal value.Value = value.Undefined()
+			if len(args) > 0 {
+				argVal = args[0]
+			}
+			s, err := vm.toStringVal(argVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sOff, err := vm.allocString(s)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sVal := value.StringRef(sOff)
+			uS := vm.pinVal(&sVal)
+			defer uS()
+
+			ctor, _, err := vm.speciesConstructor(thisVal, value.ObjectRef(vm.getWellKnown(wkRegExpCtor)))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uC := vm.pinVal(&ctor)
+			defer uC()
+
+			flagsVal, err := vm.getProp(thisVal, "flags")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			flagsStr, err := vm.toStringVal(flagsVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			flagsOff, err := vm.allocString(flagsStr)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			flagsArg := value.StringRef(flagsOff)
+			uF := vm.pinVal(&flagsArg)
+			defer uF()
+
+			matcher, err := vm.constructValue(ctor, ctor, []value.Value{thisVal, flagsArg})
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uM := vm.pinVal(&matcher)
+			defer uM()
+
+			liVal, err := vm.getPropertyAtom(thisVal, vm.atoms.lastIndex)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			lastIndex, err := vm.toLengthVal(liVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if err := vm.setPropertyAtom(matcher, vm.atoms.lastIndex, value.NumberOrInt32(float64(lastIndex))); err != nil {
+				return value.Undefined(), err
+			}
+
+			global := strings.Contains(flagsStr, "g")
+			fullUnicode := strings.Contains(flagsStr, "u") || strings.Contains(flagsStr, "v")
+			stateArr, err := vm.allocArray(3)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uSA := vm.pinOff(&stateArr)
+			defer uSA()
+			_ = vm.arraySet(stateArr, 0, sVal)
+			_ = vm.arraySet(stateArr, 1, value.Bool(global))
+			_ = vm.arraySet(stateArr, 2, value.Bool(fullUnicode))
+			return vm.newIteratorObject(iterKindRegExpMatchAll, matcher, 0, value.ObjectRef(stateArr))
+		})
+		uSym()
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(rp, symMatchAll, value.ObjectRef(matchAllFn), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
+	}
+
+	if symSearch := vm.getWellKnown(wkSymSearch); symSearch != arena.NullOffset {
+		uSym := vm.pinOff(&symSearch)
+		searchFn, err := vm.registerNativeLen("[Symbol.search]", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			if !thisVal.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype[Symbol.search] called on non-object")
+			}
+			uT := vm.pinVal(&thisVal)
+			defer uT()
+			var argVal value.Value = value.Undefined()
+			if len(args) > 0 {
+				argVal = args[0]
+			}
+			s, err := vm.toStringVal(argVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sOff, err := vm.allocString(s)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sVal := value.StringRef(sOff)
+			uS := vm.pinVal(&sVal)
+			defer uS()
+
+			prevLI, err := vm.getPropertyAtom(thisVal, vm.atoms.lastIndex)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uPrev := vm.pinVal(&prevLI)
+			defer uPrev()
+			if !vm.sameValue(prevLI, value.Int32(0)) {
+				if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
+					return value.Undefined(), err
+				}
+			}
+
+			res, err := vm.regExpExecVal(thisVal, sVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uRes := vm.pinVal(&res)
+			defer uRes()
+
+			curLI, err := vm.getPropertyAtom(thisVal, vm.atoms.lastIndex)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !vm.sameValue(curLI, prevLI) {
+				if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, prevLI); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			if res.IsNull() {
+				return value.Int32(-1), nil
+			}
+			idxAtom, err := vm.internString("index")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return vm.getPropertyAtom(res, idxAtom)
+		})
+		uSym()
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(rp, symSearch, value.ObjectRef(searchFn), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
+	}
+
+	if symReplace := vm.getWellKnown(wkSymReplace); symReplace != arena.NullOffset {
+		uSym := vm.pinOff(&symReplace)
+		replaceFn, err := vm.registerNativeLen("[Symbol.replace]", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			if !thisVal.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype[Symbol.replace] called on non-object")
+			}
+			uT := vm.pinVal(&thisVal)
+			defer uT()
+			var strArg, replArg value.Value = value.Undefined(), value.Undefined()
+			if len(args) > 0 {
+				strArg = args[0]
+			}
+			if len(args) > 1 {
+				replArg = args[1]
+			}
+			uRepl := vm.pinVal(&replArg)
+			defer uRepl()
+			s, err := vm.toStringVal(strArg)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sOff, err := vm.allocString(s)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sVal := value.StringRef(sOff)
+			uS := vm.pinVal(&sVal)
+			defer uS()
+
+			functionalReplace := vm.isCallable(replArg)
+			var replStr string
+			if !functionalReplace {
+				replStr, err = vm.toStringVal(replArg)
+				if err != nil {
+					return value.Undefined(), err
+				}
+			}
+
+			flagsVal, err := vm.getProp(thisVal, "flags")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			flagsStr, err := vm.toStringVal(flagsVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			global := strings.Contains(flagsStr, "g")
+			fullUnicode := false
+			if global {
+				fullUnicode = strings.Contains(flagsStr, "u") || strings.Contains(flagsStr, "v")
+				if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
+					return value.Undefined(), err
+				}
+			}
+
+			resArrOff, err := vm.allocArray(0)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uRA := vm.pinOff(&resArrOff)
+			defer uRA()
+
+			for {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+				res, err := vm.regExpExecVal(thisVal, sVal)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if res.IsNull() {
+					break
+				}
+				uRes := vm.pinVal(&res)
+				_, err = vm.arrayPush(resArrOff, res)
+				uRes()
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if !global {
+					break
+				}
+				m0, err := vm.getElem(res, value.Int32(0))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				mStr, err := vm.toStringVal(m0)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if mStr == "" {
+					liVal, err := vm.getPropertyAtom(thisVal, vm.atoms.lastIndex)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					thisIdx, err := vm.toLengthVal(liVal)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					nextIdx := advanceStringIndexUTF16(vm.arena.ReadString(sVal.RefOffset()), thisIdx, fullUnicode)
+					if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.NumberOrInt32(float64(nextIdx))); err != nil {
+						return value.Undefined(), err
+					}
+				}
+			}
+
+			srcStr := vm.arena.ReadString(sVal.RefOffset())
+			srcLenU16 := utf16Len(srcStr)
+			nextSrcPos := 0
+			var out strings.Builder
+			idxAtom, err := vm.internString("index")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uIdxAtom := vm.pinOff(&idxAtom)
+			defer uIdxAtom()
+			grpAtom, err := vm.internString("groups")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uGrpAtom := vm.pinOff(&grpAtom)
+			defer uGrpAtom()
+
+			nResults := vm.arena.ArrayLen(resArrOff)
+			for ri := uint32(0); ri < nResults; ri++ {
+				res := vm.arena.ArrayGet(resArrOff, ri)
+				uRes := vm.pinVal(&res)
+
+				lenVal, err := vm.getPropertyAtom(res, vm.atoms.length)
+				if err != nil {
+					uRes()
+					return value.Undefined(), err
+				}
+				resLen, err := vm.toLengthVal(lenVal)
+				if err != nil {
+					uRes()
+					return value.Undefined(), err
+				}
+				nCaptures := resLen - 1
+				if nCaptures < 0 {
+					nCaptures = 0
+				}
+				if nCaptures > 10000 {
+					nCaptures = 10000
+				}
+
+				m0, err := vm.getElem(res, value.Int32(0))
+				if err != nil {
+					uRes()
+					return value.Undefined(), err
+				}
+				matched, err := vm.toStringVal(m0)
+				if err != nil {
+					uRes()
+					return value.Undefined(), err
+				}
+				matchLenU16 := utf16Len(matched)
+
+				posVal, err := vm.getPropertyAtom(res, idxAtom)
+				if err != nil {
+					uRes()
+					return value.Undefined(), err
+				}
+				posF, err := vm.toIntegerOrInfinity(posVal)
+				if err != nil {
+					uRes()
+					return value.Undefined(), err
+				}
+				pos := 0
+				if posF > float64(srcLenU16) {
+					pos = srcLenU16
+				} else if posF > 0 {
+					pos = int(posF)
+				}
+
+				capArrOff, err := vm.allocArray(uint32(nCaptures))
+				if err != nil {
+					uRes()
+					return value.Undefined(), err
+				}
+				uCapArr := vm.pinOff(&capArrOff)
+				for ci := int64(1); ci <= nCaptures; ci++ {
+					cv, err := vm.getElem(res, value.NumberOrInt32(float64(ci)))
+					if err != nil {
+						uCapArr()
+						uRes()
+						return value.Undefined(), err
+					}
+					if !cv.IsUndefined() {
+						uCV := vm.pinVal(&cv)
+						cs, err := vm.toStringVal(cv)
+						uCV()
+						if err != nil {
+							uCapArr()
+							uRes()
+							return value.Undefined(), err
+						}
+						csOff, err := vm.allocString(cs)
+						if err != nil {
+							uCapArr()
+							uRes()
+							return value.Undefined(), err
+						}
+						cv = value.StringRef(csOff)
+					}
+					if _, err := vm.arrayPush(capArrOff, cv); err != nil {
+						uCapArr()
+						uRes()
+						return value.Undefined(), err
+					}
+				}
+
+				namedCaps, err := vm.getPropertyAtom(res, grpAtom)
+				if err != nil {
+					uCapArr()
+					uRes()
+					return value.Undefined(), err
+				}
+				uNamed := vm.pinVal(&namedCaps)
+
+				var replacement string
+				if functionalReplace {
+					mOff, err := vm.allocString(matched)
+					if err != nil {
+						uNamed()
+						uCapArr()
+						uRes()
+						return value.Undefined(), err
+					}
+					cbArgs := make([]value.Value, 0, int(nCaptures)+4)
+					cbArgs = append(cbArgs, value.StringRef(mOff))
+					for ci := uint32(0); ci < uint32(nCaptures); ci++ {
+						cbArgs = append(cbArgs, vm.arena.ArrayGet(capArrOff, ci))
+					}
+					cbArgs = append(cbArgs, value.Int32(int32(pos)), sVal)
+					if !namedCaps.IsUndefined() {
+						cbArgs = append(cbArgs, namedCaps)
+					}
+					retVal, err := vm.callValue(replArg, value.Undefined(), cbArgs)
+					if err != nil {
+						uNamed()
+						uCapArr()
+						uRes()
+						return value.Undefined(), err
+					}
+					replacement, err = vm.toStringVal(retVal)
+					if err != nil {
+						uNamed()
+						uCapArr()
+						uRes()
+						return value.Undefined(), err
+					}
+				} else {
+					if !namedCaps.IsUndefined() {
+						if !namedCaps.IsObject() {
+							uNamed()
+							uCapArr()
+							uRes()
+							return value.Undefined(), vm.throwNewError("TypeError", "RegExp groups must be an object")
+						}
+					}
+					caps := make([]string, nCaptures)
+					hasCaps := make([]bool, nCaptures)
+					for ci := uint32(0); ci < uint32(nCaptures); ci++ {
+						cv := vm.arena.ArrayGet(capArrOff, ci)
+						if !cv.IsUndefined() {
+							caps[ci] = vm.arena.ReadString(cv.RefOffset())
+							hasCaps[ci] = true
+						}
+					}
+					replacement, err = vm.getSubstitutionUTF16(matched, srcStr, pos, caps, hasCaps, namedCaps, replStr)
+					if err != nil {
+						uNamed()
+						uCapArr()
+						uRes()
+						return value.Undefined(), err
+					}
+				}
+				uNamed()
+				uCapArr()
+				uRes()
+
+				if pos >= nextSrcPos {
+					startB, _ := utf16ToByteOffset(srcStr, nextSrcPos)
+					endB, _ := utf16ToByteOffset(srcStr, pos)
+					out.WriteString(srcStr[startB:endB])
+					out.WriteString(replacement)
+					nextSrcPos = pos + matchLenU16
+				}
+			}
+			if nextSrcPos < srcLenU16 {
+				startB, _ := utf16ToByteOffset(srcStr, nextSrcPos)
+				out.WriteString(srcStr[startB:])
+			}
+			outOff, err := vm.allocString(out.String())
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(outOff), nil
+		})
+		uSym()
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(rp, symReplace, value.ObjectRef(replaceFn), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
+	}
+
+	if symSplit := vm.getWellKnown(wkSymSplit); symSplit != arena.NullOffset {
+		uSym := vm.pinOff(&symSplit)
+		splitFn, err := vm.registerNativeLen("[Symbol.split]", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			if !thisVal.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype[Symbol.split] called on non-object")
+			}
+			uT := vm.pinVal(&thisVal)
+			defer uT()
+			var strArg value.Value = value.Undefined()
+			if len(args) > 0 {
+				strArg = args[0]
+			}
+			s, err := vm.toStringVal(strArg)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sOff, err := vm.allocString(s)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sVal := value.StringRef(sOff)
+			uS := vm.pinVal(&sVal)
+			defer uS()
+
+			ctor, _, err := vm.speciesConstructor(thisVal, value.ObjectRef(vm.getWellKnown(wkRegExpCtor)))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uCtor := vm.pinVal(&ctor)
+			defer uCtor()
+
+			flagsVal, err := vm.getProp(thisVal, "flags")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			flagsStr, err := vm.toStringVal(flagsVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			unicodeMatching := strings.Contains(flagsStr, "u") || strings.Contains(flagsStr, "v")
+			newFlags := flagsStr
+			if !strings.Contains(newFlags, "y") {
+				newFlags += "y"
+			}
+			nfOff, err := vm.allocString(newFlags)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			nfVal := value.StringRef(nfOff)
+			uNF := vm.pinVal(&nfVal)
+			defer uNF()
+
+			splitter, err := vm.constructValue(ctor, ctor, []value.Value{thisVal, nfVal})
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uSp := vm.pinVal(&splitter)
+			defer uSp()
+
+			arrOff, err := vm.allocArray(0)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uArr := vm.pinOff(&arrOff)
+			defer uArr()
+
+			lim := uint32(0xFFFFFFFF)
+			if len(args) > 1 && !args[1].IsUndefined() {
+				lf, err := vm.toNumberVal(args[1])
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if math.IsNaN(lf) || math.IsInf(lf, 0) || lf == 0 {
+					lim = 0
+				} else {
+					lim = uint32(int64(math.Trunc(lf)))
+				}
+			}
+			if lim == 0 {
+				return value.ObjectRef(arrOff), nil
+			}
+
+			srcStr := vm.arena.ReadString(sVal.RefOffset())
+			sizeU16 := int64(utf16Len(srcStr))
+			if sizeU16 == 0 {
+				z, err := vm.regExpExecVal(splitter, sVal)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if !z.IsNull() {
+					return value.ObjectRef(arrOff), nil
+				}
+				if _, err := vm.arrayPush(arrOff, sVal); err != nil {
+					return value.Undefined(), err
+				}
+				return value.ObjectRef(arrOff), nil
+			}
+
+			var arrLen uint32
+			p := int64(0)
+			q := int64(0)
+			for q < sizeU16 {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+				if err := vm.setPropertyAtom(splitter, vm.atoms.lastIndex, value.NumberOrInt32(float64(q))); err != nil {
+					return value.Undefined(), err
+				}
+				z, err := vm.regExpExecVal(splitter, sVal)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if z.IsNull() {
+					q = advanceStringIndexUTF16(vm.arena.ReadString(sVal.RefOffset()), q, unicodeMatching)
+					continue
+				}
+				uZ := vm.pinVal(&z)
+				liVal, err := vm.getPropertyAtom(splitter, vm.atoms.lastIndex)
+				if err != nil {
+					uZ()
+					return value.Undefined(), err
+				}
+				e, err := vm.toLengthVal(liVal)
+				if err != nil {
+					uZ()
+					return value.Undefined(), err
+				}
+				if e > sizeU16 {
+					e = sizeU16
+				}
+				if e == p {
+					uZ()
+					q = advanceStringIndexUTF16(vm.arena.ReadString(sVal.RefOffset()), q, unicodeMatching)
+					continue
+				}
+				curSrc := vm.arena.ReadString(sVal.RefOffset())
+				pB, _ := utf16ToByteOffset(curSrc, int(p))
+				qB, _ := utf16ToByteOffset(curSrc, int(q))
+				subOff, err := vm.allocString(curSrc[pB:qB])
+				if err != nil {
+					uZ()
+					return value.Undefined(), err
+				}
+				if _, err := vm.arrayPush(arrOff, value.StringRef(subOff)); err != nil {
+					uZ()
+					return value.Undefined(), err
+				}
+				arrLen++
+				if arrLen == lim {
+					uZ()
+					return value.ObjectRef(arrOff), nil
+				}
+				p = e
+
+				lenVal, err := vm.getPropertyAtom(z, vm.atoms.length)
+				if err != nil {
+					uZ()
+					return value.Undefined(), err
+				}
+				zLen, err := vm.toLengthVal(lenVal)
+				if err != nil {
+					uZ()
+					return value.Undefined(), err
+				}
+				numCaps := zLen - 1
+				if numCaps < 0 {
+					numCaps = 0
+				}
+				for i := int64(1); i <= numCaps; i++ {
+					capVal, err := vm.getElem(z, value.NumberOrInt32(float64(i)))
+					if err != nil {
+						uZ()
+						return value.Undefined(), err
+					}
+					uCap := vm.pinVal(&capVal)
+					_, err = vm.arrayPush(arrOff, capVal)
+					uCap()
+					if err != nil {
+						uZ()
+						return value.Undefined(), err
+					}
+					arrLen++
+					if arrLen == lim {
+						uZ()
+						return value.ObjectRef(arrOff), nil
+					}
+				}
+				uZ()
+				q = p
+			}
+
+			curSrc := vm.arena.ReadString(sVal.RefOffset())
+			pB, _ := utf16ToByteOffset(curSrc, int(p))
+			tailOff, err := vm.allocString(curSrc[pB:])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if _, err := vm.arrayPush(arrOff, value.StringRef(tailOff)); err != nil {
+				return value.Undefined(), err
+			}
+			return value.ObjectRef(arrOff), nil
+		})
+		uSym()
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(rp, symSplit, value.ObjectRef(splitFn), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
+	}
+
+	ctorOff, err := vm.registerNativeCtor("RegExp", 2, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		pat := ""
 		flags := ""
+		flagsUndefined := len(args) < 2 || args[1].IsUndefined()
 		if len(args) > 0 && !args[0].IsUndefined() {
+			uA0 := vm.pinVal(&args[0])
+			var uA1 func()
+			if len(args) > 1 {
+				uA1 = vm.pinVal(&args[1])
+			}
+			isRE, err := vm.isRegExpVal(args[0])
+			if err != nil {
+				if uA1 != nil {
+					uA1()
+				}
+				uA0()
+				return value.Undefined(), err
+			}
+			if isRE && !isNew && flagsUndefined {
+				ctorProp, err := vm.getPropertyAtom(args[0], vm.atoms.constructor)
+				if err != nil {
+					if uA1 != nil {
+						uA1()
+					}
+					uA0()
+					return value.Undefined(), err
+				}
+				if ctorProp.IsObject() && ctorProp.RefOffset() == vm.getWellKnown(wkRegExpCtor) {
+					ret := args[0]
+					if uA1 != nil {
+						uA1()
+					}
+					uA0()
+					return ret, nil
+				}
+			}
 			if args[0].IsObject() && (vm.arena.CellFlagsOf(args[0].RefOffset())&objFlagRegExp) != 0 {
 				sv, _ := vm.objectGetName(args[0].RefOffset(), slotRegexSource)
 				fv, _ := vm.objectGetName(args[0].RefOffset(), slotRegexFlags)
 				pat = vm.toStringNoAlloc(sv)
 				flags = vm.toStringNoAlloc(fv)
+			} else if isRE {
+				sv, err := vm.getPropertyAtom(args[0], vm.atoms.source)
+				if err != nil {
+					if uA1 != nil {
+						uA1()
+					}
+					uA0()
+					return value.Undefined(), err
+				}
+				if !sv.IsUndefined() {
+					pat, err = vm.toStringVal(sv)
+					if err != nil {
+						if uA1 != nil {
+							uA1()
+						}
+						uA0()
+						return value.Undefined(), err
+					}
+				}
+				if flagsUndefined {
+					fv, err := vm.getPropertyAtom(args[0], vm.atoms.flags)
+					if err != nil {
+						if uA1 != nil {
+							uA1()
+						}
+						uA0()
+						return value.Undefined(), err
+					}
+					if !fv.IsUndefined() {
+						flags, err = vm.toStringVal(fv)
+						if err != nil {
+							if uA1 != nil {
+								uA1()
+							}
+							uA0()
+							return value.Undefined(), err
+						}
+					}
+				}
 			} else {
-				pat = vm.toStringNoAlloc(args[0])
+				var err error
+				pat, err = vm.toStringVal(args[0])
+				if err != nil {
+					if uA1 != nil {
+						uA1()
+					}
+					uA0()
+					return value.Undefined(), err
+				}
 			}
+			if uA1 != nil {
+				uA1()
+			}
+			uA0()
 		}
-		if len(args) > 1 && !args[1].IsUndefined() {
-			flags = vm.toStringNoAlloc(args[1])
+		if !flagsUndefined {
+			var err error
+			flags, err = vm.toStringVal(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		return vm.newRegExpObject(pat, flags)
 	})
