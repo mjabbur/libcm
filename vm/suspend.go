@@ -48,6 +48,10 @@ type SuspendedFrame struct {
 	PromiseID     int32       // for SuspendAsync: returned Promise ID (-1 for generator)
 	InitialCall   bool        // true during initial synchronous invocation of an async fn
 	DelegatedIter value.Value // for SuspendGenerator in yield*: active delegated iterator
+	// for SuspendAsyncGenerator in yield*: the active delegated async iterator and
+	// the mode of the outer request currently being forwarded to it.
+	DelegatedAsyncIter value.Value
+	DelegateReqMode    genResumeMode
 }
 
 // clearState normalizes a completed SuspendedFrame into a reference-free tombstone,
@@ -63,6 +67,8 @@ func (sf *SuspendedFrame) clearState() {
 	sf.TryStack = nil
 	sf.Pending = nil
 	sf.DelegatedIter = value.Undefined()
+	sf.DelegatedAsyncIter = value.Undefined()
+	sf.DelegateReqMode = genResumeNext
 }
 
 // genYieldSignal is an internal sentinel returned by runLoop when OpYield or OpYieldStar suspends.
@@ -335,41 +341,50 @@ func (vm *VM) resumeAsyncFrame(sfID int32, state promiseState, val value.Value) 
 
 	_, err := vm.runLoop(stopDepth)
 	if err != nil {
-		if isFatalVMError(err) {
-			return err
-		}
-		if sf.Kind == SuspendAsyncGenerator {
-			var ysig genYieldSignal
-			if errors.As(err, &ysig) {
-				return vm.handleAsyncGenYield(sf, ysig.val)
-			}
-		}
-		var settled asyncSettledSignal
-		if errors.As(err, &settled) {
-			return nil
-		}
-		var sig jsThrowSignal
-		if errors.As(err, &sig) {
-			if sf.Kind == SuspendAsyncGenerator {
-				reqPID := sf.PromiseID
-				genObj := sf.DelegatedIter
-				sf.PromiseID = -1
-				sf.clearState()
-				uGen := vm.pinVal(&genObj)
-				if reqPID >= 0 {
-					vm.rejectPromise(reqPID, sig.val)
-				}
-				err := vm.drainAsyncGenQueueObj(genObj, sf)
-				uGen()
-				return err
-			}
-			sf.clearState()
-			vm.rejectPromise(sf.PromiseID, sig.val)
-			return nil
-		}
-		return err
+		return vm.handleAsyncResumeErr(sf, err)
 	}
 	return nil
+}
+
+// handleAsyncResumeErr routes errors and internal yield/throw signals raised
+// when resuming a suspended async or async-generator frame.
+func (vm *VM) handleAsyncResumeErr(sf *SuspendedFrame, err error) error {
+	if isFatalVMError(err) {
+		return err
+	}
+	if sf.Kind == SuspendAsyncGenerator {
+		var ysig genYieldSignal
+		if errors.As(err, &ysig) {
+			if ysig.isYieldStar {
+				return vm.startAsyncGenDelegateStep(sf, genResumeNext, value.Undefined())
+			}
+			return vm.handleAsyncGenYield(sf, ysig.val)
+		}
+	}
+	var settled asyncSettledSignal
+	if errors.As(err, &settled) {
+		return nil
+	}
+	var sig jsThrowSignal
+	if errors.As(err, &sig) {
+		if sf.Kind == SuspendAsyncGenerator {
+			reqPID := sf.PromiseID
+			genObj := sf.DelegatedIter
+			sf.PromiseID = -1
+			sf.clearState()
+			uGen := vm.pinVal(&genObj)
+			if reqPID >= 0 {
+				vm.rejectPromise(reqPID, sig.val)
+			}
+			err := vm.drainAsyncGenQueueObj(genObj, sf)
+			uGen()
+			return err
+		}
+		sf.clearState()
+		vm.rejectPromise(sf.PromiseID, sig.val)
+		return nil
+	}
+	return err
 }
 
 // ---- Generators (function* / yield / yield*) ----
@@ -404,18 +419,19 @@ func (vm *VM) startGeneratorCall(
 
 	sfID := int32(len(vm.suspended))
 	sf := &SuspendedFrame{
-		ID:            sfID,
-		Kind:          SuspendGenerator,
-		State:         SuspendStart,
-		ProtoID:       protoID,
-		ProtoBaseID:   protoBaseID,
-		ClosureOff:    closureOff,
-		ConstsOff:     constsOff,
-		ThisVal:       frame.thisVal,
-		PC:            0,
-		Locals:        frame.locals,
-		PromiseID:     -1,
-		DelegatedIter: value.Undefined(),
+		ID:                 sfID,
+		Kind:               SuspendGenerator,
+		State:              SuspendStart,
+		ProtoID:            protoID,
+		ProtoBaseID:        protoBaseID,
+		ClosureOff:         closureOff,
+		ConstsOff:          constsOff,
+		ThisVal:            frame.thisVal,
+		PC:                 0,
+		Locals:             frame.locals,
+		PromiseID:          -1,
+		DelegatedIter:      value.Undefined(),
+		DelegatedAsyncIter: value.Undefined(),
 	}
 	vm.suspended = append(vm.suspended, sf)
 
@@ -497,8 +513,20 @@ func (vm *VM) execYieldStar(iterable value.Value) error {
 		return vm.throwNewError("SyntaxError", "yield* is only valid in generator functions")
 	}
 	sf := vm.suspended[f.suspendID]
-	if sf.Kind != SuspendGenerator {
+	if sf.Kind != SuspendGenerator && sf.Kind != SuspendAsyncGenerator {
 		return vm.throwNewError("SyntaxError", "yield* is only valid in generator functions")
+	}
+
+	// Async generators delegate to an async iterator so every inner step can be awaited.
+	if sf.Kind == SuspendAsyncGenerator {
+		it, err := vm.createAsyncIterator(iterable)
+		if err != nil {
+			return err
+		}
+		sf.DelegatedAsyncIter = it
+		sf.DelegateReqMode = genResumeNext
+		vm.captureFrame(frameIdx, sf)
+		return genYieldSignal{isYieldStar: true}
 	}
 
 	it, err := vm.createIterator(iterable)
@@ -893,18 +921,19 @@ func (vm *VM) startAsyncGeneratorCall(
 
 	sfID := int32(len(vm.suspended))
 	sf := &SuspendedFrame{
-		ID:            sfID,
-		Kind:          SuspendAsyncGenerator,
-		State:         SuspendStart,
-		ProtoID:       protoID,
-		ProtoBaseID:   protoBaseID,
-		ClosureOff:    closureOff,
-		ConstsOff:     constsOff,
-		ThisVal:       frame.thisVal,
-		PC:            0,
-		Locals:        frame.locals,
-		PromiseID:     -1,
-		DelegatedIter: value.Undefined(),
+		ID:                 sfID,
+		Kind:               SuspendAsyncGenerator,
+		State:              SuspendStart,
+		ProtoID:            protoID,
+		ProtoBaseID:        protoBaseID,
+		ClosureOff:         closureOff,
+		ConstsOff:          constsOff,
+		ThisVal:            frame.thisVal,
+		PC:                 0,
+		Locals:             frame.locals,
+		PromiseID:          -1,
+		DelegatedIter:      value.Undefined(),
+		DelegatedAsyncIter: value.Undefined(),
 	}
 	vm.suspended = append(vm.suspended, sf)
 
@@ -1122,6 +1151,9 @@ func (vm *VM) runAsyncGenStep(sfID int32, mode genResumeMode, arg value.Value) e
 	}
 
 	// SuspendSuspended (resuming after a yield)
+	if sf.DelegatedAsyncIter.IsObject() {
+		return vm.startAsyncGenDelegateStep(sf, mode, arg)
+	}
 	stopDepth := len(vm.frames)
 	vm.restoreFrame(sf)
 	switch mode {
@@ -1154,6 +1186,9 @@ func (vm *VM) finishAsyncGenRunLoop(sf *SuspendedFrame, stopDepth int) error {
 	}
 	var ysig genYieldSignal
 	if errors.As(err, &ysig) {
+		if ysig.isYieldStar {
+			return vm.startAsyncGenDelegateStep(sf, genResumeNext, value.Undefined())
+		}
 		return vm.handleAsyncGenYield(sf, ysig.val)
 	}
 	var settled asyncSettledSignal
@@ -1220,6 +1255,164 @@ func (vm *VM) finishAsyncGenYield(sfID int32, reqPID int32, state promiseState, 
 	}
 	sf.PromiseID = -1
 	return vm.drainAsyncGenQueueObj(sf.DelegatedIter, sf)
+}
+
+// ---- Async generator yield* Delegation ----
+
+// startAsyncGenDelegateStep forwards one outer request (next/return/throw) to the
+// async iterator an async generator is delegating to and awaits the inner result.
+func (vm *VM) startAsyncGenDelegateStep(sf *SuspendedFrame, mode genResumeMode, arg value.Value) error {
+	stepVal, err := vm.asyncDelegateStep(sf.DelegatedAsyncIter, mode, arg)
+	if err != nil {
+		return vm.rethrowIntoAsyncGen(sf, err)
+	}
+	uStep := vm.pinVal(&stepVal)
+	defer uStep()
+
+	stepPID, _, err := vm.promiseResolveValue(stepVal)
+	if err != nil {
+		return err
+	}
+	// A pending .return() stays in force until the inner iterator finishes, even if
+	// its .return() yielded an intermediate value to the consumer.
+	if mode != genResumeNext || sf.DelegateReqMode != genResumeReturn {
+		sf.DelegateReqMode = mode
+	}
+	vm.attachReaction(stepPID, promiseReaction{
+		kind:         reactAsyncGenDelegate,
+		asyncFrameID: sf.ID,
+	})
+	return nil
+}
+
+// asyncDelegateStep invokes the delegated iterator method selected by mode. A
+// missing .return()/.throw() is reported the way IteratorClose requires: .return()
+// completes the delegation with the request value, .throw() throws a TypeError.
+func (vm *VM) asyncDelegateStep(iter value.Value, mode genResumeMode, arg value.Value) (value.Value, error) {
+	uIter := vm.pinVal(&iter)
+	defer uIter()
+	uArg := vm.pinVal(&arg)
+	defer uArg()
+
+	// Sync iterables are wrapped by createAsyncIterator as iterKindAsyncFromSync
+	// internal iterators, whose single step entry point is asyncIterNext.
+	if mode == genResumeNext && vm.isAsyncFromSyncIter(iter) {
+		return vm.asyncIterNext(iter)
+	}
+
+	name := "next"
+	switch mode {
+	case genResumeReturn:
+		name = "return"
+	case genResumeThrow:
+		name = "throw"
+	}
+	atom, err := vm.internString(name)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	method, err := vm.getPropertyAtom(iter, atom)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if mode == genResumeNext || (!method.IsUndefined() && !method.IsNull()) {
+		if !vm.isCallable(method) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Async iterator method is not a function")
+		}
+		var callArgs []value.Value
+		if mode != genResumeNext || !arg.IsUndefined() {
+			callArgs = []value.Value{arg}
+		}
+		return vm.callValue(method, iter, callArgs)
+	}
+	if mode == genResumeReturn {
+		resObj, err := vm.makeIterResult(arg, true)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		_, pVal, err := vm.promiseResolveValue(resObj)
+		return pVal, err
+	}
+	return value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
+}
+
+func (vm *VM) isAsyncFromSyncIter(v value.Value) bool {
+	if !v.IsObject() {
+		return false
+	}
+	off := v.RefOffset()
+	if vm.arena.CellKindOf(off) != arena.KindObject || (vm.arena.CellFlagsOf(off)&objFlagIter) == 0 {
+		return false
+	}
+	kv, ok := vm.objectGetName(off, slotIterKind)
+	return ok && kv.IsInt32() && kv.AsInt32() == iterKindAsyncFromSync
+}
+
+// finishAsyncGenDelegate continues yield* delegation once the awaited inner step settles.
+func (vm *VM) finishAsyncGenDelegate(sfID int32, state promiseState, val value.Value) error {
+	if int(sfID) < 0 || int(sfID) >= len(vm.suspended) || vm.suspended[sfID] == nil {
+		return nil
+	}
+	sf := vm.suspended[sfID]
+	if sf.Kind != SuspendAsyncGenerator || sf.State != SuspendSuspended {
+		return nil
+	}
+	uVal := vm.pinVal(&val)
+	defer uVal()
+
+	if state == promiseRejected {
+		return vm.throwIntoAsyncGen(sf, val)
+	}
+	if !val.IsObject() {
+		errVal, err := vm.newErrorObject("TypeError", "Iterator result is not an object")
+		if err != nil {
+			return err
+		}
+		return vm.throwIntoAsyncGen(sf, errVal)
+	}
+	doneVal, err := vm.getProp(val, "done")
+	if err != nil {
+		return vm.rethrowIntoAsyncGen(sf, err)
+	}
+	isDone := vm.isTruthy(doneVal)
+	resVal, err := vm.getProp(val, "value")
+	if err != nil {
+		return vm.rethrowIntoAsyncGen(sf, err)
+	}
+	if isDone {
+		mode := genResumeNext
+		if sf.DelegateReqMode == genResumeReturn {
+			mode = genResumeReturn
+		}
+		sf.DelegatedAsyncIter = value.Undefined()
+		sf.DelegateReqMode = genResumeNext
+		return vm.runAsyncGenStep(sf.ID, mode, resVal)
+	}
+	// Hand the inner value to the consumer; the next request resumes delegation.
+	return vm.handleAsyncGenYield(sf, resVal)
+}
+
+// throwIntoAsyncGen ends yield* delegation and throws val inside the suspended frame.
+func (vm *VM) throwIntoAsyncGen(sf *SuspendedFrame, val value.Value) error {
+	sf.DelegatedAsyncIter = value.Undefined()
+	sf.DelegateReqMode = genResumeNext
+	return vm.runAsyncGenStep(sf.ID, genResumeThrow, val)
+}
+
+// rethrowIntoAsyncGen routes an error raised while reading the inner iterator
+// result into the suspended frame, preserving fatal VM errors.
+func (vm *VM) rethrowIntoAsyncGen(sf *SuspendedFrame, err error) error {
+	if err == nil {
+		return nil
+	}
+	if isFatalVMError(err) {
+		return err
+	}
+	var sig jsThrowSignal
+	if errors.As(err, &sig) {
+		return vm.throwIntoAsyncGen(sf, sig.val)
+	}
+	return err
 }
 
 func (vm *VM) initAsyncGeneratorStdlib() error {

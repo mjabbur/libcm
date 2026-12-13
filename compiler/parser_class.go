@@ -675,19 +675,22 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 		if isMethod {
 			if isPrivate {
 				privVar := ctx.privNames[propName]
+				// Private methods & accessors are installed during instance/static initialization.
+				targetFn := instInitFn
+				if isStatic {
+					// Ensure <initStatic> exists BEFORE compiling the method body:
+					// parseFuncBodyEx appends the method at fnIdx, and the truncation
+					// below (ChildFuncs[:fnIdx]) must not wipe out <initStatic>.
+					if err := ensureStaticInit(); err != nil {
+						return err
+					}
+					targetFn = staticInitFn
+				}
 				p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
 				fnIdx, err := p.parseFuncBodyEx(propName, isAsync, isGen, false, true)
 				p.popSuperCtx()
 				if err != nil {
 					return err
-				}
-				// Private methods & accessors are installed during instance/static initialization.
-				targetFn := instInitFn
-				if isStatic {
-					if err := ensureStaticInit(); err != nil {
-						return err
-					}
-					targetFn = staticInitFn
 				}
 				// Re-attach compiled method closure onto targetFn.ChildFuncs so targetFn can OpNewClosure it!
 				methodProto := p.fn.ChildFuncs[fnIdx]

@@ -3,6 +3,7 @@ package vm
 import (
 	"math"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/value"
 )
@@ -443,5 +444,29 @@ func (vm *VM) initFunctionProto() error {
 	}); err != nil {
 		return err
 	}
-	return nil
+
+	// Global `Function` constructor. Dynamic code construction is excluded from
+	// the fail-closed cut-list, so every call returns ErrUnsupportedSyntax: guest
+	// strings are never compiled or evaluated, even through an indirect alias.
+	ctorOff, err := vm.registerNative("Function", func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		return value.Undefined(), libcm.ErrUnsupportedSyntax
+	})
+	if err != nil {
+		return err
+	}
+	uCtor := vm.pinOff(&ctorOff)
+	defer uCtor()
+
+	if err := vm.objectDefineProp(ctorOff, vm.atoms.prototype, value.ObjectRef(fp), arena.PropFlagLive); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(fp, vm.atoms.constructor, value.ObjectRef(ctorOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(ctorOff, vm.atoms.length, value.Int32(1), arena.PropFlagLive); err != nil {
+		return err
+	}
+	vm.arena.SetCellFlags(ctorOff, vm.arena.CellFlagsOf(ctorOff)|objFlagFrozen)
+
+	return vm.objectSetName(vm.arena.GetRoot(arena.RootGlobalObject), "Function", value.ObjectRef(ctorOff))
 }

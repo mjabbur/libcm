@@ -29,6 +29,7 @@ const (
 	reactAny
 	reactAsyncFromSync
 	reactAsyncGenYield
+	reactAsyncGenDelegate
 )
 
 type promiseCombinator struct {
@@ -743,6 +744,9 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 
 	case reactAsyncGenYield:
 		return vm.finishAsyncGenYield(r.asyncFrameID, r.childPID, state, val)
+
+	case reactAsyncGenDelegate:
+		return vm.finishAsyncGenDelegate(r.asyncFrameID, state, val)
 	}
 	return nil
 }

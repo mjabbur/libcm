@@ -1016,12 +1016,14 @@ func (vm *VM) collectGC() {
 			if sf.Kind == SuspendAsyncGenerator || sf.DelegatedIter.IsRef() {
 				addVal(sf.DelegatedIter)
 			}
+			addVal(sf.DelegatedAsyncIter)
 			continue
 		}
 		addOff(sf.ClosureOff)
 		addOff(sf.ConstsOff)
 		addVal(sf.ThisVal)
 		addVal(sf.DelegatedIter)
+		addVal(sf.DelegatedAsyncIter)
 		for _, lv := range sf.Locals {
 			addVal(lv)
 		}
@@ -1150,6 +1152,7 @@ func (vm *VM) collectGC() {
 				if sf.Kind == SuspendAsyncGenerator || sf.DelegatedIter.IsRef() {
 					sf.DelegatedIter = remapVal(sf.DelegatedIter)
 				}
+				sf.DelegatedAsyncIter = remapVal(sf.DelegatedAsyncIter)
 				continue
 			}
 			if sf.ClosureOff != arena.NullOffset {
@@ -1160,6 +1163,7 @@ func (vm *VM) collectGC() {
 			}
 			sf.ThisVal = remapVal(sf.ThisVal)
 			sf.DelegatedIter = remapVal(sf.DelegatedIter)
+			sf.DelegatedAsyncIter = remapVal(sf.DelegatedAsyncIter)
 			for j := range sf.Locals {
 				sf.Locals[j] = remapVal(sf.Locals[j])
 			}

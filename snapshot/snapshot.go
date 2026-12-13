@@ -17,7 +17,7 @@ import (
 
 const (
 	// FormatVersion is the current binary snapshot wire format version.
-	FormatVersion uint32 = 2
+	FormatVersion uint32 = 3
 
 	headerSize   = 8 + 4 + 4 // magic(8) + version(4) + payloadLen(4)
 	checksumSize = 32        // trailing SHA-256
@@ -184,6 +184,8 @@ func EncodeState(st *vm.SnapshotState) ([]byte, error) {
 		w.writeI32(sf.PromiseID)
 		w.writeBool(sf.InitialCall)
 		w.writeU64(uint64(sf.DelegatedIter))
+		w.writeU64(uint64(sf.DelegatedAsyncIter))
+		w.writeU8(sf.DelegateReqMode)
 	}
 
 	// 7. Pending async host calls.
@@ -566,6 +568,14 @@ func Decode(data []byte) (*EncodedSnapshot, error) {
 				return nil, err
 			}
 			sf.DelegatedIter = value.Value(delU64)
+			delAsyncU64, err := r.readU64()
+			if err != nil {
+				return nil, err
+			}
+			sf.DelegatedAsyncIter = value.Value(delAsyncU64)
+			if sf.DelegateReqMode, err = r.readU8(); err != nil {
+				return nil, err
+			}
 		}
 	}
 

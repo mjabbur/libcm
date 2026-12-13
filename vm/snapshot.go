@@ -89,6 +89,9 @@ type SuspendedFrameSnapshot struct {
 	PromiseID     int32
 	InitialCall   bool
 	DelegatedIter value.Value
+	// Async generator yield* delegation state.
+	DelegatedAsyncIter value.Value
+	DelegateReqMode    uint8
 }
 
 // PendingHostCallSnapshot captures an in-flight async host call awaiting host resolution.
@@ -269,19 +272,21 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 			continue
 		}
 		sfs := SuspendedFrameSnapshot{
-			Present:       true,
-			ID:            sf.ID,
-			Kind:          uint8(sf.Kind),
-			State:         uint8(sf.State),
-			ProtoID:       sf.ProtoID,
-			ProtoBaseID:   sf.ProtoBaseID,
-			ClosureOff:    sf.ClosureOff,
-			ConstsOff:     sf.ConstsOff,
-			ThisVal:       sf.ThisVal,
-			PC:            int32(sf.PC),
-			PromiseID:     sf.PromiseID,
-			InitialCall:   sf.InitialCall,
-			DelegatedIter: sf.DelegatedIter,
+			Present:            true,
+			ID:                 sf.ID,
+			Kind:               uint8(sf.Kind),
+			State:              uint8(sf.State),
+			ProtoID:            sf.ProtoID,
+			ProtoBaseID:        sf.ProtoBaseID,
+			ClosureOff:         sf.ClosureOff,
+			ConstsOff:          sf.ConstsOff,
+			ThisVal:            sf.ThisVal,
+			PC:                 int32(sf.PC),
+			PromiseID:          sf.PromiseID,
+			InitialCall:        sf.InitialCall,
+			DelegatedIter:      sf.DelegatedIter,
+			DelegatedAsyncIter: sf.DelegatedAsyncIter,
+			DelegateReqMode:    uint8(sf.DelegateReqMode),
 		}
 		if len(sf.Locals) > 0 {
 			sfs.Locals = make([]value.Value, len(sf.Locals))
@@ -677,8 +682,11 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			return fmt.Errorf("%w: suspended[%d] protoBaseID %d inconsistent with protoID %d",
 				libcm.ErrSnapshotCorrupt, i, sfs.ProtoBaseID, sfs.ProtoID)
 		}
-		if !validValRef(sfs.ThisVal) || !validValRef(sfs.DelegatedIter) {
+		if !validValRef(sfs.ThisVal) || !validValRef(sfs.DelegatedIter) || !validValRef(sfs.DelegatedAsyncIter) {
 			return fmt.Errorf("%w: suspended[%d] invalid ThisVal/DelegatedIter reference", libcm.ErrSnapshotCorrupt, i)
+		}
+		if sfs.DelegateReqMode > uint8(genResumeThrow) {
+			return fmt.Errorf("%w: suspended[%d] invalid delegate request mode %d", libcm.ErrSnapshotCorrupt, i, sfs.DelegateReqMode)
 		}
 		if sfs.State != uint8(SuspendCompleted) {
 			if sfs.PC < 0 || int(sfs.PC) > len(proto.Code) {
@@ -719,18 +727,20 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			}
 		}
 		sf := &SuspendedFrame{
-			ID:            sfs.ID,
-			Kind:          SuspendKind(sfs.Kind),
-			State:         SuspendState(sfs.State),
-			ProtoID:       sfs.ProtoID,
-			ProtoBaseID:   sfs.ProtoBaseID,
-			ClosureOff:    sfs.ClosureOff,
-			ConstsOff:     sfs.ConstsOff,
-			ThisVal:       sfs.ThisVal,
-			PC:            int(sfs.PC),
-			PromiseID:     sfs.PromiseID,
-			InitialCall:   sfs.InitialCall,
-			DelegatedIter: sfs.DelegatedIter,
+			ID:                 sfs.ID,
+			Kind:               SuspendKind(sfs.Kind),
+			State:              SuspendState(sfs.State),
+			ProtoID:            sfs.ProtoID,
+			ProtoBaseID:        sfs.ProtoBaseID,
+			ClosureOff:         sfs.ClosureOff,
+			ConstsOff:          sfs.ConstsOff,
+			ThisVal:            sfs.ThisVal,
+			PC:                 int(sfs.PC),
+			PromiseID:          sfs.PromiseID,
+			InitialCall:        sfs.InitialCall,
+			DelegatedIter:      sfs.DelegatedIter,
+			DelegatedAsyncIter: sfs.DelegatedAsyncIter,
+			DelegateReqMode:    genResumeMode(sfs.DelegateReqMode),
 		}
 		if len(sfs.Locals) > 0 {
 			sf.Locals = make([]value.Value, len(sfs.Locals))

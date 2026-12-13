@@ -651,10 +651,32 @@ func (a *Arena) allocPropTable(capacity uint32) (uint32, error) {
 }
 
 func (a *Arena) propTableFieldOff(objOff uint32) uint32 {
-	if a.CellKindOf(objOff) == KindClosure {
-		return objOff + clPropTableOff
+	if objOff == NullOffset {
+		return NullOffset
 	}
-	return objOff + objPropTableOff
+	switch a.CellKindOf(objOff) {
+	case KindObject:
+		return objOff + objPropTableOff
+	case KindClosure:
+		return objOff + clPropTableOff
+	default:
+		return NullOffset
+	}
+}
+
+// propTableOff returns the property-table offset for a cell that has one.
+// Cell layouts are unioned in the same arena, so callers must only read the
+// property-table field from kinds that actually contain it.
+func (a *Arena) propTableOff(objOff uint32) uint32 {
+	fieldOff := a.propTableFieldOff(objOff)
+	if fieldOff == NullOffset {
+		return NullOffset
+	}
+	ptOff := a.getU32(fieldOff)
+	if ptOff == NullOffset || a.CellKindOf(ptOff) != KindPropTable {
+		return NullOffset
+	}
+	return ptOff
 }
 
 func (a *Arena) propKeyHash(keyOff uint32) uint32 {
@@ -738,7 +760,7 @@ func (a *Arena) nextPropOrder(tableOff uint32) (uint32, error) {
 
 // ObjectCount returns the number of own properties stored on a KindObject or KindClosure cell.
 func (a *Arena) ObjectCount(objOff uint32) uint32 {
-	tableOff := a.getU32(a.propTableFieldOff(objOff))
+	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
 		return 0
 	}
@@ -755,7 +777,7 @@ func (a *Arena) ObjectGet(objOff, keyAtom uint32) (value.Value, bool) {
 // ObjectGetEntry looks up own property keyAtom on objOff and returns its value,
 // low-8-bit property descriptor flags, and whether it was found.
 func (a *Arena) ObjectGetEntry(objOff, keyAtom uint32) (value.Value, uint32, bool) {
-	tableOff := a.getU32(a.propTableFieldOff(objOff))
+	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
 		return value.Undefined(), 0, false
 	}
@@ -769,7 +791,7 @@ func (a *Arena) ObjectGetEntry(objOff, keyAtom uint32) (value.Value, uint32, boo
 
 // ObjectHas reports whether objOff has an own property matching keyAtom.
 func (a *Arena) ObjectHas(objOff, keyAtom uint32) bool {
-	tableOff := a.getU32(a.propTableFieldOff(objOff))
+	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
 		return false
 	}
@@ -793,6 +815,9 @@ func (a *Arena) ObjectDefineProp(objOff, keyAtom uint32, val value.Value, flags 
 
 func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags uint32, updateFlags bool) error {
 	ptField := a.propTableFieldOff(objOff)
+	if ptField == NullOffset {
+		return libcm.ErrUnsupportedSyntax
+	}
 	tableOff := a.getU32(ptField)
 	if tableOff == NullOffset {
 		var err error
@@ -875,7 +900,7 @@ func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags
 // ObjectDelete removes own property keyAtom from objOff using backward-shift
 // linear-probe deletion (zero tombstones). Returns true if the property existed.
 func (a *Arena) ObjectDelete(objOff, keyAtom uint32) bool {
-	tableOff := a.getU32(a.propTableFieldOff(objOff))
+	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
 		return false
 	}
@@ -908,7 +933,7 @@ func (a *Arena) ObjectDelete(objOff, keyAtom uint32) bool {
 }
 
 func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bool, skipPrivate bool) []uint32 {
-	tableOff := a.getU32(a.propTableFieldOff(objOff))
+	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
 		return nil
 	}

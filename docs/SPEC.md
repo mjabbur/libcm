@@ -36,15 +36,15 @@ Audit of the current `octo` stack (`repos/libagent/codemode/js`, `repos/libagent
 5. **First-Class `libcodemode` Compatibility & Native Go Bridge:** Direct Go `any`/JSON <-> Arena materialization (zero double-JSON overhead) and ability to run `libcodemode`'s 35+7 helpers cleanly (either via Go host ops + JS prelude or direct native Go leaf ops).
 6. **Strict Security & Determinism by Construction:** Always strict mode; zero ambient authority (no FS, network, wall-clock, or PRNG unless injected by host); immutable frozen globals/intrinsics.
 
-### Non-Goals (Explicit Fail-Closed Cut-List for `libcm` v1)
-Every omitted construct fails closed at parse or runtime with a clear `SyntaxError` / `TypeError` — never silently misbehaving:
-- **No `eval`, `new Function`, `with`, sloppy mode.**
-- **No `Proxy`, `Reflect` (traps), `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`.**
-- **No `SharedArrayBuffer`, `Atomics`, `Intl`, `Temporal`, `BigInt` (`1n`), `TypedArray`/`ArrayBuffer`/`DataView`** (binary blobs pass as opaque `HostRef` handles).
-- **No ES `import`/`export` module loader or dynamic `import()`** (only `import type` erased by TS skipper).
-- **No `decorators`, `using`/`await using`, `async function*` (`for await`), `Symbol.species`/`Symbol.unscopables`.**
-- **No `djs-bgen` transpiler or duplicate `run_hot` interpreter loop:** Re-entrant builtins (`Array.prototype.map`, `Promise.all`, etc.) are written in a compact JS prelude compiled into the base image calling Go `@leaf` intrinsics.
-- **No custom backtracking JS RegExp VM in v1:** Use Go stdlib `regexp` (RE2 — linear-time, ReDoS-immune!) with LRU cache and fail-closed rejection of unsupported JS-only regex features (`\1` backreferences, lookaround `(?=...)`/`(?<=...)`).
+### Non-Goals (Explicit Fail-Closed Cut-List)
+Every omitted construct fails closed at parse or runtime with `ErrUnsupportedSyntax` / a clear `SyntaxError` or `TypeError` — never silently misbehaving:
+- **No `eval`, `new Function`, `with`, or sloppy mode (`noStrict`).** Global `Function` exists only as a frozen fail-closed stub returning `ErrUnsupportedSyntax`.
+- **No Annex B** legacy browser semantics.
+- **No `SharedArrayBuffer`, `Atomics`, `Intl`, or `Temporal`.**
+- **No Node/browser I/O APIs** (zero ambient filesystem, network, timer, or process APIs; only host-injected capabilities and `Config.ModuleResolver` when configured).
+- **No `decorators`, `using`/`await using`, `Symbol.species`, or `Symbol.unscopables`.**
+- **No `djs-bgen` transpiler or duplicate `run_hot` interpreter loop:** Re-entrant builtins (`Array.prototype.map`, `Promise.all`, etc.) are compiled into the prebuilt base image calling Go `@leaf` intrinsics (`vm/stdlib*.go`).
+- **No custom backtracking JS RegExp VM:** Uses Go stdlib `regexp` (RE2 — linear-time, ReDoS-immune) with LRU cache and fail-closed rejection of unsupported JS-only regex features (`\1` backreferences, lookaround `(?=...)`/`(?<=...)`, named groups, `/v` flag).
 
 ---
 
@@ -62,7 +62,7 @@ flowchart LR
     Arena -->|"Idle-Point Snapshot"| Snap["Durable Snapshot Codec (JSON/Binary)"]
 ```
 
-### 3.1 Arena & Value Representation (`pkg/arena`, `pkg/value`)
+### 3.1 Arena & Value Representation (`arena/`, `value/`)
 - **64-bit NaN-boxed `Value` (`uint64`):**
   - Canonical IEEE-754 `float64` for numbers; upper 16 bits `0xFFF8` for immediate tags (`undefined`, `null`, `bool`, `int32`, `hole`, `tdz`) and traced `uint32` arena handles (`string`, `object`, `host_ref`, `internal`).
 - **8-byte Cell Header:** `[kind uint8, gcBits uint8, flags uint16, size uint32]`.
@@ -71,31 +71,32 @@ flowchart LR
 - **Safepoint-Only Mark-Compact GC:** Allocation bump-allocates and sets `gcPending` on threshold; collection runs only at instruction/frame safepoints using a 4-pass in-place sliding mark-compact collector (single generation in v1; immutable base-image prefix skipped).
 - **Hard `memoryLimit`:** Enforced on every arena growth; triggers one GC + retry; if still exceeded, aborts immediately with `ErrOutOfMemory` (never catchable in JS).
 
-### 3.2 Language Subset & Compiler (`pkg/compiler`)
+### 3.2 Language Subset & Compiler (`compiler/`)
 - **Single-pass recursive-descent parser + lexer checkpoint/rewind** (no AST) emitting compact stack bytecode, followed by a deferred variable/closure resolver (`BoxCell` upvalues, TDZ checks).
-- **Supported JS/TS subset (calibrated to agent scripts + `libcodemode`):**
-  - Declarations & control flow: `const`, `let`, `var`, `if`/`else`, `for`, `for..of`, `for..in`, `while`, `do..while`, `switch`, `break`, `continue`, `return`, `try`/`catch`/`finally`, `throw`.
-  - Functions & coroutines: `function`, arrow `=>`, default params, rest/spread (`...`), destructuring (`{a, b}`, `[x, y]`), `async`/`await`, `Promise.all`/`race`/`resolve`/`reject`, plus `function*`/`yield`/`yield*` (for unmodified `libcodemode` coroutine IR).
-  - Modern ergonomic syntax LLMs write constantly: template literals `` `${x}` ``, optional chaining `?.`, nullish coalescing `??`, logical assignment (`||=`, `&&=`, `??=`), computed property names, shorthand properties.
+- **Supported JS/TS subset (calibrated to agent scripts, `libcodemode`, and Phases A1–A3):**
+  - Declarations & control flow: `const`, `let`, `var`, `if`/`else`, `for`, `for..of`, `for..in`, `for await..of`, `while`, `do..while`, `switch`, `break`, `continue`, `return`, `try`/`catch`/`finally`, `throw`.
+  - Functions, classes & coroutines: `function`, arrow `=>`, `class`/`extends`/`super` (private/static fields & methods, getters/setters), default params, rest/spread (`...`), destructuring (`{a, b}`, `[x, y]`), `async`/`await`, `Promise.all`/`race`/`resolve`/`reject`, `function*`/`yield`/`yield*`, and `async function*`.
+  - ES Modules (Phase A3): static `import`/`export` and dynamic `import()`, resolved exclusively through a host-supplied `Config.ModuleResolver` (failing closed when unset).
+  - Modern ergonomic syntax LLMs write constantly: template literals `` `${x}` ``, optional chaining `?.`, nullish coalescing `??`, logical assignment (`||=`, `&&=`, `??=`), `BigInt` literals (`1n`), computed property names, shorthand properties.
   - TS type erasure: `: Type`, generics `<T>`, `as Type`, `satisfies Type`, non-null `!`, `interface`, `type`, `import type`.
 
-### 3.3 Stackless VM, Host Bridge & Snapshots (`pkg/vm`, `pkg/host`, `pkg/snapshot`)
+### 3.3 Stackless VM, Host Bridge & Snapshots (`vm/`, `host/`, `snapshot/`)
 - **Arena Call Frames:** `[callee, this, args..., 6-Value header (prevBP, prevHP, retPC, argc, flags/continuation, newTarget), locals..., operand stack]`.
 - **Continuation Tags:** `PushResult`, `DiscardResult`, `Replace(slot)`, `Retry(slot)` for re-entrant calls into prelude builtins without Go stack recursion.
-- **Host Integration (`pkg/host`):**
+- **Host Integration (`host/`):**
   - Direct `GoToValue(arena, any)` and `ValueToGo(arena, val, limits)` with strict depth/node/byte budgets.
   - Sync host calls (`StatusHostCall`) and async host calls (`StatusIdle` + pending call table + `Promise` resolution).
   - Prebuilt base image (`Image`) cached in Go memory so `Instance` creation is a single `copy()` (~tens of microseconds).
-- **Idle-Point Snapshots (`pkg/snapshot`):**
+- **Idle-Point Snapshots (`snapshot/`):**
   - Export/import at `StatusIdle` (no active stack frames or pending microtasks; only heap objects, suspended `async` frames, closures, and open `HostCall` records).
   - Named intrinsic/host-fn registry + script source hash verification on restore.
 
-### 3.4 Built-in Stdlib & `libcodemode` Alignment (`pkg/stdlib`, `pkg/libops`)
+### 3.4 Built-in Stdlib & `libcodemode` Alignment (`vm/stdlib*.go`, `libops/`)
 - **Core JS stdlib (Go `@leaf` intrinsics + JS prelude):**
-  - `Object` (`keys`, `values`, `entries`, `fromEntries`, `assign`, `hasOwn`, `freeze`, `isFrozen`, `getOwnPropertyDescriptor`, `getPrototypeOf`)
+  - `Object` (`keys`, `values`, `entries`, `fromEntries`, `assign`, `hasOwn`, `freeze`, `isFrozen`, `defineProperty`, `getOwnPropertyDescriptor`, `getPrototypeOf`, `setPrototypeOf`, `create`, etc.)
   - `Array` (`isArray`, `from`, `of`, `push`, `pop`, `shift`, `unshift`, `slice`, `splice`, `concat`, `join`, `indexOf`, `includes`, `find`, `findIndex`, `filter`, `map`, `reduce`, `some`, `every`, `forEach`, `sort`, `reverse`, `flat`, `flatMap`)
   - `String` (`length`, `slice`, `substring`, `split`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `startsWith`, `endsWith`, `includes`, `indexOf`, `lastIndexOf`, `replace`, `replaceAll`, `match`, `matchAll`, `padStart`, `padEnd`, `repeat` [capped], `charCodeAt`, `codePointAt`, `fromCharCode`)
-  - `Number`, `Math`, `Boolean`, `JSON` (`parse`, `stringify`), `Error`/`TypeError`/`RangeError`/`SyntaxError`, `Map`, `Set`, `Promise`, `Date` (host-seeded clock only), `RegExp` (Go RE2 wrapper).
+  - `Number`, `BigInt`, `Math`, `Boolean`, `Symbol`, `JSON` (`parse`, `stringify`), `Error`/`TypeError`/`RangeError`/`SyntaxError`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Proxy`, `Reflect`, `ArrayBuffer`, `DataView`, `TypedArray`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `Promise`, `Date` (host-seeded clock only), `RegExp` (Go RE2 wrapper), and frozen fail-closed `Function` stub.
 - **Built-in `lib.*` Codemode Prelude (aligned with `libcodemode`):**
   - Pure context-reduction helpers (`truncate`, `headTail`, `numberLines`, `groupBy`, `pick`, `dedupe`, `compact`) compiled directly into the base image.
   - Adapter contract matching `createLibWithOps(ops)` (`read`, `range`, `list`, `search`, `run`, `git.*`, `rw.*`) so `libagent/codemode` can expose all 35 `lib.*` helpers behind existing sandbox/readonly/audit boundaries.
@@ -118,10 +119,11 @@ Each phase is self-contained, independently testable (`go test -race ./...`), an
 |---|---|---|---|
 | **Phase 0: Scaffolding & Oracle Harness** | `repos/libcm` Go module (`go.mod`, `CGO_ENABLED=0`), package layout, test oracle runner (`testdata/` corpus of real agent codemode scripts + `libcodemode` tests). | `go.mod`, `internal/oracle`, initial benchmark harness (`goja` vs `libcm`). | `go vet`, `go test -race`, deterministic CI baseline. |
 | **Phase 1: Arena, Values & Mark-Compact GC** | Contiguous `[]byte` arena, 64-bit NaN-boxed `Value`, cell headers, flat strings, `Atom` table, dense arrays, `PropTable` objects, 4-pass sliding mark-compact GC, hard `memoryLimit` (`ErrOutOfMemory`). | `arena/`, `value/`, `gc/`. | GC stress tests (collect every allocation safepoint), OOM boundary tests, zero Go heap leaks. |
-| **Phase 2: Compiler & TS Type Eraser** | Single-pass lexer with checkpoint/rewind, strict JS parser + TS type-skipper (`: Type`, `<T>`, `as`, `satisfies`, `interface`, `type`, `import type`), stack bytecode emitter, deferred var/upvalue resolver, fail-closed rejection of excluded features (`eval`, `Proxy`, `with`, `BigInt`, etc.). | `compiler/` (`lexer`, `ts`, `parser`, `resolve`, `bytecode`). | Golden bytecode/disasm tests + TS erasure oracle tests + negative fail-closed tests. |
-| **Phase 3: Stackless VM, Fuel & Core Stdlib** | Iterative trampoline (`step`), arena frames, `Continuation` tags, fuel metering (`OutOfFuel`), exceptions/`try`/`catch`/`finally`, closures, JS prelude + Go `@leaf` intrinsics (`Object`, `Array`, `String`, `JSON`, `Math`, `Map`, `Set`, Go RE2 `RegExp`, `Error`), base image `memcpy` cloning. | `vm/`, `stdlib/`, `prelude/`. | Differential oracle tests against QuickJS/Node + `--fuel-slice` determinism tests + benchmark vs `goja`. |
-| **Phase 4: `async`/`await`, Coroutines, Host Bridge & `libcodemode`** | Suspended `async` & `function*`/`yield`/`yield*` frames, microtask queue, `Promise` + `Promise.all`, sync/async Go host bridge (`GoToValue`/`ValueToGo`), deadlock detection, and full 35+7 `lib.*` test suite running inside `libcm`. | `host/`, `promise/`, `libops/`. | Run real `libcodemode` helper suite + agent codemode corpus inside `libcm`; compare latency/allocs/peak RSS against `goja`. |
-| **Phase 5: Idle-Point Durable Snapshots** | Snapshot serializer/deserializer at `StatusIdle` (heap + suspended `async` frames + pending `HostCall` table + named host-fn bindings + script hash check). | `snapshot/`. | Suspend-at-every-idle-point round-trip tests (serialize -> fresh `Instance` -> resume -> identical result). |
+| **Phase 2: Compiler & TS Type Eraser** | Single-pass lexer with checkpoint/rewind, strict JS parser + TS type-skipper (`: Type`, `<T>`, `as`, `satisfies`, `interface`, `type`, `import type`), stack bytecode emitter, deferred var/upvalue resolver, fail-closed rejection of excluded features (`eval`, `new Function`, `with`, etc.). | `compiler/` (`lexer`, `ts`, `parser`, `resolve`, `bytecode`). | Golden bytecode/disasm tests + TS erasure oracle tests + negative fail-closed tests. |
+| **Phase 3: Stackless VM, Fuel & Core Stdlib** | Iterative trampoline (`step`), arena frames, `Continuation` tags, fuel metering (`OutOfFuel`), exceptions/`try`/`catch`/`finally`, closures, JS prelude + Go `@leaf` intrinsics (`Object`, `Array`, `String`, `JSON`, `Math`, `Map`, `Set`, Go RE2 `RegExp`, `Error`), base image `memcpy` cloning. | `vm/` (`vm.go`, `step.go`, `ops.go`, `stdlib*.go`). | Differential oracle tests against QuickJS/Node + `--fuel-slice` determinism tests + benchmark vs `goja`. |
+| **Phase 4: `async`/`await`, Coroutines, Host Bridge & `libcodemode`** | Suspended `async` & `function*`/`yield`/`yield*` frames, microtask queue, `Promise` + `Promise.all`, sync/async Go host bridge (`GoToValue`/`ValueToGo`), deadlock detection, and full 35+7 `lib.*` test suite running inside `libcm`. | `vm/promise.go`, `vm/suspend.go`, `host/`, `libops/`. | Run real `libcodemode` helper suite + agent codemode corpus inside `libcm`; compare latency/allocs/peak RSS against `goja`. |
+| **Phase 5 & 5.5: Idle-Point Durable Snapshots & Base Image** | Snapshot serializer/deserializer at `StatusIdle` (heap + suspended `async` frames + pending `HostCall` table + named host-fn bindings + script hash check) and fast base-image cloning. | `snapshot/`, `vm/base_image.go`. | Suspend-at-every-idle-point round-trip tests (serialize -> fresh `Instance` -> resume -> identical result). |
+| **Phases A1–A3: Language & Stdlib Expansion + Test262 Baseline** | **A1:** ES classes (`extends`/`super`/private/static), `Symbol`, property descriptors. **A2:** `BigInt`, `ArrayBuffer`/`DataView`/`TypedArray`, `async function*`/`for await..of`, `URL`/`TextEncoder`/`TextDecoder`. **A3:** `Proxy`/`Reflect`, `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`, static/dynamic ESM (`Config.ModuleResolver`), and opt-in `internal/test262` runner (`16,735 / 37,557` executed passing, `0` panics; see [README.md](../README.md#ecmascript-conformance-test262)). | `compiler/esm.go`, `compiler/parser_class.go`, `vm/class_ops.go`, `vm/esm.go`, `vm/stdlib_*.go`, `internal/test262/`. | `go test -race ./...`, differential corpus, snapshot round-trips, and Test262 baseline (`LIBCM_TEST262_DIR=... go test -v -run Test262Baseline ./internal/test262`). |
 | **Phase 6: `libagent` & `octod` Integration (Opt-In)** | Implement `libagent/codemode.Runner` & `hooks.Runner` backed by `libcm` (replacing `goja` codemode with clean `codemode` tool name, `state.{get,set,del}` declarations, `ProfileRecord` `enable_code_mode`/`code_mode_only`, MCP `exposure: "codemode"`, and `lib.*` helpers) + prototype snapshot-based `libagent/workflow/js`. | Adapter in `repos/libagent` + `repos/octod` (separate authorization). | Paired `libagent-eval` cohort benchmark (`goja` vs `libcm`), security audit, soak verification. |
 
 ---

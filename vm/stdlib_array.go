@@ -16,6 +16,202 @@ func (vm *VM) requireArray(v value.Value, method string) (uint32, error) {
 	return v.RefOffset(), nil
 }
 
+// arrayLikeLen validates a generic array-like receiver per ES ToObject/ToLength.
+// Caller must keep thisVal pinned across the call.
+func (vm *VM) arrayLikeLen(thisVal *value.Value, method string) (uint32, bool, error) {
+	if thisVal.IsNull() || thisVal.IsUndefined() {
+		return 0, false, vm.throwNewError("TypeError", "Array.prototype."+method+" called on null or undefined")
+	}
+	if thisVal.IsObject() && vm.arena.CellKindOf(thisVal.RefOffset()) == arena.KindArray {
+		return vm.arena.ArrayLen(thisVal.RefOffset()), true, nil
+	}
+	lenVal, err := vm.getPropertyAtom(*thisVal, vm.atoms.length)
+	if err != nil {
+		return 0, false, err
+	}
+	lf, err := vm.toNumberVal(lenVal)
+	if err != nil {
+		return 0, false, err
+	}
+	if math.IsNaN(lf) || lf <= 0 {
+		return 0, false, nil
+	}
+	if math.IsInf(lf, 1) || lf >= float64(math.MaxUint32) {
+		return math.MaxUint32, false, nil
+	}
+	return uint32(math.Trunc(lf)), false, nil
+}
+
+func (vm *VM) arrayLikeHas(thisVal *value.Value, isArr bool, idx uint32) (bool, error) {
+	if isArr {
+		return idx < vm.arena.ArrayLen(thisVal.RefOffset()), nil
+	}
+	if thisVal.IsString() {
+		return int(idx) < utf16Len(vm.arena.ReadString(thisVal.RefOffset())), nil
+	}
+	if !thisVal.IsObject() {
+		return false, nil
+	}
+	off := thisVal.RefOffset()
+	if (vm.arena.CellFlagsOf(off) & objFlagTypedArray) != 0 {
+		return idx < uint32(vm.typedArrayLen(off)), nil
+	}
+	return vm.opIn(value.NumberOrInt32(float64(idx)), *thisVal)
+}
+
+func (vm *VM) arrayLikeGet(thisVal *value.Value, isArr bool, idx uint32) (value.Value, error) {
+	if isArr {
+		return vm.arena.ArrayGet(thisVal.RefOffset(), idx), nil
+	}
+	return vm.getElem(*thisVal, value.NumberOrInt32(float64(idx)))
+}
+
+func (vm *VM) prepareArrayIter(thisVal *value.Value, args []value.Value, method string) (uint32, bool, value.Value, value.Value, error) {
+	var cb, cbThis value.Value
+	hasCb := len(args) > 0
+	if hasCb {
+		cb = args[0]
+	}
+	if len(args) > 1 {
+		cbThis = args[1]
+	} else {
+		cbThis = value.Undefined()
+	}
+	uCb := vm.pinVal(&cb)
+	defer uCb()
+	uCt := vm.pinVal(&cbThis)
+	defer uCt()
+
+	n, isArr, err := vm.arrayLikeLen(thisVal, method)
+	if err != nil {
+		return 0, false, value.Undefined(), value.Undefined(), err
+	}
+	if !hasCb || !vm.isCallable(cb) {
+		return 0, false, value.Undefined(), value.Undefined(), vm.throwNewError("TypeError", method+" requires a callback")
+	}
+	return n, isArr, cb, cbThis, nil
+}
+
+func (vm *VM) forEachArrayLike(thisVal *value.Value, isArr bool, n uint32, skipHoles bool, fn func(idx uint32, el value.Value) (bool, error)) error {
+	for i := uint32(0); i < n; i++ {
+		if err := vm.chargeFuel(1); err != nil {
+			return err
+		}
+		if skipHoles {
+			ok, err := vm.arrayLikeHas(thisVal, isArr, i)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+		}
+		el, err := vm.arrayLikeGet(thisVal, isArr, i)
+		if err != nil {
+			return err
+		}
+		uEl := vm.pinVal(&el)
+		cont, err := fn(i, el)
+		uEl()
+		if err != nil {
+			return err
+		}
+		if !cont {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (value.Value, error) {
+	method := "reduce"
+	if right {
+		method = "reduceRight"
+	}
+	var cb value.Value
+	hasCb := len(args) > 0
+	if hasCb {
+		cb = args[0]
+	}
+	var acc value.Value
+	hasInit := len(args) > 1
+	if hasInit {
+		acc = args[1]
+	}
+	uT := vm.pinVal(&thisVal)
+	defer uT()
+	uCb := vm.pinVal(&cb)
+	defer uCb()
+	uAcc := vm.pinVal(&acc)
+	defer uAcc()
+
+	n, isArr, err := vm.arrayLikeLen(&thisVal, method)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if !hasCb || !vm.isCallable(cb) {
+		return value.Undefined(), vm.throwNewError("TypeError", method+" requires a callback")
+	}
+
+	idx := int64(0)
+	step := int64(1)
+	end := int64(n)
+	if right {
+		idx = int64(n) - 1
+		step = -1
+		end = -1
+	}
+
+	if !hasInit {
+		foundInit := false
+		for ; idx != end; idx += step {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			ok, err := vm.arrayLikeHas(&thisVal, isArr, uint32(idx))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !ok {
+				continue
+			}
+			acc, err = vm.arrayLikeGet(&thisVal, isArr, uint32(idx))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			idx += step
+			foundInit = true
+			break
+		}
+		if !foundInit {
+			return value.Undefined(), vm.throwNewError("TypeError", "Reduce of empty array with no initial value")
+		}
+	}
+
+	for ; idx != end; idx += step {
+		if err := vm.chargeFuel(1); err != nil {
+			return value.Undefined(), err
+		}
+		ok, err := vm.arrayLikeHas(&thisVal, isArr, uint32(idx))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !ok {
+			continue
+		}
+		el, err := vm.arrayLikeGet(&thisVal, isArr, uint32(idx))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		next, err := vm.callValue(cb, value.Undefined(), []value.Value{acc, el, value.NumberOrInt32(float64(idx)), thisVal})
+		if err != nil {
+			return value.Undefined(), err
+		}
+		acc = next
+	}
+	return acc, nil
+}
+
 func clampIndex(idx, length int) int {
 	if idx < 0 {
 		idx = length + idx
@@ -479,29 +675,25 @@ func (vm *VM) initArrayStdlib() error {
 	}
 
 	if err := vm.setMethod(ap, "forEach", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "forEach"); err != nil {
-			return value.Undefined(), err
-		}
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "forEach requires a callback")
-		}
-		cb := args[0]
-		cbThis := value.Undefined()
-		if len(args) > 1 {
-			cbThis = args[1]
-		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "forEach")
+		if err != nil {
+			return value.Undefined(), err
+		}
 		uCb := vm.pinVal(&cb)
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
-		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			if _, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal}); err != nil {
-				return value.Undefined(), err
-			}
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i uint32, el value.Value) (bool, error) {
+			_, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+			return err == nil, err
+		}); err != nil {
+			return value.Undefined(), err
 		}
 		return value.Undefined(), nil
 	}); err != nil {
@@ -509,39 +701,41 @@ func (vm *VM) initArrayStdlib() error {
 	}
 
 	if err := vm.setMethod(ap, "map", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "map"); err != nil {
-			return value.Undefined(), err
-		}
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "map requires a callback")
-		}
-		cb := args[0]
-		cbThis := value.Undefined()
-		if len(args) > 1 {
-			cbThis = args[1]
-		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "map")
+		if err != nil {
+			return value.Undefined(), err
+		}
 		uCb := vm.pinVal(&cb)
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
-		resOff, err := vm.allocArray(n)
+		initCap := n
+		if initCap > 1024 {
+			initCap = 1024
+		}
+		resOff, err := vm.allocArray(initCap)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		uR := vm.pinOff(&resOff)
 		defer uR()
-		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			mapped, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i uint32, el value.Value) (bool, error) {
+			mapped, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
-				return value.Undefined(), err
+				return false, err
 			}
-			if _, err := vm.arrayPush(resOff, mapped); err != nil {
-				return value.Undefined(), err
-			}
+			return true, vm.arraySet(resOff, i, mapped)
+		}); err != nil {
+			return value.Undefined(), err
+		}
+		if vm.arena.ArrayLen(resOff) < n {
+			vm.arena.SetArrayLen(resOff, n)
 		}
 		return value.ObjectRef(resOff), nil
 	}); err != nil {
@@ -549,45 +743,39 @@ func (vm *VM) initArrayStdlib() error {
 	}
 
 	if err := vm.setMethod(ap, "filter", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "filter"); err != nil {
-			return value.Undefined(), err
-		}
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "filter requires a callback")
-		}
-		cb := args[0]
-		cbThis := value.Undefined()
-		if len(args) > 1 {
-			cbThis = args[1]
-		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "filter")
+		if err != nil {
+			return value.Undefined(), err
+		}
 		uCb := vm.pinVal(&cb)
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
 		resOff, err := vm.allocArray(0)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		uR := vm.pinOff(&resOff)
 		defer uR()
-		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			uEl := vm.pinVal(&el)
-			keep, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i uint32, el value.Value) (bool, error) {
+			keep, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
-				uEl()
-				return value.Undefined(), err
+				return false, err
 			}
 			if vm.isTruthy(keep) {
 				if _, err := vm.arrayPush(resOff, el); err != nil {
-					uEl()
-					return value.Undefined(), err
+					return false, err
 				}
 			}
-			uEl()
+			return true, nil
+		}); err != nil {
+			return value.Undefined(), err
 		}
 		return value.ObjectRef(resOff), nil
 	}); err != nil {
@@ -595,181 +783,151 @@ func (vm *VM) initArrayStdlib() error {
 	}
 
 	if err := vm.setMethod(ap, "reduce", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "reduce"); err != nil {
-			return value.Undefined(), err
-		}
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "reduce requires a callback")
-		}
-		cb := args[0]
-		uT := vm.pinVal(&thisVal)
-		defer uT()
-		uCb := vm.pinVal(&cb)
-		defer uCb()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
-		var acc value.Value
-		start := uint32(0)
-		if len(args) > 1 {
-			acc = args[1]
-		} else {
-			if n == 0 {
-				return value.Undefined(), vm.throwNewError("TypeError", "Reduce of empty array with no initial value")
-			}
-			acc = vm.arena.ArrayGet(thisVal.RefOffset(), 0)
-			start = 1
-		}
-		uAcc := vm.pinVal(&acc)
-		defer uAcc()
-		for i := start; i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			next, err := vm.callValue(cb, value.Undefined(), []value.Value{acc, el, value.Int32(int32(i)), thisVal})
-			if err != nil {
-				return value.Undefined(), err
-			}
-			acc = next
-		}
-		return acc, nil
+		return vm.arrayReduce(thisVal, args, false)
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethod(ap, "reduceRight", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		return vm.arrayReduce(thisVal, args, true)
 	}); err != nil {
 		return err
 	}
 
 	if err := vm.setMethod(ap, "find", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "find"); err != nil {
-			return value.Undefined(), err
-		}
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "find requires a callback")
-		}
-		cb := args[0]
-		cbThis := value.Undefined()
-		if len(args) > 1 {
-			cbThis = args[1]
-		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "find")
+		if err != nil {
+			return value.Undefined(), err
+		}
 		uCb := vm.pinVal(&cb)
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
-		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			uEl := vm.pinVal(&el)
-			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
+		found := value.Undefined()
+		uF := vm.pinVal(&found)
+		defer uF()
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, false, func(i uint32, el value.Value) (bool, error) {
+			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
-				uEl()
-				return value.Undefined(), err
+				return false, err
 			}
 			if vm.isTruthy(ok) {
-				res := el
-				uEl()
-				return res, nil
+				found = el
+				return false, nil
 			}
-			uEl()
+			return true, nil
+		}); err != nil {
+			return value.Undefined(), err
 		}
-		return value.Undefined(), nil
+		return found, nil
 	}); err != nil {
 		return err
 	}
 
 	if err := vm.setMethod(ap, "findIndex", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "findIndex"); err != nil {
-			return value.Undefined(), err
-		}
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "findIndex requires a callback")
-		}
-		cb := args[0]
-		cbThis := value.Undefined()
-		if len(args) > 1 {
-			cbThis = args[1]
-		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "findIndex")
+		if err != nil {
+			return value.Undefined(), err
+		}
 		uCb := vm.pinVal(&cb)
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
-		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
+		foundIdx := value.Int32(-1)
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, false, func(i uint32, el value.Value) (bool, error) {
+			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
-				return value.Undefined(), err
+				return false, err
 			}
 			if vm.isTruthy(ok) {
-				return value.Int32(int32(i)), nil
+				foundIdx = value.NumberOrInt32(float64(i))
+				return false, nil
 			}
+			return true, nil
+		}); err != nil {
+			return value.Undefined(), err
 		}
-		return value.Int32(-1), nil
+		return foundIdx, nil
 	}); err != nil {
 		return err
 	}
 
 	if err := vm.setMethod(ap, "some", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "some"); err != nil {
-			return value.Undefined(), err
-		}
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "some requires a callback")
-		}
-		cb := args[0]
-		cbThis := value.Undefined()
-		if len(args) > 1 {
-			cbThis = args[1]
-		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "some")
+		if err != nil {
+			return value.Undefined(), err
+		}
 		uCb := vm.pinVal(&cb)
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
-		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
+		matched := false
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i uint32, el value.Value) (bool, error) {
+			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
-				return value.Undefined(), err
+				return false, err
 			}
 			if vm.isTruthy(ok) {
-				return value.Bool(true), nil
+				matched = true
+				return false, nil
 			}
+			return true, nil
+		}); err != nil {
+			return value.Undefined(), err
 		}
-		return value.Bool(false), nil
+		return value.Bool(matched), nil
 	}); err != nil {
 		return err
 	}
 
 	if err := vm.setMethod(ap, "every", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if _, err := vm.requireArray(thisVal, "every"); err != nil {
-			return value.Undefined(), err
-		}
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "every requires a callback")
-		}
-		cb := args[0]
-		cbThis := value.Undefined()
-		if len(args) > 1 {
-			cbThis = args[1]
-		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
+		for i := range args {
+			uA := vm.pinVal(&args[i])
+			defer uA()
+		}
+		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "every")
+		if err != nil {
+			return value.Undefined(), err
+		}
 		uCb := vm.pinVal(&cb)
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		n := vm.arena.ArrayLen(thisVal.RefOffset())
-		for i := uint32(0); i < n; i++ {
-			el := vm.arena.ArrayGet(thisVal.RefOffset(), i)
-			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.Int32(int32(i)), thisVal})
+		all := true
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i uint32, el value.Value) (bool, error) {
+			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
-				return value.Undefined(), err
+				return false, err
 			}
 			if !vm.isTruthy(ok) {
-				return value.Bool(false), nil
+				all = false
+				return false, nil
 			}
+			return true, nil
+		}); err != nil {
+			return value.Undefined(), err
 		}
-		return value.Bool(true), nil
+		return value.Bool(all), nil
 	}); err != nil {
 		return err
 	}
