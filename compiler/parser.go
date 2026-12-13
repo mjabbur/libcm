@@ -772,6 +772,165 @@ func (p *parser) parseDestructuringDecl(kind varKind, allowIn bool) error {
 	return nil
 }
 
+// isAnonymousFunctionExpr reports whether the AssignmentExpression starting at
+// p.cur is an ES262 IsAnonymousFunctionDefinition (function/generator/async/
+// arrow/class expression without a binding name, optionally wrapped in one or
+// more parenthesized CoverParenthesizedExpression layers without a comma).
+func (p *parser) isAnonymousFunctionExpr() bool {
+	cp := p.checkpoint()
+	defer p.restore(cp)
+
+	// Unwrap balanced leading '(' layers that do not contain a top-level comma
+	// (so `(function(){})` is anonymous, while `(0, function(){})` is not).
+	for p.cur.Kind == TokLParen {
+		// Check if this '(' actually starts an arrow function `(...) => ...`.
+		if p.isArrowAfterParen() {
+			return true
+		}
+		if err := p.advance(); err != nil {
+			return false
+		}
+		// Verify no top-level comma inside this parenthesized group.
+		innerCP := p.checkpoint()
+		depth := 0
+		hasComma := false
+		for p.cur.Kind != TokEOF {
+			switch p.cur.Kind {
+			case TokLParen, TokLBracket, TokLBrace:
+				depth++
+			case TokRParen:
+				if depth == 0 {
+					goto doneScan
+				}
+				depth--
+			case TokRBracket, TokRBrace:
+				if depth > 0 {
+					depth--
+				}
+			case TokComma:
+				if depth == 0 {
+					hasComma = true
+					goto doneScan
+				}
+			}
+			if err := p.advance(); err != nil {
+				return false
+			}
+		}
+	doneScan:
+		if hasComma {
+			return false
+		}
+		p.restore(innerCP)
+	}
+
+	switch p.cur.Kind {
+	case TokFunction:
+		if err := p.advance(); err != nil {
+			return false
+		}
+		if p.cur.Kind == TokStar {
+			if err := p.advance(); err != nil {
+				return false
+			}
+		}
+		return p.cur.Kind == TokLParen
+	case TokClass:
+		if err := p.advance(); err != nil {
+			return false
+		}
+		return p.cur.Kind == TokLBrace || p.cur.Kind == TokExtends
+	case TokIdent:
+		if p.cur.Lit == "async" && !p.cur.Escaped {
+			if err := p.advance(); err != nil {
+				return false
+			}
+			if !p.cur.LineTerminatorBefore {
+				if p.cur.Kind == TokFunction {
+					if err := p.advance(); err != nil {
+						return false
+					}
+					if p.cur.Kind == TokStar {
+						if err := p.advance(); err != nil {
+							return false
+						}
+					}
+					return p.cur.Kind == TokLParen
+				}
+				if p.cur.Kind == TokLParen {
+					return p.isArrowAfterParen()
+				}
+				if p.cur.Kind == TokIdent {
+					if err := p.advance(); err != nil {
+						return false
+					}
+					return p.cur.Kind == TokArrow && !p.cur.LineTerminatorBefore
+				}
+			}
+			return p.cur.Kind == TokArrow && !p.cur.LineTerminatorBefore
+		}
+		if err := p.advance(); err != nil {
+			return false
+		}
+		return p.cur.Kind == TokArrow && !p.cur.LineTerminatorBefore
+	}
+	return false
+}
+
+// isArrowAfterParen assumes p.cur is TokLParen and reports whether the matching
+// ')' is immediately followed by '=>' (with no line terminator before '=>').
+func (p *parser) isArrowAfterParen() bool {
+	cp := p.checkpoint()
+	defer p.restore(cp)
+	if err := p.skipBalanced(TokLParen, TokRParen); err != nil {
+		return false
+	}
+	return p.cur.Kind == TokArrow && !p.cur.LineTerminatorBefore
+}
+
+func (p *parser) emitSetFuncName(name string, line uint32) error {
+	if name == "" {
+		return nil
+	}
+	cidx, err := p.fn.addStringConst(name)
+	if err != nil {
+		return err
+	}
+	p.fn.emitU16(OpSetFuncName, cidx, line)
+	return nil
+}
+
+// objectPatternHasRest assumes p.cur is right after '{' in an object binding
+// pattern and reports whether the pattern contains a top-level `...rest`.
+func (p *parser) objectPatternHasRest() bool {
+	cp := p.checkpoint()
+	defer p.restore(cp)
+	depth := 0
+	for p.cur.Kind != TokEOF {
+		switch p.cur.Kind {
+		case TokLBrace, TokLBracket, TokLParen:
+			depth++
+		case TokRBrace:
+			if depth == 0 {
+				return false
+			}
+			depth--
+		case TokRBracket, TokRParen:
+			if depth > 0 {
+				depth--
+			}
+		case TokEllipsis:
+			if depth == 0 {
+				return true
+			}
+		}
+		if err := p.advance(); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
 // emitBindPattern consumes the value on top of the stack and binds it to the
 // identifier or nested object/array destructuring pattern at p.cur.
 // When isDecl is true, variables are declared with kind and initialized via OpInitName;
@@ -809,13 +968,36 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 			return err
 		}
 		p.fn.emitOp(OpGetIter, line) // [iter]
+		iterTmp := p.newTempName()
+		iterDecl, err := p.declareVar(iterTmp, varLet, p.curScopeID)
+		if err != nil {
+			return err
+		}
+		p.emitInitName(iterTmp, p.curScopeID, iterDecl, line) // []
+		doneTmp := p.newTempName()
+		doneDecl, err := p.declareVar(doneTmp, varLet, p.curScopeID)
+		if err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPushFalse, line)
+		p.emitInitName(doneTmp, p.curScopeID, doneDecl, line) // []
+
+		tryPatch := p.fn.emitPushTry(line)
 		for p.cur.Kind != TokRBracket && p.cur.Kind != TokEOF {
 			if p.cur.Kind == TokComma {
-				// Elision: advance iterator and discard
-				p.fn.emitOp(OpDup, p.cur.Line)
-				p.fn.emitOp(OpIterNext, p.cur.Line) // [iter, val, done]
-				p.fn.emitOp(OpPop, p.cur.Line)
-				p.fn.emitOp(OpPop, p.cur.Line)
+				elLine := p.cur.Line
+				// Elision: advance iterator only if !done
+				p.emitGetName(doneTmp, p.curScopeID, elLine)
+				skipEl := p.fn.emitJump(OpJumpIfTrue, elLine)
+				p.fn.emitOp(OpPushTrue, elLine)
+				p.emitSetName(doneTmp, p.curScopeID, elLine)
+				p.fn.emitOp(OpPop, elLine)
+				p.emitGetName(iterTmp, p.curScopeID, elLine)
+				p.fn.emitOp(OpIterNext, elLine) // [val, done]
+				p.emitSetName(doneTmp, p.curScopeID, elLine)
+				p.fn.emitOp(OpPop, elLine) // pop done
+				p.fn.emitOp(OpPop, elLine) // pop val
+				p.fn.patchJump(skipEl)
 				if err := p.advance(); err != nil {
 					return err
 				}
@@ -826,20 +1008,41 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				if err := p.advance(); err != nil {
 					return err
 				}
+				var hasDT bool
+				var dt destrTarget
+				if !isDecl && !p.isNestedDestrPattern() {
+					var err error
+					dt, err = p.parseDestrTargetRef(restLine)
+					if err != nil {
+						return err
+					}
+					hasDT = true
+				}
 				// Collect remaining iterator items into a new array:
-				// Stack: [iter] -> [iter, arr]
-				p.fn.emitU16(OpNewArray, 0, restLine)
+				p.fn.emitU16(OpNewArray, 0, restLine) // [arr]
 				loopPC := len(p.fn.Code)
-				p.fn.emitOp(OpDup2, restLine)    // [iter, arr, iter, arr]
-				p.fn.emitOp(OpPop, restLine)     // [iter, arr, iter]
-				p.fn.emitOp(OpIterNext, restLine) // [iter, arr, val, done]
+				p.emitGetName(doneTmp, p.curScopeID, restLine)
+				alreadyDone := p.fn.emitJump(OpJumpIfTrue, restLine)
+				p.fn.emitOp(OpPushTrue, restLine)
+				p.emitSetName(doneTmp, p.curScopeID, restLine)
+				p.fn.emitOp(OpPop, restLine)
+				p.emitGetName(iterTmp, p.curScopeID, restLine)
+				p.fn.emitOp(OpIterNext, restLine) // [arr, val, done]
+				p.fn.emitOp(OpDup, restLine)
+				p.emitSetName(doneTmp, p.curScopeID, restLine)
+				p.fn.emitOp(OpPop, restLine)
 				doneJump := p.fn.emitJump(OpJumpIfTrue, restLine)
-				p.fn.emitOp(OpArrayPush, restLine) // [iter, arr]
+				p.fn.emitOp(OpArrayPush, restLine) // [arr]
 				backJump := p.fn.emitJump(OpJump, restLine)
 				p.fn.patchJumpTo(backJump, loopPC)
 				p.fn.patchJump(doneJump)
-				p.fn.emitOp(OpPop, restLine) // pop undefined val from done iter -> [iter, arr]
-				if err := p.emitBindPattern(kind, isDecl, restLine); err != nil {
+				p.fn.emitOp(OpPop, restLine) // pop undefined val -> [arr]
+				p.fn.patchJump(alreadyDone)
+				if hasDT {
+					if err := p.emitStoreDestrTarget(dt, restLine); err != nil {
+						return err
+					}
+				} else if err := p.emitBindPattern(kind, isDecl, restLine); err != nil {
 					return err
 				}
 				if p.cur.Kind == TokComma {
@@ -848,10 +1051,42 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				break
 			}
 			elemLine := p.cur.Line
-			p.fn.emitOp(OpDup, elemLine)
-			p.fn.emitOp(OpIterNext, elemLine) // [iter, val, done]
-			p.fn.emitOp(OpPop, elemLine)      // [iter, val]
-			if err := p.emitBindElementWithDefault(kind, isDecl, elemLine); err != nil {
+			var hasElemDT bool
+			var elemDT destrTarget
+			if !isDecl && !p.isNestedDestrPattern() {
+				var err error
+				elemDT, err = p.parseDestrTargetRef(elemLine)
+				if err != nil {
+					return err
+				}
+				hasElemDT = true
+			}
+			p.emitGetName(doneTmp, p.curScopeID, elemLine)
+			isDoneJmp := p.fn.emitJump(OpJumpIfTrue, elemLine)
+			// Mark done=true before OpIterNext so a throw inside .next() does not trigger IteratorClose.
+			p.fn.emitOp(OpPushTrue, elemLine)
+			p.emitSetName(doneTmp, p.curScopeID, elemLine)
+			p.fn.emitOp(OpPop, elemLine)
+			p.emitGetName(iterTmp, p.curScopeID, elemLine)
+			p.fn.emitOp(OpIterNext, elemLine) // [val, done]
+			p.emitSetName(doneTmp, p.curScopeID, elemLine)
+			p.fn.emitOp(OpPop, elemLine) // [val]
+			gotValJmp := p.fn.emitJump(OpJump, elemLine)
+			p.fn.patchJump(isDoneJmp)
+			p.fn.emitOp(OpPushUndef, elemLine) // [undefined]
+			p.fn.patchJump(gotValJmp)
+			if hasElemDT {
+				identName := ""
+				if elemDT.lhs.kind == lhsIdent {
+					identName = elemDT.lhs.name
+				}
+				if err := p.emitDestrDefaultIfAssign(identName, elemLine); err != nil {
+					return err
+				}
+				if err := p.emitStoreDestrTarget(elemDT, elemLine); err != nil {
+					return err
+				}
+			} else if err := p.emitBindElementWithDefault(kind, isDecl, elemLine); err != nil {
 				return err
 			}
 			if p.cur.Kind == TokComma {
@@ -862,7 +1097,27 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 			}
 			break
 		}
-		p.fn.emitOp(OpPop, line) // pop iter
+		// Normal completion: pop try, close iterator if !done.
+		p.fn.emitOp(OpPopTry, line)
+		p.emitGetName(doneTmp, p.curScopeID, line)
+		skipNormClose := p.fn.emitJump(OpJumpIfTrue, line)
+		p.emitGetName(iterTmp, p.curScopeID, line)
+		p.fn.emitOp(OpIterClose, line)
+		p.fn.patchJump(skipNormClose)
+		afterClose := p.fn.emitJump(OpJump, line)
+
+		// Abrupt completion: close iterator best-effort if !done, then rethrow.
+		catchPC := len(p.fn.Code)
+		p.emitGetName(doneTmp, p.curScopeID, line)
+		skipAbruptClose := p.fn.emitJump(OpJumpIfTrue, line)
+		p.emitGetName(iterTmp, p.curScopeID, line)
+		p.fn.emitOp(OpIterCloseAbrupt, line)
+		p.fn.patchJump(skipAbruptClose)
+		p.fn.emitOp(OpPopTry, line)
+		p.fn.emitOp(OpThrow, line)
+
+		p.fn.patchJump(afterClose)
+		p.fn.patchTryOffsets(tryPatch, catchPC, -1)
 		return p.expect(TokRBracket)
 
 	case TokLBrace:
@@ -871,22 +1126,45 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 		if err := p.advance(); err != nil {
 			return err
 		}
+		p.fn.emitOp(OpRequireObj, line)
+		hasRest := p.objectPatternHasRest()
+		var exclTmp string
+		if hasRest {
+			exclTmp = p.newTempName()
+			exclDecl, err := p.declareVar(exclTmp, varLet, p.curScopeID)
+			if err != nil {
+				return err
+			}
+			p.fn.emitU16(OpNewArray, 0, line)
+			p.emitInitName(exclTmp, p.curScopeID, exclDecl, line)
+		}
 		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
 			propLine := p.cur.Line
 			if p.cur.Kind == TokEllipsis {
 				if err := p.advance(); err != nil {
 					return err
 				}
-				// Shallow copy into rest object (VM handles ObjectSpread)
-				p.fn.emitOp(OpNewObject, propLine)
-				p.fn.emitOp(OpDup2, propLine)
-				p.fn.emitOp(OpPop, propLine) // [obj, restObj, obj]
-				p.fn.emitOp(OpObjectSpread, propLine)
 				if p.cur.Kind == TokLBracket || p.cur.Kind == TokLBrace {
 					return p.syntaxErr("rest element in object destructuring must be an identifier")
 				}
-				if err := p.emitBindPattern(kind, isDecl, propLine); err != nil {
-					return err
+				if !isDecl {
+					dt, err := p.parseDestrTargetRef(propLine)
+					if err != nil {
+						return err
+					}
+					p.fn.emitOp(OpDup, propLine) // [obj, obj]
+					p.emitGetName(exclTmp, p.curScopeID, propLine)
+					p.fn.emitOp(OpObjectRest, propLine) // [obj, restObj]
+					if err := p.emitStoreDestrTarget(dt, propLine); err != nil {
+						return err
+					}
+				} else {
+					p.fn.emitOp(OpDup, propLine) // [obj, obj]
+					p.emitGetName(exclTmp, p.curScopeID, propLine)
+					p.fn.emitOp(OpObjectRest, propLine) // [obj, restObj]
+					if err := p.emitBindPattern(kind, isDecl, propLine); err != nil {
+						return err
+					}
 				}
 				if p.cur.Kind == TokComma {
 					return p.syntaxErr("rest element may not have a trailing comma")
@@ -905,12 +1183,45 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				if err := p.expect(TokRBracket); err != nil {
 					return err
 				}
-				p.fn.emitOp(OpGetElem, propLine) // [obj, val]
+				p.fn.emitOp(OpToPropertyKey, propLine) // [obj, obj, propKey]
+				if hasRest {
+					p.fn.emitOp(OpDup, propLine) // [obj, obj, propKey, propKey]
+					p.emitGetName(exclTmp, p.curScopeID, propLine)
+					p.fn.emitOp(OpSwap, propLine)
+					p.fn.emitOp(OpArrayPush, propLine)
+					p.fn.emitOp(OpPop, propLine) // [obj, obj, propKey]
+				}
 				if err := p.expect(TokColon); err != nil {
 					return err
 				}
-				if err := p.emitBindElementWithDefault(kind, isDecl, propLine); err != nil {
-					return err
+				if !isDecl && !p.isNestedDestrPattern() {
+					keyTmp := p.newTempName()
+					keyDecl, err := p.declareVar(keyTmp, varLet, p.curScopeID)
+					if err != nil {
+						return err
+					}
+					p.emitInitName(keyTmp, p.curScopeID, keyDecl, propLine) // [obj, obj]
+					dt, err := p.parseDestrTargetRef(propLine)
+					if err != nil {
+						return err
+					}
+					p.emitGetName(keyTmp, p.curScopeID, propLine) // [obj, obj, propKey]
+					p.fn.emitOp(OpGetElem, propLine)              // [obj, val]
+					identName := ""
+					if dt.lhs.kind == lhsIdent {
+						identName = dt.lhs.name
+					}
+					if err := p.emitDestrDefaultIfAssign(identName, propLine); err != nil {
+						return err
+					}
+					if err := p.emitStoreDestrTarget(dt, propLine); err != nil {
+						return err
+					}
+				} else {
+					p.fn.emitOp(OpGetElem, propLine) // [obj, val]
+					if err := p.emitBindElementWithDefault(kind, isDecl, propLine); err != nil {
+						return err
+					}
 				}
 			} else {
 				var propName string
@@ -935,15 +1246,40 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				if err != nil {
 					return err
 				}
-				p.fn.emitU16(OpGetProp, cidx, propLine) // [obj, val]
+				if hasRest {
+					p.emitGetName(exclTmp, p.curScopeID, propLine)
+					p.fn.emitU16(OpPushConst, cidx, propLine)
+					p.fn.emitOp(OpArrayPush, propLine)
+					p.fn.emitOp(OpPop, propLine)
+				}
 				if p.cur.Kind == TokColon {
 					if err := p.advance(); err != nil {
 						return err
 					}
-					if err := p.emitBindElementWithDefault(kind, isDecl, propLine); err != nil {
-						return err
+					if !isDecl && !p.isNestedDestrPattern() {
+						dt, err := p.parseDestrTargetRef(propLine)
+						if err != nil {
+							return err
+						}
+						p.fn.emitU16(OpGetProp, cidx, propLine) // [obj, val]
+						identName := ""
+						if dt.lhs.kind == lhsIdent {
+							identName = dt.lhs.name
+						}
+						if err := p.emitDestrDefaultIfAssign(identName, propLine); err != nil {
+							return err
+						}
+						if err := p.emitStoreDestrTarget(dt, propLine); err != nil {
+							return err
+						}
+					} else {
+						p.fn.emitU16(OpGetProp, cidx, propLine) // [obj, val]
+						if err := p.emitBindElementWithDefault(kind, isDecl, propLine); err != nil {
+							return err
+						}
 					}
 				} else {
+					p.fn.emitU16(OpGetProp, cidx, propLine) // [obj, val]
 					if !isShorthandCandidate {
 						return p.syntaxErr("expected ':' after non-identifier property in destructuring")
 					}
@@ -958,8 +1294,14 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 						p.fn.emitOp(OpStrictEq, propLine)
 						skipDef := p.fn.emitJump(OpJumpIfFalse, propLine)
 						p.fn.emitOp(OpPop, propLine)
+						isAnon := p.isAnonymousFunctionExpr()
 						if err := p.parseAssignExpr(true); err != nil {
 							return err
+						}
+						if isAnon {
+							if err := p.emitSetFuncName(propName, propLine); err != nil {
+								return err
+							}
 						}
 						p.fn.patchJump(skipDef)
 					}
@@ -997,11 +1339,13 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 func (p *parser) emitBindElementWithDefault(kind varKind, isDecl bool, line uint32) error {
 	// Look ahead past the pattern to see if `= defaultExpr` follows.
 	patCP := p.checkpoint()
+	var singleIdentName string
 	switch p.cur.Kind {
 	case TokIdent:
 		if err := p.requireValidIdent(); err != nil {
 			return err
 		}
+		singleIdentName = p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
 		}
@@ -1025,8 +1369,14 @@ func (p *parser) emitBindElementWithDefault(kind varKind, isDecl bool, line uint
 		p.fn.emitOp(OpStrictEq, line)
 		skipDef := p.fn.emitJump(OpJumpIfFalse, line)
 		p.fn.emitOp(OpPop, line)
+		isAnon := singleIdentName != "" && p.isAnonymousFunctionExpr()
 		if err := p.parseAssignExpr(true); err != nil {
 			return err
+		}
+		if isAnon {
+			if err := p.emitSetFuncName(singleIdentName, line); err != nil {
+				return err
+			}
 		}
 		p.fn.patchJump(skipDef)
 		afterDefCP := p.checkpoint()
@@ -1039,6 +1389,109 @@ func (p *parser) emitBindElementWithDefault(kind varKind, isDecl bool, line uint
 	}
 	p.restore(patCP)
 	return p.emitBindPattern(kind, isDecl, line)
+}
+
+type destrTarget struct {
+	lhs  lhsInfo
+	tmps []string
+}
+
+func (p *parser) isNestedDestrPattern() bool {
+	if p.cur.Kind != TokLBrace && p.cur.Kind != TokLBracket {
+		return false
+	}
+	cp := p.checkpoint()
+	defer p.restore(cp)
+	if p.cur.Kind == TokLBrace {
+		if err := p.skipBalanced(TokLBrace, TokRBrace); err != nil {
+			return false
+		}
+	} else {
+		if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
+			return false
+		}
+	}
+	return p.cur.Kind != TokDot && p.cur.Kind != TokLBracket && p.cur.Kind != TokOptChain && p.cur.Kind != TokLParen
+}
+
+func (p *parser) parseDestrTargetRef(line uint32) (destrTarget, error) {
+	lhs, err := p.parseMemberAndCallExpr(true)
+	if err != nil {
+		return destrTarget{}, err
+	}
+	if lhs.kind == lhsNone || lhs.inOptChain {
+		return destrTarget{}, p.syntaxErr("invalid left-hand side in destructuring assignment")
+	}
+	if lhs.kind == lhsIdent && isStrictBindingForbidden(lhs.name) {
+		return destrTarget{}, p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", lhs.name))
+	}
+	p.rewindLHS(lhs)
+	slotCount := 0
+	switch lhs.kind {
+	case lhsProp:
+		slotCount = 1
+	case lhsElem, lhsPrivate, lhsSuperProp:
+		slotCount = 2
+	case lhsSuperElem:
+		slotCount = 3
+	}
+	tmps := make([]string, slotCount)
+	for i := slotCount - 1; i >= 0; i-- {
+		tmp := p.newTempName()
+		decl, err := p.declareVar(tmp, varLet, p.curScopeID)
+		if err != nil {
+			return destrTarget{}, err
+		}
+		p.emitInitName(tmp, p.curScopeID, decl, line)
+		tmps[i] = tmp
+	}
+	return destrTarget{lhs: lhs, tmps: tmps}, nil
+}
+
+func (p *parser) emitStoreDestrTarget(dt destrTarget, line uint32) error {
+	if dt.lhs.kind == lhsIdent {
+		p.emitSetName(dt.lhs.name, dt.lhs.scopeID, line)
+		p.fn.emitOp(OpPop, line)
+		return nil
+	}
+	valTmp := p.newTempName()
+	valDecl, err := p.declareVar(valTmp, varLet, p.curScopeID)
+	if err != nil {
+		return err
+	}
+	p.emitInitName(valTmp, p.curScopeID, valDecl, line)
+	for _, tmp := range dt.tmps {
+		p.emitGetName(tmp, p.curScopeID, line)
+	}
+	p.emitGetName(valTmp, p.curScopeID, line)
+	p.emitLHSStore(dt.lhs, line)
+	p.fn.emitOp(OpPop, line)
+	return nil
+}
+
+func (p *parser) emitDestrDefaultIfAssign(singleIdentName string, line uint32) error {
+	if p.cur.Kind != TokAssign {
+		return nil
+	}
+	if err := p.advance(); err != nil {
+		return err
+	}
+	p.fn.emitOp(OpDup, line)
+	p.fn.emitOp(OpPushUndef, line)
+	p.fn.emitOp(OpStrictEq, line)
+	skipDef := p.fn.emitJump(OpJumpIfFalse, line)
+	p.fn.emitOp(OpPop, line)
+	isAnon := singleIdentName != "" && p.isAnonymousFunctionExpr()
+	if err := p.parseAssignExpr(true); err != nil {
+		return err
+	}
+	if isAnon {
+		if err := p.emitSetFuncName(singleIdentName, line); err != nil {
+			return err
+		}
+	}
+	p.fn.patchJump(skipDef)
+	return nil
 }
 
 func (p *parser) parseIfStmt() error {
@@ -1874,6 +2327,10 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 	if err := p.skipTypeAnnotation(); err != nil {
 		return 0, err
 	}
+	if child.IsGenerator && len(child.Code) > 0 {
+		child.emitOp(OpGenStart, p.cur.Line)
+		child.HasParamInit = true
+	}
 	child.scopes[0].entryPC = len(child.Code)
 
 	if isArrow {
@@ -1924,6 +2381,43 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 	return childIdx, nil
 }
 
+// paramListHasDefaultOrDestr scans ahead inside the current parenthesized
+// parameter list (positioned right after '(') to determine whether any
+// parameter has a default initializer or destructuring pattern.
+func (p *parser) paramListHasDefaultOrDestr() bool {
+	cp := p.checkpoint()
+	defer p.restore(cp)
+	depth := 0
+	for p.cur.Kind != TokEOF {
+		switch p.cur.Kind {
+		case TokRParen:
+			if depth == 0 {
+				return false
+			}
+			depth--
+		case TokLParen:
+			depth++
+		case TokLBrace, TokLBracket:
+			if depth == 0 {
+				return true
+			}
+			depth++
+		case TokRBrace, TokRBracket:
+			if depth > 0 {
+				depth--
+			}
+		case TokAssign:
+			if depth == 0 {
+				return true
+			}
+		}
+		if err := p.advance(); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
 func (p *parser) parseParamList(fn *FuncProto) (bool, error) {
 	if err := p.expect(TokLParen); err != nil {
 		return false, err
@@ -1931,6 +2425,7 @@ func (p *parser) parseParamList(fn *FuncProto) (bool, error) {
 	prevInParams := p.inParams
 	p.inParams = true
 	defer func() { p.inParams = prevInParams }()
+	useParamTDZ := p.paramListHasDefaultOrDestr()
 	var paramCount uint16
 	var expectedArgs uint16
 	seenDefault := false
@@ -1993,36 +2488,64 @@ func (p *parser) parseParamList(fn *FuncProto) (bool, error) {
 			if err := p.skipTypeAnnotation(); err != nil {
 				return false, err
 			}
-			decl, err := p.declareVar(name, varParam, 0)
-			if err != nil {
-				return false, err
-			}
-			if isRest {
-				fn.HasRestParam = true
-			} else {
-				paramCount++
-			}
-			if p.cur.Kind == TokAssign {
+			if useParamTDZ {
+				// Store incoming argument in a hidden positional slot so the
+				// user-visible parameter binding starts in TDZ until initialized.
+				tmpName := p.newTempName()
+				if _, err := p.declareVar(tmpName, varParam, 0); err != nil {
+					return false, err
+				}
 				if isRest {
-					return false, p.syntaxErr("rest parameter may not have a default initializer")
+					fn.HasRestParam = true
+				} else {
+					paramCount++
 				}
-				seenDefault = true
-				hasNonSimple = true
-				if err := p.advance(); err != nil {
+				p.emitGetName(tmpName, 0, line)
+				if p.cur.Kind == TokAssign {
+					if isRest {
+						return false, p.syntaxErr("rest parameter may not have a default initializer")
+					}
+					seenDefault = true
+					hasNonSimple = true
+					if err := p.advance(); err != nil {
+						return false, err
+					}
+					p.fn.emitOp(OpDup, line)
+					p.fn.emitOp(OpPushUndef, line)
+					p.fn.emitOp(OpStrictEq, line)
+					skipDef := p.fn.emitJump(OpJumpIfFalse, line)
+					p.fn.emitOp(OpPop, line)
+					isAnon := p.isAnonymousFunctionExpr()
+					if err := p.parseAssignExpr(true); err != nil {
+						return false, err
+					}
+					if isAnon {
+						if err := p.emitSetFuncName(name, line); err != nil {
+							return false, err
+						}
+					}
+					p.fn.patchJump(skipDef)
+				} else if !isRest && !seenDefault {
+					expectedArgs++
+				}
+				decl, err := p.declareVar(name, varParam, 0)
+				if err != nil {
 					return false, err
 				}
-				// Default parameter: if param === undefined { param = defaultExpr }
-				p.emitGetName(name, 0, line)
-				p.fn.emitOp(OpPushUndef, line)
-				p.fn.emitOp(OpStrictEq, line)
-				skipDef := p.fn.emitJump(OpJumpIfFalse, line)
-				if err := p.parseAssignExpr(true); err != nil {
-					return false, err
-				}
+				decl.paramTDZ = true
 				p.emitInitName(name, 0, decl, line)
-				p.fn.patchJump(skipDef)
-			} else if !isRest && !seenDefault {
-				expectedArgs++
+			} else {
+				if _, err := p.declareVar(name, varParam, 0); err != nil {
+					return false, err
+				}
+				if isRest {
+					fn.HasRestParam = true
+				} else {
+					paramCount++
+					if !seenDefault {
+						expectedArgs++
+					}
+				}
 			}
 
 		case TokLBrace, TokLBracket:
@@ -2144,6 +2667,160 @@ func (p *parser) validateAccessorParams(fn *FuncProto, isGet, isSet bool) error 
 	return nil
 }
 
+// TranslateRegExpPattern validates fail-closed JS RegExp constraints (rejecting
+// lookarounds and backreferences) and translates supported JS RegExp escapes
+// and empty character classes into Go RE2 syntax.
+func TranslateRegExpPattern(pattern, flags string) (string, error) {
+	isUnicode := strings.ContainsRune(flags, 'u')
+	var sb strings.Builder
+	sb.Grow(len(pattern))
+	inClass := false
+
+	parseHex := func(s string) (uint32, bool) {
+		var v uint32
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			var d uint32
+			switch {
+			case c >= '0' && c <= '9':
+				d = uint32(c - '0')
+			case c >= 'a' && c <= 'f':
+				d = uint32(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				d = uint32(c-'A') + 10
+			default:
+				return 0, false
+			}
+			v = (v << 4) | d
+		}
+		return v, true
+	}
+
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if ch == '\\' {
+			if i+1 >= len(pattern) {
+				return "", fmt.Errorf("%w: trailing backslash in RegExp", libcm.ErrSyntax)
+			}
+			next := pattern[i+1]
+			if !inClass {
+				if next >= '1' && next <= '9' {
+					return "", fmt.Errorf("%w: RegExp backreference '\\%c' is not supported", libcm.ErrUnsupportedSyntax, next)
+				}
+				if next == 'k' && i+2 < len(pattern) && pattern[i+2] == '<' {
+					return "", fmt.Errorf("%w: RegExp named backreference '\\k<...>' is not supported", libcm.ErrUnsupportedSyntax)
+				}
+			}
+			switch next {
+			case '/':
+				sb.WriteByte('/')
+				i++
+			case '0':
+				if i+2 >= len(pattern) || pattern[i+2] < '0' || pattern[i+2] > '9' {
+					sb.WriteString(`\x00`)
+					i++
+				} else if isUnicode {
+					return "", fmt.Errorf("%w: invalid escape sequence '\\0' followed by digit in unicode RegExp", libcm.ErrSyntax)
+				} else {
+					sb.WriteByte('\\')
+					sb.WriteByte('0')
+					i++
+				}
+			case 'c':
+				if i+2 < len(pattern) {
+					c := pattern[i+2]
+					if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+						fmt.Fprintf(&sb, `\x%02x`, c&0x1F)
+						i += 2
+						continue
+					}
+				}
+				if isUnicode {
+					return "", fmt.Errorf("%w: invalid control escape in unicode RegExp", libcm.ErrSyntax)
+				}
+				sb.WriteString(`\c`)
+				i++
+			case 'u':
+				if isUnicode && i+2 < len(pattern) && pattern[i+2] == '{' {
+					end := i + 3
+					for end < len(pattern) && pattern[end] != '}' {
+						end++
+					}
+					if end >= len(pattern) || end == i+3 {
+						return "", fmt.Errorf("%w: invalid unicode escape in RegExp", libcm.ErrSyntax)
+					}
+					hexStr := pattern[i+3 : end]
+					v, err := strconv.ParseUint(hexStr, 16, 32)
+					if err != nil || v > 0x10FFFF {
+						return "", fmt.Errorf("%w: unicode code point out of range in RegExp", libcm.ErrSyntax)
+					}
+					fmt.Fprintf(&sb, `\x{%X}`, v)
+					i = end
+					continue
+				}
+				if i+5 < len(pattern) {
+					if h1, ok := parseHex(pattern[i+2 : i+6]); ok {
+						if isUnicode && h1 >= 0xD800 && h1 <= 0xDBFF && i+11 < len(pattern) && pattern[i+6] == '\\' && pattern[i+7] == 'u' {
+							if h2, ok2 := parseHex(pattern[i+8 : i+12]); ok2 && h2 >= 0xDC00 && h2 <= 0xDFFF {
+								cp := 0x10000 + ((h1 - 0xD800) << 10) + (h2 - 0xDC00)
+								fmt.Fprintf(&sb, `\x{%X}`, cp)
+								i += 11
+								continue
+							}
+						}
+						fmt.Fprintf(&sb, `\x{%X}`, h1)
+						i += 5
+						continue
+					}
+				}
+				if isUnicode {
+					return "", fmt.Errorf("%w: invalid unicode escape in RegExp", libcm.ErrSyntax)
+				}
+				sb.WriteByte('u')
+				i++
+			default:
+				sb.WriteByte('\\')
+				sb.WriteByte(next)
+				i++
+			}
+			continue
+		}
+		if ch == '[' && !inClass {
+			if i+1 < len(pattern) && pattern[i+1] == ']' {
+				sb.WriteString(`[^\s\S]`)
+				i++
+				continue
+			}
+			if i+2 < len(pattern) && pattern[i+1] == '^' && pattern[i+2] == ']' {
+				sb.WriteString(`[\s\S]`)
+				i += 2
+				continue
+			}
+			inClass = true
+			sb.WriteByte('[')
+			continue
+		}
+		if ch == ']' && inClass {
+			inClass = false
+			sb.WriteByte(']')
+			continue
+		}
+		if !inClass && ch == '(' && i+1 < len(pattern) && pattern[i+1] == '?' {
+			if i+2 < len(pattern) {
+				c2 := pattern[i+2]
+				if c2 == '=' || c2 == '!' {
+					return "", fmt.Errorf("%w: RegExp lookahead assertion '(?%c...)' is not supported", libcm.ErrUnsupportedSyntax, c2)
+				}
+				if c2 == '<' && i+3 < len(pattern) && (pattern[i+3] == '=' || pattern[i+3] == '!') {
+					return "", fmt.Errorf("%w: RegExp lookbehind assertion '(?<%c...)' is not supported", libcm.ErrUnsupportedSyntax, pattern[i+3])
+				}
+			}
+		}
+		sb.WriteByte(ch)
+	}
+	return sb.String(), nil
+}
+
 // validateRegExp enforces fail-closed rejection of JS-only regex features
 // unsupported by Go's linear-time RE2 engine (lookarounds and backreferences)
 // and validates flags and syntax.
@@ -2162,48 +2839,10 @@ func validateRegExp(pattern, flags string, line, col uint32) error {
 		}
 	}
 
-	inClass := false
-	for i := 0; i < len(pattern); i++ {
-		ch := pattern[i]
-		if ch == '\\' {
-			if i+1 >= len(pattern) {
-				return fmt.Errorf("%w: trailing backslash in RegExp at line %d:%d", libcm.ErrSyntax, line, col)
-			}
-			next := pattern[i+1]
-			if !inClass {
-				if next >= '1' && next <= '9' {
-					return fmt.Errorf("%w: RegExp backreference '\\%c' is not supported at line %d:%d", libcm.ErrUnsupportedSyntax, next, line, col)
-				}
-				if next == 'k' && i+2 < len(pattern) && pattern[i+2] == '<' {
-					return fmt.Errorf("%w: RegExp named backreference '\\k<...>' is not supported at line %d:%d", libcm.ErrUnsupportedSyntax, line, col)
-				}
-			}
-			i++
-			continue
-		}
-		if ch == '[' && !inClass {
-			inClass = true
-			continue
-		}
-		if ch == ']' && inClass {
-			inClass = false
-			continue
-		}
-		if !inClass && ch == '(' && i+1 < len(pattern) && pattern[i+1] == '?' {
-			if i+2 < len(pattern) {
-				c2 := pattern[i+2]
-				if c2 == '=' || c2 == '!' {
-					return fmt.Errorf("%w: RegExp lookahead assertion '(?%c...)' is not supported at line %d:%d", libcm.ErrUnsupportedSyntax, c2, line, col)
-				}
-				if c2 == '<' && i+3 < len(pattern) && (pattern[i+3] == '=' || pattern[i+3] == '!') {
-					return fmt.Errorf("%w: RegExp lookbehind assertion '(?<%c...)' is not supported at line %d:%d", libcm.ErrUnsupportedSyntax, pattern[i+3], line, col)
-				}
-			}
-		}
+	re2Pattern, err := TranslateRegExpPattern(pattern, flags)
+	if err != nil {
+		return fmt.Errorf("%w at line %d:%d", err, line, col)
 	}
-
-	// Normalize JS-escaped forward slash `\/` -> `/` for RE2 syntax validation.
-	re2Pattern := strings.ReplaceAll(pattern, `\/`, `/`)
 	if _, err := regexp.Compile(re2Pattern); err != nil {
 		return fmt.Errorf("%w: invalid RegExp /%s/%s: %v at line %d:%d", libcm.ErrSyntax, pattern, flags, err, line, col)
 	}

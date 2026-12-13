@@ -75,6 +75,10 @@ func (vm *VM) initSymbolStdlib() error {
 	if err != nil {
 		return err
 	}
+	symUnscopables, err := vm.allocWellKnownSymbol(wkSymUnscopables, "Symbol.unscopables")
+	if err != nil {
+		return err
+	}
 	_ = symIter
 	_ = symAsyncIter
 	_ = symToStringTag
@@ -82,6 +86,7 @@ func (vm *VM) initSymbolStdlib() error {
 	_ = symHasInstance
 	_ = symIsConcatSpreadable
 	_ = symSpecies
+	_ = symUnscopables
 
 	sp := vm.getWellKnown(wkSymbolProto)
 	uSp := vm.pinOff(&sp)
@@ -201,6 +206,7 @@ func (vm *VM) initSymbolStdlib() error {
 		{"hasInstance", wkSymHasInstance},
 		{"isConcatSpreadable", wkSymIsConcatSpreadable},
 		{"species", wkSymSpecies},
+		{"unscopables", wkSymUnscopables},
 	}
 	for _, ws := range wkSyms {
 		ka, err := vm.internString(ws.name)

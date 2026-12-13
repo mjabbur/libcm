@@ -178,6 +178,8 @@ func (k TokenKind) IsKeyword() bool {
 type Token struct {
 	Kind                 TokenKind
 	Lit                  string // identifier name, decoded string/template text, raw number, or regex pattern
+	RawLit               string // raw template segment text (TRV) for template tokens
+	EscapeErr            error  // deferred escape syntax error for template literals (fatal if untagged; undefined cooked if tagged)
 	Flags                string // regex flags when Kind == TokRegExp
 	Pos                  int    // byte offset of token start
 	Line                 uint32 // 1-based line number
@@ -559,6 +561,21 @@ func (l *Lexer) scanIdentUnicodeEscape(line, col uint32) (rune, error) {
 	return rune(val), nil
 }
 
+func isValidSepDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if s[0] == '_' || s[len(s)-1] == '_' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] == '_' && s[i-1] == '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func (l *Lexer) scanNumber(pos int, line, col uint32, lineTerm bool) (Token, error) {
 	start := pos
 	if l.peek() == '0' {
@@ -566,14 +583,11 @@ func (l *Lexer) scanNumber(pos int, line, col uint32, lineTerm bool) (Token, err
 		if next == 'x' || next == 'X' {
 			l.advance()
 			l.advance()
-			digits := 0
+			digitStart := l.state.pos
 			for isHexDigit(l.peek()) || l.peek() == '_' {
-				if l.peek() != '_' {
-					digits++
-				}
 				l.advance()
 			}
-			if digits == 0 {
+			if !isValidSepDigits(l.src[digitStart:l.state.pos]) {
 				return Token{}, fmt.Errorf("%w: invalid hex literal at line %d:%d", libcm.ErrSyntax, line, col)
 			}
 			return l.finishNumber(start, pos, line, col, lineTerm)
@@ -581,14 +595,11 @@ func (l *Lexer) scanNumber(pos int, line, col uint32, lineTerm bool) (Token, err
 		if next == 'b' || next == 'B' {
 			l.advance()
 			l.advance()
-			digits := 0
+			digitStart := l.state.pos
 			for l.peek() == '0' || l.peek() == '1' || l.peek() == '_' {
-				if l.peek() != '_' {
-					digits++
-				}
 				l.advance()
 			}
-			if digits == 0 {
+			if !isValidSepDigits(l.src[digitStart:l.state.pos]) {
 				return Token{}, fmt.Errorf("%w: invalid binary literal at line %d:%d", libcm.ErrSyntax, line, col)
 			}
 			return l.finishNumber(start, pos, line, col, lineTerm)
@@ -596,27 +607,39 @@ func (l *Lexer) scanNumber(pos int, line, col uint32, lineTerm bool) (Token, err
 		if next == 'o' || next == 'O' {
 			l.advance()
 			l.advance()
-			digits := 0
+			digitStart := l.state.pos
 			for (l.peek() >= '0' && l.peek() <= '7') || l.peek() == '_' {
-				if l.peek() != '_' {
-					digits++
-				}
 				l.advance()
 			}
-			if digits == 0 {
+			if !isValidSepDigits(l.src[digitStart:l.state.pos]) {
 				return Token{}, fmt.Errorf("%w: invalid octal literal at line %d:%d", libcm.ErrSyntax, line, col)
 			}
 			return l.finishNumber(start, pos, line, col, lineTerm)
 		}
 	}
 
+	intStart := l.state.pos
 	for isDigit(l.peek()) || l.peek() == '_' {
 		l.advance()
 	}
+	intPart := l.src[intStart:l.state.pos]
+	if len(intPart) > 0 {
+		if !isValidSepDigits(intPart) {
+			return Token{}, fmt.Errorf("%w: invalid numeric separator in literal at line %d:%d", libcm.ErrSyntax, line, col)
+		}
+		if intPart[0] == '0' && len(intPart) > 1 {
+			return Token{}, fmt.Errorf("%w: legacy octal/non-octal decimal literal %q not allowed in strict mode at line %d:%d", libcm.ErrSyntax, intPart, line, col)
+		}
+	}
 	if l.peek() == '.' {
 		l.advance()
+		fracStart := l.state.pos
 		for isDigit(l.peek()) || l.peek() == '_' {
 			l.advance()
+		}
+		fracPart := l.src[fracStart:l.state.pos]
+		if len(fracPart) > 0 && !isValidSepDigits(fracPart) {
+			return Token{}, fmt.Errorf("%w: invalid numeric separator in fraction at line %d:%d", libcm.ErrSyntax, line, col)
 		}
 	}
 	if l.peek() == 'e' || l.peek() == 'E' {
@@ -624,14 +647,11 @@ func (l *Lexer) scanNumber(pos int, line, col uint32, lineTerm bool) (Token, err
 		if l.peek() == '+' || l.peek() == '-' {
 			l.advance()
 		}
-		expDigits := 0
+		expStart := l.state.pos
 		for isDigit(l.peek()) || l.peek() == '_' {
-			if l.peek() != '_' {
-				expDigits++
-			}
 			l.advance()
 		}
-		if expDigits == 0 {
+		if !isValidSepDigits(l.src[expStart:l.state.pos]) {
 			return Token{}, fmt.Errorf("%w: invalid exponent in number literal at line %d:%d", libcm.ErrSyntax, line, col)
 		}
 	}
@@ -716,15 +736,17 @@ func (l *Lexer) scanString(pos int, line, col uint32, lineTerm bool) (Token, err
 func (l *Lexer) scanTemplate(pos int, line, col uint32, lineTerm bool, continuation bool) (Token, error) {
 	l.advance() // consume '`' or '}'
 	var sb strings.Builder
+	var rawSB strings.Builder
+	var escErr error
 	for l.state.pos < len(l.src) {
 		ch := l.peek()
 		if ch == '`' {
 			l.advance()
 			if continuation {
 				l.state.templateDepth--
-				return Token{Kind: TokTemplateTail, Lit: sb.String(), Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
+				return Token{Kind: TokTemplateTail, Lit: sb.String(), RawLit: rawSB.String(), EscapeErr: escErr, Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
 			}
-			return Token{Kind: TokNoSubTemplate, Lit: sb.String(), Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
+			return Token{Kind: TokNoSubTemplate, Lit: sb.String(), RawLit: rawSB.String(), EscapeErr: escErr, Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
 		}
 		if ch == '$' && l.peekAt(1) == '{' {
 			l.advance()
@@ -735,16 +757,43 @@ func (l *Lexer) scanTemplate(pos int, line, col uint32, lineTerm bool, continuat
 				}
 				l.state.templateBraces[l.state.templateDepth] = 0
 				l.state.templateDepth++
-				return Token{Kind: TokTemplateHead, Lit: sb.String(), Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
+				return Token{Kind: TokTemplateHead, Lit: sb.String(), RawLit: rawSB.String(), EscapeErr: escErr, Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
 			}
 			l.state.templateBraces[l.state.templateDepth-1] = 0
-			return Token{Kind: TokTemplateMiddle, Lit: sb.String(), Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
+			return Token{Kind: TokTemplateMiddle, Lit: sb.String(), RawLit: rawSB.String(), EscapeErr: escErr, Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
 		}
 		if ch == '\\' {
-			l.advance()
-			if err := l.scanEscape(&sb, line, col); err != nil {
-				return Token{}, err
+			l.advance() // consume '\'
+			if l.state.pos >= len(l.src) {
+				return Token{}, fmt.Errorf("%w: unterminated template literal at line %d:%d", libcm.ErrSyntax, line, col)
 			}
+			rawSB.WriteByte('\\')
+			next := l.peek()
+			if next == '\r' {
+				l.state.pos++
+				if l.state.pos < len(l.src) && l.src[l.state.pos] == '\n' {
+					l.state.pos++
+				}
+				l.state.line++
+				l.state.col = 1
+				rawSB.WriteByte('\n')
+				continue
+			}
+			if next == '\n' {
+				l.advance()
+				rawSB.WriteByte('\n')
+				continue
+			}
+			saved := l.Checkpoint()
+			if err := l.scanEscape(&sb, line, col); err != nil {
+				if escErr == nil {
+					escErr = err
+				}
+				l.Restore(saved)
+				rawSB.WriteByte(l.advance())
+				continue
+			}
+			rawSB.WriteString(l.src[saved.pos:l.state.pos])
 			continue
 		}
 		if ch == '\r' {
@@ -755,9 +804,12 @@ func (l *Lexer) scanTemplate(pos int, line, col uint32, lineTerm bool, continuat
 			l.state.line++
 			l.state.col = 1
 			sb.WriteByte('\n')
+			rawSB.WriteByte('\n')
 			continue
 		}
-		sb.WriteByte(l.advance())
+		b := l.advance()
+		sb.WriteByte(b)
+		rawSB.WriteByte(b)
 	}
 	return Token{}, fmt.Errorf("%w: unterminated template literal at line %d:%d", libcm.ErrSyntax, line, col)
 }
@@ -781,7 +833,12 @@ func (l *Lexer) scanEscape(sb *strings.Builder, line, col uint32) error {
 	case 'v':
 		sb.WriteByte('\v')
 	case '0':
+		if l.peek() >= '0' && l.peek() <= '9' {
+			return fmt.Errorf("%w: invalid octal escape sequence at line %d:%d", libcm.ErrSyntax, line, col)
+		}
 		sb.WriteByte(0)
+	case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return fmt.Errorf("%w: invalid octal escape sequence at line %d:%d", libcm.ErrSyntax, line, col)
 	case '\\', '\'', '"', '`':
 		sb.WriteByte(ch)
 	case '\n':
@@ -790,6 +847,8 @@ func (l *Lexer) scanEscape(sb *strings.Builder, line, col uint32) error {
 		if l.peek() == '\n' {
 			l.advance()
 		}
+		l.state.line++
+		l.state.col = 1
 	case 'x':
 		if l.state.pos+2 > len(l.src) {
 			return fmt.Errorf("%w: invalid hex escape at line %d:%d", libcm.ErrSyntax, line, col)

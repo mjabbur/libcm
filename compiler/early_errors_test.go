@@ -129,6 +129,21 @@ func TestWave2BEarlyErrorsRejected(t *testing.T) {
 		{"await_outside_async", `function f() { await 1; }`, compiler.ModeScript},
 		{"await_in_async_params", `async function f(a = await 1) {}`, compiler.ModeScript},
 		{"yield_in_gen_params", `function* g(a = yield 1) {}`, compiler.ModeScript},
+
+		// Wave 3D: Escaped class keywords, static constructor field, private delete, numeric separators, octals, tagged template opt-chain, new import
+		{"class_escaped_async_field_no_asi", `class C { a\u0073ync value() {} }`, compiler.ModeScript},
+		{"class_escaped_async_gen_no_asi", `class C { \u0061sync* m() {} }`, compiler.ModeScript},
+		{"class_escaped_static_no_asi", `class C { \u0073tatic m() {} }`, compiler.ModeScript},
+		{"class_static_field_constructor", `class C { static constructor; }`, compiler.ModeScript},
+		{"class_delete_private_field", `class C { #x; m() { delete this.#x; } }`, compiler.ModeScript},
+		{"class_delete_paren_private_field", `class C { #x; x = delete (this.#x); }`, compiler.ModeScript},
+		{"bigint_bin_leading_sep", `0b_1n;`, compiler.ModeScript},
+		{"number_double_sep", `1__2;`, compiler.ModeScript},
+		{"number_leading_zero_sep", `0_1;`, compiler.ModeScript},
+		{"number_strict_octal", `var y = 010;`, compiler.ModeScript},
+		{"template_legacy_octal_00", "`\\00`;", compiler.ModeScript},
+		{"tagged_template_opt_chain", "a?.b`hello`;", compiler.ModeScript},
+		{"new_dynamic_import", `new import('./a.js');`, compiler.ModeScript},
 	}
 
 	for _, tc := range cases {

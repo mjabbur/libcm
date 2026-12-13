@@ -79,6 +79,12 @@ type genYieldSignal struct {
 
 func (s genYieldSignal) Error() string { return "generator yield" }
 
+// genStartSignal is an internal sentinel returned by runLoop when OpGenStart
+// completes synchronous parameter initialization for a generator or async generator.
+type genStartSignal struct{}
+
+func (s genStartSignal) Error() string { return "generator start" }
+
 // asyncSettledSignal is an internal sentinel returned when an async frame exits at stopDepth
 // via uncaught throw (rejecting its Promise) or OpAwait during its initial synchronous call.
 type asyncSettledSignal struct {
@@ -417,6 +423,31 @@ func (vm *VM) startGeneratorCall(
 		return value.Undefined(), err
 	}
 
+	pc := 0
+	if proto.HasParamInit {
+		stopDepth := len(vm.frames)
+		frame.baseSP = len(vm.stack)
+		vm.frames = append(vm.frames, frame)
+		_, runErr := vm.runLoop(stopDepth)
+		var gss genStartSignal
+		if errors.As(runErr, &gss) {
+			f := vm.frames[stopDepth]
+			pc = f.pc
+			closureOff = f.closureOff
+			constsOff = f.constsOff
+			frame.thisVal = f.thisVal
+			frame.locals = f.locals
+			vm.stack = vm.stack[:f.baseSP]
+			vm.frames = vm.frames[:stopDepth]
+		} else if runErr != nil {
+			if len(vm.frames) > stopDepth {
+				vm.stack = vm.stack[:vm.frames[stopDepth].baseSP]
+				vm.frames = vm.frames[:stopDepth]
+			}
+			return value.Undefined(), runErr
+		}
+	}
+
 	sfID := int32(len(vm.suspended))
 	sf := &SuspendedFrame{
 		ID:                 sfID,
@@ -427,7 +458,7 @@ func (vm *VM) startGeneratorCall(
 		ClosureOff:         closureOff,
 		ConstsOff:          constsOff,
 		ThisVal:            frame.thisVal,
-		PC:                 0,
+		PC:                 pc,
 		Locals:             frame.locals,
 		PromiseID:          -1,
 		DelegatedIter:      value.Undefined(),
@@ -919,6 +950,31 @@ func (vm *VM) startAsyncGeneratorCall(
 		return value.Undefined(), err
 	}
 
+	pc := 0
+	if proto.HasParamInit {
+		stopDepth := len(vm.frames)
+		frame.baseSP = len(vm.stack)
+		vm.frames = append(vm.frames, frame)
+		_, runErr := vm.runLoop(stopDepth)
+		var gss genStartSignal
+		if errors.As(runErr, &gss) {
+			f := vm.frames[stopDepth]
+			pc = f.pc
+			closureOff = f.closureOff
+			constsOff = f.constsOff
+			frame.thisVal = f.thisVal
+			frame.locals = f.locals
+			vm.stack = vm.stack[:f.baseSP]
+			vm.frames = vm.frames[:stopDepth]
+		} else if runErr != nil {
+			if len(vm.frames) > stopDepth {
+				vm.stack = vm.stack[:vm.frames[stopDepth].baseSP]
+				vm.frames = vm.frames[:stopDepth]
+			}
+			return value.Undefined(), runErr
+		}
+	}
+
 	sfID := int32(len(vm.suspended))
 	sf := &SuspendedFrame{
 		ID:                 sfID,
@@ -929,7 +985,7 @@ func (vm *VM) startAsyncGeneratorCall(
 		ClosureOff:         closureOff,
 		ConstsOff:          constsOff,
 		ThisVal:            frame.thisVal,
-		PC:                 0,
+		PC:                 pc,
 		Locals:             frame.locals,
 		PromiseID:          -1,
 		DelegatedIter:      value.Undefined(),
@@ -1542,6 +1598,8 @@ func (vm *VM) asyncIterNext(itVal value.Value) (value.Value, error) {
 				return pVal, err
 			}
 			// Await each yielded sync value before producing {value, done: false}.
+			uSync := vm.pinVal(&syncIter)
+			defer uSync()
 			uV := vm.pinVal(&v)
 			outPID, outPVal, err := vm.newPromise()
 			uV()
@@ -1552,11 +1610,15 @@ func (vm *VM) asyncIterNext(itVal value.Value) (value.Value, error) {
 			valPID, _, err := vm.promiseResolveValue(v)
 			uOut()
 			if err != nil {
+				if !isFatalVMError(err) {
+					vm.closeSyncIterBestEffort(syncIter)
+				}
 				return value.Undefined(), err
 			}
 			vm.attachReaction(valPID, promiseReaction{
-				kind:     reactAsyncFromSync,
-				childPID: outPID,
+				kind:        reactAsyncFromSync,
+				childPID:    outPID,
+				onFulfilled: syncIter,
 			})
 			return outPVal, nil
 		}

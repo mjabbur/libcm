@@ -24,7 +24,8 @@ type varDecl struct {
 	scopeID  int
 	slot     uint16
 	captured bool
-	initPC   int // Phase-1 bytecode PC of OpInitName; -1 if not yet initialized or param/hoisted
+	paramTDZ bool // parameter binding in non-simple param list (starts in TDZ, slot assigned after arg slots)
+	initPC   int  // Phase-1 bytecode PC of OpInitName; -1 if not yet initialized or param/hoisted
 }
 
 type lexScope struct {
@@ -149,11 +150,11 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 	fn.ProtoID = *nextProtoID
 	*nextProtoID++
-	// Parameters first (always in scope 0 with kind == varParam).
+	// Parameters first (always in scope 0 with kind == varParam and !paramTDZ).
 	var slot uint32
 	if len(fn.scopes) > 0 {
 		for _, d := range fn.scopes[0].declOrder {
-			if d.kind == varParam {
+			if d.kind == varParam && !d.paramTDZ {
 				if slot >= math.MaxUint16 {
 					return fmt.Errorf("%w: too many local variables in %q", libcm.ErrSyntax, fn.Name)
 				}
@@ -165,7 +166,7 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 	// Remaining locals across all lexical scopes in deterministic order.
 	for _, sc := range fn.scopes {
 		for _, d := range sc.declOrder {
-			if d.kind == varParam {
+			if d.kind == varParam && !d.paramTDZ {
 				continue
 			}
 			if slot >= math.MaxUint16 {
@@ -181,7 +182,7 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 		fn.LocalTDZ = make([]bool, slot)
 		for _, sc := range fn.scopes {
 			for _, d := range sc.declOrder {
-				if d.kind == varLet || d.kind == varConst {
+				if d.kind == varLet || d.kind == varConst || d.paramTDZ {
 					fn.LocalTDZ[d.slot] = true
 				}
 			}

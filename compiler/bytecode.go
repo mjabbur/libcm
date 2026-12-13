@@ -182,6 +182,18 @@ const (
 	OpToString      // (val) -> string (invokes ToPrimitive("string"), throws on Symbol)
 	OpImportDynamic // (specifier) -> promise
 
+	// Wave 3C: Generator synchronous param-init boundary & destructuring helpers
+	OpGenStart        // () -> () (marks end of generator/async-generator parameter initialization)
+	OpIterClose       // (iter) -> () (ES262 IteratorClose normal completion)
+	OpIterCloseAbrupt // (iter) -> () (ES262 IteratorClose abrupt completion; suppresses return() throws)
+	OpSetFuncName     // [u16 nameConstIdx] (val) -> val (SetFunctionName for anonymous function/class defs)
+	OpObjectRest      // (srcObj, exclKeysArr) -> restObj (ES262 CopyDataProperties excluding keys)
+	OpRequireObj      // (val) -> val (ES262 RequireObjectCoercible: throws TypeError on null/undefined)
+
+	// Wave 3D: Tagged templates & destructuring property key
+	OpBuildTemplate // [u16 constSlotIdx, u16 segCount] (cooked0, raw0, ...) -> tplObj
+	OpToPropertyKey // (val) -> string/symbol key via ToPropertyKey
+
 	opMax
 )
 
@@ -321,6 +333,14 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpIterResult:         {"ITER_RESULT", FmtNone},
 	OpToString:           {"TO_STRING", FmtNone},
 	OpImportDynamic:      {"IMPORT_DYNAMIC", FmtNone},
+	OpGenStart:           {"GEN_START", FmtNone},
+	OpIterClose:          {"ITER_CLOSE", FmtNone},
+	OpIterCloseAbrupt:    {"ITER_CLOSE_ABRUPT", FmtNone},
+	OpSetFuncName:        {"SET_FUNC_NAME", FmtU16},
+	OpObjectRest:         {"OBJECT_REST", FmtNone},
+	OpRequireObj:         {"REQUIRE_OBJ", FmtNone},
+	OpBuildTemplate:      {"BUILD_TEMPLATE", FmtU16U16},
+	OpToPropertyKey:      {"TO_PROPERTY_KEY", FmtNone},
 }
 
 // Info returns the static metadata for op.
@@ -359,6 +379,7 @@ const (
 	ConstString ConstKind = iota
 	ConstFloat64
 	ConstBigInt
+	ConstTemplate
 )
 
 // ConstValue holds a compile-time constant in a FuncProto's constant pool.
@@ -389,6 +410,8 @@ func (c ConstValue) String() string {
 		return fmt.Sprintf("%g", c.Float64)
 	case ConstBigInt:
 		return c.Str + "n"
+	case ConstTemplate:
+		return "<template>"
 	default:
 		return "<invalid>"
 	}
@@ -421,6 +444,7 @@ type FuncProto struct {
 	IsMethod       bool
 	IsClassCtor    bool
 	IsDerivedCtor  bool
+	HasParamInit   bool
 	ArgumentsSlot  int32  // local slot for `arguments` object, or -1 if unused
 	ModuleID       string // logical referrer ID for modules (used by dynamic import())
 	Code           []byte
@@ -562,6 +586,15 @@ func (fn *FuncProto) addBigIntConst(decStr string) (uint16, error) {
 	idx := uint16(len(fn.Consts))
 	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstBigInt, Str: decStr})
 	fn.constBigIntMap[decStr] = idx
+	return idx, nil
+}
+
+func (fn *FuncProto) addTemplateSlot() (uint16, error) {
+	if len(fn.Consts) >= math.MaxUint16 {
+		return 0, fmt.Errorf("constant pool overflow (> %d constants)", math.MaxUint16)
+	}
+	idx := uint16(len(fn.Consts))
+	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstTemplate})
 	return idx, nil
 }
 
@@ -720,6 +753,9 @@ func HashFuncProto(h hash.Hash, fn *FuncProto) {
 	}
 	if fn.IsMethod {
 		flags |= 1 << 6
+	}
+	if fn.HasParamInit {
+		flags |= 1 << 7
 	}
 	buf[8] = flags
 	binary.LittleEndian.PutUint32(buf[9:13], uint32(fn.ArgumentsSlot))

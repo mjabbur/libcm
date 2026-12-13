@@ -1041,6 +1041,27 @@ func (a *Arena) ObjectKeys(objOff uint32) []uint32 {
 	return a.objectKeysFiltered(objOff, KindString, false, true)
 }
 
+// ObjectForEachStringKey invokes fn for every own string keyAtom stored in objOff's property table
+// (works for KindObject, KindClosure, and KindArray) with zero heap allocations.
+func (a *Arena) ObjectForEachStringKey(objOff uint32, fn func(keyAtom uint32)) {
+	tableOff := a.propTableOff(objOff)
+	if tableOff == NullOffset {
+		return
+	}
+	if a.getU32(tableOff+ptCountOff) == 0 {
+		return
+	}
+	capVal := a.getU32(tableOff + ptCapOff)
+	for i := uint32(0); i < capVal; i++ {
+		eOff := tableOff + ptEntriesOff + i*ptEntrySize
+		k := a.getU32(eOff + ptEntryKeyOff)
+		if k == NullOffset || a.CellKindOf(k) != KindString {
+			continue
+		}
+		fn(k)
+	}
+}
+
 // ObjectKeysEnumerable returns the own enumerable string property keyAtom offsets of objOff in insertion order.
 func (a *Arena) ObjectKeysEnumerable(objOff uint32) []uint32 {
 	return a.objectKeysFiltered(objOff, KindString, true, true)

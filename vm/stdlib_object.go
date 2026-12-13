@@ -185,6 +185,23 @@ func (vm *VM) initObjectStdlib() error {
 	}); err != nil {
 		return err
 	}
+	if err := vm.setMethodLen(op, "toLocaleString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsNull() || thisVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		toStrFn, err := vm.getProp(thisVal, "toString")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !vm.isCallable(toStrFn) {
+			return value.Undefined(), vm.throwNewError("TypeError", "toString is not a function")
+		}
+		return vm.callValue(toStrFn, thisVal, nil)
+	}); err != nil {
+		return err
+	}
 
 	ctorOff, err := vm.registerNativeCtor("Object", 1, func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if len(args) == 0 || args[0].IsNull() || args[0].IsUndefined() {
@@ -1754,7 +1771,7 @@ func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReje
 					if err != nil {
 						return false, err
 					}
-					if math.IsNaN(lf) || math.IsInf(lf, 0) || lf < 0 || math.Trunc(lf) != lf || lf >= float64(math.MaxUint32) {
+					if math.IsNaN(lf) || math.IsInf(lf, 0) || lf < 0 || math.Trunc(lf) != lf || lf > float64(math.MaxUint32) {
 						return false, vm.throwNewError("RangeError", "Invalid array length")
 					}
 					newLen = uint32(lf)

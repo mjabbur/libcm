@@ -849,6 +849,82 @@ func (vm *VM) initStringStdlib() error {
 	}); err != nil {
 		return err
 	}
+	if err := vm.setMethodLen(ctorOff, "raw", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		var template value.Value = value.Undefined()
+		if len(args) > 0 {
+			template = args[0]
+		}
+		if template.IsNull() || template.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		cooked := template
+		uCooked := vm.pinVal(&cooked)
+		defer uCooked()
+		rawAtom, err := vm.internString("raw")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRawAtom := vm.pinOff(&rawAtom)
+		rawVal, err := vm.getPropertyAtom(cooked, rawAtom)
+		uRawAtom()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if rawVal.IsNull() || rawVal.IsUndefined() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
+		}
+		rawObj := rawVal
+		uRaw := vm.pinVal(&rawObj)
+		defer uRaw()
+		lenVal, err := vm.getPropertyAtom(rawObj, vm.atoms.length)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		literalSegments, err := vm.toLengthVal(lenVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if literalSegments <= 0 {
+			off, err := vm.internString("")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		numSubs := int64(0)
+		if len(args) > 1 {
+			numSubs = int64(len(args) - 1)
+		}
+		var sb strings.Builder
+		for nextIndex := int64(0); nextIndex < literalSegments; nextIndex++ {
+			segVal, err := vm.getElem(rawObj, value.NumberOrInt32(float64(nextIndex)))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			segStr, err := vm.toStringVal(segVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sb.WriteString(segStr)
+			if nextIndex+1 == literalSegments {
+				break
+			}
+			if nextIndex < numSubs {
+				subStr, err := vm.toStringVal(args[1+int(nextIndex)])
+				if err != nil {
+					return value.Undefined(), err
+				}
+				sb.WriteString(subStr)
+			}
+		}
+		off, err := vm.allocString(sb.String())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
 
 	return vm.defineGlobal("String", value.ObjectRef(ctorOff))
 }

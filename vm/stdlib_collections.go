@@ -5,9 +5,11 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/mjabbur/libcm/arena"
+	"github.com/mjabbur/libcm/compiler"
 	"github.com/mjabbur/libcm/value"
 )
 
@@ -987,7 +989,7 @@ func (vm *VM) compileRE2(pattern, flags string) (*regexp.Regexp, error) {
 			goFlags.WriteByte('m')
 		case 's':
 			goFlags.WriteByte('s')
-		case 'g', 'u', 'y':
+		case 'g', 'u', 'y', 'd':
 			// Handled at VM layer or default UTF-8 in Go RE2.
 		default:
 			return nil, vm.throwNewError("SyntaxError", "Invalid regular expression flag: "+string(r))
@@ -999,9 +1001,12 @@ func (vm *VM) compileRE2(pattern, flags string) (*regexp.Regexp, error) {
 		return re, nil
 	}
 
-	goPat := pattern
+	goPat, err := compiler.TranslateRegExpPattern(pattern, flags)
+	if err != nil {
+		return nil, vm.throwNewError("SyntaxError", err.Error())
+	}
 	if goFlags.Len() > 0 {
-		goPat = "(?" + goFlags.String() + ")" + pattern
+		goPat = "(?" + goFlags.String() + ")" + goPat
 	}
 	re, err := regexp.Compile(goPat)
 	if err != nil {
@@ -1082,6 +1087,29 @@ func (vm *VM) buildMatchArray(input string, loc []int) (value.Value, error) {
 			}
 		}
 	}
+	idxAtom, err := vm.internString("index")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uIdx := vm.pinOff(&idxAtom)
+	defer uIdx()
+	idxU16 := byteOffsetToUTF16(input, loc[0])
+	if err := vm.objectDefineProp(arrOff, idxAtom, value.Int32(int32(idxU16)), arena.PropFlagLive); err != nil {
+		return value.Undefined(), err
+	}
+	inAtom, err := vm.internString("input")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uIn := vm.pinOff(&inAtom)
+	defer uIn()
+	inOff, err := vm.allocString(input)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectDefineProp(arrOff, inAtom, value.StringRef(inOff), arena.PropFlagLive); err != nil {
+		return value.Undefined(), err
+	}
 	return value.ObjectRef(arrOff), nil
 }
 
@@ -1099,6 +1127,64 @@ func (vm *VM) execRegExpOnce(re *regexp.Regexp, input string, startIdx int) (val
 	for i := range loc {
 		if loc[i] >= 0 {
 			loc[i] += startIdx
+		}
+	}
+	return vm.buildMatchArray(input, loc)
+}
+
+func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value, error) {
+	if !thisVal.IsObject() || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagRegExp) == 0 {
+		return value.Undefined(), vm.throwNewError("TypeError", "RegExpBuiltinExec called on non-RegExp")
+	}
+	re, flags, err := vm.getCompiledRegExp(thisVal.RefOffset())
+	if err != nil {
+		return value.Undefined(), err
+	}
+	liVal, err := vm.getPropertyAtom(thisVal, vm.atoms.lastIndex)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	lastIndex, err := vm.toLengthVal(liVal)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	isGlobal := strings.Contains(flags, "g")
+	isSticky := strings.Contains(flags, "y")
+	useLastIndex := isGlobal || isSticky
+	if !useLastIndex {
+		lastIndex = 0
+	}
+	var startByte int
+	var ok bool
+	if lastIndex <= int64(len(input)*2) {
+		startByte, ok = utf16ToByteOffset(input, int(lastIndex))
+	}
+	if !ok {
+		if useLastIndex {
+			if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return value.Null(), nil
+	}
+	loc := re.FindStringSubmatchIndex(input[startByte:])
+	if loc == nil || (isSticky && loc[0] != 0) {
+		if useLastIndex {
+			if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return value.Null(), nil
+	}
+	for i := range loc {
+		if loc[i] >= 0 {
+			loc[i] += startByte
+		}
+	}
+	if useLastIndex {
+		endU16 := byteOffsetToUTF16(input, loc[1])
+		if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(int32(endU16))); err != nil {
+			return value.Undefined(), err
 		}
 	}
 	return vm.buildMatchArray(input, loc)
@@ -1137,50 +1223,51 @@ func (vm *VM) initRegExpStdlib() error {
 		return value.StringRef(off), nil
 	})
 	_ = vm.setMethodLen(rp, "test", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsObject() || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagRegExp) == 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype.test called on non-RegExp")
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype.test called on non-object")
 		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
-		re, flags, err := vm.getCompiledRegExp(thisVal.RefOffset())
+		input := "undefined"
+		if len(args) > 0 {
+			var err error
+			input, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		inOff, err := vm.allocString(input)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		input := "undefined"
-		if len(args) > 0 {
-			input = vm.toStringNoAlloc(args[0])
+		inVal := value.StringRef(inOff)
+		uIn := vm.pinVal(&inVal)
+		defer uIn()
+		execAtom, err := vm.internString("exec")
+		if err != nil {
+			return value.Undefined(), err
 		}
-		isGlobal := strings.Contains(flags, "g")
-		isSticky := strings.Contains(flags, "y")
-		useLastIndex := isGlobal || isSticky
-		startU16 := 0
-		if useLastIndex {
-			if li, ok := vm.arena.ObjectGet(thisVal.RefOffset(), vm.atoms.lastIndex); ok {
-				startU16 = int(vm.toInt32(li))
-				if startU16 < 0 {
-					startU16 = 0
-				}
+		uEx := vm.pinOff(&execAtom)
+		execFn, err := vm.getPropertyAtom(thisVal, execAtom)
+		uEx()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if vm.isCallable(execFn) {
+			res, err := vm.callValue(execFn, thisVal, []value.Value{inVal})
+			if err != nil {
+				return value.Undefined(), err
 			}
-		}
-		startByte, ok := utf16ToByteOffset(input, startU16)
-		if !ok {
-			if useLastIndex {
-				_ = vm.objectSet(thisVal.RefOffset(), vm.atoms.lastIndex, value.Int32(0))
+			if !res.IsNull() && !res.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "RegExp exec method must return an object or null")
 			}
-			return value.Bool(false), nil
+			return value.Bool(!res.IsNull()), nil
 		}
-		loc := re.FindStringIndex(input[startByte:])
-		if loc == nil || (isSticky && loc[0] != 0) {
-			if useLastIndex {
-				_ = vm.objectSet(thisVal.RefOffset(), vm.atoms.lastIndex, value.Int32(0))
-			}
-			return value.Bool(false), nil
+		res, err := vm.regExpBuiltinExec(thisVal, input)
+		if err != nil {
+			return value.Undefined(), err
 		}
-		if useLastIndex {
-			endU16 := byteOffsetToUTF16(input, startByte+loc[1])
-			_ = vm.objectSet(thisVal.RefOffset(), vm.atoms.lastIndex, value.Int32(int32(endU16)))
-		}
-		return value.Bool(true), nil
+		return value.Bool(!res.IsNull()), nil
 	})
 
 	_ = vm.setMethodLen(rp, "exec", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
@@ -1189,50 +1276,15 @@ func (vm *VM) initRegExpStdlib() error {
 		}
 		uT := vm.pinVal(&thisVal)
 		defer uT()
-		re, flags, err := vm.getCompiledRegExp(thisVal.RefOffset())
-		if err != nil {
-			return value.Undefined(), err
-		}
 		input := "undefined"
 		if len(args) > 0 {
-			input = vm.toStringNoAlloc(args[0])
-		}
-		isGlobal := strings.Contains(flags, "g")
-		isSticky := strings.Contains(flags, "y")
-		useLastIndex := isGlobal || isSticky
-		startU16 := 0
-		if useLastIndex {
-			if li, ok := vm.arena.ObjectGet(thisVal.RefOffset(), vm.atoms.lastIndex); ok {
-				startU16 = int(vm.toInt32(li))
-				if startU16 < 0 {
-					startU16 = 0
-				}
+			var err error
+			input, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
 			}
 		}
-		startByte, ok := utf16ToByteOffset(input, startU16)
-		if !ok {
-			if useLastIndex {
-				_ = vm.objectSet(thisVal.RefOffset(), vm.atoms.lastIndex, value.Int32(0))
-			}
-			return value.Null(), nil
-		}
-		loc := re.FindStringSubmatchIndex(input[startByte:])
-		if loc == nil || (isSticky && loc[0] != 0) {
-			if useLastIndex {
-				_ = vm.objectSet(thisVal.RefOffset(), vm.atoms.lastIndex, value.Int32(0))
-			}
-			return value.Null(), nil
-		}
-		for i := range loc {
-			if loc[i] >= 0 {
-				loc[i] += startByte
-			}
-		}
-		if useLastIndex {
-			endU16 := byteOffsetToUTF16(input, loc[1])
-			_ = vm.objectSet(thisVal.RefOffset(), vm.atoms.lastIndex, value.Int32(int32(endU16)))
-		}
-		return vm.buildMatchArray(input, loc)
+		return vm.regExpBuiltinExec(thisVal, input)
 	})
 
 	ctorOff, err := vm.registerNativeCtor("RegExp", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
@@ -1957,5 +2009,115 @@ func (vm *VM) initURIStdlib() error {
 	if err := regURI("encodeURIComponent", true, false); err != nil {
 		return err
 	}
-	return regURI("decodeURIComponent", false, false)
+	if err := regURI("decodeURIComponent", false, false); err != nil {
+		return err
+	}
+
+	// Annex B.2.1.1 escape(string) and B.2.1.2 unescape(string)
+	if err := vm.setMethodLen(g, "escape", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		in := "undefined"
+		if len(args) > 0 {
+			var err error
+			in, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		out := escapeUTF16String(in)
+		off, err := vm.allocString(out)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+	return vm.setMethodLen(g, "unescape", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		in := "undefined"
+		if len(args) > 0 {
+			var err error
+			in, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		out := unescapeUTF16String(in)
+		off, err := vm.allocString(out)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	});
+}
+
+func isEscapeSafe(c uint16) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '@' || c == '*' || c == '_' || c == '+' || c == '-' || c == '.' || c == '/'
+}
+
+func escapeUTF16String(s string) string {
+	const hex = "0123456789ABCDEF"
+	u16 := utf16.Encode([]rune(s))
+	var sb strings.Builder
+	sb.Grow(len(u16))
+	for _, c := range u16 {
+		if c < 256 {
+			if isEscapeSafe(c) {
+				sb.WriteByte(byte(c))
+			} else {
+				sb.WriteByte('%')
+				sb.WriteByte(hex[(c>>4)&0xF])
+				sb.WriteByte(hex[c&0xF])
+			}
+		} else {
+			sb.WriteString("%u")
+			sb.WriteByte(hex[(c>>12)&0xF])
+			sb.WriteByte(hex[(c>>8)&0xF])
+			sb.WriteByte(hex[(c>>4)&0xF])
+			sb.WriteByte(hex[c&0xF])
+		}
+	}
+	return sb.String()
+}
+
+func parseHexU16(u16 []uint16, pos, count int) (uint16, bool) {
+	if pos+count > len(u16) {
+		return 0, false
+	}
+	var acc uint16
+	for i := 0; i < count; i++ {
+		c := u16[pos+i]
+		if c > 0xFF {
+			return 0, false
+		}
+		v, ok := hexDigitVal(byte(c))
+		if !ok {
+			return 0, false
+		}
+		acc = (acc << 4) | uint16(v)
+	}
+	return acc, true
+}
+
+func unescapeUTF16String(s string) string {
+	u16 := utf16.Encode([]rune(s))
+	out := make([]uint16, 0, len(u16))
+	for k := 0; k < len(u16); k++ {
+		c := u16[k]
+		if c == '%' {
+			if k+1 < len(u16) && u16[k+1] == 'u' {
+				if val, ok := parseHexU16(u16, k+2, 4); ok {
+					c = val
+					k += 5
+				}
+			} else if val, ok := parseHexU16(u16, k+1, 2); ok {
+				c = val
+				k += 2
+			}
+		}
+		out = append(out, c)
+	}
+	return string(utf16.Decode(out))
 }

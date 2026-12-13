@@ -124,41 +124,18 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 		return nil
 	}
 
-	skipClassElemTail := func() error {
-		// Skip until matching ';' or newline/'}' at brace depth 0, skipping any balanced ()/{}/[].
-		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
-			switch p.cur.Kind {
-			case TokSemi:
-				return p.advance()
-			case TokLBrace:
-				return p.skipBalanced(TokLBrace, TokRBrace)
-			case TokLParen:
-				if err := p.skipBalanced(TokLParen, TokRParen); err != nil {
+	skipClassElemTail := func(isMethod bool) error {
+		if !isMethod {
+			if p.cur.Kind == TokColon {
+				if err := p.skipTypeAnnotation(); err != nil {
 					return err
 				}
-				// Optional return type annotation before '{'
-				if p.cur.Kind == TokColon {
-					if err := p.skipTypeAnnotation(); err != nil {
-						return err
-					}
-				}
-				if p.cur.Kind == TokLBrace {
-					return p.skipBalanced(TokLBrace, TokRBrace)
-				}
-				if p.cur.Kind == TokSemi {
-					return p.advance()
-				}
-				return nil
-			case TokLBracket:
-				if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
-					return err
-				}
-			case TokAssign:
+			}
+			if p.cur.Kind == TokAssign {
 				if err := p.advance(); err != nil {
 					return err
 				}
 				// Scan initializer expression until ';' or top-level '}' or line terminator before next member.
-				// Use a conservative expression scan tracking paren/bracket/brace depth.
 				depth := 0
 				for p.cur.Kind != TokEOF {
 					if depth == 0 && (p.cur.Kind == TokSemi || p.cur.Kind == TokRBrace) {
@@ -168,7 +145,6 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 						return nil
 					}
 					if depth == 0 && p.cur.LineTerminatorBefore {
-						// Check if next token could continue an expression (binary op, '.', '[', '(', '?', etc.)
 						switch p.cur.Kind {
 						case TokDot, TokOptChain, TokLBracket, TokLParen, TokQuestion, TokColon,
 							TokPlus, TokMinus, TokStar, TokSlash, TokPercent, TokExp,
@@ -191,6 +167,36 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 					}
 				}
 				return nil
+			}
+			return p.requireSemi()
+		}
+		// Method tail: skip until matching ';' or '{...}' / newline.
+		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+			switch p.cur.Kind {
+			case TokSemi:
+				return p.advance()
+			case TokLBrace:
+				return p.skipBalanced(TokLBrace, TokRBrace)
+			case TokLParen:
+				if err := p.skipBalanced(TokLParen, TokRParen); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokColon {
+					if err := p.skipTypeAnnotation(); err != nil {
+						return err
+					}
+				}
+				if p.cur.Kind == TokLBrace {
+					return p.skipBalanced(TokLBrace, TokRBrace)
+				}
+				if p.cur.Kind == TokSemi {
+					return p.advance()
+				}
+				return nil
+			case TokLBracket:
+				if err := p.skipBalanced(TokLBracket, TokRBracket); err != nil {
+					return err
+				}
 			default:
 				if err := p.advance(); err != nil {
 					return err
@@ -322,7 +328,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 				hasInstInit = true
 			}
 		}
-		if err := skipClassElemTail(); err != nil {
+		if err := skipClassElemTail(isMethod); err != nil {
 			return nil, false, err
 		}
 	}
@@ -660,6 +666,9 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 		if isStatic && !isComputed && !isPrivate && propName == "prototype" {
 			return p.syntaxErr("classes may not have a static property named 'prototype'")
 		}
+		if isStatic && !isComputed && !isPrivate && !isMethod && propName == "constructor" {
+			return p.syntaxErr("classes may not have a static field named 'constructor'")
+		}
 		if !isStatic && !isComputed && !isPrivate && propName == "constructor" {
 			if !isMethod {
 				return p.syntaxErr("classes may not have a field named 'constructor'")
@@ -854,7 +863,7 @@ func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
 		p.curScopeID = savedScope
 		p.cfStack = savedCF
 
-		if err := p.consumeOptionalSemi(); err != nil {
+		if err := p.requireSemi(); err != nil {
 			return err
 		}
 	}
@@ -980,6 +989,10 @@ func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstIn
 	}
 	if err := p.skipTypeAnnotation(); err != nil {
 		return 0, err
+	}
+	if child.IsGenerator && len(child.Code) > 0 {
+		child.emitOp(OpGenStart, p.cur.Line)
+		child.HasParamInit = true
 	}
 	child.scopes[0].entryPC = len(child.Code)
 

@@ -203,6 +203,10 @@ const (
 	wkIterNextFn
 	wkAsyncIterNextFn
 	wkIterReturnFn
+	// Wave 3A: Symbol.unscopables, BigInt64Array, BigUint64Array
+	wkSymUnscopables
+	wkBigInt64ArrayProto
+	wkBigUint64ArrayProto
 	wkCount
 )
 
@@ -878,6 +882,8 @@ func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
 					return 0, err
 				}
 				vm.arena.ValueArraySet(constsOff, uint32(i), biVal)
+			case compiler.ConstTemplate:
+				vm.arena.ValueArraySet(constsOff, uint32(i), value.Undefined())
 			}
 		}
 	}

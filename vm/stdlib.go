@@ -230,6 +230,7 @@ func (vm *VM) initStdlib() error {
 		wkUint8ArrayProto, wkUint8ClampedArrayProto, wkInt8ArrayProto,
 		wkInt16ArrayProto, wkUint16ArrayProto, wkInt32ArrayProto,
 		wkUint32ArrayProto, wkFloat16ArrayProto, wkFloat32ArrayProto, wkFloat64ArrayProto,
+		wkBigInt64ArrayProto, wkBigUint64ArrayProto,
 	} {
 		if err := allocProto(wkTA, vm.getWellKnown(wkTypedArrayProto)); err != nil {
 			return err
@@ -342,6 +343,20 @@ func (vm *VM) initStdlib() error {
 		return err
 	}
 	if err := vm.defineGlobal("global", value.ObjectRef(g)); err != nil {
+		return err
+	}
+
+	// Global `eval` stub (ES262 19.2.1). Dynamic evaluation is excluded by the
+	// docs/SPEC.md fail-closed cut-list: referencing `eval` (e.g. `this === eval`)
+	// succeeds without ReferenceError, while any runtime call (indirect eval,
+	// `.call`, `.apply`) returns ErrUnsupportedSyntax just like `Function`.
+	evalOff, err := vm.registerNativeLen("eval", 1, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		return value.Undefined(), libcm.ErrUnsupportedSyntax
+	})
+	if err != nil {
+		return err
+	}
+	if err := vm.defineGlobal("eval", value.ObjectRef(evalOff)); err != nil {
 		return err
 	}
 

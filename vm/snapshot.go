@@ -933,7 +933,7 @@ func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCe
 						return fmt.Errorf("%w: TypedArray at %d missing/invalid slotViewKind", libcm.ErrSnapshotCorrupt, off)
 					}
 					k := kindVal.AsInt32()
-					if k < taUint8 || k > taFloat64 {
+					if k < taUint8 || k > taBigUint64 {
 						return fmt.Errorf("%w: TypedArray at %d invalid kind %d", libcm.ErrSnapshotCorrupt, off, k)
 					}
 					viewByteLen = viewLen * uint64(taSpecByKind(k).elemSize)

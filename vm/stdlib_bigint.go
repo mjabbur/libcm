@@ -82,6 +82,51 @@ func (vm *VM) bigIntToString(v value.Value, radix int) string {
 	return vm.valueToBigInt(v).Text(radix)
 }
 
+// toBigIntVal implements ES262 ToBigInt(argument).
+func (vm *VM) toBigIntVal(v value.Value) (value.Value, error) {
+	prim, err := vm.toPrimitive(v, "number")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if prim.IsBigInt() {
+		return prim, nil
+	}
+	if prim.IsBool() {
+		if prim.AsBool() {
+			return vm.allocBigInt(big.NewInt(1))
+		}
+		return vm.allocBigInt(new(big.Int))
+	}
+	if prim.IsString() {
+		bi, ok := vm.parseBigIntString(vm.arena.ReadString(prim.RefOffset()))
+		if !ok {
+			return value.Undefined(), vm.throwNewError("SyntaxError", "Cannot convert string to a BigInt")
+		}
+		return vm.allocBigInt(bi)
+	}
+	return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert value to a BigInt")
+}
+
+// bigIntToUint64Mod returns the low 64 bits (two's complement) of bi per ES262 ToBigInt64/ToBigUint64.
+func bigIntToUint64Mod(bi *big.Int) uint64 {
+	if bi == nil || bi.Sign() == 0 {
+		return 0
+	}
+	b := bi.Bytes()
+	var u uint64
+	start := 0
+	if len(b) > 8 {
+		start = len(b) - 8
+	}
+	for i := start; i < len(b); i++ {
+		u = (u << 8) | uint64(b[i])
+	}
+	if bi.Sign() < 0 {
+		u = -u
+	}
+	return u
+}
+
 func (vm *VM) bigIntEqual(a, b value.Value) bool {
 	if !a.IsBigInt() || !b.IsBigInt() {
 		return false

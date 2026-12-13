@@ -733,6 +733,9 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 
 	case reactAsyncFromSync:
 		if state == promiseRejected {
+			if r.onFulfilled.IsObject() {
+				vm.closeSyncIterBestEffort(r.onFulfilled)
+			}
 			vm.rejectPromise(r.childPID, val)
 			return nil
 		}
@@ -761,7 +764,9 @@ const (
 	fromAsyncStepElem uint32 = 2
 )
 
-func (vm *VM) arrayFromAsync(args []value.Value) (value.Value, error) {
+func (vm *VM) arrayFromAsync(thisVal value.Value, args []value.Value) (value.Value, error) {
+	uThis := vm.pinVal(&thisVal)
+	defer uThis()
 	outPID, outPVal, err := vm.newPromise()
 	if err != nil {
 		return value.Undefined(), err
@@ -890,26 +895,46 @@ func (vm *VM) arrayFromAsync(args []value.Value) (value.Value, error) {
 	uIOS := vm.pinVal(&iterOrSrc)
 	defer uIOS()
 
-	resArrOff, err := vm.allocArray(4)
-	if err != nil {
-		return value.Undefined(), err
+	var resVal value.Value
+	isPlainArr := true
+	if vm.isConstructor(thisVal) && (!thisVal.IsObject() || thisVal.RefOffset() != vm.getWellKnown(wkArrayCtor)) {
+		var ctorArgs []value.Value
+		if isArrayLike {
+			ctorArgs = []value.Value{value.Int32(arrayLikeLen)}
+		}
+		v, err := vm.constructValue(thisVal, thisVal, ctorArgs)
+		if err != nil {
+			if !isArrayLike && !isFatalVMError(err) {
+				vm.closeIterObjBestEffort(iterOrSrc)
+			}
+			return rejectErr(err)
+		}
+		resVal = v
+		isPlainArr = false
+	} else {
+		resArrOff, err := vm.allocArray(4)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		resVal = value.ObjectRef(resArrOff)
 	}
-	uRes := vm.pinOff(&resArrOff)
+	uRes := vm.pinVal(&resVal)
 	defer uRes()
 
-	stateOff, err := vm.allocArray(7)
+	stateOff, err := vm.allocArray(8)
 	if err != nil {
 		return value.Undefined(), err
 	}
 	uState := vm.pinOff(&stateOff)
 	defer uState()
-	_ = vm.arraySet(stateOff, 0, value.ObjectRef(resArrOff))
+	_ = vm.arraySet(stateOff, 0, resVal)
 	_ = vm.arraySet(stateOff, 1, iterOrSrc)
 	_ = vm.arraySet(stateOff, 2, mapFn)
 	_ = vm.arraySet(stateOff, 3, thisArg)
 	_ = vm.arraySet(stateOff, 4, value.Bool(isArrayLike))
 	_ = vm.arraySet(stateOff, 5, value.Int32(0))
 	_ = vm.arraySet(stateOff, 6, value.Int32(arrayLikeLen))
+	_ = vm.arraySet(stateOff, 7, value.Bool(isPlainArr))
 
 	if err := vm.fromAsyncAdvance(outPID, stateOff); err != nil {
 		return rejectErr(err)
@@ -938,8 +963,17 @@ func (vm *VM) fromAsyncAdvance(outPID int32, stateOff uint32) error {
 		idx := vm.arena.ArrayGet(stateOff, 5).AsInt32()
 		arrLen := vm.arena.ArrayGet(stateOff, 6).AsInt32()
 		if idx >= arrLen {
-			resArr := vm.arena.ArrayGet(stateOff, 0)
-			vm.fulfillPromise(outPID, resArr)
+			resVal := vm.arena.ArrayGet(stateOff, 0)
+			isPlainArr := vm.arena.ArrayGet(stateOff, 7).AsBool()
+			if !isPlainArr {
+				uR := vm.pinVal(&resVal)
+				err := vm.setPropertyAtom(resVal, vm.atoms.length, value.Int32(idx))
+				uR()
+				if err != nil {
+					return rejectErr(err)
+				}
+			}
+			vm.fulfillPromise(outPID, resVal)
 			return nil
 		}
 		src := vm.arena.ArrayGet(stateOff, 1)
@@ -982,11 +1016,19 @@ func (vm *VM) fromAsyncAdvance(outPID int32, stateOff uint32) error {
 	return nil
 }
 
-func (vm *VM) fromAsyncCloseIterBestEffort(stateOff uint32) {
-	if vm.arena.ArrayGet(stateOff, 4).AsBool() {
+func (vm *VM) closeSyncIterBestEffort(syncIter value.Value) {
+	if !syncIter.IsObject() {
 		return
 	}
-	iterObj := vm.arena.ArrayGet(stateOff, 1)
+	uIt := vm.pinVal(&syncIter)
+	defer uIt()
+	retFn, err := vm.getProp(syncIter, "return")
+	if err == nil && vm.isCallable(retFn) {
+		_, _ = vm.callValue(retFn, syncIter, nil)
+	}
+}
+
+func (vm *VM) closeIterObjBestEffort(iterObj value.Value) {
 	if !iterObj.IsObject() {
 		return
 	}
@@ -994,18 +1036,20 @@ func (vm *VM) fromAsyncCloseIterBestEffort(stateOff uint32) {
 	defer uIt()
 	if vm.isAsyncFromSyncIter(iterObj) {
 		syncIter, _ := vm.objectGetName(iterObj.RefOffset(), slotIterTarget)
-		if syncIter.IsObject() {
-			retFn, err := vm.getProp(syncIter, "return")
-			if err == nil && vm.isCallable(retFn) {
-				_, _ = vm.callValue(retFn, syncIter, nil)
-			}
-		}
+		vm.closeSyncIterBestEffort(syncIter)
 		return
 	}
 	retFn, err := vm.getProp(iterObj, "return")
 	if err == nil && vm.isCallable(retFn) {
 		_, _ = vm.callValue(retFn, iterObj, nil)
 	}
+}
+
+func (vm *VM) fromAsyncCloseIterBestEffort(stateOff uint32) {
+	if vm.arena.ArrayGet(stateOff, 4).AsBool() {
+		return
+	}
+	vm.closeIterObjBestEffort(vm.arena.ArrayGet(stateOff, 1))
 }
 
 func (vm *VM) handleFromAsyncReaction(outPID int32, stateVal value.Value, step uint32, state promiseState, val value.Value) error {
@@ -1044,10 +1088,14 @@ func (vm *VM) handleFromAsyncReaction(outPID int32, stateVal value.Value, step u
 	pushAndContinue := func(item value.Value) error {
 		uItem := vm.pinVal(&item)
 		defer uItem()
-		resArrOff := vm.arena.ArrayGet(stateOff, 0).RefOffset()
+		resVal := vm.arena.ArrayGet(stateOff, 0)
+		isPlainArr := vm.arena.ArrayGet(stateOff, 7).AsBool()
 		idx := vm.arena.ArrayGet(stateOff, 5).AsInt32()
-		if err := vm.arraySet(resArrOff, uint32(idx), item); err != nil {
-			return err
+		uR := vm.pinVal(&resVal)
+		err := vm.createDataPropOrThrow(resVal, isPlainArr, int64(idx), item)
+		uR()
+		if err != nil {
+			return rejectErr(err, true)
 		}
 		if err := vm.arraySet(stateOff, 5, value.Int32(idx+1)); err != nil {
 			return err
@@ -1074,8 +1122,18 @@ func (vm *VM) handleFromAsyncReaction(outPID int32, stateVal value.Value, step u
 			return rejectErr(err, false)
 		}
 		if vm.isTruthy(doneVal) {
-			resArr := vm.arena.ArrayGet(stateOff, 0)
-			vm.fulfillPromise(outPID, resArr)
+			resVal := vm.arena.ArrayGet(stateOff, 0)
+			isPlainArr := vm.arena.ArrayGet(stateOff, 7).AsBool()
+			idx := vm.arena.ArrayGet(stateOff, 5).AsInt32()
+			if !isPlainArr {
+				uR := vm.pinVal(&resVal)
+				err := vm.setPropertyAtom(resVal, vm.atoms.length, value.Int32(idx))
+				uR()
+				if err != nil {
+					return rejectErr(err, false)
+				}
+			}
+			vm.fulfillPromise(outPID, resVal)
 			return nil
 		}
 		itemVal, err = vm.getProp(val, "value")

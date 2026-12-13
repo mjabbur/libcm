@@ -20,14 +20,15 @@ const (
 )
 
 type lhsInfo struct {
-	kind        lhsKind
-	codePos     int
-	nameRefsLen int
-	name        string
-	scopeID     int
-	propIdx     uint16
-	line        uint32
-	inOptChain  bool
+	kind            lhsKind
+	codePos         int
+	nameRefsLen     int
+	name            string
+	scopeID         int
+	propIdx         uint16
+	line            uint32
+	inOptChain      bool
+	deleteForbidden bool
 }
 
 func (p *parser) rewindLHS(lhs lhsInfo) {
@@ -63,12 +64,17 @@ func (p *parser) parseCommaExpr(allowIn bool) error {
 }
 
 func (p *parser) parseAssignExpr(allowIn bool) error {
+	_, err := p.parseAssignExprLHS(allowIn)
+	return err
+}
+
+func (p *parser) parseAssignExprLHS(allowIn bool) (lhsInfo, error) {
 	// `yield` / `yield*` inside generator functions
 	if p.cur.Kind == TokYield && p.fn.IsGenerator {
 		if p.inParams {
-			return p.syntaxErr("'yield' expression is not allowed in formal parameters")
+			return lhsInfo{}, p.syntaxErr("'yield' expression is not allowed in formal parameters")
 		}
-		return p.parseYieldExpr(allowIn)
+		return lhsInfo{}, p.parseYieldExpr(allowIn)
 	}
 
 	// Arrow functions: `x => ...`, `(a, b) => ...`, `async (...) => ...`, `<T>(...) => ...`
@@ -76,46 +82,46 @@ func (p *parser) parseAssignExpr(allowIn bool) error {
 		line := p.cur.Line
 		if isAsync {
 			if err := p.advance(); err != nil { // consume 'async'
-				return err
+				return lhsInfo{}, err
 			}
 		}
 		childIdx, err := p.parseFuncBody("<arrow>", isAsync, false, true)
 		if err != nil {
-			return err
+			return lhsInfo{}, err
 		}
 		p.fn.emitU16(OpNewClosure, childIdx, line)
-		return nil
+		return lhsInfo{}, nil
 	}
 
 	// Destructuring assignment: `[a, b] = expr` or `({a, b} = expr)`
 	if p.cur.Kind == TokLBracket || p.cur.Kind == TokLBrace {
 		if handled, err := p.tryParseDestructuringAssign(allowIn); handled || err != nil {
-			return err
+			return lhsInfo{}, err
 		}
 	}
 
 	lhs, err := p.parseConditionalExpr(allowIn)
 	if err != nil {
-		return err
+		return lhsInfo{}, err
 	}
 
 	// Assignment operators
 	if isAssignOp(p.cur.Kind) {
 		if lhs.kind == lhsNone || lhs.inOptChain {
-			return p.syntaxErr("invalid left-hand side in assignment")
+			return lhsInfo{}, p.syntaxErr("invalid left-hand side in assignment")
 		}
 		if lhs.kind == lhsIdent && isStrictBindingForbidden(lhs.name) {
-			return p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", lhs.name))
+			return lhsInfo{}, p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", lhs.name))
 		}
 		opKind := p.cur.Kind
 		line := p.cur.Line
 		if err := p.advance(); err != nil {
-			return err
+			return lhsInfo{}, err
 		}
-		return p.emitAssignment(lhs, opKind, allowIn, line)
+		return lhsInfo{}, p.emitAssignment(lhs, opKind, allowIn, line)
 	}
 
-	return nil
+	return lhs, nil
 }
 
 func (p *parser) tryParseDestructuringAssign(allowIn bool) (bool, error) {
@@ -744,7 +750,12 @@ func (p *parser) parseUnaryExpr() (lhsInfo, error) {
 			p.fn.emitOp(OpDeleteElem, line)
 		case lhsIdent:
 			return lhsInfo{}, p.syntaxErr("cannot delete unqualified identifier in strict mode")
+		case lhsPrivate:
+			return lhsInfo{}, p.syntaxErr("private fields cannot be deleted")
 		default:
+			if target.deleteForbidden {
+				return lhsInfo{}, p.syntaxErr("cannot delete unqualified identifier or private field")
+			}
 			p.fn.emitOp(OpPop, line)
 			p.fn.emitOp(OpPushTrue, line)
 		}
@@ -1037,6 +1048,18 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 				return lhsInfo{}, err
 			}
 			lhs = lhsInfo{kind: lhsNone, inOptChain: inOptChain}
+
+		case TokNoSubTemplate, TokTemplateHead:
+			if inOptChain {
+				return lhsInfo{}, p.syntaxErr("tagged template cannot be used with optional chain")
+			}
+			if err := p.checkUnsupportedCallTarget(lhs); err != nil {
+				return lhsInfo{}, err
+			}
+			if err := p.parseTaggedTemplate(lhs, line); err != nil {
+				return lhsInfo{}, err
+			}
+			lhs = lhsInfo{kind: lhsNone}
 
 		default:
 			finishOptChain(line)
@@ -1364,6 +1387,9 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		return lhsInfo{kind: lhsNone}, nil
 
 	case TokNoSubTemplate:
+		if p.cur.EscapeErr != nil {
+			return lhsInfo{}, p.cur.EscapeErr
+		}
 		s := p.cur.Lit
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
@@ -1376,6 +1402,9 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		return lhsInfo{kind: lhsNone}, nil
 
 	case TokTemplateHead:
+		if p.cur.EscapeErr != nil {
+			return lhsInfo{}, p.cur.EscapeErr
+		}
 		return lhsInfo{kind: lhsNone}, p.parseTemplateLiteral()
 
 	case TokSlash, TokSlashAssign:
@@ -1439,11 +1468,27 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
 		}
-		if err := p.parseExpr(); err != nil {
+		innerLHS, err := p.parseAssignExprLHS(true)
+		if err != nil {
 			return lhsInfo{}, err
+		}
+		hasComma := false
+		for p.cur.Kind == TokComma {
+			hasComma = true
+			commaLine := p.cur.Line
+			if err := p.advance(); err != nil {
+				return lhsInfo{}, err
+			}
+			p.fn.emitOp(OpPop, commaLine)
+			if err := p.parseAssignExpr(true); err != nil {
+				return lhsInfo{}, err
+			}
 		}
 		if err := p.expect(TokRParen); err != nil {
 			return lhsInfo{}, err
+		}
+		if !hasComma && innerLHS.kind != lhsNone {
+			return innerLHS, nil
 		}
 		return lhsInfo{kind: lhsNone}, nil
 
@@ -1489,6 +1534,9 @@ func (p *parser) parseTemplateLiteral() error {
 		p.fn.emitOp(OpAdd, exprLine)
 		switch p.cur.Kind {
 		case TokTemplateMiddle:
+			if p.cur.EscapeErr != nil {
+				return p.cur.EscapeErr
+			}
 			segLine := p.cur.Line
 			if p.cur.Lit != "" {
 				sidx, err := p.fn.addStringConst(p.cur.Lit)
@@ -1502,6 +1550,9 @@ func (p *parser) parseTemplateLiteral() error {
 				return err
 			}
 		case TokTemplateTail:
+			if p.cur.EscapeErr != nil {
+				return p.cur.EscapeErr
+			}
 			segLine := p.cur.Line
 			if p.cur.Lit != "" {
 				sidx, err := p.fn.addStringConst(p.cur.Lit)
@@ -1516,6 +1567,134 @@ func (p *parser) parseTemplateLiteral() error {
 			return p.syntaxErr("unterminated template literal")
 		}
 	}
+}
+
+func (p *parser) parseTaggedTemplate(calleeLHS lhsInfo, line uint32) error {
+	useCallWithThis := calleeLHS.kind == lhsElem || calleeLHS.kind == lhsPrivate ||
+		calleeLHS.kind == lhsSuperProp || calleeLHS.kind == lhsSuperElem
+	if calleeLHS.kind == lhsProp {
+		p.rewindLHS(calleeLHS)
+	} else if useCallWithThis {
+		switch calleeLHS.kind {
+		case lhsElem:
+			if err := p.prepareElemMethodCall(calleeLHS, line); err != nil {
+				return err
+			}
+			p.fn.emitOp(OpSwap, line)
+		case lhsPrivate:
+			p.rewindLHS(calleeLHS)
+			tmpSym := p.newTempName()
+			symDecl, err := p.declareVar(tmpSym, varLet, p.curScopeID)
+			if err != nil {
+				return err
+			}
+			p.emitInitName(tmpSym, p.curScopeID, symDecl, line)
+			p.fn.emitOp(OpDup, line)
+			p.emitGetName(tmpSym, p.curScopeID, line)
+			p.fn.emitOp(OpGetPrivate, line)
+			p.fn.emitOp(OpSwap, line)
+		case lhsSuperProp, lhsSuperElem:
+			p.emitGetName("this", p.curScopeID, line)
+		}
+	}
+
+	siteSlot, err := p.fn.addTemplateSlot()
+	if err != nil {
+		return err
+	}
+	p.fn.emitU16(OpPushConst, siteSlot, line)
+	p.fn.emitOp(OpDup, line)
+	hitJump := p.fn.emitJump(OpJumpIfNotNullish, line)
+	p.fn.emitOp(OpPop, line)
+	buildJump := p.fn.emitJump(OpJump, line)
+
+	afterBuildPC := len(p.fn.Code)
+	p.fn.patchJumpTo(hitJump, afterBuildPC)
+
+	type tplSeg struct {
+		cooked      string
+		raw         string
+		cookedValid bool
+	}
+	var segs []tplSeg
+	segs = append(segs, tplSeg{
+		cooked:      p.cur.Lit,
+		raw:         p.cur.RawLit,
+		cookedValid: p.cur.EscapeErr == nil,
+	})
+	var subCount uint16
+	if p.cur.Kind == TokNoSubTemplate {
+		if err := p.advance(); err != nil {
+			return err
+		}
+	} else {
+		if err := p.advance(); err != nil { // consume TokTemplateHead
+			return err
+		}
+		for {
+			if err := p.parseExpr(); err != nil {
+				return err
+			}
+			subCount++
+			if p.cur.Kind == TokTemplateMiddle {
+				segs = append(segs, tplSeg{
+					cooked:      p.cur.Lit,
+					raw:         p.cur.RawLit,
+					cookedValid: p.cur.EscapeErr == nil,
+				})
+				if err := p.advance(); err != nil {
+					return err
+				}
+				continue
+			}
+			if p.cur.Kind == TokTemplateTail {
+				segs = append(segs, tplSeg{
+					cooked:      p.cur.Lit,
+					raw:         p.cur.RawLit,
+					cookedValid: p.cur.EscapeErr == nil,
+				})
+				if err := p.advance(); err != nil {
+					return err
+				}
+				break
+			}
+			return p.syntaxErr("unterminated template literal")
+		}
+	}
+
+	totalArgs := 1 + subCount
+	switch {
+	case calleeLHS.kind == lhsProp:
+		p.fn.emitU16U16(OpCallMethod, calleeLHS.propIdx, totalArgs, line)
+	case useCallWithThis:
+		p.fn.emitU16(OpCallWithThis, totalArgs, line)
+	default:
+		p.fn.emitU16(OpCall, totalArgs, line)
+	}
+	afterCallJump := p.fn.emitJump(OpJump, line)
+
+	p.fn.patchJump(buildJump)
+	for _, seg := range segs {
+		if seg.cookedValid {
+			cidx, err := p.fn.addStringConst(seg.cooked)
+			if err != nil {
+				return err
+			}
+			p.fn.emitU16(OpPushConst, cidx, line)
+		} else {
+			p.fn.emitOp(OpPushUndef, line)
+		}
+		ridx, err := p.fn.addStringConst(seg.raw)
+		if err != nil {
+			return err
+		}
+		p.fn.emitU16(OpPushConst, ridx, line)
+	}
+	p.fn.emitU16U16(OpBuildTemplate, siteSlot, uint16(len(segs)), line)
+	doneBuildJump := p.fn.emitJump(OpJump, line)
+	p.fn.patchJumpTo(doneBuildJump, afterBuildPC)
+	p.fn.patchJump(afterCallJump)
+	return nil
 }
 
 func (p *parser) parseArrayLiteral() error {
@@ -1818,6 +1997,9 @@ func (p *parser) parseNewExpr() error {
 		}
 		p.fn.emitOp(OpPushUndef, line)
 		return nil
+	}
+	if p.cur.Kind == TokImport {
+		return p.syntaxErr("cannot use 'new' with import()")
 	}
 	calleeLHS, err := p.parseMemberAndCallExpr(false)
 	if err != nil {
