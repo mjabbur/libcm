@@ -2,8 +2,10 @@ package arena
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/mjabbur/libcm"
@@ -574,5 +576,39 @@ func TestHardMemoryLimitOOM(t *testing.T) {
 		if !v.IsString() || a.ReadString(v.RefOffset()) != payload {
 			t.Fatalf("retained element %d corrupted after OOM", i)
 		}
+	}
+}
+
+func TestRebuildBaseCardsNearUint32Limit(t *testing.T) {
+	for _, end := range []uint32{0xfffffe00, 0xffffff00, 0xffffff08, 0xfffffff8} {
+		t.Run(fmt.Sprintf("%x", end), func(t *testing.T) {
+			a := &Arena{buf: make([]byte, rootsCellSize+CellHeaderSize), baseEnd: end}
+			binary.LittleEndian.PutUint32(a.buf[rootsCellSize+4:], end-rootsCellSize)
+			a.rebuildBaseCards()
+			want := int((uint64(end) + 511) >> baseCardShift)
+			if len(a.baseCardFirstCell) != want || a.baseCardFirstCell[want-1] != rootsCellSize {
+				t.Fatalf("cards len=%d, want %d with last cell %d", len(a.baseCardFirstCell), want, rootsCellSize)
+			}
+		})
+	}
+}
+
+func TestResetFromBasePreservesFinalizers(t *testing.T) {
+	src, _ := New(8192)
+	dst, _ := New(8192)
+	entries := []FinalizerEntry{{Callback: value.Undefined(), HeldValue: value.Null()}, {Callback: value.Null(), HeldValue: value.Undefined()}}
+	src.gcFinalizers = append(src.gcFinalizers, entries...)
+	dst.gcFinalizers = append(dst.gcFinalizers, FinalizerEntry{})
+	for _, target := range []*Arena{dst, src} {
+		if err := target.ResetFromBase(src, src.limit); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(target.gcFinalizers, entries) {
+			t.Fatalf("finalizers = %v, want %v", target.gcFinalizers, entries)
+		}
+	}
+	dst.gcFinalizers[0] = FinalizerEntry{}
+	if !reflect.DeepEqual(src.gcFinalizers, entries) {
+		t.Fatal("destination aliases source finalizers")
 	}
 }

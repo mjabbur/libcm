@@ -283,8 +283,6 @@ func (a *Arena) clearGCScratch() {
 	a.gcWeakSets = a.gcWeakSets[:0]
 	a.gcWeakRefs = a.gcWeakRefs[:0]
 	a.gcFinRegs = a.gcFinRegs[:0]
-	clear(a.gcFinalizers)
-	a.gcFinalizers = a.gcFinalizers[:0]
 }
 
 // ResetFromBase resets a to match src under newLimit (aligned down to 8 bytes),
@@ -309,6 +307,8 @@ func (a *Arena) ResetFromBase(src *Arena, newLimit uint32) error {
 		a.gcCount = src.gcCount
 		a.baseCardFirstCell = src.baseCardFirstCell
 		a.resetDirtyBaseFrom(src)
+		clear(a.gcFinalizers)
+		a.gcFinalizers = append(a.gcFinalizers[:0], src.gcFinalizers...)
 	} else if uint32(len(a.buf)) > limit {
 		shrunk := make([]byte, limit)
 		copy(shrunk[:a.top], a.buf[:a.top])
@@ -347,7 +347,7 @@ func (a *Arena) rebuildBaseCards() {
 		a.dirtyBase = nil
 		return
 	}
-	numCards := (a.baseEnd + (1 << baseCardShift) - 1) >> baseCardShift
+	numCards := uint32((uint64(a.baseEnd) + (1 << baseCardShift) - 1) >> baseCardShift)
 	cards := make([]uint32, numCards)
 	for cur := rootsCellSize; cur < a.baseEnd; {
 		sz := a.CellSizeOf(cur)
@@ -355,7 +355,8 @@ func (a *Arena) rebuildBaseCards() {
 			break
 		}
 		c0 := cur >> baseCardShift
-		c1 := (cur + sz - 1) >> baseCardShift
+		end := uint64(cur) + uint64(sz)
+		c1 := uint32((end - 1) >> baseCardShift)
 		if c1 >= numCards {
 			c1 = numCards - 1
 		}
@@ -364,7 +365,10 @@ func (a *Arena) rebuildBaseCards() {
 				cards[c] = cur
 			}
 		}
-		cur += sz
+		if end >= uint64(a.baseEnd) {
+			break
+		}
+		cur = uint32(end)
 	}
 	a.baseCardFirstCell = cards
 	numWords := int((numCards + 63) >> 6)
