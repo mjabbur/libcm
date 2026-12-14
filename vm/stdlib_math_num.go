@@ -306,7 +306,11 @@ func (vm *VM) initMathNumStdlib() error {
 		if len(args) == 0 {
 			return value.Number(math.NaN()), nil
 		}
-		s := strings.TrimSpace(vm.toStringNoAlloc(args[0]))
+		rawStr, err := vm.toStringVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		s := strings.TrimSpace(rawStr)
 		if s == "" {
 			return value.Number(math.NaN()), nil
 		}
@@ -357,7 +361,11 @@ func (vm *VM) initMathNumStdlib() error {
 		if len(args) == 0 {
 			return value.Number(math.NaN()), nil
 		}
-		s := strings.TrimSpace(vm.toStringNoAlloc(args[0]))
+		rawStr, err := vm.toStringVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		s := strings.TrimSpace(rawStr)
 		if s == "" {
 			return value.Number(math.NaN()), nil
 		}

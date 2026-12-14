@@ -1,8 +1,10 @@
 package compiler
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,6 +61,10 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 		p.fn.emitOp(OpReturn, p.cur.Line)
 	} else {
 		p.fn.emitOp(OpReturnUndef, p.cur.Line)
+	}
+
+	if opts.Mode == ModeModule && p.module != nil && p.module.HasTLA {
+		mainFn.IsAsync = true
 	}
 
 	unit := &CompiledUnit{
@@ -220,7 +226,14 @@ func isStrictBindingForbidden(name string) bool {
 	return name == "eval" || name == "arguments"
 }
 
+func (p *parser) inTopLevelModule() bool {
+	return p.opts.Mode == ModeModule && p.fn != nil && p.fn.parent == nil
+}
+
 func (p *parser) awaitIsKeyword() bool {
+	if p.opts.Mode == ModeModule {
+		return true
+	}
 	if p.inFieldInit {
 		return false
 	}
@@ -365,10 +378,10 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 	}
 	if existing, ok := sc.decls[name]; ok {
 		isModuleTopLevel := p.opts.Mode == ModeModule && p.fn.parent == nil && targetScopeID == 0
-		if kind == varVar && (existing.kind == varVar || existing.kind == varParam) {
+		if kind == varVar && (existing.kind == varVar || existing.kind == varParam || (!isModuleTopLevel && (targetScopeID == 0 || sc.isFuncScope) && existing.kind == varFunc)) {
 			return existing, nil
 		}
-		if !isModuleTopLevel && kind == varFunc && targetScopeID == 0 && (existing.kind == varFunc || existing.kind == varVar || existing.kind == varParam) {
+		if !isModuleTopLevel && kind == varFunc && (targetScopeID == 0 || sc.isFuncScope) && (existing.kind == varFunc || existing.kind == varVar || existing.kind == varParam) {
 			return existing, nil
 		}
 		return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
@@ -1729,8 +1742,11 @@ func (p *parser) parseForStmt(labels []string) error {
 	}
 	isForAwait := false
 	if p.cur.Kind == TokAwait {
-		if !p.fn.IsAsync {
+		if p.inStaticBlock || p.inFieldInit || !(p.fn.IsAsync || p.inTopLevelModule()) {
 			return p.syntaxErr("'for await' is only valid in async functions")
+		}
+		if p.inTopLevelModule() {
+			p.ensureModule().HasTLA = true
 		}
 		isForAwait = true
 		if err := p.advance(); err != nil {
@@ -1872,7 +1888,18 @@ func (p *parser) parseForStmt(labels []string) error {
 				if isForAwait && isForIn {
 					return p.syntaxErr("'for await' cannot be used with 'in'")
 				}
-				if !isForIn && isBareAsync {
+				if !isForIn && !isForAwait && isBareAsync {
+					// `for (async of => ...; ...; ...)` is a classic for-loop whose
+					// initializer is an async arrow function with parameter `of`.
+					ofCP := p.checkpoint()
+					if err := p.advance(); err != nil {
+						return err
+					}
+					if p.cur.Kind == TokArrow && !p.cur.LineTerminatorBefore {
+						p.restore(patCP)
+						goto classicForInit
+					}
+					p.restore(ofCP)
 					return p.syntaxErr("the left-hand side of a for-of loop may not be 'async'")
 				}
 				if err := p.advance(); err != nil {
@@ -1885,6 +1912,7 @@ func (p *parser) parseForStmt(labels []string) error {
 			}
 			p.restore(patCP)
 		}
+	classicForInit:
 		if err := p.parseExprNoIn(); err != nil {
 			return err
 		}
@@ -3193,6 +3221,13 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 			case '/':
 				sb.WriteByte('/')
 				i++
+			case 'b':
+				if inClass {
+					sb.WriteString(`\x08`)
+				} else {
+					sb.WriteString(`\b`)
+				}
+				i++
 			case '0':
 				if i+2 >= len(pattern) || pattern[i+2] < '0' || pattern[i+2] > '9' {
 					sb.WriteString(`\x00`)
@@ -3302,8 +3337,16 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 					return "", fmt.Errorf("%w: RegExp lookahead assertion '(?%c...)' is not supported", libcm.ErrUnsupportedSyntax, c2)
 				}
 				if c2 != ':' && c2 != '<' {
-					if err := validateRegExpModifiers(pattern, i+2); err != nil {
+					colonIdx, emptyRemDash, err := validateRegExpModifiers(pattern, i+2)
+					if err != nil {
 						return "", err
+					}
+					if emptyRemDash {
+						sb.WriteString("(?")
+						sb.WriteString(pattern[i+2 : colonIdx-1])
+						sb.WriteByte(':')
+						i = colonIdx
+						continue
 					}
 				}
 			}
@@ -3344,7 +3387,7 @@ func findClosingParenRegExp(pattern string, openIdx int) (int, bool) {
 	return 0, false
 }
 
-func validateRegExpModifiers(pattern string, start int) error {
+func validateRegExpModifiers(pattern string, start int) (colonIdx int, emptyRemDash bool, err error) {
 	var addMask, remMask int
 	seenDash := false
 	foundColon := false
@@ -3352,11 +3395,12 @@ func validateRegExpModifiers(pattern string, start int) error {
 		c := pattern[j]
 		if c == ':' {
 			foundColon = true
+			colonIdx = j
 			break
 		}
 		if c == '-' {
 			if seenDash {
-				return fmt.Errorf("%w: duplicate '-' in RegExp modifiers", libcm.ErrSyntax)
+				return 0, false, fmt.Errorf("%w: duplicate '-' in RegExp modifiers", libcm.ErrSyntax)
 			}
 			seenDash = true
 			continue
@@ -3370,30 +3414,30 @@ func validateRegExpModifiers(pattern string, start int) error {
 		case 's':
 			bit = 4
 		default:
-			return fmt.Errorf("%w: invalid RegExp modifier %q", libcm.ErrSyntax, c)
+			return 0, false, fmt.Errorf("%w: invalid RegExp modifier %q", libcm.ErrSyntax, c)
 		}
 		if !seenDash {
 			if (addMask & bit) != 0 {
-				return fmt.Errorf("%w: duplicate RegExp modifier %q", libcm.ErrSyntax, c)
+				return 0, false, fmt.Errorf("%w: duplicate RegExp modifier %q", libcm.ErrSyntax, c)
 			}
 			addMask |= bit
 		} else {
 			if (remMask & bit) != 0 {
-				return fmt.Errorf("%w: duplicate RegExp modifier %q", libcm.ErrSyntax, c)
+				return 0, false, fmt.Errorf("%w: duplicate RegExp modifier %q", libcm.ErrSyntax, c)
 			}
 			remMask |= bit
 		}
 	}
 	if !foundColon {
-		return fmt.Errorf("%w: missing ':' in RegExp modifiers", libcm.ErrSyntax)
+		return 0, false, fmt.Errorf("%w: missing ':' in RegExp modifiers", libcm.ErrSyntax)
 	}
 	if addMask == 0 && remMask == 0 {
-		return fmt.Errorf("%w: empty RegExp modifiers", libcm.ErrSyntax)
+		return 0, false, fmt.Errorf("%w: empty RegExp modifiers", libcm.ErrSyntax)
 	}
 	if (addMask & remMask) != 0 {
-		return fmt.Errorf("%w: conflicting RegExp modifiers", libcm.ErrSyntax)
+		return 0, false, fmt.Errorf("%w: conflicting RegExp modifiers", libcm.ErrSyntax)
 	}
-	return nil
+	return colonIdx, seenDash && remMask == 0, nil
 }
 
 // validateRegExp enforces fail-closed rejection of JS-only regex features
@@ -3429,26 +3473,34 @@ func validateRegExp(pattern, flags string, line, col uint32) error {
 func parseNumberLiteral(raw string) (float64, error) {
 	clean := strings.ReplaceAll(raw, "_", "")
 	if len(clean) >= 2 && clean[0] == '0' {
+		base := 0
 		switch clean[1] {
 		case 'x', 'X':
-			u, err := strconv.ParseUint(clean[2:], 16, 64)
-			if err != nil {
-				return 0, err
-			}
-			return float64(u), nil
+			base = 16
 		case 'b', 'B':
-			u, err := strconv.ParseUint(clean[2:], 2, 64)
-			if err != nil {
-				return 0, err
-			}
-			return float64(u), nil
+			base = 2
 		case 'o', 'O':
-			u, err := strconv.ParseUint(clean[2:], 8, 64)
-			if err != nil {
-				return 0, err
+			base = 8
+		}
+		if base != 0 {
+			digits := clean[2:]
+			u, err := strconv.ParseUint(digits, base, 64)
+			if err == nil {
+				return float64(u), nil
 			}
-			return float64(u), nil
+			if errors.Is(err, strconv.ErrRange) {
+				var bi big.Int
+				if _, ok := bi.SetString(digits, base); ok {
+					f, _ := new(big.Float).SetInt(&bi).Float64()
+					return f, nil
+				}
+			}
+			return 0, err
 		}
 	}
-	return strconv.ParseFloat(clean, 64)
+	f, err := strconv.ParseFloat(clean, 64)
+	if errors.Is(err, strconv.ErrRange) && math.IsInf(f, 0) {
+		return f, nil
+	}
+	return f, err
 }

@@ -623,6 +623,25 @@ func (p *parser) skipTupleType() error {
 	return p.advance()
 }
 
+// prevTokenAllowsRegExp reports whether a `/` or `/=` immediately following a
+// token of kind prevKind (with literal prevLit) begins a RegExp literal rather
+// than a division operator. Used by lookahead scanners like skipBalanced so
+// delimiters such as `)` or `}` inside `/[)]/` do not prematurely terminate
+// balanced delimiter scanning while template-tail divisions like `` `8` / 2 ``
+// remain division tokens.
+func prevTokenAllowsRegExp(prevKind TokenKind, prevLit string) bool {
+	switch prevKind {
+	case TokIdent:
+		return prevLit == "of"
+	case TokNumber, TokBigInt, TokString, TokNoSubTemplate, TokTemplateTail, TokRegExp,
+		TokTrue, TokFalse, TokNull, TokThis, TokSuper, TokPrivateIdent,
+		TokRParen, TokRBracket, TokRBrace, TokPlusPlus, TokMinusMinus:
+		return false
+	default:
+		return true
+	}
+}
+
 // skipBalanced skips a balanced pair of delimiters (e.g., `{ ... }`, `[ ... ]`, `( ... )`),
 // starting at the opening delimiter.
 func (p *parser) skipBalanced(open, close TokKindAlias) error {
@@ -630,7 +649,14 @@ func (p *parser) skipBalanced(open, close TokKindAlias) error {
 		return p.syntaxErr("expected opening delimiter")
 	}
 	depth := 0
+	prevKind := open
+	prevLit := p.cur.Lit
 	for p.cur.Kind != TokEOF {
+		if (p.cur.Kind == TokSlash || p.cur.Kind == TokSlashAssign) && prevTokenAllowsRegExp(prevKind, prevLit) {
+			if reTok, err := p.lex.ScanRegExp(p.cur); err == nil {
+				p.cur = reTok
+			}
+		}
 		if p.cur.Kind == open {
 			depth++
 		} else if p.cur.Kind == close {
@@ -641,8 +667,12 @@ func (p *parser) skipBalanced(open, close TokKindAlias) error {
 			if depth == 0 {
 				return nil
 			}
+			prevKind = close
+			prevLit = ""
 			continue
 		}
+		prevKind = p.cur.Kind
+		prevLit = p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
 		}

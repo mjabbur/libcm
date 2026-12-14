@@ -17,27 +17,58 @@ const (
 	modStateUnlinked moduleState = iota
 	modStateLinked
 	modStateEvaluating
+	modStateEvaluatingAsync
 	modStateEvaluated
 	modStateError
 )
 
 type moduleRecord struct {
-	id            string
-	unit          *compiler.CompiledUnit
-	protoBaseID   uint32
-	constsOff     uint32
-	state         moduleState
-	deps          map[string]*moduleRecord
-	depOrder      []*moduleRecord
-	locals        []value.Value
-	exportBoxes   map[string]uint32
-	exportBoxIdx  map[string]int
-	exportBoxList []uint32
-	nsObjOff      uint32
-	nsBoxOff      uint32
-	evalErr       error
-	evalErrVal    value.Value
-	hasErrVal     bool
+	id                string
+	unit              *compiler.CompiledUnit
+	protoID           uint16
+	protoBaseID       uint32
+	constsOff         uint32
+	state             moduleState
+	deps              map[string]*moduleRecord
+	depOrder          []*moduleRecord
+	locals            []value.Value
+	exportBoxes       map[string]uint32
+	exportBoxIdx      map[string]int
+	exportBoxList     []uint32
+	nsObjOff          uint32
+	nsBoxOff          uint32
+	metaObjOff        uint32
+	evalErr           error
+	evalErrVal        value.Value
+	evalResult        value.Value
+	hasErrVal         bool
+	hasTLA            bool
+	asyncEval         bool
+	asyncEvalOrder    uint64
+	pendingAsyncDeps  int
+	asyncParents      []*moduleRecord
+	topLevelPromiseID int32
+	cycleRoot         *moduleRecord
+	dfsIndex          int
+	dfsAncestorIndex  int
+}
+
+func (vm *VM) opImportMeta(moduleID string) (value.Value, error) {
+	if mod, ok := vm.modules[moduleID]; ok && mod != nil {
+		if mod.metaObjOff == arena.NullOffset {
+			off, err := vm.allocObject(arena.NullOffset)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			mod.metaObjOff = off
+		}
+		return value.ObjectRef(mod.metaObjOff), nil
+	}
+	off, err := vm.allocObject(arena.NullOffset)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	return value.ObjectRef(off), nil
 }
 
 func (m *moduleRecord) addExportBox(name string, boxOff uint32) {
@@ -50,6 +81,18 @@ func (m *moduleRecord) addExportBox(name string, boxOff uint32) {
 	m.exportBoxList = append(m.exportBoxList, boxOff)
 	m.exportBoxIdx[name] = idx
 	m.exportBoxes[name] = boxOff
+}
+
+func (vm *VM) findModuleNamespace(off uint32) *moduleRecord {
+	if len(vm.modList) == 0 || off == arena.NullOffset {
+		return nil
+	}
+	for _, m := range vm.modList {
+		if m != nil && m.nsObjOff == off {
+			return m
+		}
+	}
+	return nil
 }
 
 func setModuleIDTree(fn *compiler.FuncProto, id string) {
@@ -93,17 +136,22 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
 
 	mod := &moduleRecord{
-		id:           resolvedID,
-		unit:         unit,
-		protoBaseID:  uint32(protoID) - unit.Main.ProtoID,
-		constsOff:    constsOff,
-		state:        modStateUnlinked,
-		deps:         make(map[string]*moduleRecord),
-		exportBoxes:  make(map[string]uint32),
-		exportBoxIdx: make(map[string]int),
-		nsObjOff:     arena.NullOffset,
-		nsBoxOff:     arena.NullOffset,
-		evalErrVal:   value.Undefined(),
+		id:                resolvedID,
+		unit:              unit,
+		protoID:           protoID,
+		protoBaseID:       uint32(protoID) - unit.Main.ProtoID,
+		constsOff:         constsOff,
+		state:             modStateUnlinked,
+		deps:              make(map[string]*moduleRecord),
+		exportBoxes:       make(map[string]uint32),
+		exportBoxIdx:      make(map[string]int),
+		nsObjOff:          arena.NullOffset,
+		nsBoxOff:          arena.NullOffset,
+		metaObjOff:        arena.NullOffset,
+		evalErrVal:        value.Undefined(),
+		evalResult:        value.Undefined(),
+		hasTLA:            (unit.Module != nil && unit.Module.HasTLA) || unit.Main.IsAsync,
+		topLevelPromiseID: -1,
 	}
 	vm.modules[resolvedID] = mod
 	vm.modList = append(vm.modList, mod)
@@ -237,7 +285,7 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 				if _, ok := m.exportBoxes[exp.ExportName]; ok {
 					continue
 				}
-				boxOff, ok, err := vm.resolveExportBox(m, exp.ExportName, make(map[*moduleRecord]bool))
+				boxOff, ok, err := vm.resolveExportBox(m, exp.ExportName, make(map[resolveKey]bool))
 				if err != nil {
 					return err
 				}
@@ -247,7 +295,7 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 				m.addExportBox(exp.ExportName, boxOff)
 			case compiler.ExportReexport:
 				target := m.deps[exp.Specifier]
-				boxOff, ok, err := vm.resolveExportBox(target, exp.ImportName, make(map[*moduleRecord]bool))
+				boxOff, ok, err := vm.resolveExportBox(target, exp.ImportName, make(map[resolveKey]bool))
 				if err != nil {
 					return err
 				}
@@ -286,7 +334,7 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 				if ambiguous[name] {
 					continue
 				}
-				boxOff, ok, err := vm.resolveExportBox(target, name, make(map[*moduleRecord]bool))
+				boxOff, ok, err := vm.resolveExportBox(target, name, make(map[resolveKey]bool))
 				if err != nil {
 					// Ambiguous star re-exports are omitted from namespace objects per ES262 §16.2.1.6.3;
 					// explicit imports of the ambiguous name still throw SyntaxError via resolveExportBox.
@@ -332,7 +380,7 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 					m.locals[imp.LocalSlot] = value.InternalRef(target.nsBoxOff)
 				case compiler.ImportNamed:
 					target := m.deps[imp.Specifier]
-					boxOff, ok, err := vm.resolveExportBox(target, imp.ImportName, make(map[*moduleRecord]bool))
+					boxOff, ok, err := vm.resolveExportBox(target, imp.ImportName, make(map[resolveKey]bool))
 					if err != nil {
 						return err
 					}
@@ -413,11 +461,20 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 	return nil
 }
 
-func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[*moduleRecord]bool) (uint32, bool, error) {
-	if m == nil || visited[m] {
+type resolveKey struct {
+	mod  *moduleRecord
+	name string
+}
+
+func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[resolveKey]bool) (uint32, bool, error) {
+	if m == nil {
 		return arena.NullOffset, false, nil
 	}
-	visited[m] = true
+	key := resolveKey{mod: m, name: exportName}
+	if visited[key] {
+		return arena.NullOffset, false, nil
+	}
+	visited[key] = true
 	if boxOff, ok := m.exportBoxes[exportName]; ok {
 		return boxOff, true, nil
 	}
@@ -454,7 +511,7 @@ func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[*
 		found := false
 		for _, exp := range m.unit.Module.Exports {
 			if exp.Kind == compiler.ExportStar {
-				branchVisited := make(map[*moduleRecord]bool, len(visited))
+				branchVisited := make(map[resolveKey]bool, len(visited))
 				for k, v := range visited {
 					branchVisited[k] = v
 				}
@@ -554,6 +611,7 @@ func (vm *VM) allocModuleHoistedClosure(m *moduleRecord, childIdx uint16) (value
 
 func (vm *VM) recordModuleEvalError(m *moduleRecord, err error) {
 	m.state = modStateError
+	m.asyncEval = false
 	var sig jsThrowSignal
 	var re *RuntimeError
 	switch {
@@ -568,101 +626,403 @@ func (vm *VM) recordModuleEvalError(m *moduleRecord, err error) {
 	}
 }
 
-// evaluateModule executes m and its static dependencies in DFS post-order.
-// Cyclic dependencies observe modStateEvaluating and return immediately without recursion.
-func (vm *VM) evaluateModule(m *moduleRecord) error {
-	switch m.state {
-	case modStateEvaluated, modStateEvaluating:
-		return nil
-	case modStateError:
-		if m.hasErrVal {
-			return jsThrowSignal{val: m.evalErrVal}
-		}
-		return m.evalErr
+func (m *moduleRecord) savedEvalError() error {
+	if m.hasErrVal {
+		return jsThrowSignal{val: m.evalErrVal}
 	}
+	return m.evalErr
+}
 
-	m.state = modStateEvaluating
-	for _, dep := range m.depOrder {
-		if err := vm.evaluateModule(dep); err != nil {
-			vm.recordModuleEvalError(m, err)
-			return err
-		}
+func (vm *VM) errorToJSValue(e error) (value.Value, error) {
+	if isFatalVMError(e) {
+		return value.Undefined(), e
 	}
+	var sig jsThrowSignal
+	var re *RuntimeError
+	switch {
+	case errors.As(e, &sig):
+		return sig.val, nil
+	case errors.As(e, &re):
+		if re.Thrown != 0 || re.Message == "0" || (re.Name == "" && re.Message == "") {
+			return re.Thrown, nil
+		}
+		kind := re.Name
+		if kind == "" {
+			kind = "Error"
+		}
+		return vm.newErrorObject(kind, re.Message)
+	case errors.Is(e, libcm.ErrSyntax):
+		return vm.newErrorObject("SyntaxError", e.Error())
+	default:
+		return vm.newErrorObject("Error", e.Error())
+	}
+}
 
-	// Execute m's top-level body with its pre-linked locals.
+func (vm *VM) executeSyncModule(m *moduleRecord) (value.Value, error) {
+	tmplOff := vm.getTemplateOff(m.protoID)
+	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+	m.constsOff = constsOff
+
+	locals := m.locals
+	m.locals = nil
 	stopDepth := len(vm.frames)
+	baseSP := len(vm.stack)
 	frame := callFrame{
 		proto:       m.unit.Main,
 		protoBaseID: m.protoBaseID,
 		closureOff:  arena.NullOffset,
 		constsOff:   m.constsOff,
 		pc:          0,
-		baseSP:      len(vm.stack),
+		baseSP:      baseSP,
 		thisVal:     value.Undefined(),
-		locals:      m.locals,
+		locals:      locals,
 		suspendID:   -1,
 	}
 	vm.frames = append(vm.frames, frame)
-	_, err := vm.runLoop(stopDepth)
-	m.locals = nil
+	res, err := vm.runLoop(stopDepth)
 	if err != nil {
-		vm.recordModuleEvalError(m, err)
+		if len(vm.frames) > stopDepth {
+			vm.frames = vm.frames[:stopDepth]
+		}
+		if len(vm.stack) > baseSP {
+			vm.stack = vm.stack[:baseSP]
+		}
+		for len(vm.tryStack) > 0 && vm.tryStack[len(vm.tryStack)-1].frameIdx >= stopDepth {
+			vm.tryStack = vm.tryStack[:len(vm.tryStack)-1]
+		}
+		for len(vm.pending) > 0 && vm.pending[len(vm.pending)-1].frameIdx >= stopDepth {
+			vm.pending = vm.pending[:len(vm.pending)-1]
+		}
+		return value.Undefined(), err
+	}
+	m.evalResult = res
+	return res, nil
+}
+
+func (vm *VM) executeAsyncModule(m *moduleRecord) error {
+	tmplOff := vm.getTemplateOff(m.protoID)
+	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+	m.constsOff = constsOff
+
+	locals := m.locals
+	m.locals = nil
+	savedVals := len(vm.pinnedVals)
+	for i := range locals {
+		vm.pinnedVals = append(vm.pinnedVals, &locals[i])
+	}
+	bodyPID, err := vm.startAsyncFrame(m.unit.Main, m.protoID, m.protoBaseID, arena.NullOffset, m.constsOff, value.Undefined(), nil)
+	vm.pinnedVals = vm.pinnedVals[:savedVals]
+	if err != nil {
 		return err
 	}
+	if len(vm.frames) > 0 {
+		f := &vm.frames[len(vm.frames)-1]
+		f.locals = locals
+		if f.suspendID >= 0 && int(f.suspendID) < len(vm.suspended) {
+			vm.suspended[f.suspendID].Locals = locals
+		}
+	}
 
-	m.state = modStateEvaluated
+	vm.attachReaction(bodyPID, promiseReaction{
+		kind:      reactModuleEval,
+		moduleRef: m,
+	})
+
+	stopDepth := len(vm.frames) - 1
+	_, err = vm.runLoop(stopDepth)
+	if err != nil {
+		var settled asyncSettledSignal
+		if errors.As(err, &settled) {
+			return nil
+		}
+		return err
+	}
 	return nil
 }
 
-// prepareEntryModule loads, instantiates, and evaluates all static dependencies
-// for a top-level entry script that contains static import/export declarations,
-// returning the entry script's pre-linked locals slice.
-func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoBaseID uint32, constsOff uint32) ([]value.Value, error) {
+func (vm *VM) handleModuleEvalReaction(m *moduleRecord, state promiseState, val value.Value) error {
+	if m == nil {
+		return nil
+	}
+	if state == promiseRejected {
+		vm.asyncModuleExecutionRejected(m, val)
+		return nil
+	}
+	return vm.asyncModuleExecutionFulfilled(m, val)
+}
+
+func (vm *VM) asyncModuleExecutionFulfilled(m *moduleRecord, res value.Value) error {
+	if m.state == modStateError {
+		return nil
+	}
+	m.state = modStateEvaluated
+	m.asyncEval = false
+	m.evalResult = res
+	m.locals = nil
+	if m.topLevelPromiseID >= 0 {
+		vm.fulfillPromise(m.topLevelPromiseID, res)
+	}
+
+	var execList []*moduleRecord
+	gatherAvailableAncestors(m, &execList, make(map[*moduleRecord]bool))
+	sort.Slice(execList, func(i, j int) bool {
+		return execList[i].asyncEvalOrder < execList[j].asyncEvalOrder
+	})
+
+	for _, anc := range execList {
+		if anc.state == modStateError {
+			continue
+		}
+		if anc.hasTLA {
+			if err := vm.executeAsyncModule(anc); err != nil {
+				return err
+			}
+		} else {
+			ancRes, err := vm.executeSyncModule(anc)
+			if err != nil {
+				if isFatalVMError(err) {
+					return err
+				}
+				reason, err2 := vm.errorToJSValue(err)
+				if err2 != nil {
+					return err2
+				}
+				vm.asyncModuleExecutionRejected(anc, reason)
+			} else {
+				anc.state = modStateEvaluated
+				anc.asyncEval = false
+				anc.locals = nil
+				if anc.topLevelPromiseID >= 0 {
+					vm.fulfillPromise(anc.topLevelPromiseID, ancRes)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (vm *VM) asyncModuleExecutionRejected(m *moduleRecord, reason value.Value) {
+	if m.state == modStateError {
+		return
+	}
+	m.state = modStateError
+	m.asyncEval = false
+	m.evalErrVal = reason
+	m.hasErrVal = true
+	m.locals = nil
+	if m.topLevelPromiseID >= 0 {
+		vm.rejectPromise(m.topLevelPromiseID, reason)
+	}
+	for _, parent := range m.asyncParents {
+		vm.asyncModuleExecutionRejected(parent, reason)
+	}
+}
+
+func gatherAvailableAncestors(m *moduleRecord, execList *[]*moduleRecord, seen map[*moduleRecord]bool) {
+	for _, parent := range m.asyncParents {
+		if seen[parent] {
+			continue
+		}
+		if parent.cycleRoot != nil && parent.cycleRoot.state == modStateError {
+			continue
+		}
+		if parent.state == modStateError {
+			continue
+		}
+		parent.pendingAsyncDeps--
+		if parent.pendingAsyncDeps == 0 {
+			seen[parent] = true
+			*execList = append(*execList, parent)
+			if !parent.hasTLA {
+				gatherAvailableAncestors(parent, execList, seen)
+			}
+		}
+	}
+}
+
+// evaluateModuleAsync implements ES2022 Cyclic Module Record Evaluate() and returns
+// the Promise ID representing module completion (already settled for synchronous modules).
+func (vm *VM) evaluateModuleAsync(root *moduleRecord) (int32, error) {
+	if root.state == modStateEvaluatingAsync || root.state == modStateEvaluated || root.state == modStateError {
+		if root.cycleRoot != nil {
+			root = root.cycleRoot
+		}
+		if root.topLevelPromiseID >= 0 {
+			return root.topLevelPromiseID, nil
+		}
+		pid, _, err := vm.newPromise()
+		if err != nil {
+			return -1, err
+		}
+		root.topLevelPromiseID = pid
+		if root.state == modStateError {
+			reason, err2 := vm.errorToJSValue(root.savedEvalError())
+			if err2 != nil {
+				return -1, err2
+			}
+			vm.rejectPromise(pid, reason)
+		} else if root.state == modStateEvaluated {
+			vm.fulfillPromise(pid, value.Undefined())
+		}
+		return pid, nil
+	}
+
+	pid, _, err := vm.newPromise()
+	if err != nil {
+		return -1, err
+	}
+	root.topLevelPromiseID = pid
+
+	var stack []*moduleRecord
+	_, evalErr := vm.innerModuleEvaluation(root, &stack, 0)
+	if evalErr != nil {
+		for _, m := range stack {
+			vm.recordModuleEvalError(m, evalErr)
+			m.cycleRoot = root
+			m.locals = nil
+		}
+		if root.state != modStateError {
+			vm.recordModuleEvalError(root, evalErr)
+		}
+		if isFatalVMError(evalErr) {
+			return -1, evalErr
+		}
+		reason, err2 := vm.errorToJSValue(evalErr)
+		if err2 != nil {
+			return -1, err2
+		}
+		vm.rejectPromise(pid, reason)
+		return pid, nil
+	}
+
+	if !root.asyncEval {
+		vm.fulfillPromise(pid, root.evalResult)
+	}
+	return pid, nil
+}
+
+func (vm *VM) innerModuleEvaluation(m *moduleRecord, stack *[]*moduleRecord, index int) (int, error) {
+	switch m.state {
+	case modStateEvaluated:
+		return index, nil
+	case modStateError:
+		return index, m.savedEvalError()
+	case modStateEvaluating, modStateEvaluatingAsync:
+		return index, nil
+	}
+
+	m.state = modStateEvaluating
+	m.dfsIndex = index
+	m.dfsAncestorIndex = index
+	index++
+	m.pendingAsyncDeps = 0
+	*stack = append(*stack, m)
+
+	for _, dep := range m.depOrder {
+		var err error
+		index, err = vm.innerModuleEvaluation(dep, stack, index)
+		if err != nil {
+			return index, err
+		}
+		if dep.state == modStateEvaluating {
+			if dep.dfsAncestorIndex < m.dfsAncestorIndex {
+				m.dfsAncestorIndex = dep.dfsAncestorIndex
+			}
+		} else {
+			if dep.cycleRoot != nil {
+				dep = dep.cycleRoot
+			}
+			if dep.state == modStateError {
+				return index, dep.savedEvalError()
+			}
+		}
+		if dep.asyncEval {
+			m.pendingAsyncDeps++
+			dep.asyncParents = append(dep.asyncParents, m)
+		}
+	}
+
+	if m.pendingAsyncDeps > 0 || m.hasTLA {
+		m.asyncEval = true
+		vm.nextAsyncEvalOrder++
+		m.asyncEvalOrder = vm.nextAsyncEvalOrder
+		if m.pendingAsyncDeps == 0 {
+			if err := vm.executeAsyncModule(m); err != nil {
+				return index, err
+			}
+		}
+	} else {
+		if _, err := vm.executeSyncModule(m); err != nil {
+			return index, err
+		}
+	}
+
+	if m.dfsAncestorIndex == m.dfsIndex {
+		for {
+			n := len(*stack) - 1
+			req := (*stack)[n]
+			*stack = (*stack)[:n]
+			if !req.asyncEval {
+				req.state = modStateEvaluated
+			} else {
+				req.state = modStateEvaluatingAsync
+			}
+			req.cycleRoot = m
+			if req == m {
+				break
+			}
+		}
+	}
+	return index, nil
+}
+
+// prepareEntryModule loads, instantiates, and initiates ES2022 evaluation of a
+// top-level entry module and its static dependency graph, returning the top-level
+// evaluation Promise ID.
+func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoID uint16, protoBaseID uint32, constsOff uint32) (int32, error) {
 	if vm.moduleResolver == nil {
 		errObj, err := vm.newErrorObject("Error", "ES modules require a host-injected ModuleResolver")
 		if err != nil {
-			return nil, err
+			return -1, err
 		}
-		return nil, vm.makeRuntimeError(errObj)
+		return -1, vm.makeRuntimeError(errObj)
 	}
 	referrer := unit.Filename
 	setModuleIDTree(unit.Main, referrer)
 
 	entryMod := &moduleRecord{
-		id:           referrer,
-		unit:         unit,
-		protoBaseID:  protoBaseID,
-		constsOff:    constsOff,
-		state:        modStateUnlinked,
-		deps:         make(map[string]*moduleRecord),
-		exportBoxes:  make(map[string]uint32),
-		exportBoxIdx: make(map[string]int),
-		nsObjOff:     arena.NullOffset,
-		nsBoxOff:     arena.NullOffset,
-		evalErrVal:   value.Undefined(),
+		id:                referrer,
+		unit:              unit,
+		protoID:           protoID,
+		protoBaseID:       protoBaseID,
+		constsOff:         constsOff,
+		state:             modStateUnlinked,
+		deps:              make(map[string]*moduleRecord),
+		exportBoxes:       make(map[string]uint32),
+		exportBoxIdx:      make(map[string]int),
+		nsObjOff:          arena.NullOffset,
+		nsBoxOff:          arena.NullOffset,
+		metaObjOff:        arena.NullOffset,
+		evalErrVal:        value.Undefined(),
+		evalResult:        value.Undefined(),
+		hasTLA:            (unit.Module != nil && unit.Module.HasTLA) || unit.Main.IsAsync,
+		topLevelPromiseID: -1,
 	}
 	// Register entryMod in vm.modules so cyclic imports back to the entry module
 	// resolve to the same record instead of recompiling a duplicate.
 	if referrer != "" {
 		vm.modules[referrer] = entryMod
 	}
-	// Root entryMod temporarily in vm.modList during instantiation/dep evaluation so GC tracks its locals.
-	entryIdx := len(vm.modList)
 	vm.modList = append(vm.modList, entryMod)
-	defer func() {
-		if entryIdx < len(vm.modList) && vm.modList[entryIdx] == entryMod {
-			vm.modList[entryIdx] = nil
-		}
-	}()
 
 	for _, depSpec := range unit.Module.Dependencies {
 		depMod, err := vm.loadModuleGraph(depSpec, referrer)
 		if err != nil {
 			var sig jsThrowSignal
 			if errors.As(err, &sig) {
-				return nil, vm.makeRuntimeError(sig.val)
+				return -1, vm.makeRuntimeError(sig.val)
 			}
-			return nil, err
+			return -1, err
 		}
 		entryMod.deps[depSpec] = depMod
 		entryMod.depOrder = append(entryMod.depOrder, depMod)
@@ -671,27 +1031,21 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoBaseID uint32
 	if err := vm.instantiateModuleGraph(entryMod); err != nil {
 		var sig jsThrowSignal
 		if errors.As(err, &sig) {
-			return nil, vm.makeRuntimeError(sig.val)
+			return -1, vm.makeRuntimeError(sig.val)
 		}
-		return nil, err
+		return -1, err
 	}
 
-	// Mark entryMod as evaluating before running dependencies so cyclic deps
-	// back to entryMod observe modStateEvaluating instead of re-entering.
-	entryMod.state = modStateEvaluating
-
-	// Evaluate all static dependencies in DFS post-order before the entry script runs.
-	for _, dep := range entryMod.depOrder {
-		if err := vm.evaluateModule(dep); err != nil {
-			var sig jsThrowSignal
-			if errors.As(err, &sig) {
-				return nil, vm.makeRuntimeError(sig.val)
-			}
-			return nil, err
+	evalPID, err := vm.evaluateModuleAsync(entryMod)
+	if err != nil {
+		var sig jsThrowSignal
+		if errors.As(err, &sig) {
+			return -1, vm.makeRuntimeError(sig.val)
 		}
+		return -1, err
 	}
 
-	return entryMod.locals, nil
+	return evalPID, nil
 }
 
 // opImportDynamic executes `import(specifier)` and returns a Promise resolving to
@@ -708,41 +1062,9 @@ func (vm *VM) opImportDynamic(specVal value.Value, referrer string) (value.Value
 	defer uP()
 
 	rejectErr := func(e error) (value.Value, error) {
-		if isFatalVMError(e) {
-			return value.Undefined(), e
-		}
-		var sig jsThrowSignal
-		var re *RuntimeError
-		var reason value.Value
-		switch {
-		case errors.As(e, &sig):
-			reason = sig.val
-		case errors.As(e, &re):
-			if re.Thrown != 0 || re.Message == "0" || (re.Name == "" && re.Message == "") {
-				reason = re.Thrown
-			} else {
-				kind := re.Name
-				if kind == "" {
-					kind = "Error"
-				}
-				var err2 error
-				reason, err2 = vm.newErrorObject(kind, re.Message)
-				if err2 != nil {
-					return value.Undefined(), err2
-				}
-			}
-		case errors.Is(e, libcm.ErrSyntax):
-			var err2 error
-			reason, err2 = vm.newErrorObject("SyntaxError", e.Error())
-			if err2 != nil {
-				return value.Undefined(), err2
-			}
-		default:
-			var err2 error
-			reason, err2 = vm.newErrorObject("Error", e.Error())
-			if err2 != nil {
-				return value.Undefined(), err2
-			}
+		reason, err2 := vm.errorToJSValue(e)
+		if err2 != nil {
+			return value.Undefined(), err2
 		}
 		vm.rejectPromise(pid, reason)
 		return pVal, nil
@@ -761,6 +1083,25 @@ func (vm *VM) opImportDynamic(specVal value.Value, referrer string) (value.Value
 		return pVal, nil
 	}
 
+	vm.microtasks = append(vm.microtasks, microtask{
+		kind:      mtImportDynamic,
+		promiseID: pid,
+		specStr:   specStr,
+		referrer:  referrer,
+	})
+	return pVal, nil
+}
+
+func (vm *VM) finishImportDynamic(pid int32, specStr, referrer string) error {
+	rejectErr := func(e error) error {
+		reason, err2 := vm.errorToJSValue(e)
+		if err2 != nil {
+			return err2
+		}
+		vm.rejectPromise(pid, reason)
+		return nil
+	}
+
 	mod, err := vm.loadModuleGraph(specStr, referrer)
 	if err != nil {
 		return rejectErr(err)
@@ -768,12 +1109,15 @@ func (vm *VM) opImportDynamic(specVal value.Value, referrer string) (value.Value
 	if err := vm.instantiateModuleGraph(mod); err != nil {
 		return rejectErr(err)
 	}
-	if err := vm.evaluateModule(mod); err != nil {
+	evalPID, err := vm.evaluateModuleAsync(mod)
+	if err != nil {
 		return rejectErr(err)
 	}
 
-	if err := vm.resolvePromise(pid, value.ObjectRef(mod.nsObjOff)); err != nil {
-		return value.Undefined(), err
-	}
-	return pVal, nil
+	vm.attachReaction(evalPID, promiseReaction{
+		kind:      reactImportDynamic,
+		childPID:  pid,
+		moduleRef: mod,
+	})
+	return nil
 }

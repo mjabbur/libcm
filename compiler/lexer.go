@@ -995,7 +995,8 @@ func (l *Lexer) ScanRegExp(slashTok Token) (Token, error) {
 	escaped := false
 	for l.state.pos < len(l.src) {
 		ch := l.peek()
-		if ch == '\n' || ch == '\r' {
+		if ch == '\n' || ch == '\r' ||
+			(ch == 0xE2 && l.peekAt(1) == 0x80 && (l.peekAt(2) == 0xA8 || l.peekAt(2) == 0xA9)) {
 			return Token{}, fmt.Errorf("%w: unterminated RegExp literal at line %d:%d", libcm.ErrSyntax, slashTok.Line, slashTok.Col)
 		}
 		if escaped {

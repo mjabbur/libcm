@@ -58,7 +58,6 @@ func TestClassifyTestFeatures(t *testing.T) {
 		"Atomics.wait",
 		"Temporal",
 		"SharedArrayBuffer",
-		"Float16Array",
 		"decorators",
 		"explicit-resource-management",
 		"regexp-lookbehind",
@@ -91,7 +90,7 @@ func TestClassifyTestFeatures(t *testing.T) {
 			t.Fatalf("reason = %q, want %q", reason, want)
 		}
 	}
-	kept := []string{"Symbol.iterator", "BigInt", "arrow-function", "let", "class", "Promise"}
+	kept := []string{"Symbol.iterator", "BigInt", "arrow-function", "let", "class", "Promise", "Float16Array"}
 	for _, feature := range kept {
 		fm := Frontmatter{Features: []string{feature}}
 		if reason, skip := ClassifyTest("test/built-ins/Thing/x.js", fm, "var a = 1;"); skip {

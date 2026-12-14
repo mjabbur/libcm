@@ -101,18 +101,6 @@ func (vm *VM) createProxy(target, handler value.Value) (uint32, error) {
 	}
 	tOff := target.RefOffset()
 	hOff := handler.RefOffset()
-	if vm.arena.CellKindOf(tOff) == arena.KindProxy {
-		tt, th := vm.arena.ProxyHandles(tOff)
-		if tt == arena.NullOffset || th == arena.NullOffset {
-			return arena.NullOffset, vm.throwNewError("TypeError", "Cannot create proxy with a revoked proxy as target or handler")
-		}
-	}
-	if vm.arena.CellKindOf(hOff) == arena.KindProxy {
-		ht, hh := vm.arena.ProxyHandles(hOff)
-		if ht == arena.NullOffset || hh == arena.NullOffset {
-			return arena.NullOffset, vm.throwNewError("TypeError", "Cannot create proxy with a revoked proxy as target or handler")
-		}
-	}
 	var flags uint16
 	if vm.isCallable(target) {
 		flags |= proxyFlagCallable

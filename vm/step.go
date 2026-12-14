@@ -343,52 +343,23 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
 	protoBaseID := uint32(protoID) - unit.Main.ProtoID
 
-	var entryLocals []value.Value
 	if unit.Module != nil {
-		var err error
-		entryLocals, err = vm.prepareEntryModule(unit, protoBaseID, constsOff)
+		evalPID, err := vm.prepareEntryModule(unit, protoID, protoBaseID, constsOff)
 		if err != nil {
 			return protoID, true, err
 		}
-		// Refresh constsOff after module dependency loading/evaluation in case GC ran.
-		tmplOff = vm.getTemplateOff(protoID)
-		_, _, constsOff, _ = vm.arena.FuncTemplateHandles(tmplOff)
-	}
-
-	topThis := value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject))
-	if unit.Module != nil {
-		topThis = value.Undefined()
-	}
-
-	if unit.Main.IsAsync {
-		savedVals := len(vm.pinnedVals)
-		for i := range entryLocals {
-			vm.pinnedVals = append(vm.pinnedVals, &entryLocals[i])
-		}
-		pid, err := vm.startAsyncFrame(unit.Main, protoID, protoBaseID, arena.NullOffset, constsOff, topThis, nil)
-		vm.pinnedVals = vm.pinnedVals[:savedVals]
-		if err != nil {
-			return protoID, true, err
-		}
-		if entryLocals != nil && len(vm.frames) > 0 {
-			vm.frames[len(vm.frames)-1].locals = entryLocals
-		}
-		vm.topPromiseID = pid
+		vm.topPromiseID = evalPID
 		return protoID, true, nil
 	}
 
-	if entryLocals != nil {
-		vm.frames = append(vm.frames, callFrame{
-			proto:       unit.Main,
-			protoBaseID: protoBaseID,
-			closureOff:  arena.NullOffset,
-			constsOff:   constsOff,
-			pc:          0,
-			baseSP:      len(vm.stack),
-			thisVal:     value.Undefined(),
-			locals:      entryLocals,
-			suspendID:   -1,
-		})
+	topThis := value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject))
+
+	if unit.Main.IsAsync {
+		pid, err := vm.startAsyncFrame(unit.Main, protoID, protoBaseID, arena.NullOffset, constsOff, topThis, nil)
+		if err != nil {
+			return protoID, true, err
+		}
+		vm.topPromiseID = pid
 		return protoID, true, nil
 	}
 

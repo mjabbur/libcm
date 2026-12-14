@@ -187,6 +187,7 @@ const (
 	// Phase A3.2: Well-known Symbol conversions & Dynamic ES import()
 	OpToString      // (val) -> string (invokes ToPrimitive("string"), throws on Symbol)
 	OpImportDynamic // (specifier) -> promise
+	OpImportMeta    // () -> import.meta object for current module
 
 	// Wave 3C: Generator synchronous param-init boundary & destructuring helpers
 	OpGenStart        // () -> () (marks end of generator/async-generator parameter initialization)
@@ -355,6 +356,7 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpIterResult:         {"ITER_RESULT", FmtNone},
 	OpToString:           {"TO_STRING", FmtNone},
 	OpImportDynamic:      {"IMPORT_DYNAMIC", FmtNone},
+	OpImportMeta:         {"IMPORT_META", FmtNone},
 	OpGenStart:           {"GEN_START", FmtNone},
 	OpIterClose:          {"ITER_CLOSE", FmtNone},
 	OpIterCloseAbrupt:    {"ITER_CLOSE_ABRUPT", FmtNone},
@@ -561,6 +563,7 @@ type ModuleMeta struct {
 	Imports      []ImportEntry       // static import bindings
 	Exports      []ExportEntry       // static export & re-export entries
 	HoistedFuncs []HoistedFuncExport // top-level function declarations for instantiation-time hoisting
+	HasTLA       bool                // true when module top-level body uses `await` or `for await`
 }
 
 // CompiledUnit is the top-level output of Compile.

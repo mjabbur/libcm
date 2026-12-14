@@ -44,7 +44,6 @@ var SkipFlags = []string{
 // implement (or cannot implement deterministically in a bounded arena).
 var skipFeaturesExact = map[string]struct{}{
 	"SharedArrayBuffer":               {},
-	"Float16Array":                    {},
 	"decorators":                      {},
 	"explicit-resource-management":    {},
 	"source-phase-imports":            {},

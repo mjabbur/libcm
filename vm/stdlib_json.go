@@ -22,14 +22,42 @@ func (vm *VM) initJSONStdlib() error {
 	defer uJ()
 
 	if err := vm.setMethodLen(jsonOff, "parse", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if len(args) == 0 {
-			return value.Undefined(), vm.throwNewError("SyntaxError", "Unexpected end of JSON input")
+		var rawArg, reviver value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			rawArg = args[0]
 		}
-		raw := vm.toStringNoAlloc(args[0])
+		if len(args) > 1 {
+			reviver = args[1]
+		}
+		uRev := vm.pinVal(&reviver)
+		defer uRev()
+		raw, err := vm.toStringVal(rawArg)
+		if err != nil {
+			return value.Undefined(), err
+		}
 		if err := vm.chargeFuel(1 + uint64(len(raw))/16); err != nil {
 			return value.Undefined(), err
 		}
-		return vm.parseJSONString(raw)
+		unfiltered, err := vm.parseJSONString(raw)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !vm.isCallable(reviver) {
+			return unfiltered, nil
+		}
+		uUnf := vm.pinVal(&unfiltered)
+		defer uUnf()
+		rootOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		rootVal := value.ObjectRef(rootOff)
+		uRoot := vm.pinVal(&rootVal)
+		defer uRoot()
+		if _, err := vm.createDataProperty(rootVal, vm.atoms.empty, unfiltered, true); err != nil {
+			return value.Undefined(), err
+		}
+		return vm.internalizeJSONProperty(rootVal, vm.atoms.empty, reviver, 0)
 	}); err != nil {
 		return err
 	}
@@ -593,4 +621,108 @@ func (vm *VM) valueToGoRec(v value.Value, depth int, budget *int, visiting map[u
 		return out, nil
 	}
 	return nil, nil
+}
+
+// internalizeJSONProperty implements ES262 InternalizeJSONProperty(holder, name, reviver).
+func (vm *VM) internalizeJSONProperty(holder value.Value, nameAtom uint32, reviver value.Value, depth int) (value.Value, error) {
+	if depth > vm.cfg.MaxJSONDepth {
+		return value.Undefined(), vm.throwNewError("RangeError", "JSON maximum nesting depth exceeded")
+	}
+	if err := vm.chargeFuel(1); err != nil {
+		return value.Undefined(), err
+	}
+	uHolder := vm.pinVal(&holder)
+	defer uHolder()
+	uName := vm.pinOff(&nameAtom)
+	defer uName()
+	uRev := vm.pinVal(&reviver)
+	defer uRev()
+
+	val, err := vm.getPropertyAtom(holder, nameAtom)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uVal := vm.pinVal(&val)
+	defer uVal()
+
+	if val.IsObject() {
+		isArr, err := vm.isArrayValue(val)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if isArr {
+			lenVal, err := vm.getPropertyAtom(val, vm.atoms.length)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			arrLen, err := vm.toLengthVal(lenVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			for i := int64(0); i < arrLen; i++ {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+				propAtom, err := vm.internString(strconv.FormatInt(i, 10))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				uProp := vm.pinOff(&propAtom)
+				newElem, err := vm.internalizeJSONProperty(val, propAtom, reviver, depth+1)
+				if err != nil {
+					uProp()
+					return value.Undefined(), err
+				}
+				uNew := vm.pinVal(&newElem)
+				if newElem.IsUndefined() {
+					_, err = vm.deletePropertyAtom(val, propAtom)
+				} else {
+					_, err = vm.createDataProperty(val, propAtom, newElem, false)
+				}
+				uNew()
+				uProp()
+				if err != nil {
+					return value.Undefined(), err
+				}
+			}
+		} else {
+			keysArrVal, err := vm.objectOwnKeysArray(val)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uKeys := vm.pinVal(&keysArrVal)
+			defer uKeys()
+			keysOff := keysArrVal.RefOffset()
+			n := vm.arena.ArrayLen(keysOff)
+			for i := uint32(0); i < n; i++ {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+				kVal := vm.arena.ArrayGet(keysOff, i)
+				propAtom, err := vm.propKeyAtom(kVal)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				uProp := vm.pinOff(&propAtom)
+				newElem, err := vm.internalizeJSONProperty(val, propAtom, reviver, depth+1)
+				if err != nil {
+					uProp()
+					return value.Undefined(), err
+				}
+				uNew := vm.pinVal(&newElem)
+				if newElem.IsUndefined() {
+					_, err = vm.deletePropertyAtom(val, propAtom)
+				} else {
+					_, err = vm.createDataProperty(val, propAtom, newElem, false)
+				}
+				uNew()
+				uProp()
+				if err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+	}
+
+	return vm.callValue(reviver, holder, []value.Value{value.StringRef(nameAtom), val})
 }

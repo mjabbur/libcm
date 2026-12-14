@@ -84,6 +84,62 @@ func (vm *VM) initErrorStdlib() error {
 		return value.StringRef(off), nil
 	})
 
+	stackGetOff, err := vm.registerNativeLen("get stack", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Error.prototype.stack getter called on non-object")
+		}
+		off := thisVal.RefOffset()
+		if vm.arena.CellKindOf(off) != arena.KindObject || (vm.arena.CellFlagsOf(off)&objFlagError) == 0 {
+			return value.Undefined(), nil
+		}
+		if sv, ok := vm.objectGetName(off, slotErrorStack); ok {
+			return sv, nil
+		}
+		return value.StringRef(vm.atoms.empty), nil
+	})
+	if err != nil {
+		return err
+	}
+	uSG := vm.pinOff(&stackGetOff)
+	stackSetOff, err := vm.registerNativeLen("set stack", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Error.prototype.stack setter called on non-object")
+		}
+		if len(args) == 0 || !args[0].IsString() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Error.prototype.stack setter requires a string value")
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		uV := vm.pinVal(&args[0])
+		defer uV()
+		stackAtom, err := vm.internString("stack")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.setterThatIgnoresPrototypeProperties(thisVal, vm.arena.GetRoot(arena.RootErrorProto), stackAtom, args[0], "stack"); err != nil {
+			return value.Undefined(), err
+		}
+		return value.Undefined(), nil
+	})
+	if err != nil {
+		uSG()
+		return err
+	}
+	uSS := vm.pinOff(&stackSetOff)
+	stackAccOff, err := vm.allocAccessor(stackGetOff, stackSetOff)
+	uSS()
+	uSG()
+	if err != nil {
+		return err
+	}
+	stackAtom, err := vm.internString("stack")
+	if err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(ep, stackAtom, value.InternalRef(stackAccOff), arena.PropFlagAccessor|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+
 	registerErrCtor := func(name string, proto uint32, wkCtor uint32, isSub bool) error {
 		uP := vm.pinOff(&proto)
 		defer uP()
@@ -4032,7 +4088,7 @@ func (vm *VM) initURIStdlib() error {
 			return value.Undefined(), err
 		}
 		return value.StringRef(off), nil
-	});
+	})
 }
 
 func isEscapeSafe(c uint16) bool {

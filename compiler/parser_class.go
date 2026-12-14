@@ -284,7 +284,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 			}
 			if p.cur.Kind != TokLParen && p.cur.Kind != TokAssign && p.cur.Kind != TokSemi &&
 				p.cur.Kind != TokRBrace && p.cur.Kind != TokColon && p.cur.Kind != TokQuestion &&
-				p.cur.Kind != TokBang && p.cur.Kind != TokLt {
+				p.cur.Kind != TokBang && p.cur.Kind != TokLt && p.cur.Kind != TokStar {
 				if lit == "get" {
 					isGet = true
 				} else {
@@ -626,7 +626,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			}
 			if p.cur.Kind != TokLParen && p.cur.Kind != TokAssign && p.cur.Kind != TokSemi &&
 				p.cur.Kind != TokRBrace && p.cur.Kind != TokColon && p.cur.Kind != TokQuestion &&
-				p.cur.Kind != TokBang && p.cur.Kind != TokLt {
+				p.cur.Kind != TokBang && p.cur.Kind != TokLt && p.cur.Kind != TokStar {
 				if lit == "get" {
 					isGet = true
 				} else {

@@ -1056,6 +1056,19 @@ func (vm *VM) objectHasOwn(obj, key value.Value) (value.Value, error) {
 		}
 		return value.Bool(!desc.IsUndefined()), nil
 	}
+	if obj.IsObject() && vm.arena.CellKindOf(obj.RefOffset()) == arena.KindObject {
+		if vm.findModuleNamespace(obj.RefOffset()) != nil {
+			uO := vm.pinVal(&obj)
+			defer uO()
+			uK := vm.pinVal(&key)
+			defer uK()
+			desc, err := vm.getOwnPropertyDescriptorObj(obj, key)
+			if err != nil {
+				return value.Bool(false), err
+			}
+			return value.Bool(!desc.IsUndefined()), nil
+		}
+	}
 	if key.IsSymbol() {
 		if !obj.IsObject() {
 			return value.Bool(false), nil
@@ -1559,6 +1572,40 @@ func (vm *VM) getOwnPropertyDescriptorObj(obj, key value.Value) (value.Value, er
 			if vm.isInternalKeyAtom(keyAtom) {
 				return value.Undefined(), nil
 			}
+			if ck == arena.KindObject {
+				if mod := vm.findModuleNamespace(obj.RefOffset()); mod != nil && vm.arena.CellKindOf(keyAtom) == arena.KindString {
+					name := vm.toStringNoAlloc(value.StringRef(keyAtom))
+					boxOff, ok := mod.exportBoxes[name]
+					if !ok {
+						return value.Undefined(), nil
+					}
+					val := vm.arena.BoxGet(boxOff)
+					if val.IsTDZ() {
+						return value.Undefined(), vm.throwNewError("ReferenceError", "Cannot access '"+name+"' before initialization")
+					}
+					uV := vm.pinVal(&val)
+					defer uV()
+					descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+					if err != nil {
+						return value.Undefined(), err
+					}
+					uD := vm.pinOff(&descOff)
+					defer uD()
+					if err := vm.objectSetName(descOff, "value", val); err != nil {
+						return value.Undefined(), err
+					}
+					if err := vm.objectSetName(descOff, "writable", value.Bool(true)); err != nil {
+						return value.Undefined(), err
+					}
+					if err := vm.objectSetName(descOff, "enumerable", value.Bool(true)); err != nil {
+						return value.Undefined(), err
+					}
+					if err := vm.objectSetName(descOff, "configurable", value.Bool(false)); err != nil {
+						return value.Undefined(), err
+					}
+					return value.ObjectRef(descOff), nil
+				}
+			}
 			if ck == arena.KindArray {
 				off := obj.RefOffset()
 				if keyAtom == vm.atoms.length {
@@ -1852,6 +1899,27 @@ func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReje
 		return false, vm.throwNewError("TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
 	}
 
+	if ck == arena.KindObject && vm.arena.CellKindOf(keyAtom) == arena.KindString {
+		if mod := vm.findModuleNamespace(obj.RefOffset()); mod != nil {
+			name := vm.toStringNoAlloc(value.StringRef(keyAtom))
+			boxOff, ok := mod.exportBoxes[name]
+			if !ok {
+				return reject("Cannot define property on module namespace object")
+			}
+			curVal := vm.arena.BoxGet(boxOff)
+			if curVal.IsTDZ() {
+				return false, vm.throwNewError("ReferenceError", "Cannot access '"+name+"' before initialization")
+			}
+			if isAccessorDesc || (hasConf && confBool) || (hasEnum && !enumBool) || (hasWrit && !writBool) {
+				return reject("Cannot redefine property on module namespace object")
+			}
+			if hasVal && !vm.sameValue(valField, curVal) {
+				return reject("Cannot redefine property on module namespace object")
+			}
+			return true, nil
+		}
+	}
+
 	if ck == arena.KindObject && (vm.arena.CellFlagsOf(obj.RefOffset())&objFlagTypedArray) != 0 && vm.arena.CellKindOf(keyAtom) == arena.KindString {
 		if idx, isUint32, isCanon := canonicalNumericIndexString(vm.arena.ReadString(keyAtom)); isCanon {
 			if !isUint32 {
@@ -1984,7 +2052,9 @@ func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReje
 						if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
 							return reject("Cannot define property on non-extensible array")
 						}
-						if !isAccessorDesc && enumBool && writBool && confBool && vm.arena.ArrayPropTable(off) == arena.NullOffset {
+						if !isAccessorDesc && enumBool && writBool && confBool &&
+							vm.arena.ArrayPropTable(off) == arena.NullOffset &&
+							(int64(idx) < sparseDenseIndexLimit || int64(idx) <= int64(vm.arena.ArrayDenseLen(off))+1024) {
 							v := value.Undefined()
 							if hasVal {
 								v = valField
@@ -2464,5 +2534,59 @@ func (vm *VM) objectStringKeys(objOff uint32, enumOnly bool) []string {
 		out = append(out, strconv.FormatUint(uint64(idx), 10))
 	}
 	return append(out, nonIdx...)
+}
+
+// createDataProperty defines an own writable, enumerable, configurable data property on obj.
+func (vm *VM) createDataProperty(obj value.Value, keyAtom uint32, val value.Value, throwOnReject bool) (bool, error) {
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	uKa := vm.pinOff(&keyAtom)
+	defer uKa()
+	uVal := vm.pinVal(&val)
+	defer uVal()
+	descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	if err != nil {
+		return false, err
+	}
+	uDesc := vm.pinOff(&descOff)
+	defer uDesc()
+	if err := vm.objectSetName(descOff, "value", val); err != nil {
+		return false, err
+	}
+	if err := vm.objectSetName(descOff, "writable", value.Bool(true)); err != nil {
+		return false, err
+	}
+	if err := vm.objectSetName(descOff, "enumerable", value.Bool(true)); err != nil {
+		return false, err
+	}
+	if err := vm.objectSetName(descOff, "configurable", value.Bool(true)); err != nil {
+		return false, err
+	}
+	return vm.definePropertyFromDescCore(obj, vm.keyAtomToValue(keyAtom), value.ObjectRef(descOff), throwOnReject)
+}
+
+// setterThatIgnoresPrototypeProperties implements ES262 SetterThatIgnoresPrototypeProperties.
+func (vm *VM) setterThatIgnoresPrototypeProperties(thisVal value.Value, homeOff uint32, keyAtom uint32, val value.Value, propLabel string) error {
+	if !thisVal.IsObject() {
+		return vm.throwNewError("TypeError", "Cannot set property "+propLabel+" on non-object")
+	}
+	if thisVal.RefOffset() == homeOff {
+		return vm.throwNewError("TypeError", "Cannot set property "+propLabel+" directly on prototype")
+	}
+	uThis := vm.pinVal(&thisVal)
+	defer uThis()
+	uKa := vm.pinOff(&keyAtom)
+	defer uKa()
+	uVal := vm.pinVal(&val)
+	defer uVal()
+	desc, err := vm.getOwnPropertyDescriptorObj(thisVal, vm.keyAtomToValue(keyAtom))
+	if err != nil {
+		return err
+	}
+	if desc.IsUndefined() {
+		_, err := vm.createDataProperty(thisVal, keyAtom, val, true)
+		return err
+	}
+	return vm.setPropertyAtom(thisVal, keyAtom, val)
 }
 

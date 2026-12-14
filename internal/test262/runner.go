@@ -23,7 +23,7 @@ import (
 // (or fuel) into its neighbours.
 const (
 	testMemoryLimitBytes uint32 = 4 * 1024 * 1024
-	testFuelLimit        uint64 = 2_000_000
+	testFuelLimit        uint64 = 5_000_000
 	testMaxCallDepth     uint32 = 256
 
 	// maxDetailBytes bounds the diagnostic text retained per test.

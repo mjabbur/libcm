@@ -1582,6 +1582,9 @@ func (vm *VM) initTypedArrayStdlib() error {
 			if outOOB {
 				return value.Undefined(), vm.throwNewError("TypeError", "TypedArray species result is detached or out of bounds")
 			}
+			if outBuf != arena.NullOffset && vm.isArrayBufferImmutable(outBuf) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Cannot modify a TypedArray backed by an immutable ArrayBuffer")
+			}
 			if outKind == kind {
 				byteCount := uint64(count) * uint64(spec.elemSize)
 				src := vm.arrayBufferSlice(curBufOff)
@@ -3256,10 +3259,7 @@ func (vm *VM) typedArraySpeciesCreate(exemplar value.Value, defaultKind int32, a
 	if !vm.isTypedArray(outVal) {
 		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species constructor did not return a TypedArray")
 	}
-	_, outBufOff, _, outLen, outOOB := vm.typedArrayOutOfBounds(outVal.RefOffset())
-	if outBufOff != arena.NullOffset && vm.isArrayBufferImmutable(outBufOff) {
-		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is backed by an immutable ArrayBuffer")
-	}
+	_, _, _, outLen, outOOB := vm.typedArrayOutOfBounds(outVal.RefOffset())
 	if outOOB {
 		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is detached or out of bounds")
 	}

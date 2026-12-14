@@ -333,13 +333,21 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethodLen(sp, "startsWith", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "startsWith")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		search := "undefined"
 		if len(args) > 0 {
-			search = vm.toStringNoAlloc(args[0])
+			search, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		pos := 0
 		if len(args) > 1 && !args[1].IsUndefined() {
@@ -358,13 +366,21 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethodLen(sp, "endsWith", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "endsWith")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		search := "undefined"
 		if len(args) > 0 {
-			search = vm.toStringNoAlloc(args[0])
+			search, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		runes := []rune(s)
 		end := len(runes)
@@ -383,13 +399,21 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethodLen(sp, "includes", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "includes")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		search := "undefined"
 		if len(args) > 0 {
-			search = vm.toStringNoAlloc(args[0])
+			search, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		pos := 0
 		if len(args) > 1 && !args[1].IsUndefined() {
@@ -460,13 +484,21 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethodLen(sp, "lastIndexOf", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "lastIndexOf")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		search := "undefined"
 		if len(args) > 0 {
-			search = vm.toStringNoAlloc(args[0])
+			search, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		runes := []rune(s)
 		pos := len(runes)
@@ -619,38 +651,31 @@ func (vm *VM) initStringStdlib() error {
 		}
 		uRe := vm.pinVal(&regexp)
 		defer uRe()
-		if regexp.IsObject() {
-			isRE, err := vm.isRegExpVal(regexp)
-			if err != nil {
-				return value.Undefined(), err
-			}
-			if isRE {
-				flagsVal, err := vm.getProp(regexp, "flags")
+		if !regexp.IsUndefined() && !regexp.IsNull() {
+			if regexp.IsObject() {
+				isRE, err := vm.isRegExpVal(regexp)
 				if err != nil {
 					return value.Undefined(), err
 				}
-				if flagsVal.IsUndefined() || flagsVal.IsNull() {
-					return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.matchAll called with a non-global RegExp argument")
-				}
-				flagsStr, err := vm.toStringVal(flagsVal)
-				if err != nil {
-					return value.Undefined(), err
-				}
-				if !strings.Contains(flagsStr, "g") {
-					return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.matchAll called with a non-global RegExp argument")
-				}
-			}
-			if symMatchAll := vm.getWellKnown(wkSymMatchAll); symMatchAll != arena.NullOffset {
-				matcher, err := vm.getPropertyAtom(regexp, symMatchAll)
-				if err != nil {
-					return value.Undefined(), err
-				}
-				if !matcher.IsUndefined() && !matcher.IsNull() {
-					if !vm.isCallable(matcher) {
-						return value.Undefined(), vm.throwNewError("TypeError", "Symbol.matchAll is not a function")
+				if isRE {
+					flagsVal, err := vm.getProp(regexp, "flags")
+					if err != nil {
+						return value.Undefined(), err
 					}
-					return vm.callValue(matcher, regexp, []value.Value{thisVal})
+					if flagsVal.IsUndefined() || flagsVal.IsNull() {
+						return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.matchAll called with a non-global RegExp argument")
+					}
+					flagsStr, err := vm.toStringVal(flagsVal)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					if !strings.Contains(flagsStr, "g") {
+						return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.matchAll called with a non-global RegExp argument")
+					}
 				}
+			}
+			if res, handled, err := vm.callSymbolMethodIfPresent(regexp, wkSymMatchAll, "Symbol.matchAll", thisVal); handled {
+				return res, err
 			}
 		}
 		s, err := vm.toStringVal(thisVal)
@@ -1188,7 +1213,11 @@ func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (va
 	}
 	padStr := " "
 	if len(args) > 1 && !args[1].IsUndefined() {
-		padStr = vm.toStringNoAlloc(args[1])
+		var err error
+		padStr, err = vm.toStringVal(args[1])
+		if err != nil {
+			return value.Undefined(), err
+		}
 	}
 	padRunes := []rune(padStr)
 	if len(padRunes) == 0 {

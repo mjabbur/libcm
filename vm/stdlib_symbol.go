@@ -2,6 +2,7 @@ package vm
 
 import (
 	"math"
+	"strings"
 
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/value"
@@ -210,10 +211,11 @@ func (vm *VM) initSymbolStdlib() error {
 			}
 			return value.SymbolRef(symOff), nil
 		}
-		if args[0].IsSymbol() {
-			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert a Symbol value to a string")
+		descStr, err := vm.toStringVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
 		}
-		descAtom, err := vm.internString(vm.toStringNoAlloc(args[0]))
+		descAtom, err := vm.internString(descStr)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -272,10 +274,11 @@ func (vm *VM) initSymbolStdlib() error {
 		if len(args) == 0 {
 			keyStr = "undefined"
 		} else {
-			if args[0].IsSymbol() {
-				return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert a Symbol value to a string")
+			var err error
+			keyStr, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
 			}
-			keyStr = vm.toStringNoAlloc(args[0])
 		}
 		ka, err := vm.internString(keyStr)
 		if err != nil {
@@ -419,12 +422,40 @@ func (vm *VM) initIteratorStdlib() error {
 
 	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
 		uTag := vm.pinOff(&tagSym)
-		sOff, err := vm.internString("Iterator")
+		tagGetOff, err := vm.registerNativeLen("get [Symbol.toStringTag]", 0, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			sOff, err := vm.internString("Iterator")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(sOff), nil
+		})
 		if err != nil {
 			uTag()
 			return err
 		}
-		err = vm.objectDefineProp(ip, tagSym, value.StringRef(sOff), arena.PropFlagWritable|arena.PropFlagConfigurable)
+		uGet := vm.pinOff(&tagGetOff)
+		tagSetOff, err := vm.registerNativeLen("set [Symbol.toStringTag]", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			var v value.Value = value.Undefined()
+			if len(args) > 0 {
+				v = args[0]
+			}
+			err := vm.setterThatIgnoresPrototypeProperties(thisVal, vm.getWellKnown(wkIteratorProto), vm.getWellKnown(wkSymToStringTag), v, "[Symbol.toStringTag]")
+			return value.Undefined(), err
+		})
+		if err != nil {
+			uGet()
+			uTag()
+			return err
+		}
+		uSet := vm.pinOff(&tagSetOff)
+		accOff, err := vm.allocAccessor(tagGetOff, tagSetOff)
+		uSet()
+		uGet()
+		if err != nil {
+			uTag()
+			return err
+		}
+		err = vm.objectDefineProp(ip, tagSym, value.InternalRef(accOff), arena.PropFlagAccessor|arena.PropFlagConfigurable)
 		uTag()
 		if err != nil {
 			return err
@@ -681,11 +712,12 @@ func (vm *VM) initIteratorStdlib() error {
 		if err := requireIterObj(vm, thisVal, "map"); err != nil {
 			return value.Undefined(), err
 		}
-		if len(args) == 0 || !vm.isCallable(args[0]) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.map requires a callable mapper")
-		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
+		if len(args) == 0 || !vm.isCallable(args[0]) {
+			vm.iterCloseBestEffort(thisVal)
+			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.map requires a callable mapper")
+		}
 		mapper := args[0]
 		uMap := vm.pinVal(&mapper)
 		defer uMap()
@@ -713,11 +745,12 @@ func (vm *VM) initIteratorStdlib() error {
 		if err := requireIterObj(vm, thisVal, "filter"); err != nil {
 			return value.Undefined(), err
 		}
-		if len(args) == 0 || !vm.isCallable(args[0]) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.filter requires a callable predicate")
-		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
+		if len(args) == 0 || !vm.isCallable(args[0]) {
+			vm.iterCloseBestEffort(thisVal)
+			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.filter requires a callable predicate")
+		}
 		pred := args[0]
 		uPred := vm.pinVal(&pred)
 		defer uPred()
@@ -749,6 +782,7 @@ func (vm *VM) initIteratorStdlib() error {
 		defer uThis()
 		lim, err := toIterLimit(vm, args, "take")
 		if err != nil {
+			vm.iterCloseBestEffort(thisVal)
 			return value.Undefined(), err
 		}
 		nextFn, err := vm.getIteratorDirect(thisVal)
@@ -779,6 +813,7 @@ func (vm *VM) initIteratorStdlib() error {
 		defer uThis()
 		lim, err := toIterLimit(vm, args, "drop")
 		if err != nil {
+			vm.iterCloseBestEffort(thisVal)
 			return value.Undefined(), err
 		}
 		nextFn, err := vm.getIteratorDirect(thisVal)
@@ -805,11 +840,12 @@ func (vm *VM) initIteratorStdlib() error {
 		if err := requireIterObj(vm, thisVal, "flatMap"); err != nil {
 			return value.Undefined(), err
 		}
-		if len(args) == 0 || !vm.isCallable(args[0]) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.flatMap requires a callable mapper")
-		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
+		if len(args) == 0 || !vm.isCallable(args[0]) {
+			vm.iterCloseBestEffort(thisVal)
+			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.flatMap requires a callable mapper")
+		}
 		mapper := args[0]
 		uMap := vm.pinVal(&mapper)
 		defer uMap()
@@ -884,11 +920,12 @@ func (vm *VM) initIteratorStdlib() error {
 		if err := requireIterObj(vm, thisVal, "forEach"); err != nil {
 			return value.Undefined(), err
 		}
-		if len(args) == 0 || !vm.isCallable(args[0]) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.forEach requires a callable fn")
-		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
+		if len(args) == 0 || !vm.isCallable(args[0]) {
+			vm.iterCloseBestEffort(thisVal)
+			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.forEach requires a callable fn")
+		}
 		fn := args[0]
 		uFn := vm.pinVal(&fn)
 		defer uFn()
@@ -925,11 +962,12 @@ func (vm *VM) initIteratorStdlib() error {
 		if err := requireIterObj(vm, thisVal, "reduce"); err != nil {
 			return value.Undefined(), err
 		}
-		if len(args) == 0 || !vm.isCallable(args[0]) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.reduce requires a callable reducer")
-		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
+		if len(args) == 0 || !vm.isCallable(args[0]) {
+			vm.iterCloseBestEffort(thisVal)
+			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.reduce requires a callable reducer")
+		}
 		fn := args[0]
 		uFn := vm.pinVal(&fn)
 		defer uFn()
@@ -984,11 +1022,12 @@ func (vm *VM) initIteratorStdlib() error {
 		if err := requireIterObj(vm, thisVal, method); err != nil {
 			return value.Undefined(), err
 		}
-		if len(args) == 0 || !vm.isCallable(args[0]) {
-			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype."+method+" requires a callable predicate")
-		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
+		if len(args) == 0 || !vm.isCallable(args[0]) {
+			vm.iterCloseBestEffort(thisVal)
+			return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype."+method+" requires a callable predicate")
+		}
 		pred := args[0]
 		uPred := vm.pinVal(&pred)
 		defer uPred()
@@ -1020,17 +1059,23 @@ func (vm *VM) initIteratorStdlib() error {
 			ok := vm.isTruthy(res)
 			if mode == 0 && ok {
 				uV()
-				vm.iterCloseBestEffort(thisVal)
+				if closeErr := vm.iteratorCloseNormal(thisVal); closeErr != nil {
+					return value.Undefined(), closeErr
+				}
 				return value.Bool(true), nil
 			}
 			if mode == 1 && !ok {
 				uV()
-				vm.iterCloseBestEffort(thisVal)
+				if closeErr := vm.iteratorCloseNormal(thisVal); closeErr != nil {
+					return value.Undefined(), closeErr
+				}
 				return value.Bool(false), nil
 			}
 			if mode == 2 && ok {
 				uV()
-				vm.iterCloseBestEffort(thisVal)
+				if closeErr := vm.iteratorCloseNormal(thisVal); closeErr != nil {
+					return value.Undefined(), closeErr
+				}
 				return v, nil
 			}
 			uV()
@@ -1057,6 +1102,176 @@ func (vm *VM) initIteratorStdlib() error {
 	}
 	if err := vm.setMethodLen(ip, "find", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return iterPredLoop(vm, thisVal, args, "find", 2)
+	}); err != nil {
+		return err
+	}
+
+	validateChunkWinSize := func(vm *VM, thisVal value.Value, args []value.Value, method string) (float64, error) {
+		var szVal value.Value = value.Undefined()
+		if len(args) > 0 {
+			szVal = args[0]
+		}
+		if !szVal.IsNumber() {
+			vm.iterCloseBestEffort(thisVal)
+			return 0, vm.throwNewError("TypeError", "Iterator.prototype."+method+" size must be an integral number")
+		}
+		f := szVal.AsFloat64()
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			vm.iterCloseBestEffort(thisVal)
+			return 0, vm.throwNewError("TypeError", "Iterator.prototype."+method+" size must be an integral number")
+		}
+		if f < 1 || f > 4294967295 {
+			vm.iterCloseBestEffort(thisVal)
+			return 0, vm.throwNewError("RangeError", "Iterator.prototype."+method+" size must be between 1 and 2**32 - 1")
+		}
+		return f, nil
+	}
+
+	if err := vm.setMethodLen(ip, "chunks", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if err := requireIterObj(vm, thisVal, "chunks"); err != nil {
+			return value.Undefined(), err
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		sz, err := validateChunkWinSize(vm, thisVal, args, "chunks")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		itObj, err := vm.newIteratorObject(iterKindIterChunks, thisVal, 0, value.Number(sz))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinVal(&itObj)
+		defer uObj()
+		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
+			return value.Undefined(), err
+		}
+		return itObj, nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ip, "windows", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if err := requireIterObj(vm, thisVal, "windows"); err != nil {
+			return value.Undefined(), err
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		sz, err := validateChunkWinSize(vm, thisVal, args, "windows")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		allowPartial := false
+		if len(args) > 1 && !args[1].IsUndefined() {
+			if !args[1].IsString() {
+				vm.iterCloseBestEffort(thisVal)
+				return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.windows undersized must be 'only-full' or 'allow-partial'")
+			}
+			mode := vm.arena.ReadString(args[1].RefOffset())
+			switch mode {
+			case "only-full":
+				allowPartial = false
+			case "allow-partial":
+				allowPartial = true
+			default:
+				vm.iterCloseBestEffort(thisVal)
+				return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.windows undersized must be 'only-full' or 'allow-partial'")
+			}
+		}
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		stateOff, err := vm.allocArray(3)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uState := vm.pinOff(&stateOff)
+		defer uState()
+		bufOff, err := vm.allocArray(0)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		_ = vm.arraySet(stateOff, 0, value.Number(sz))
+		_ = vm.arraySet(stateOff, 1, value.Bool(allowPartial))
+		_ = vm.arraySet(stateOff, 2, value.ObjectRef(bufOff))
+		itObj, err := vm.newIteratorObject(iterKindIterWindows, thisVal, 0, value.ObjectRef(stateOff))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinVal(&itObj)
+		defer uObj()
+		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
+			return value.Undefined(), err
+		}
+		return itObj, nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ip, "join", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if err := requireIterObj(vm, thisVal, "join"); err != nil {
+			return value.Undefined(), err
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		sep := ","
+		if len(args) > 0 && !args[0].IsUndefined() {
+			var err error
+			sep, err = vm.toStringVal(args[0])
+			if err != nil {
+				vm.iterCloseBestEffort(thisVal)
+				return value.Undefined(), err
+			}
+		}
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		var sb strings.Builder
+		first := true
+		for {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			v, done, err := vm.iterStepWithNext(thisVal, nextFn)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				break
+			}
+			if first {
+				first = false
+			} else {
+				sb.WriteString(sep)
+			}
+			if !v.IsUndefined() && !v.IsNull() {
+				uV := vm.pinVal(&v)
+				s, err := vm.toStringVal(v)
+				uV()
+				if err != nil {
+					vm.iterCloseBestEffort(thisVal)
+					return value.Undefined(), err
+				}
+				sb.WriteString(s)
+			}
+		}
+		off, err := vm.allocString(sb.String())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
 	}); err != nil {
 		return err
 	}

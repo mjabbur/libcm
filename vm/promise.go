@@ -32,6 +32,8 @@ const (
 	reactAsyncGenDelegate
 	reactAsyncGenThrowClose
 	reactFromAsync
+	reactModuleEval
+	reactImportDynamic
 )
 
 type promiseCombinator struct {
@@ -50,6 +52,7 @@ type promiseReaction struct {
 	onFinally     value.Value
 	combinator    *promiseCombinator
 	combinatorIdx uint32
+	moduleRef     *moduleRecord
 }
 
 type promiseRecord struct {
@@ -67,6 +70,7 @@ type microtaskKind uint8
 const (
 	mtReaction microtaskKind = iota
 	mtThenable
+	mtImportDynamic
 )
 
 type microtask struct {
@@ -77,6 +81,8 @@ type microtask struct {
 	thenable  value.Value
 	thenFn    value.Value
 	promiseID int32
+	specStr   string
+	referrer  string
 }
 
 // newPromise allocates a new pending JS Promise object and its backing promiseRecord.
@@ -677,6 +683,9 @@ func (vm *VM) executeMicrotask(mt microtask) error {
 
 	case mtReaction:
 		return vm.executeReaction(mt.reaction, mt.state, mt.val)
+
+	case mtImportDynamic:
+		return vm.finishImportDynamic(mt.promiseID, mt.specStr, mt.referrer)
 	}
 	return nil
 }
@@ -897,6 +906,21 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 
 	case reactFromAsync:
 		return vm.handleFromAsyncReaction(r.childPID, r.onFulfilled, r.combinatorIdx, state, val)
+
+	case reactModuleEval:
+		return vm.handleModuleEvalReaction(r.moduleRef, state, val)
+
+	case reactImportDynamic:
+		if state == promiseRejected {
+			vm.rejectPromise(r.childPID, val)
+			return nil
+		}
+		if r.moduleRef == nil || r.moduleRef.nsObjOff == arena.NullOffset {
+			vm.fulfillPromise(r.childPID, value.Undefined())
+			return nil
+		}
+		vm.fulfillPromise(r.childPID, value.ObjectRef(r.moduleRef.nsObjOff))
+		return nil
 	}
 	return nil
 }
@@ -1351,7 +1375,7 @@ func (vm *VM) attachFinallyContinuation(finPID, childPID int32, origState promis
 }
 
 func isFatalVMError(err error) bool {
-	if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) {
+	if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) || errors.Is(err, libcm.ErrUnsupportedSyntax) {
 		return true
 	}
 	var es exitSignal
@@ -1674,6 +1698,45 @@ func (vm *VM) initPromiseStdlib() error {
 			return value.Undefined(), resErr
 		}
 		return pVal, nil
+	}); err != nil {
+		return err
+	}
+
+	// Promise.withResolvers()
+	if err := vm.setMethodLen(ctorOff, "withResolvers", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Promise.withResolvers called on non-object")
+		}
+		pid, pVal, err := vm.newPromise()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uP := vm.pinVal(&pVal)
+		defer uP()
+		resFn, rejFn, err := vm.makeResolvingFunctions(pid)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRes := vm.pinVal(&resFn)
+		defer uRes()
+		uRej := vm.pinVal(&rejFn)
+		defer uRej()
+		objOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinOff(&objOff)
+		defer uObj()
+		if err := vm.objectSetName(objOff, "promise", pVal); err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.objectSetName(objOff, "resolve", resFn); err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.objectSetName(objOff, "reject", rejFn); err != nil {
+			return value.Undefined(), err
+		}
+		return value.ObjectRef(objOff), nil
 	}); err != nil {
 		return err
 	}

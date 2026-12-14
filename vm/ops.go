@@ -1200,6 +1200,13 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			} else {
 				vm.stack = append(vm.stack, pVal)
 			}
+		case compiler.OpImportMeta:
+			metaVal, err := vm.opImportMeta(f.proto.ModuleID)
+			if err != nil {
+				execErr = err
+			} else {
+				vm.stack = append(vm.stack, metaVal)
+			}
 		case compiler.OpGetIter:
 			iterable := vm.stack[len(vm.stack)-1]
 			vm.stack = vm.stack[:len(vm.stack)-1]
@@ -3190,6 +3197,16 @@ func (vm *VM) lookupProtoChainWithReceiver(proto uint32, keyAtom uint32, receive
 				return vm.resolvePropEntry(receiver, v, fl)
 			}
 		}
+		if ck == arena.KindArray && vm.arena.CellKindOf(keyAtom) == arena.KindString {
+			if keyAtom == vm.atoms.length {
+				return value.NumberOrInt32(float64(vm.arena.ArrayLen(proto))), nil
+			}
+			if idx, ok := vm.arena.StringParseArrayIndex(keyAtom); ok {
+				if v, has := vm.arena.ArrayHasDenseElem(proto, idx); has {
+					return v, nil
+				}
+			}
+		}
 		proto = vm.protoOf(proto)
 	}
 	return value.Undefined(), nil
@@ -3512,6 +3529,19 @@ func (vm *VM) getElem(obj, key value.Value) (value.Value, error) {
 	return vm.getPropertyAtom(obj, keyAtom)
 }
 
+func (vm *VM) arraySetSparse(obj value.Value, keyAtom, idx uint32, val value.Value) error {
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	if err := vm.objectDefineProp(obj.RefOffset(), keyAtom, val, arena.PropFlagDefault); err != nil {
+		return err
+	}
+	off := obj.RefOffset()
+	if idx+1 > vm.arena.ArrayLen(off) {
+		vm.arena.SetArrayLen(off, idx+1)
+	}
+	return nil
+}
+
 func (vm *VM) setPropertyAtom(obj value.Value, keyAtom uint32, val value.Value) error {
 	if !obj.IsObject() {
 		return vm.throwNewError("TypeError", fmt.Sprintf("Cannot set properties of %s", vm.toStringNoAlloc(obj)))
@@ -3709,6 +3739,9 @@ func (vm *VM) setPropertyAtom(obj value.Value, keyAtom uint32, val value.Value) 
 				if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
 					return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", keyStr))
 				}
+			}
+			if int64(idx) >= sparseDenseIndexLimit && int64(idx) > int64(vm.arena.ArrayDenseLen(off))+1024 {
+				return vm.arraySetSparse(obj, keyAtom, idx, val)
 			}
 			return vm.arraySet(off, idx, val)
 		}
@@ -3979,6 +4012,9 @@ func (vm *VM) setPropertyAtomBool(obj value.Value, keyAtom uint32, val, receiver
 					return false, nil
 				}
 			}
+			if int64(idx) >= sparseDenseIndexLimit && int64(idx) > int64(vm.arena.ArrayDenseLen(off))+1024 {
+				return true, vm.arraySetSparse(obj, keyAtom, idx, val)
+			}
 			return true, vm.arraySet(off, idx, val)
 		}
 		if (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) != 0 {
@@ -4013,7 +4049,9 @@ func (vm *VM) setElem(obj, key, val value.Value) error {
 		if n >= 0 {
 			switch vm.arena.CellKindOf(off) {
 			case arena.KindArray:
-				if vm.arena.ArrayPropTable(off) == arena.NullOffset && (vm.arena.CellFlagsOf(off)&(arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 {
+				if vm.arena.ArrayPropTable(off) == arena.NullOffset &&
+					(vm.arena.CellFlagsOf(off)&(arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 &&
+					(int64(n) < sparseDenseIndexLimit || int64(n) <= int64(vm.arena.ArrayDenseLen(off))+1024) {
 					if _, has := vm.arena.ArrayHasDenseElem(off, uint32(n)); has || !vm.arrayProtoChainHasIndexProp(off) {
 						return vm.arraySet(off, uint32(n), val)
 					}
@@ -4271,7 +4309,7 @@ func (vm *VM) newIteratorObject(kind int32, target value.Value, idx int32, extra
 	case iterKindWrap:
 		proto = vm.getWellKnown(wkWrapForValidIteratorProto)
 		hasOwnNext = false
-	case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop, iterKindIterFlatMap, iterKindConcat:
+	case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop, iterKindIterFlatMap, iterKindIterChunks, iterKindIterWindows, iterKindConcat:
 		proto = vm.getWellKnown(wkIteratorHelperProto)
 		hasOwnNext = false
 	case iterKindRegExpMatchAll:
@@ -4451,7 +4489,7 @@ func (vm *VM) iterCloseBestEffort(iterVal value.Value) {
 	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
 		kv, _ := vm.objectGetName(off, slotIterKind)
 		switch kv.AsInt32() {
-		case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop, iterKindIterFlatMap, iterKindConcat:
+		case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop, iterKindIterFlatMap, iterKindIterChunks, iterKindIterWindows, iterKindConcat:
 			_, _ = vm.iterHelperReturn(iterVal)
 			return
 		case iterKindCustom:
@@ -4475,7 +4513,7 @@ func (vm *VM) iterHelperReturn(itVal value.Value) (value.Value, error) {
 	kindVal, _ := vm.objectGetName(off, slotIterKind)
 	kind := kindVal.AsInt32()
 	switch kind {
-	case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop, iterKindIterFlatMap, iterKindConcat, iterKindCustom:
+	case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop, iterKindIterFlatMap, iterKindIterChunks, iterKindIterWindows, iterKindConcat, iterKindCustom:
 	default:
 		return value.Undefined(), vm.throwNewError("TypeError", "Iterator helper return called on incompatible receiver")
 	}
@@ -4537,15 +4575,24 @@ func (vm *VM) iterHelperReturn(itVal value.Value) (value.Value, error) {
 	if idxVal.AsInt32() >= 0 {
 		_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
 		_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+		var innerCloseErr error
 		if kind == iterKindIterFlatMap && extra.IsObject() && vm.arena.CellKindOf(extra.RefOffset()) == arena.KindArray {
 			inner := vm.arena.ArrayGet(extra.RefOffset(), 1)
 			if inner.IsObject() {
-				vm.iterCloseBestEffort(inner)
+				innerCloseErr = vm.iteratorCloseNormal(inner)
 			}
 		}
 		_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+		if innerCloseErr != nil {
+			if target.IsObject() {
+				vm.iterCloseBestEffort(target)
+			}
+			return value.Undefined(), innerCloseErr
+		}
 		if target.IsObject() {
-			vm.iterCloseBestEffort(target)
+			if err := vm.iteratorCloseNormal(target); err != nil {
+				return value.Undefined(), err
+			}
 		}
 	}
 	return vm.makeIterResult(value.Undefined(), true)
@@ -5022,7 +5069,10 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		rem := remVal.AsFloat64()
 		if rem <= 0 {
 			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
-			vm.iterCloseBestEffort(target)
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+			if err := vm.iteratorCloseNormal(target); err != nil {
+				return value.Undefined(), true, err
+			}
 			return value.Undefined(), true, nil
 		}
 		if !math.IsInf(rem, 1) {
@@ -5183,6 +5233,179 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			_ = vm.arraySet(stateArrVal.RefOffset(), 1, innerIter)
 			_ = vm.arraySet(stateArrVal.RefOffset(), 2, innerNext)
 		}
+
+	case iterKindIterChunks:
+		if idx < 0 || !target.IsObject() {
+			return value.Undefined(), true, nil
+		}
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		sizeVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		chunkSize := int64(sizeVal.AsFloat64())
+		nextFn, hasNext := vm.objectGetName(itVal.RefOffset(), slotIterNext)
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+		arrOff, err := vm.allocArray(4)
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		uArr := vm.pinOff(&arrOff)
+		defer uArr()
+		var count int64
+		for count < chunkSize {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), true, err
+			}
+			var v value.Value
+			var done bool
+			var stepErr error
+			if hasNext {
+				v, done, stepErr = vm.iterStepWithNext(target, nextFn)
+			} else {
+				v, done, stepErr = vm.iterStepRaw(target)
+			}
+			if stepErr != nil {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+				return value.Undefined(), true, stepErr
+			}
+			if done {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+				if count > 0 {
+					return value.ObjectRef(arrOff), false, nil
+				}
+				return value.Undefined(), true, nil
+			}
+			if _, err := vm.arrayPush(arrOff, v); err != nil {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+				vm.iterCloseBestEffort(target)
+				return value.Undefined(), true, err
+			}
+			count++
+		}
+		return value.ObjectRef(arrOff), false, nil
+
+	case iterKindIterWindows:
+		if idx < 0 || !target.IsObject() {
+			return value.Undefined(), true, nil
+		}
+		uTarget := vm.pinVal(&target)
+		defer uTarget()
+		stateArrVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		if !stateArrVal.IsObject() || vm.arena.CellKindOf(stateArrVal.RefOffset()) != arena.KindArray {
+			return value.Undefined(), true, nil
+		}
+		uState := vm.pinVal(&stateArrVal)
+		defer uState()
+		winSize := int64(vm.arena.ArrayGet(stateArrVal.RefOffset(), 0).AsFloat64())
+		allowPartial := vm.arena.ArrayGet(stateArrVal.RefOffset(), 1).AsBool()
+		bufVal := vm.arena.ArrayGet(stateArrVal.RefOffset(), 2)
+		if !bufVal.IsObject() || vm.arena.CellKindOf(bufVal.RefOffset()) != arena.KindArray {
+			return value.Undefined(), true, nil
+		}
+		uBuf := vm.pinVal(&bufVal)
+		defer uBuf()
+		nextFn, hasNext := vm.objectGetName(itVal.RefOffset(), slotIterNext)
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+
+		copyWindowArray := func() (value.Value, error) {
+			n := vm.arena.ArrayLen(bufVal.RefOffset())
+			outOff, err := vm.allocArray(n)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uOut := vm.pinOff(&outOff)
+			defer uOut()
+			for i := uint32(0); i < n; i++ {
+				if _, err := vm.arrayPush(outOff, vm.arena.ArrayGet(bufVal.RefOffset(), i)); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			return value.ObjectRef(outOff), nil
+		}
+
+		curLen := int64(vm.arena.ArrayLen(bufVal.RefOffset()))
+		if curLen == 0 {
+			for curLen < winSize {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), true, err
+				}
+				var v value.Value
+				var done bool
+				var stepErr error
+				if hasNext {
+					v, done, stepErr = vm.iterStepWithNext(target, nextFn)
+				} else {
+					v, done, stepErr = vm.iterStepRaw(target)
+				}
+				if stepErr != nil {
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+					return value.Undefined(), true, stepErr
+				}
+				if done {
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+					if allowPartial && curLen > 0 {
+						outArr, err := copyWindowArray()
+						if err != nil {
+							return value.Undefined(), true, err
+						}
+						return outArr, false, nil
+					}
+					return value.Undefined(), true, nil
+				}
+				if _, err := vm.arrayPush(bufVal.RefOffset(), v); err != nil {
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+					vm.iterCloseBestEffort(target)
+					return value.Undefined(), true, err
+				}
+				curLen++
+			}
+			outArr, err := copyWindowArray()
+			if err != nil {
+				return value.Undefined(), true, err
+			}
+			return outArr, false, nil
+		}
+
+		// Subsequent step: shift sliding window by 1.
+		var v value.Value
+		var done bool
+		var stepErr error
+		if hasNext {
+			v, done, stepErr = vm.iterStepWithNext(target, nextFn)
+		} else {
+			v, done, stepErr = vm.iterStepRaw(target)
+		}
+		if stepErr != nil || done {
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+			return value.Undefined(), true, stepErr
+		}
+		uV := vm.pinVal(&v)
+		n := vm.arena.ArrayLen(bufVal.RefOffset())
+		for i := uint32(0); i+1 < n; i++ {
+			_ = vm.arraySet(bufVal.RefOffset(), i, vm.arena.ArrayGet(bufVal.RefOffset(), i+1))
+		}
+		if n > 0 {
+			_ = vm.arraySet(bufVal.RefOffset(), n-1, v)
+		}
+		uV()
+		outArr, err := copyWindowArray()
+		if err != nil {
+			vm.iterCloseBestEffort(target)
+			return value.Undefined(), true, err
+		}
+		return outArr, false, nil
 
 	case iterKindConcat:
 		stateArrVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)

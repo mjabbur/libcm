@@ -132,8 +132,10 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 		}
 	}
 
+	var remainingHoisted []hoistedFunc
 	for _, hf := range mainFn.hoistedFuncs {
 		if hf.scopeID != 0 {
+			remainingHoisted = append(remainingHoisted, hf)
 			continue
 		}
 		if d, ok := root.decls[hf.name]; ok {
@@ -142,8 +144,11 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 				LocalSlot: d.slot,
 				ChildIdx:  hf.childIdx,
 			})
+		} else {
+			remainingHoisted = append(remainingHoisted, hf)
 		}
 	}
+	mainFn.hoistedFuncs = remainingHoisted
 	return nil
 }
 

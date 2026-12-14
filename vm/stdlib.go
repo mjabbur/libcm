@@ -107,7 +107,7 @@ func (vm *VM) initStdlib() error {
 		slotPromiseID, slotAlreadyResolved, slotGenID,
 		slotAsyncGenQueue, slotBufData, slotViewBuf, slotViewOff, slotViewLen, slotViewKind,
 		slotURLHref, slotURLParams, slotURLParamsOwner,
-		slotWeakData, slotRevokeProxy, slotNonExtensible,
+		slotWeakData, slotRevokeProxy, slotNonExtensible, slotErrorStack,
 		"name", "message", "stack", "prototype", "length", "lastIndex", "size",
 		"value", "writable", "enumerable", "configurable", "constructor", "index", "input",
 	}

@@ -34,11 +34,28 @@ func (p *parser) isModuleExportNameToken() bool {
 	return p.isModuleNameToken() || p.cur.Kind == TokString
 }
 
-// parseDynamicImportExpr parses `import(specifierExpr)` and emits OpImportDynamic.
+// parseDynamicImportExpr parses `import(specifierExpr)` (emitting OpImportDynamic)
+// or `import.meta` (emitting OpImportMeta in module mode).
 func (p *parser) parseDynamicImportExpr() error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'import'
 		return err
+	}
+	if p.cur.Kind == TokDot {
+		if err := p.advance(); err != nil { // consume '.'
+			return err
+		}
+		if p.cur.Kind != TokIdent || p.cur.Escaped || p.cur.Lit != "meta" {
+			return p.syntaxErr("expected 'meta' after 'import.'")
+		}
+		if p.opts.Mode != ModeModule {
+			return p.syntaxErr("'import.meta' may only be used in a module")
+		}
+		if err := p.advance(); err != nil { // consume 'meta'
+			return err
+		}
+		p.fn.emitOp(OpImportMeta, line)
+		return nil
 	}
 	if err := p.expect(TokLParen); err != nil {
 		return err
@@ -135,7 +152,7 @@ func (p *parser) parseImportDecl() error {
 			Specifier: spec,
 			Kind:      ImportSideEffect,
 		})
-		return p.consumeOptionalSemi()
+		return p.requireSemi()
 	}
 
 	var entries []ImportEntry
@@ -294,7 +311,7 @@ func (p *parser) parseImportDecl() error {
 			Kind:      ImportSideEffect,
 		})
 	}
-	return p.consumeOptionalSemi()
+	return p.requireSemi()
 }
 
 // parseExportDecl parses static ES `export` declarations while preserving
@@ -410,7 +427,7 @@ func (p *parser) parseExportDecl() error {
 				Specifier: spec,
 			})
 		}
-		return p.consumeOptionalSemi()
+		return p.requireSemi()
 	}
 
 	// `export { a, b as c } [from "spec"];`
@@ -524,7 +541,7 @@ func (p *parser) parseExportDecl() error {
 				})
 			}
 		}
-		return p.consumeOptionalSemi()
+		return p.requireSemi()
 	}
 
 	// Exported declaration: `export const/let/var/function/async function/class ...`
@@ -738,7 +755,7 @@ func (p *parser) parseExportDefault() error {
 		ExportName: "default",
 		LocalName:  "*default*",
 	})
-	return p.consumeOptionalSemi()
+	return p.requireSemi()
 }
 
 // parseAnonDefaultFuncDecl compiles hoisted anonymous `export default [async] function[*] (...) { ... }`

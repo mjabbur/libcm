@@ -274,6 +274,7 @@ const (
 	slotNonExtensible   = "\x00noext"
 	slotPrimitiveVal    = "\x00prim"
 	slotArguments       = "\x00args"
+	slotErrorStack      = "\x00estack"
 )
 
 // Iterator kinds stored in slotIterKind.
@@ -308,6 +309,8 @@ const (
 	iterKindWrap
 	iterKindConcat
 	iterKindRegExpMatchAll
+	iterKindIterChunks
+	iterKindIterWindows
 )
 
 const (
@@ -498,10 +501,11 @@ type VM struct {
 	hasScript           bool
 
 	// Phase A3.2: ES Module loader, cache & live bindings.
-	moduleResolver ModuleResolver
-	modules        map[string]*moduleRecord
-	modList        []*moduleRecord // insertion order for deterministic GC rooting
-	modBoxGetters  []uint32        // module namespace live-binding KindBoxCell offsets indexed by getter slot
+	moduleResolver     ModuleResolver
+	modules            map[string]*moduleRecord
+	modList            []*moduleRecord // insertion order for deterministic GC rooting
+	modBoxGetters      []uint32        // module namespace live-binding KindBoxCell offsets indexed by getter slot
+	nextAsyncEvalOrder uint64          // monotonic counter for ES2022 [[AsyncEvaluation]] ordering
 }
 
 // New creates a new VM instance with the given Config and initializes the core JS stdlib.
@@ -1131,8 +1135,10 @@ func (vm *VM) collectGC() {
 		}
 		addOff(m.nsObjOff)
 		addOff(m.nsBoxOff)
+		addOff(m.metaObjOff)
 		addOff(m.constsOff)
 		addVal(m.evalErrVal)
+		addVal(m.evalResult)
 		for _, lv := range m.locals {
 			addVal(lv)
 		}
@@ -1283,10 +1289,14 @@ func (vm *VM) collectGC() {
 			if m.nsBoxOff != arena.NullOffset {
 				m.nsBoxOff = remap(m.nsBoxOff)
 			}
+			if m.metaObjOff != arena.NullOffset {
+				m.metaObjOff = remap(m.metaObjOff)
+			}
 			if m.constsOff != arena.NullOffset {
 				m.constsOff = remap(m.constsOff)
 			}
 			m.evalErrVal = remapVal(m.evalErrVal)
+			m.evalResult = remapVal(m.evalResult)
 			for j := range m.locals {
 				m.locals[j] = remapVal(m.locals[j])
 			}
@@ -1664,15 +1674,7 @@ func (vm *VM) newErrorObjectOpts(kind string, msg string, hasMsg bool, options v
 	if err != nil {
 		return value.Undefined(), err
 	}
-	uStack := vm.pinOff(&stackOff)
-	stackAtom, err := vm.internString("stack")
-	if err != nil {
-		uStack()
-		return value.Undefined(), err
-	}
-	err = vm.objectDefineProp(objOff, stackAtom, value.StringRef(stackOff), arena.PropFlagWritable|arena.PropFlagConfigurable)
-	uStack()
-	if err != nil {
+	if err := vm.objectSetName(objOff, slotErrorStack, value.StringRef(stackOff)); err != nil {
 		return value.Undefined(), err
 	}
 	return value.ObjectRef(objOff), nil
@@ -1779,6 +1781,24 @@ func (vm *VM) makeRuntimeError(thrown value.Value) *RuntimeError {
 		off := thrown.RefOffset()
 		if nv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.name); ok && !nv.IsUndefined() {
 			re.Name = vm.toStringNoAlloc(nv)
+		} else if cv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.constructor); ok && cv.IsObject() {
+			cOff := cv.RefOffset()
+			cKind := vm.arena.CellKindOf(cOff)
+			if cKind == arena.KindObject {
+				if cn, _, ok2 := vm.lookupProtoChainEntry(cOff, vm.atoms.name); ok2 && cn.IsString() {
+					if s := vm.toStringNoAlloc(cn); s != "" {
+						re.Name = s
+					}
+				}
+			} else if cKind == arena.KindClosure {
+				tmplOff, _, _ := vm.arena.ClosureHandles(cOff)
+				nameAtom, _, _, _ := vm.arena.FuncTemplateHandles(tmplOff)
+				if nameAtom != arena.NullOffset {
+					if s := vm.toStringNoAlloc(value.StringRef(nameAtom)); s != "" {
+						re.Name = s
+					}
+				}
+			}
 		}
 		if mv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.message); ok && !mv.IsUndefined() {
 			re.Message = vm.toStringNoAlloc(mv)

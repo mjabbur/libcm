@@ -399,7 +399,8 @@ func (p *parser) parseYieldExpr(allowIn bool) error {
 	}
 	if p.cur.LineTerminatorBefore || p.cur.Kind == TokSemi || p.cur.Kind == TokRBrace ||
 		p.cur.Kind == TokRParen || p.cur.Kind == TokRBracket || p.cur.Kind == TokComma ||
-		p.cur.Kind == TokColon || p.cur.Kind == TokEOF {
+		p.cur.Kind == TokColon || p.cur.Kind == TokTemplateMiddle || p.cur.Kind == TokTemplateTail ||
+		p.cur.Kind == TokEOF {
 		p.fn.emitOp(OpPushUndef, line)
 		p.fn.emitOp(OpYield, line)
 		return nil
@@ -690,8 +691,17 @@ func (p *parser) parseUnaryExpr() (lhsInfo, error) {
 		if p.inStaticBlock {
 			return lhsInfo{}, p.syntaxErr("'await' is not allowed in class static initialization blocks")
 		}
+		if p.inFieldInit {
+			return lhsInfo{}, p.syntaxErr("'await' is not allowed in class field initializers")
+		}
 		if p.inParams {
 			return lhsInfo{}, p.syntaxErr("'await' expression is not allowed in formal parameters")
+		}
+		if !(p.fn != nil && (p.fn.IsAsync || p.inTopLevelModule())) {
+			return lhsInfo{}, p.syntaxErr("'await' is only valid in async functions and the top level bodies of modules")
+		}
+		if p.inTopLevelModule() {
+			p.ensureModule().HasTLA = true
 		}
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
@@ -2075,9 +2085,9 @@ func (p *parser) parseFuncExpr(isAsync bool) error {
 		}
 	}
 	name := ""
-	if p.cur.Kind == TokIdent || (p.cur.Kind == TokAwait && !isAsync) {
+	if p.cur.Kind == TokIdent || (p.cur.Kind == TokAwait && !isAsync && p.opts.Mode != ModeModule) {
 		if p.cur.Kind == TokIdent {
-			if p.cur.Escaped && p.cur.Lit == "await" && isAsync {
+			if p.cur.Escaped && p.cur.Lit == "await" && (isAsync || p.opts.Mode == ModeModule) {
 				return p.syntaxErr("unexpected reserved word \"await\"")
 			}
 			if !p.cur.Escaped || p.cur.Lit != "await" {
@@ -2146,7 +2156,15 @@ func (p *parser) parseNewExpr() error {
 		return nil
 	}
 	if p.cur.Kind == TokImport {
-		return p.syntaxErr("cannot use 'new' with import()")
+		cp := p.checkpoint()
+		if err := p.advance(); err != nil {
+			return err
+		}
+		isDot := p.cur.Kind == TokDot
+		p.restore(cp)
+		if !isDot {
+			return p.syntaxErr("cannot use 'new' with import()")
+		}
 	}
 	calleeLHS, err := p.parseMemberAndCallExpr(false)
 	if err != nil {
