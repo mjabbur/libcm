@@ -2,6 +2,7 @@ package libops
 
 import (
 	"bytes"
+	"os"
 	"strings"
 
 	"github.com/mjabbur/libcm/host"
@@ -42,6 +43,63 @@ type grepArgs struct {
 	radius        int
 }
 
+func (r *Runtime) isExistingWorkspacePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	abs, err := r.resolvePath(p)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(abs)
+	return err == nil
+}
+
+func (r *Runtime) resolveGrepPositionalArgs(v *vm.VM, args []value.Value) (queryVal value.Value, searchPath string, optsVal value.Value) {
+	searchPath = "."
+	if len(args) >= 2 {
+		a0Str := args[0].IsString()
+		a1Str := args[1].IsString()
+		a0Rx := isRegExpVal(v, args[0])
+		a1Rx := isRegExpVal(v, args[1])
+		switch {
+		case a0Rx && a1Str:
+			searchPath = v.Arena().ReadString(args[1].RefOffset())
+			queryVal = args[0]
+			if len(args) >= 3 {
+				optsVal = args[2]
+			}
+			return
+		case a0Str && a1Rx:
+			searchPath = v.Arena().ReadString(args[0].RefOffset())
+			queryVal = args[1]
+			if len(args) >= 3 {
+				optsVal = args[2]
+			}
+			return
+		case a0Str && a1Str:
+			s0 := v.Arena().ReadString(args[0].RefOffset())
+			s1 := v.Arena().ReadString(args[1].RefOffset())
+			if !r.isExistingWorkspacePath(s0) && r.isExistingWorkspacePath(s1) {
+				queryVal = args[0]
+				searchPath = s1
+			} else {
+				searchPath = s0
+				queryVal = args[1]
+			}
+			if len(args) >= 3 {
+				optsVal = args[2]
+			}
+			return
+		}
+	}
+	queryVal = args[0]
+	if len(args) >= 2 {
+		optsVal = args[1]
+	}
+	return
+}
+
 func (r *Runtime) parseGrepArgs(v *vm.VM, args []value.Value, defaultMaxFiles, defaultMaxMatches, defaultRadius int) (grepArgs, error) {
 	if len(args) < 1 {
 		return grepArgs{}, v.ThrowTypeError("grep requires at least a query argument")
@@ -55,20 +113,9 @@ func (r *Runtime) parseGrepArgs(v *vm.VM, args []value.Value, defaultMaxFiles, d
 		radius:        defaultRadius,
 	}
 
-	var optsVal value.Value
-	// Support both (query, opts?) and (dir, query, opts?).
-	if len(args) >= 2 && args[0].IsString() && (args[1].IsString() || isRegExpVal(v, args[1])) {
-		ga.searchPath = v.Arena().ReadString(args[0].RefOffset())
-		ga.queryVal = args[1]
-		if len(args) >= 3 {
-			optsVal = args[2]
-		}
-	} else {
-		ga.queryVal = args[0]
-		if len(args) >= 2 {
-			optsVal = args[1]
-		}
-	}
+	queryVal, searchPath, optsVal := r.resolveGrepPositionalArgs(v, args)
+	ga.queryVal = queryVal
+	ga.searchPath = searchPath
 
 	if pat, _, ok := v.RegExpParts(ga.queryVal); ok {
 		ga.queryText = pat

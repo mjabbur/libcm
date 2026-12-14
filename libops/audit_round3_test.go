@@ -343,3 +343,32 @@ func TestCommitStagedMultiFileConflictWritesNothing(t *testing.T) {
 		t.Fatalf("all staged entries must remain preserved on conflict, got %v", paths)
 	}
 }
+
+func TestGrepArgOrderAndParityAliases(t *testing.T) {
+	ws := t.TempDir()
+	writeAuditFile(t, ws, "sub/doc.md", "# Intro\nneedle line\n## Next\nother\n", 0644)
+	v, _ := bindAuditRuntime(t, Config{WorkspaceRoot: ws})
+
+	// (query, dir) and (dir, query) and (regex, dir) must all work.
+	gs1 := evalAudit(t, v, `lib.grepSummary("needle", "sub")`).(map[string]any)
+	gs2 := evalAudit(t, v, `lib.grepSummary("sub", "needle")`).(map[string]any)
+	gs3 := evalAudit(t, v, `lib.grepSummary(/needle/, "sub")`).(map[string]any)
+	gx1 := evalAudit(t, v, `lib.grepContext("needle", "sub/doc.md")`).(map[string]any)
+	gc1 := evalAudit(t, v, `lib.grepCount("needle", "sub")`).(map[string]any)
+	if int(gs1["totalMatches"].(float64)) != 1 || int(gs2["totalMatches"].(float64)) != 1 || int(gs3["totalMatches"].(float64)) != 1 {
+		t.Fatalf("grepSummary arg-order mismatch: gs1=%#v gs2=%#v gs3=%#v", gs1, gs2, gs3)
+	}
+	if int(gx1["totalHits"].(float64)) != 1 || int(gc1["count"].(float64)) != 1 {
+		t.Fatalf("grepContext/grepCount arg-order mismatch: gx1=%#v gc1=%#v", gx1, gc1)
+	}
+
+	// lib.sections exposes both .content and .text aliases.
+	secs := evalAudit(t, v, `lib.sections("sub/doc.md", /Intro/)`).([]any)
+	if len(secs) != 1 {
+		t.Fatalf("expected 1 section, got %#v", secs)
+	}
+	sec := secs[0].(map[string]any)
+	if sec["content"] != sec["text"] || !strings.Contains(sec["text"].(string), "needle line") {
+		t.Fatalf("sections .text/.content mismatch: %#v", sec)
+	}
+}

@@ -685,14 +685,15 @@ func (r *Runtime) opSections(v *vm.VM, args []value.Value) (value.Value, error) 
 			secLines = secLines[:maxLines]
 			truncated = true
 		}
-		content := strings.Join(secLines, "\n")
+		content := r.clampOutput(strings.Join(secLines, "\n"))
 		out = append(out, host.OrderedObject{
 			{Key: "level", Value: h.Level},
 			{Key: "title", Value: h.Title},
 			{Key: "line", Value: h.Line},
 			{Key: "endLine", Value: h.EndLine},
 			{Key: "truncated", Value: truncated},
-			{Key: "content", Value: r.clampOutput(content)},
+			{Key: "content", Value: content},
+			{Key: "text", Value: content},
 		})
 		if len(out) >= maxSections {
 			break

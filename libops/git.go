@@ -400,7 +400,10 @@ func (r *Runtime) opGitMultiStatus(v *vm.VM, args []value.Value) (value.Value, e
 			if lg, lerr := r.gitLogDir(dirStr, logCount); lerr == nil {
 				for _, kv := range lg {
 					if kv.Key == "commits" {
-						st = append(st, host.KV{Key: "recentCommits", Value: kv.Value})
+						st = append(st,
+							host.KV{Key: "recentCommits", Value: kv.Value},
+							host.KV{Key: "recent", Value: kv.Value},
+						)
 						break
 					}
 				}
