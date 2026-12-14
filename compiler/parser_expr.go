@@ -413,6 +413,27 @@ func (p *parser) parseYieldExpr(allowIn bool) error {
 }
 
 func (p *parser) tryDetectArrow() (isArrow bool, isAsync bool) {
+	k := p.cur.Kind
+	if k != TokIdent && k != TokLParen && k != TokLt && k != TokAwait {
+		return false, false
+	}
+	if p.cur.Pos >= 0 && p.cur.Pos <= len(p.lex.src) && !strings.Contains(p.lex.src[p.cur.Pos:], "=>") {
+		return false, false
+	}
+	// Fast reject single identifier when next non-space byte cannot start '=>' or comment.
+	if k == TokIdent && (p.cur.Escaped || p.cur.Lit != "async") {
+		pos := p.lex.state.pos
+		src := p.lex.src
+		for pos < len(src) && (src[pos] == ' ' || src[pos] == '\t') {
+			pos++
+		}
+		if pos+1 >= len(src) || (src[pos] != '=' && src[pos] != '/') {
+			return false, false
+		}
+		if src[pos] == '=' && src[pos+1] != '>' {
+			return false, false
+		}
+	}
 	cp := p.checkpoint()
 	defer p.restore(cp)
 
@@ -1329,6 +1350,15 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 }
 
 func (p *parser) callArgsHaveSpread() bool {
+	if p.cur.Kind == TokRParen {
+		return false
+	}
+	if p.cur.Kind == TokEllipsis {
+		return true
+	}
+	if p.cur.Pos >= 0 && p.cur.Pos <= len(p.lex.src) && !strings.Contains(p.lex.src[p.cur.Pos:], "...") {
+		return false
+	}
 	cp := p.checkpoint()
 	defer p.restore(cp)
 	depth := 0

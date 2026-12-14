@@ -1102,7 +1102,7 @@ func (vm *VM) opImportDynamic(specVal value.Value, referrer string) (value.Value
 		return pVal, nil
 	}
 
-	vm.microtasks = append(vm.microtasks, microtask{
+	vm.enqueueMicrotask(microtask{
 		kind:      mtImportDynamic,
 		promiseID: pid,
 		specStr:   specStr,

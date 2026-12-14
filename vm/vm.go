@@ -216,6 +216,7 @@ const (
 	wkMapIteratorProto
 	wkSetIteratorProto
 	wkArrayIterNextFn
+	wkArrayValuesFn
 	wkStringIterNextFn
 	wkMapIterNextFn
 	wkSetIterNextFn
@@ -426,6 +427,12 @@ type hotAtoms struct {
 	this                uint32
 }
 
+type unitCacheKey struct {
+	mode     compiler.CompileMode
+	filename string
+	src      string
+}
+
 type cachedUnit struct {
 	unit       *compiler.CompiledUnit
 	protoID    uint16
@@ -457,7 +464,7 @@ type VM struct {
 	protos  []*compiler.FuncProto
 	atoms   hotAtoms
 
-	unitCache  map[string]cachedUnit
+	unitCache  map[unitCacheKey]cachedUnit
 	regexCache map[string]*regexp.Regexp
 	regexOrder []string
 
@@ -477,7 +484,10 @@ type VM struct {
 
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
 	promises             []*promiseRecord
+	promiseSlab          []promiseRecord
+	promiseSlabPos       int
 	microtasks           []microtask
+	microtaskHead        int
 	pendingFinalizers    []arena.FinalizerEntry
 	suspended            []*SuspendedFrame
 	pendingHostCalls     []PendingHostCall
@@ -539,7 +549,7 @@ func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 		pinOffs:      make([]uint32, 0, 32),
 		tryStack:     make([]tryHandler, 0, 8),
 		pending:      make([]pendingCompletion, 0, 4),
-		unitCache:      make(map[string]cachedUnit),
+		unitCache:      make(map[unitCacheKey]cachedUnit),
 		regexCache:     make(map[string]*regexp.Regexp),
 		moduleResolver: cfg.ModuleResolver,
 		modules:        make(map[string]*moduleRecord),
@@ -920,19 +930,30 @@ func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
 	if len(vm.protos) >= 65535 {
 		return 0, libcm.ErrOutOfMemory
 	}
+	if cap(vm.protos) == 0 {
+		vm.protos = make([]*compiler.FuncProto, 0, 8)
+	}
 	id := uint16(len(vm.protos))
 	vm.protos = append(vm.protos, fn)
 
 	// Materialize constants into a KindValueArray so OpPushConst is O(1) and GC-traced.
 	var constsOff uint32
+	po := len(vm.pinOffs)
+	if cap(vm.pinOffs) < po+16 {
+		grown := make([]uint32, po, po+16)
+		copy(grown, vm.pinOffs)
+		vm.pinOffs = grown
+	}
+	vm.pinOffs = append(vm.pinOffs, arena.NullOffset, arena.NullOffset, arena.NullOffset, arena.NullOffset)
+	defer vm.popPinOffs(po)
+
 	if len(fn.Consts) > 0 {
 		var err error
 		constsOff, err = vm.allocValueArray(uint32(len(fn.Consts)))
 		if err != nil {
 			return 0, err
 		}
-		unpinC := vm.pinOff(&constsOff)
-		defer unpinC()
+		vm.pinOffs[po] = constsOff
 		for i, c := range fn.Consts {
 			switch c.Kind {
 			case compiler.ConstString:
@@ -940,19 +961,20 @@ func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
 				if err != nil {
 					return 0, err
 				}
-				vm.arena.ValueArraySet(constsOff, uint32(i), value.StringRef(sOff))
+				vm.arena.ValueArraySet(vm.pinOffs[po], uint32(i), value.StringRef(sOff))
 			case compiler.ConstFloat64:
-				vm.arena.ValueArraySet(constsOff, uint32(i), value.NumberOrInt32(c.Float64))
+				vm.arena.ValueArraySet(vm.pinOffs[po], uint32(i), value.NumberOrInt32(c.Float64))
 			case compiler.ConstBigInt:
 				biVal, err := vm.allocBigIntFromDecimal(c.Str)
 				if err != nil {
 					return 0, err
 				}
-				vm.arena.ValueArraySet(constsOff, uint32(i), biVal)
+				vm.arena.ValueArraySet(vm.pinOffs[po], uint32(i), biVal)
 			case compiler.ConstTemplate:
-				vm.arena.ValueArraySet(constsOff, uint32(i), value.Undefined())
+				vm.arena.ValueArraySet(vm.pinOffs[po], uint32(i), value.Undefined())
 			}
 		}
+		constsOff = vm.pinOffs[po]
 	}
 
 	var nameAtom uint32
@@ -962,9 +984,8 @@ func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
 		if err != nil {
 			return 0, err
 		}
+		vm.pinOffs[po+1] = nameAtom
 	}
-	unpinN := vm.pinOff(&nameAtom)
-	defer unpinN()
 
 	// Store child proto IDs in a KindValueArray at ftLinesOff (Int32 values) so OpNewClosure is O(1).
 	var childIDsOff uint32
@@ -974,24 +995,25 @@ func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
 		if err != nil {
 			return 0, err
 		}
-		unpinCh := vm.pinOff(&childIDsOff)
-		defer unpinCh()
+		vm.pinOffs[po+2] = childIDsOff
 		for i, child := range fn.ChildFuncs {
 			cid, err := vm.registerProtoTree(child)
 			if err != nil {
 				return 0, err
 			}
-			vm.arena.ValueArraySet(childIDsOff, uint32(i), value.Int32(int32(cid)))
+			vm.arena.ValueArraySet(vm.pinOffs[po+2], uint32(i), value.Int32(int32(cid)))
 		}
+		childIDsOff = vm.pinOffs[po+2]
 	}
 
+	constsOff = vm.pinOffs[po]
+	nameAtom = vm.pinOffs[po+1]
 	tmplOff, err := vm.allocFuncTemplate(nameAtom, arena.NullOffset, constsOff, childIDsOff, fn.ParamCount, fn.LocalCount, uint16(len(fn.Upvalues)), 0)
 	if err != nil {
 		return 0, err
 	}
 	vm.arena.SetCellFlags(tmplOff, id)
-	unpinT := vm.pinOff(&tmplOff)
-	defer unpinT()
+	vm.pinOffs[po+3] = tmplOff
 
 	// Store tmplOff in RootUser1 table (growing if needed).
 	tbl := vm.arena.GetRoot(arena.RootUser1)
@@ -1016,6 +1038,7 @@ func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
 		}
 		vm.arena.SetRoot(arena.RootUser1, newTbl)
 		tbl = newTbl
+		tmplOff = vm.pinOffs[po+3]
 	}
 	if uint32(id)+1 > vm.arena.ValueArrayLen(tbl) {
 		vm.arena.SetValueArrayLen(tbl, uint32(id)+1)
@@ -1120,6 +1143,15 @@ func (vm *VM) collectGC() {
 			addOff(pr.objOff)
 		}
 		addVal(pr.result)
+		if pr.hasFirstReaction {
+			r := &pr.firstReaction
+			addVal(r.onFulfilled)
+			addVal(r.onRejected)
+			addVal(r.onFinally)
+			if r.combinator != nil {
+				addOff(r.combinator.resultsArrOff)
+			}
+		}
 		for i := range pr.reactions {
 			r := &pr.reactions[i]
 			addVal(r.onFulfilled)
@@ -1130,7 +1162,7 @@ func (vm *VM) collectGC() {
 			}
 		}
 	}
-	for i := range vm.microtasks {
+	for i := vm.microtaskHead; i < len(vm.microtasks); i++ {
 		mt := &vm.microtasks[i]
 		addVal(mt.val)
 		addVal(mt.thenable)
@@ -1290,11 +1322,14 @@ func (vm *VM) collectGC() {
 				pr.objOff = remap(pr.objOff)
 			}
 			pr.result = remapVal(pr.result)
+			if pr.hasFirstReaction {
+				remapReaction(&pr.firstReaction)
+			}
 			for i := range pr.reactions {
 				remapReaction(&pr.reactions[i])
 			}
 		}
-		for i := range vm.microtasks {
+		for i := vm.microtaskHead; i < len(vm.microtasks); i++ {
 			mt := &vm.microtasks[i]
 			mt.val = remapVal(mt.val)
 			mt.thenable = remapVal(mt.thenable)
@@ -1427,6 +1462,25 @@ func (vm *VM) allocObject(proto uint32) (uint32, error) {
 		proto = vm.pinOffs[po]
 		vm.pinOffs = vm.pinOffs[:po]
 		off, err = vm.arena.AllocObject(proto)
+	}
+	return off, err
+}
+
+func (vm *VM) allocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
+	if propCap == 0 {
+		return vm.allocObject(proto)
+	}
+	if err := vm.chargeFuel(2); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocObjectWithPropCap(proto, propCap)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, proto)
+		vm.collectGC()
+		proto = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
+		off, err = vm.arena.AllocObjectWithPropCap(proto, propCap)
 	}
 	return off, err
 }

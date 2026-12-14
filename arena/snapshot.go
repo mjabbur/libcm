@@ -552,12 +552,7 @@ func (a *Arena) SetLimit(memoryLimit uint32) error {
 		copy(shrunk[:a.top], a.buf[:a.top])
 		a.buf = shrunk
 	}
-	if a.gcThreshold > limit {
-		a.gcThreshold = limit
-	}
-	if a.gcThreshold < a.top {
-		a.gcThreshold = a.top
-	}
+	a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
 	a.gcPending = a.top >= a.gcThreshold
 	return nil
 }

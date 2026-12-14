@@ -3,6 +3,7 @@ package arena
 import (
 	"bytes"
 	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/mjabbur/libcm"
@@ -682,6 +683,25 @@ func (a *Arena) AllocObject(proto uint32) (uint32, error) {
 	return off, nil
 }
 
+// PropTableCapForCount returns the smallest power-of-two property table capacity
+// (>= 2) that holds count properties without exceeding the 75% load factor.
+// Returns 0 when count == 0.
+func PropTableCapForCount(count uint32) uint32 {
+	if count == 0 {
+		return 0
+	}
+	const maxPreallocCap uint32 = 1 << 20
+	minCap64 := (uint64(count)*4 + 2) / 3
+	if minCap64 >= uint64(maxPreallocCap) {
+		return maxPreallocCap
+	}
+	minCap := uint32(minCap64)
+	if minCap <= 2 {
+		return 2
+	}
+	return uint32(1) << bits.Len32(minCap-1)
+}
+
 // AllocObjectWithPropCap allocates a KindObject cell with a pre-sized KindPropTable
 // (e.g. capacity 2 for single-slot native function objects).
 func (a *Arena) AllocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
@@ -994,6 +1014,10 @@ func (a *Arena) ObjectDelete(objOff, keyAtom uint32) bool {
 		if ((j - natural) & mask) >= ((j - i) & mask) {
 			iOff := tableOff + ptEntriesOff + i*ptEntrySize
 			copy(a.buf[iOff:iOff+ptEntrySize], a.buf[jOff:jOff+ptEntrySize])
+			if iOff < a.baseEnd {
+				a.markBaseDirty(iOff)
+				a.markBaseDirty(iOff + ptEntrySize - 1)
+			}
 			i = j
 		}
 	}

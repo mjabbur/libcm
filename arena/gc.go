@@ -1,26 +1,88 @@
 package arena
 
 import (
+	"math/bits"
+
 	"github.com/mjabbur/libcm/value"
 )
 
-const gcPageShift = 9 // 512-byte pages for forwarding directory lookup
+const (
+	gcPageShift        = 9          // 512-byte pages for forwarding directory lookup
+	minDynamicHeadroom = 128 * 1024 // 128 KiB minimum dynamic headroom when limit permits
+	minSmallHeadroom   = 4096       // 4 KiB floor for tiny arenas
+)
 
 func computeNextThreshold(top, baseEnd, limit uint32) uint32 {
-	// Trigger next GC after allocating at least max(4096, liveDynamicBytes) bytes.
+	if top >= limit {
+		return limit
+	}
 	liveDynamic := uint32(0)
 	if top > baseEnd {
 		liveDynamic = top - baseEnd
 	}
-	grow := liveDynamic
-	if grow < 4096 {
-		grow = 4096
+	remaining := limit - top
+	headroom := uint32(minDynamicHeadroom)
+	if quarterRem := remaining / 4; headroom > quarterRem {
+		headroom = quarterRem
+		if headroom < minSmallHeadroom {
+			headroom = minSmallHeadroom
+		}
 	}
-	th := top + grow
-	if th < top || th > limit {
+	grow := liveDynamic
+	if grow < headroom {
+		grow = headroom
+	}
+	if grow > remaining {
 		return limit
 	}
-	return th
+	return top + grow
+}
+
+func (a *Arena) forEachDirtyBaseCell(compactStart uint32, fn func(off uint32)) {
+	if a.baseCardFirstCell == nil {
+		for cur := rootsCellSize; cur < compactStart; {
+			sz := a.CellSizeOf(cur)
+			if sz < CellHeaderSize {
+				break
+			}
+			fn(cur)
+			cur += sz
+		}
+		return
+	}
+	var lastEnd uint32
+	for wi, word := range a.dirtyBase {
+		for word != 0 {
+			bit := uint32(bits.TrailingZeros64(word))
+			word &= word - 1
+			card := (uint32(wi) << 6) | bit
+			if int(card) >= len(a.baseCardFirstCell) {
+				break
+			}
+			cur := a.baseCardFirstCell[card]
+			if cur < rootsCellSize {
+				cur = rootsCellSize
+			}
+			if cur < lastEnd {
+				cur = lastEnd
+			}
+			cardEnd := (card + 1) << baseCardShift
+			if cardEnd > compactStart {
+				cardEnd = compactStart
+			}
+			for cur < cardEnd {
+				sz := a.CellSizeOf(cur)
+				if sz < CellHeaderSize {
+					return
+				}
+				fn(cur)
+				cur += sz
+			}
+			if cur > lastEnd {
+				lastEnd = cur
+			}
+		}
+	}
 }
 
 // Collect runs a 4-pass in-place sliding mark-compact garbage collection over
@@ -84,14 +146,9 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 
 	// Seed from any mutated base-image cells in [rootsCellSize, compactStart)
 	// that point into [compactStart, top).
-	for cur := rootsCellSize; cur < compactStart; {
-		sz := a.CellSizeOf(cur)
-		if sz < CellHeaderSize {
-			break
-		}
+	a.forEachDirtyBaseCell(compactStart, func(cur uint32) {
 		a.traceCell(cur, markOff, markVal)
-		cur += sz
-	}
+	})
 
 	// Seed from any already-queued finalizers not yet drained.
 	for i := range a.gcFinalizers {
@@ -220,6 +277,10 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 			if writeIdx != i {
 				dstOff := base + writeIdx*frEntrySize
 				copy(a.buf[dstOff:dstOff+frEntrySize], a.buf[eOff:eOff+frEntrySize])
+				if dstOff < compactStart {
+					a.markBaseDirty(dstOff)
+					a.markBaseDirty(dstOff + frEntrySize - 1)
+				}
 			}
 			writeIdx++
 		}
@@ -320,15 +381,10 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	// Rewrite KindRoots at offset 0.
 	a.updateCell(RootsOffset, remap, remapVal)
 
-	// Rewrite any outgoing pointers in [rootsCellSize, compactStart).
-	for cur := rootsCellSize; cur < compactStart; {
-		sz := a.CellSizeOf(cur)
-		if sz < CellHeaderSize {
-			break
-		}
+	// Rewrite any outgoing pointers in mutated base-image cells [rootsCellSize, compactStart).
+	a.forEachDirtyBaseCell(compactStart, func(cur uint32) {
 		a.updateCell(cur, remap, remapVal)
-		cur += sz
-	}
+	})
 
 	// Rewrite all live cells in [compactStart, top).
 	for i := range fwd {

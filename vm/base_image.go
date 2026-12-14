@@ -48,6 +48,7 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 	if err != nil {
 		return nil, err
 	}
+	v.collectGC()
 	v.arena.SealBaseImage()
 
 	nativesCopy := make([]nativeEntry, len(v.natives))
@@ -71,24 +72,55 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 	}, nil
 }
 
-// NewFromBase creates a new VM by cloning the sealed BaseImage arena and copying
-// its hot-atom offsets and stdlib native table, bypassing stdlib initialization.
-func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) {
+func validateBaseImageConfig(img *BaseImage, cfg libcm.Config) (uint32, error) {
 	if img == nil || img.arena == nil {
-		return nil, fmt.Errorf("libcm: nil base image")
+		return 0, fmt.Errorf("libcm: nil base image")
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return 0, err
 	}
 
 	targetLimit := cfg.MemoryLimitBytes &^ 7
 	if targetLimit < arena.MinMemoryLimit {
-		return nil, fmt.Errorf("%w: configured memory limit %d < minimum %d",
+		return 0, fmt.Errorf("%w: configured memory limit %d < minimum %d",
 			libcm.ErrOutOfMemory, cfg.MemoryLimitBytes, arena.MinMemoryLimit)
 	}
 	if targetLimit < img.arena.UsedBytes() {
-		return nil, fmt.Errorf("%w: configured memory limit %d < base image size %d",
+		return 0, fmt.Errorf("%w: configured memory limit %d < base image size %d",
 			libcm.ErrOutOfMemory, cfg.MemoryLimitBytes, img.arena.UsedBytes())
+	}
+	return targetLimit, nil
+}
+
+func (vm *VM) applyBaseImageFields(img *BaseImage, cfg libcm.Config) {
+	vm.cfg = cfg
+	vm.fuelUsed = 0
+	vm.fuelLimit = cfg.FuelLimit
+	vm.nowFn = defaultNowFn
+	vm.natives = img.natives[:len(img.natives):len(img.natives)]
+	vm.atoms = img.atoms
+	vm.moduleResolver = cfg.ModuleResolver
+	vm.topPromiseID = -1
+	vm.lastResult = value.Undefined()
+	vm.stdlibNativeCount = img.stdlibNativeCount
+	vm.boundNativeID = img.boundNativeID
+	vm.resolveNativeID = img.resolveNativeID
+	vm.rejectNativeID = img.rejectNativeID
+	vm.finallyPassNativeID = img.finallyPassNativeID
+	vm.revokeProxyNativeID = img.revokeProxyNativeID
+	vm.capExecNativeID = img.capExecNativeID
+	vm.combElemNativeID = img.combElemNativeID
+	vm.promiseThenNativeID = img.promiseThenNativeID
+	vm.promiseResolveNativeID = img.promiseResolveNativeID
+	vm.promiseSpeciesNativeID = img.promiseSpeciesNativeID
+}
+
+// NewFromBase creates a new VM by cloning the sealed BaseImage arena and copying
+// its hot-atom offsets and stdlib native table, bypassing stdlib initialization.
+func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) {
+	targetLimit, err := validateBaseImageConfig(img, cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	cloned := img.arena.Clone()
@@ -99,37 +131,106 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 	}
 
 	v := &VM{
-		arena:               cloned,
-		cfg:                 cfg,
-		fuelLimit:           cfg.FuelLimit,
-		nowFn:               defaultNowFn,
-		frames:              make([]callFrame, 0, 16),
-		stack:               make([]value.Value, 0, 128),
-		tryStack:            make([]tryHandler, 0, 8),
-		pending:             make([]pendingCompletion, 0, 4),
-		natives:             img.natives[:len(img.natives):len(img.natives)],
-		atoms:               img.atoms,
-		moduleResolver:      cfg.ModuleResolver,
-		topPromiseID:        -1,
-		lastResult:          value.Undefined(),
-		stdlibNativeCount:   img.stdlibNativeCount,
-		boundNativeID:       img.boundNativeID,
-		resolveNativeID:     img.resolveNativeID,
-		rejectNativeID:      img.rejectNativeID,
-		finallyPassNativeID: img.finallyPassNativeID,
-		revokeProxyNativeID: img.revokeProxyNativeID,
-		capExecNativeID:        img.capExecNativeID,
-		combElemNativeID:       img.combElemNativeID,
-		promiseThenNativeID:    img.promiseThenNativeID,
-		promiseResolveNativeID: img.promiseResolveNativeID,
-		promiseSpeciesNativeID: img.promiseSpeciesNativeID,
+		arena:    cloned,
+		frames:   make([]callFrame, 0, 16),
+		stack:    make([]value.Value, 0, 128),
+		tryStack: make([]tryHandler, 0, 8),
+		pending:  make([]pendingCompletion, 0, 4),
 	}
+	v.applyBaseImageFields(img, cfg)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(v)
 		}
 	}
 	return v, nil
+}
+
+// ResetFromBase resets an existing VM to match img and cfg, reusing its arena
+// buffer and internal slices when capacity permits for zero-allocation steady-state
+// sandbox reuse.
+func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
+	if vm == nil {
+		return fmt.Errorf("libcm: nil vm")
+	}
+	targetLimit, err := validateBaseImageConfig(img, cfg)
+	if err != nil {
+		return err
+	}
+
+	if vm.arena == nil {
+		cloned := img.arena.Clone()
+		if targetLimit != cloned.LimitBytes() {
+			if err := cloned.SetLimit(targetLimit); err != nil {
+				return err
+			}
+		}
+		vm.arena = cloned
+	} else if err := vm.arena.ResetFromBase(img.arena, targetLimit); err != nil {
+		return err
+	}
+
+	clear(vm.frames)
+	vm.frames = vm.frames[:0]
+	vm.stack = vm.stack[:0]
+	vm.localsBuf = vm.localsBuf[:0]
+	vm.tryStack = vm.tryStack[:0]
+	vm.pending = vm.pending[:0]
+
+	clear(vm.protos)
+	vm.protos = vm.protos[:0]
+
+	clear(vm.unitCache)
+	clear(vm.regexCache)
+	clear(vm.regexOrder)
+	vm.regexOrder = vm.regexOrder[:0]
+
+	clear(vm.pinnedVals)
+	vm.pinnedVals = vm.pinnedVals[:0]
+	clear(vm.pinnedOffs)
+	vm.pinnedOffs = vm.pinnedOffs[:0]
+	vm.pinVals = vm.pinVals[:0]
+	vm.pinOffs = vm.pinOffs[:0]
+	vm.gcRootsBuf = vm.gcRootsBuf[:0]
+
+	vm.stepCount = 0
+	vm.arrayProtoIndexDirty = false
+
+	clear(vm.promises)
+	vm.promises = vm.promises[:0]
+	if vm.promiseSlabPos > 0 {
+		clear(vm.promiseSlab[:vm.promiseSlabPos])
+		vm.promiseSlabPos = 0
+	}
+	vm.resetMicrotasks()
+	vm.pendingFinalizers = vm.pendingFinalizers[:0]
+	clear(vm.suspended)
+	vm.suspended = vm.suspended[:0]
+	clear(vm.pendingHostCalls)
+	vm.pendingHostCalls = vm.pendingHostCalls[:0]
+	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
+	vm.onUnhandledRejection = nil
+	vm.nextHostCallID = 0
+	vm.exited = false
+	vm.exitCode = 0
+	vm.nestingDepth = 0
+
+	vm.status = StatusReady
+	vm.scriptHash = [32]byte{}
+	vm.lastSrc = ""
+	vm.scriptHashValid = false
+	vm.scriptMode = 0
+	vm.scriptProtoBase = 0
+	vm.hasScript = false
+
+	clear(vm.modules)
+	clear(vm.modList)
+	vm.modList = vm.modList[:0]
+	vm.modBoxGetters = vm.modBoxGetters[:0]
+	vm.nextAsyncEvalOrder = 0
+
+	vm.applyBaseImageFields(img, cfg)
+	return nil
 }
 
 func defaultNowFn() time.Time {

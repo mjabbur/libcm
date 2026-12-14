@@ -409,6 +409,11 @@ func TestAsyncHostCallsPromiseAllAndGCStress(t *testing.T) {
 
 	// Force a mark-compact GC while all 3 calls and the suspended async frame are live!
 	v.CollectGC()
+	// Re-fetch pending calls after compacting GC so Arg value offsets reflect remapped arena cells.
+	pending = v.PendingHostCalls()
+	if len(pending) != 3 {
+		t.Fatalf("expected 3 concurrent pending host calls after GC, got %d", len(pending))
+	}
 
 	for _, call := range pending {
 		if call.Name != "fetch" || len(call.Args) != 1 {

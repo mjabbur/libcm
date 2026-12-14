@@ -36,6 +36,12 @@ const (
 	// initialBufSize is the initial backing buffer allocation before lazy growth up to limit.
 	initialBufSize uint32 = 4096
 
+	// baseCardShift defines the 512-byte card granularity for the sealed-base
+	// remembered set (dirtyBase). 8 inline uint64 words cover up to 256 KiB of
+	// sealed base image with zero heap allocation on Clone().
+	baseCardShift        = 9
+	dirtyBaseInlineWords = 8
+
 	gcMarkBit byte = 0x01
 
 	// KindRoots layout (64 bytes total):
@@ -124,6 +130,14 @@ type Arena struct {
 	gcPending   bool
 	gcCount     uint64
 
+	// Sealed-base remembered set: baseCardFirstCell maps each 512-byte card in
+	// [0, baseEnd) to the start offset of the first cell overlapping that card
+	// (immutable after SealBaseImage, shared read-only across Clone()).
+	// dirtyBase tracks which base cards have received writes referencing [baseEnd, top).
+	baseCardFirstCell []uint32
+	dirtyBase         []uint64
+	dirtyBaseInline   [dirtyBaseInlineWords]uint64
+
 	// Reusable GC scratch slices to avoid per-collection Go heap churn.
 	gcWork       []uint32
 	gcFwd        []fwdEntry
@@ -160,60 +174,215 @@ func New(memoryLimit uint32) (*Arena, error) {
 }
 
 func computeInitialThreshold(top, limit uint32) uint32 {
-	th := top + 4096
-	if th < top || th > limit {
-		return limit
+	return computeNextThreshold(top, top, limit)
+}
+
+func cloneBufferLen(top, limit uint32) uint32 {
+	const cloneHeadroom uint32 = 64 * 1024
+	cloneLen := top
+	if cloneLen < initialBufSize {
+		cloneLen = initialBufSize
 	}
-	return th
+	if limit-top >= cloneHeadroom {
+		if wanted := (top + cloneHeadroom + 4095) &^ 4095; wanted > cloneLen {
+			cloneLen = wanted
+		}
+	} else {
+		cloneLen = limit
+	}
+	if cloneLen > limit {
+		cloneLen = limit
+	}
+	if cloneLen < top {
+		cloneLen = top
+	}
+	return cloneLen
 }
 
 // Clone returns an independent copy of the Arena by copying its live prefix.
 // The backing buffer is right-sized to top + headroom (capped at limit), and
 // collector scratch slices are kept nil/independent between clones.
 func (a *Arena) Clone() *Arena {
-	const cloneHeadroom uint32 = 4096
-	cloneLen := a.top
-	if cloneLen < initialBufSize {
-		cloneLen = initialBufSize
+	cloneLen := cloneBufferLen(a.top, a.limit)
+	cloneBuf := make([]byte, cloneLen)
+	copy(cloneBuf, a.buf[:a.top])
+	clone := &Arena{
+		buf:               cloneBuf,
+		limit:             a.limit,
+		top:               a.top,
+		baseEnd:           a.baseEnd,
+		gcThreshold:       a.gcThreshold,
+		gcPending:         a.gcPending,
+		gcCount:           a.gcCount,
+		baseCardFirstCell: a.baseCardFirstCell,
 	}
-	if a.limit-a.top >= cloneHeadroom {
-		if wanted := (a.top + cloneHeadroom + 4095) &^ 4095; wanted > cloneLen {
-			cloneLen = wanted
+	if nWords := len(a.dirtyBase); nWords > 0 {
+		if nWords <= len(clone.dirtyBaseInline) {
+			clone.dirtyBase = clone.dirtyBaseInline[:nWords]
+		} else {
+			clone.dirtyBase = make([]uint64, nWords)
 		}
+		copy(clone.dirtyBase, a.dirtyBase)
+	}
+	return clone
+}
+
+// ResetFrom resets a to match src, reusing a's backing buffer and GC scratch
+// slices when capacity permits.
+func (a *Arena) ResetFrom(src *Arena) error {
+	if src == nil {
+		return fmt.Errorf("arena: nil source arena")
+	}
+	return a.ResetFromBase(src, src.limit)
+}
+
+func (a *Arena) resetBufferFrom(src *Arena, limit uint32) {
+	targetLen := cloneBufferLen(src.top, limit)
+	prevLen := uint32(len(a.buf))
+	if prevLen > targetLen {
+		targetLen = min(prevLen, limit)
+	}
+
+	prevTop := a.top
+	if uint32(cap(a.buf)) < targetLen {
+		a.buf = make([]byte, targetLen)
 	} else {
-		cloneLen = a.limit
+		a.buf = a.buf[:targetLen]
+		if targetLen > prevLen {
+			clear(a.buf[src.top:targetLen])
+		} else if prevTop > src.top {
+			clear(a.buf[src.top:min(prevTop, targetLen)])
+		}
 	}
-	if cloneLen > a.limit {
-		cloneLen = a.limit
+	copy(a.buf[:src.top], src.buf[:src.top])
+}
+
+func (a *Arena) resetDirtyBaseFrom(src *Arena) {
+	nWords := len(src.dirtyBase)
+	if nWords == 0 {
+		clear(a.dirtyBase)
+		a.dirtyBase = nil
+		return
 	}
-	if cloneLen < a.top {
-		cloneLen = a.top
+	if nWords <= len(a.dirtyBaseInline) {
+		a.dirtyBase = a.dirtyBaseInline[:nWords]
+	} else if cap(a.dirtyBase) >= nWords {
+		// cap > dirtyBaseInlineWords guarantees backing storage is not dirtyBaseInline.
+		a.dirtyBase = a.dirtyBase[:nWords]
+	} else {
+		a.dirtyBase = make([]uint64, nWords)
 	}
-	cloneBuf := make([]byte, 0, cloneLen)
-	cloneBuf = append(cloneBuf, a.buf[:a.top]...)
-	cloneBuf = cloneBuf[:cloneLen]
-	clear(cloneBuf[a.top:cloneLen])
-	return &Arena{
-		buf:         cloneBuf,
-		limit:       a.limit,
-		top:         a.top,
-		baseEnd:     a.baseEnd,
-		gcThreshold: a.gcThreshold,
-		gcPending:   a.gcPending,
-		gcCount:     a.gcCount,
+	copy(a.dirtyBase, src.dirtyBase)
+}
+
+func (a *Arena) clearGCScratch() {
+	a.gcWork = a.gcWork[:0]
+	a.gcFwd = a.gcFwd[:0]
+	a.gcPageIdx = a.gcPageIdx[:0]
+	a.gcWeakMaps = a.gcWeakMaps[:0]
+	a.gcWeakSets = a.gcWeakSets[:0]
+	a.gcWeakRefs = a.gcWeakRefs[:0]
+	a.gcFinRegs = a.gcFinRegs[:0]
+	clear(a.gcFinalizers)
+	a.gcFinalizers = a.gcFinalizers[:0]
+}
+
+// ResetFromBase resets a to match src under newLimit (aligned down to 8 bytes),
+// reusing a's backing buffer and GC scratch slices when capacity permits so
+// steady-state sandbox resets perform zero Go heap allocations.
+func (a *Arena) ResetFromBase(src *Arena, newLimit uint32) error {
+	if a == nil {
+		return fmt.Errorf("arena: nil destination arena")
 	}
+	if src == nil {
+		return fmt.Errorf("arena: nil source arena")
+	}
+	limit := newLimit &^ 7
+	if limit < MinMemoryLimit || limit < src.top {
+		return libcm.ErrOutOfMemory
+	}
+
+	if a != src {
+		a.resetBufferFrom(src, limit)
+		a.top = src.top
+		a.baseEnd = src.baseEnd
+		a.gcCount = src.gcCount
+		a.baseCardFirstCell = src.baseCardFirstCell
+		a.resetDirtyBaseFrom(src)
+	} else if uint32(len(a.buf)) > limit {
+		shrunk := make([]byte, limit)
+		copy(shrunk[:a.top], a.buf[:a.top])
+		a.buf = shrunk
+	}
+
+	a.limit = limit
+	if a != src && limit == src.limit {
+		a.gcThreshold = src.gcThreshold
+		a.gcPending = src.gcPending
+	} else {
+		a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
+		a.gcPending = a.top >= a.gcThreshold
+	}
+	a.clearGCScratch()
+	return nil
 }
 
 // SealBaseImage marks all currently allocated cells [0, top) as a nonmoving,
 // permanently retained base-image prefix so subsequent mark-compact collections
 // skip sliding them (mutated base-image cells are still scanned and rewritten
-// for outgoing dynamic references).
+// for outgoing dynamic references via the dirty-base card table).
 func (a *Arena) SealBaseImage() {
 	if a.top > a.baseEnd {
 		a.baseEnd = a.top
 	}
+	a.rebuildBaseCards()
+	a.gcCount = 0
 	a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
 	a.gcPending = a.top >= a.gcThreshold
+}
+
+func (a *Arena) rebuildBaseCards() {
+	if a.baseEnd <= rootsCellSize {
+		a.baseCardFirstCell = nil
+		a.dirtyBase = nil
+		return
+	}
+	numCards := (a.baseEnd + (1 << baseCardShift) - 1) >> baseCardShift
+	cards := make([]uint32, numCards)
+	for cur := rootsCellSize; cur < a.baseEnd; {
+		sz := a.CellSizeOf(cur)
+		if sz < CellHeaderSize {
+			break
+		}
+		c0 := cur >> baseCardShift
+		c1 := (cur + sz - 1) >> baseCardShift
+		if c1 >= numCards {
+			c1 = numCards - 1
+		}
+		for c := c0; c <= c1; c++ {
+			if cards[c] == 0 {
+				cards[c] = cur
+			}
+		}
+		cur += sz
+	}
+	a.baseCardFirstCell = cards
+	numWords := int((numCards + 63) >> 6)
+	if numWords <= len(a.dirtyBaseInline) {
+		clear(a.dirtyBaseInline[:numWords])
+		a.dirtyBase = a.dirtyBaseInline[:numWords]
+	} else {
+		a.dirtyBase = make([]uint64, numWords)
+	}
+}
+
+func (a *Arena) markBaseDirty(off uint32) {
+	if off < a.baseEnd && off >= rootsCellSize {
+		card := off >> baseCardShift
+		if wi := int(card >> 6); wi < len(a.dirtyBase) {
+			a.dirtyBase[wi] |= uint64(1) << (card & 63)
+		}
+	}
 }
 
 // UsedBytes returns the number of bytes currently allocated in the arena.
@@ -301,6 +470,9 @@ func (a *Arena) getU32(off uint32) uint32 {
 
 func (a *Arena) putU32(off uint32, v uint32) {
 	binary.LittleEndian.PutUint32(a.buf[off:off+4], v)
+	if off < a.baseEnd && v >= a.baseEnd {
+		a.markBaseDirty(off)
+	}
 }
 
 func (a *Arena) getU64(off uint32) uint64 {
@@ -317,6 +489,9 @@ func (a *Arena) getVal(off uint32) value.Value {
 
 func (a *Arena) putVal(off uint32, v value.Value) {
 	a.putU64(off, uint64(v))
+	if off < a.baseEnd && v.IsRef() && v.RefOffset() >= a.baseEnd {
+		a.markBaseDirty(off)
+	}
 }
 
 // allocRaw bump-allocates a zeroed cell of the given kind and size.

@@ -1077,11 +1077,9 @@ func (vm *VM) isExtensibleVal(obj value.Value) (bool, error) {
 	if ck == arena.KindArray {
 		return (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) == 0, nil
 	}
-	uO := vm.pinOff(&off)
-	defer uO()
-	slotAtom, err := vm.internString(slotNonExtensible)
-	if err != nil {
-		return false, err
+	slotAtom, ok := vm.arena.FindInternedString(slotNonExtensible)
+	if !ok {
+		return true, nil
 	}
 	_, nonExt := vm.arena.ObjectGet(off, slotAtom)
 	return !nonExt, nil

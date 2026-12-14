@@ -29,14 +29,58 @@ type varDecl struct {
 }
 
 type lexScope struct {
-	id          int
-	parentID    int
-	isFuncScope bool
-	entryPC     int
-	hasHoisted  bool
-	decls       map[string]*varDecl
-	declOrder   []*varDecl
-	varCrossed  map[string]struct{} // var names hoisted through this block scope
+	id              int
+	parentID        int
+	isFuncScope     bool
+	entryPC         int
+	hasHoisted      bool
+	decls           map[string]*varDecl
+	declOrder       []*varDecl
+	varCrossed      map[string]struct{} // var names hoisted through this block scope
+	inlineDeclOrder [2]*varDecl
+	inlineDecls     [2]varDecl
+	inlineDeclUsed  uint8
+}
+
+func (sc *lexScope) lookupDecl(name string) (*varDecl, bool) {
+	if sc.decls != nil {
+		d, ok := sc.decls[name]
+		return d, ok
+	}
+	for _, d := range sc.declOrder {
+		if d.name == name {
+			return d, true
+		}
+	}
+	return nil, false
+}
+
+func (sc *lexScope) allocDecl(name string, kind varKind, scopeID, initPC int) *varDecl {
+	var d *varDecl
+	if int(sc.inlineDeclUsed) < len(sc.inlineDecls) {
+		d = &sc.inlineDecls[sc.inlineDeclUsed]
+		sc.inlineDeclUsed++
+	} else {
+		d = &varDecl{}
+	}
+	d.name = name
+	d.kind = kind
+	d.scopeID = scopeID
+	d.initPC = initPC
+	return d
+}
+
+func (sc *lexScope) insertDecl(d *varDecl) {
+	if sc.decls == nil && len(sc.declOrder) >= 8 {
+		sc.decls = make(map[string]*varDecl, len(sc.declOrder)+4)
+		for _, prev := range sc.declOrder {
+			sc.decls[prev.name] = prev
+		}
+	}
+	if sc.decls != nil {
+		sc.decls[d.name] = d
+	}
+	sc.declOrder = append(sc.declOrder, d)
 }
 
 type hoistedFunc struct {
@@ -95,7 +139,7 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 		if imp.Kind == ImportSideEffect {
 			continue
 		}
-		d, ok := root.decls[imp.LocalName]
+		d, ok := root.lookupDecl(imp.LocalName)
 		if !ok {
 			return fmt.Errorf("%w: unresolved import binding %q", libcm.ErrSyntax, imp.LocalName)
 		}
@@ -120,7 +164,7 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 			seenExports[exp.ExportName] = struct{}{}
 		}
 		if exp.Kind == ExportLocal {
-			d, ok := root.decls[exp.LocalName]
+			d, ok := root.lookupDecl(exp.LocalName)
 			if !ok {
 				return fmt.Errorf("%w: export %q is not defined", libcm.ErrSyntax, exp.LocalName)
 			}
@@ -138,7 +182,7 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 			remainingHoisted = append(remainingHoisted, hf)
 			continue
 		}
-		if d, ok := root.decls[hf.name]; ok {
+		if d, ok := root.lookupDecl(hf.name); ok {
 			mod.HoistedFuncs = append(mod.HoistedFuncs, HoistedFuncExport{
 				LocalName: hf.name,
 				LocalSlot: d.slot,
@@ -191,7 +235,7 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 				if d.kind != varVar {
 					continue
 				}
-				if pd, ok := fn.scopes[0].decls[d.name]; ok && pd.kind == varParam {
+				if pd, ok := fn.scopes[0].lookupDecl(d.name); ok && pd.kind == varParam {
 					fn.ParamToBodyCopies = append(fn.ParamToBodyCopies, ParamVarCopy{
 						ParamSlot: pd.slot,
 						BodySlot:  d.slot,
@@ -201,8 +245,13 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 		}
 	}
 	if slot > 0 {
-		fn.CapturedLocals = make([]bool, slot)
-		fn.LocalTDZ = make([]bool, slot)
+		if int(slot) <= len(fn.inlineCaptured) {
+			fn.CapturedLocals = fn.inlineCaptured[:slot]
+			fn.LocalTDZ = fn.inlineTDZ[:slot]
+		} else {
+			fn.CapturedLocals = make([]bool, slot)
+			fn.LocalTDZ = make([]bool, slot)
+		}
 		for _, sc := range fn.scopes {
 			for _, d := range sc.declOrder {
 				if d.kind == varLet || d.kind == varConst || d.paramTDZ {
@@ -233,7 +282,7 @@ func resolveFuncTree(fn *FuncProto) error {
 func lookupInFuncScopes(fn *FuncProto, scopeID int, name string) *varDecl {
 	for id := scopeID; id >= 0 && id < len(fn.scopes); {
 		sc := fn.scopes[id]
-		if d, ok := sc.decls[name]; ok {
+		if d, ok := sc.lookupDecl(name); ok {
 			return d
 		}
 		id = sc.parentID
@@ -258,17 +307,11 @@ func resolveName(fn *FuncProto, scopeID int, name string) (resolveKind, uint16, 
 			fn.CapturedLocals = append(fn.CapturedLocals, false)
 			fn.LocalTDZ = append(fn.LocalTDZ, false)
 			fn.ArgumentsSlot = int32(slot)
-			decl := &varDecl{
-				name:    "arguments",
-				kind:    varVar,
-				scopeID: 0,
-				slot:    slot,
-				initPC:  -1,
-			}
-			fn.scopes[0].decls["arguments"] = decl
-			fn.scopes[0].declOrder = append(fn.scopes[0].declOrder, decl)
+			decl := fn.scopes[0].allocDecl("arguments", varVar, 0, -1)
+			decl.slot = slot
+			fn.scopes[0].insertDecl(decl)
 		}
-		d := fn.scopes[0].decls["arguments"]
+		d, _ := fn.scopes[0].lookupDecl("arguments")
 		return resLocal, uint16(fn.ArgumentsSlot), d, nil
 	}
 	if fn.parent == nil {
@@ -326,6 +369,8 @@ type tryFixup struct {
 
 func clearPhase1State(fn *FuncProto) {
 	fn.scopes = nil
+	fn.inlineScopes[0] = nil
+	fn.rootScope = lexScope{}
 	fn.nameRefs = nil
 	fn.hoistedFuncs = nil
 	fn.reboxSites = nil
@@ -355,11 +400,120 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 	}
 	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(fn.nameRefs) == 0 && len(resetByPC) == 0 {
 		clearPhase1State(fn)
+		peepholeOptimize(fn)
+		return nil
+	}
+
+	// Fast in-place rewrite when no instructions are inserted (only 3-byte name ops
+	// are replaced by 3-byte resolved ops, preserving all PCs, jumps, and line entries).
+	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(resetByPC) == 0 {
+		for pc := 0; pc < len(oldCode); {
+			op := Opcode(oldCode[pc])
+			size := op.InstSize()
+			if pc+size > len(oldCode) {
+				return fmt.Errorf("%w: truncated bytecode in %q at pc=%d", libcm.ErrSyntax, fn.Name, pc)
+			}
+			switch op {
+			case OpGetName, OpGetNameSoft:
+				refIdx := readU16(oldCode, pc+1)
+				ref := fn.nameRefs[refIdx]
+				kind, idx, _, err := resolveName(fn, ref.scopeID, ref.name)
+				if err != nil {
+					return err
+				}
+				var newOp Opcode
+				switch kind {
+				case resLocal:
+					newOp = OpGetLocal
+				case resUpvalue:
+					newOp = OpGetUpvalue
+				case resGlobal:
+					cidx, err := fn.addStringConst(ref.name)
+					if err != nil {
+						return err
+					}
+					idx = cidx
+					if op == OpGetNameSoft {
+						newOp = OpGetGlobalSoft
+					} else {
+						newOp = OpGetGlobal
+					}
+				}
+				oldCode[pc] = byte(newOp)
+				oldCode[pc+1] = byte(idx)
+				oldCode[pc+2] = byte(idx >> 8)
+			case OpSetName:
+				refIdx := readU16(oldCode, pc+1)
+				ref := fn.nameRefs[refIdx]
+				kind, idx, decl, err := resolveName(fn, ref.scopeID, ref.name)
+				if err != nil {
+					return err
+				}
+				var newOp Opcode
+				if decl != nil && decl.kind == varConst {
+					switch kind {
+					case resLocal:
+						newOp = OpSetConstLocal
+					case resUpvalue:
+						newOp = OpSetConstUpvalue
+					}
+				} else {
+					switch kind {
+					case resLocal:
+						newOp = OpSetLocal
+					case resUpvalue:
+						newOp = OpSetUpvalue
+					case resGlobal:
+						cidx, err := fn.addStringConst(ref.name)
+						if err != nil {
+							return err
+						}
+						idx = cidx
+						newOp = OpSetGlobal
+					}
+				}
+				oldCode[pc] = byte(newOp)
+				oldCode[pc+1] = byte(idx)
+				oldCode[pc+2] = byte(idx >> 8)
+			case OpInitName:
+				refIdx := readU16(oldCode, pc+1)
+				ref := fn.nameRefs[refIdx]
+				decl := lookupInFuncScopes(fn, ref.scopeID, ref.name)
+				var newOp Opcode
+				var idx uint16
+				if decl != nil {
+					newOp = OpInitLocal
+					idx = decl.slot
+				} else {
+					cidx, err := fn.addStringConst(ref.name)
+					if err != nil {
+						return err
+					}
+					newOp = OpDeclareGlobal
+					idx = cidx
+				}
+				oldCode[pc] = byte(newOp)
+				oldCode[pc+1] = byte(idx)
+				oldCode[pc+2] = byte(idx >> 8)
+			}
+			pc += size
+		}
+		clearPhase1State(fn)
+		peepholeOptimize(fn)
 		return nil
 	}
 
 	newCode := make([]byte, 0, len(oldCode))
-	oldToNew := make(map[int]int, len(oldCode)/2+2)
+	var oldToNewBuf [128]int
+	var oldToNew []int
+	if len(oldCode)+1 <= len(oldToNewBuf) {
+		oldToNew = oldToNewBuf[:len(oldCode)+1]
+	} else {
+		oldToNew = make([]int, len(oldCode)+1)
+	}
+	for i := range oldToNew {
+		oldToNew[i] = -1
+	}
 	var jFixups []jumpFixup
 	var tFixups []tryFixup
 	var hoistedByPC map[int][]hoistedFunc
@@ -535,10 +689,10 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 	oldToNew[len(oldCode)] = len(newCode)
 
 	for _, f := range jFixups {
-		newTarget, ok := oldToNew[f.oldTarget]
-		if !ok {
+		if f.oldTarget < 0 || f.oldTarget >= len(oldToNew) || oldToNew[f.oldTarget] < 0 {
 			return fmt.Errorf("%w: invalid jump target %d in %q", libcm.ErrSyntax, f.oldTarget, fn.Name)
 		}
+		newTarget := oldToNew[f.oldTarget]
 		rel := int32(newTarget - (f.newPatchPos + 4))
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(rel))
 	}
@@ -547,39 +701,328 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 		instEnd := f.newPatchPos + 8
 		var catchRel, finRel int32
 		if f.oldCatchTarget >= 0 {
-			nt, ok := oldToNew[f.oldCatchTarget]
-			if !ok {
+			if f.oldCatchTarget >= len(oldToNew) || oldToNew[f.oldCatchTarget] < 0 {
 				return fmt.Errorf("%w: invalid try catch target %d in %q", libcm.ErrSyntax, f.oldCatchTarget, fn.Name)
 			}
-			catchRel = int32(nt - instEnd)
+			catchRel = int32(oldToNew[f.oldCatchTarget] - instEnd)
 		}
 		if f.oldFinTarget >= 0 {
-			nt, ok := oldToNew[f.oldFinTarget]
-			if !ok {
+			if f.oldFinTarget >= len(oldToNew) || oldToNew[f.oldFinTarget] < 0 {
 				return fmt.Errorf("%w: invalid try finally target %d in %q", libcm.ErrSyntax, f.oldFinTarget, fn.Name)
 			}
-			finRel = int32(nt - instEnd)
+			finRel = int32(oldToNew[f.oldFinTarget] - instEnd)
 		}
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(catchRel))
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
 	}
 
-	// Remap line table entries to new bytecode offsets.
+	// Remap line table entries in-place to new bytecode offsets.
 	if len(fn.LineTable) > 0 {
-		remapped := make([]LineEntry, 0, len(fn.LineTable))
+		outIdx := 0
 		for _, entry := range fn.LineTable {
-			if newPC, ok := oldToNew[int(entry.PC)]; ok {
-				if n := len(remapped); n > 0 && remapped[n-1].PC == uint32(newPC) {
-					remapped[n-1].Line = entry.Line
+			oldIdx := int(entry.PC)
+			if oldIdx >= 0 && oldIdx < len(oldToNew) && oldToNew[oldIdx] >= 0 {
+				newPC := uint32(oldToNew[oldIdx])
+				if outIdx > 0 && fn.LineTable[outIdx-1].PC == newPC {
+					fn.LineTable[outIdx-1].Line = entry.Line
 					continue
 				}
-				remapped = append(remapped, LineEntry{PC: uint32(newPC), Line: entry.Line})
+				fn.LineTable[outIdx] = LineEntry{PC: newPC, Line: entry.Line}
+				outIdx++
 			}
 		}
-		fn.LineTable = remapped
+		fn.LineTable = fn.LineTable[:outIdx]
 	}
 
 	fn.Code = newCode
 	clearPhase1State(fn)
+	peepholeOptimize(fn)
 	return nil
+}
+
+// isUncapturedLocal reports whether slot is guaranteed not to be boxed in a closure.
+func isUncapturedLocal(fn *FuncProto, slot uint16) bool {
+	return int(slot) >= len(fn.CapturedLocals) || !fn.CapturedLocals[slot]
+}
+
+// peepholeOptimize fuses high-frequency uncaptured-local numeric & loop sequences
+// into fuel-exact superinstructions without altering observable semantics.
+func peepholeOptimize(fn *FuncProto) {
+	code := fn.Code
+	if len(code) < 9 {
+		return
+	}
+
+	// Fast zero-alloc pre-scan: bail immediately if no candidate fusion exists.
+	hasCandidate := false
+	for pc := 0; pc < len(code); {
+		op := Opcode(code[pc])
+		sz := op.InstSize()
+		if pc+sz > len(code) {
+			return
+		}
+		if op == OpGetLocal {
+			slot := readU16(code, pc+1)
+			if isUncapturedLocal(fn, slot) {
+				if pc+11 <= len(code) &&
+					Opcode(code[pc+3]) == OpToNumeric &&
+					Opcode(code[pc+4]) == OpDup &&
+					Opcode(code[pc+5]) == OpUnitInc &&
+					Opcode(code[pc+6]) == OpSetLocal &&
+					readU16(code, pc+7) == slot &&
+					Opcode(code[pc+9]) == OpPop &&
+					Opcode(code[pc+10]) == OpPop {
+					hasCandidate = true
+					break
+				}
+				if pc+9 <= len(code) && Opcode(code[pc+3]) == OpPushInt32 {
+					op3 := Opcode(code[pc+8])
+					if op3 == OpAdd || op3 == OpSub || op3 == OpMul || op3 == OpBitAnd || op3 == OpUShr {
+						hasCandidate = true
+						break
+					}
+					if op3 == OpLt && pc+14 <= len(code) && Opcode(code[pc+9]) == OpJumpIfFalse {
+						hasCandidate = true
+						break
+					}
+				}
+				if pc+12 <= len(code) &&
+					Opcode(code[pc+3]) == OpGetLocal &&
+					isUncapturedLocal(fn, readU16(code, pc+4)) &&
+					Opcode(code[pc+6]) == OpLt &&
+					Opcode(code[pc+7]) == OpJumpIfFalse {
+					hasCandidate = true
+					break
+				}
+			}
+		}
+		pc += sz
+	}
+	if !hasCandidate {
+		return
+	}
+
+	// Pass 1: mark all jump and try handler target PCs so we never fuse across a label.
+	var targetBuf [256]bool
+	var isTarget []bool
+	if len(code)+1 <= len(targetBuf) {
+		isTarget = targetBuf[:len(code)+1]
+	} else {
+		isTarget = make([]bool, len(code)+1)
+	}
+	markTarget := func(t int) {
+		if t >= 0 && t < len(isTarget) {
+			isTarget[t] = true
+		}
+	}
+	for pc := 0; pc < len(code); {
+		op := Opcode(code[pc])
+		sz := op.InstSize()
+		switch op {
+		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending:
+			markTarget(pc + sz + int(readI32(code, pc+1)))
+		case OpUnwindJump:
+			markTarget(pc + sz + int(readI32(code, pc+5)))
+		case OpPushTry:
+			if catchRel := readI32(code, pc+1); catchRel != 0 {
+				markTarget(pc + sz + int(catchRel))
+			}
+			if finRel := readI32(code, pc+5); finRel != 0 {
+				markTarget(pc + sz + int(finRel))
+			}
+		}
+		pc += sz
+	}
+
+	// Pass 2: emit fused bytecode while recording PC mapping and jump/try fixups.
+	var oldToNewBuf [256]int
+	var oldToNew []int
+	if len(code)+1 <= len(oldToNewBuf) {
+		oldToNew = oldToNewBuf[:len(code)+1]
+	} else {
+		oldToNew = make([]int, len(code)+1)
+	}
+	for i := range oldToNew {
+		oldToNew[i] = -1
+	}
+
+	newCode := make([]byte, 0, len(code))
+	var jFixups []jumpFixup
+	var tFixups []tryFixup
+	fusedAny := false
+
+	for pc := 0; pc < len(code); {
+		oldToNew[pc] = len(newCode)
+		op := Opcode(code[pc])
+		sz := op.InstSize()
+
+		if op == OpGetLocal {
+			slot := readU16(code, pc+1)
+			if isUncapturedLocal(fn, slot) {
+				// Pattern 1: GetLocal(s) + ToNumeric + Dup + UnitInc + SetLocal(s) + Pop + Pop
+				if pc+11 <= len(code) &&
+					!isTarget[pc+3] && !isTarget[pc+4] && !isTarget[pc+5] &&
+					!isTarget[pc+6] && !isTarget[pc+9] && !isTarget[pc+10] &&
+					Opcode(code[pc+3]) == OpToNumeric &&
+					Opcode(code[pc+4]) == OpDup &&
+					Opcode(code[pc+5]) == OpUnitInc &&
+					Opcode(code[pc+6]) == OpSetLocal &&
+					readU16(code, pc+7) == slot &&
+					Opcode(code[pc+9]) == OpPop &&
+					Opcode(code[pc+10]) == OpPop {
+					newCode = append(newCode, byte(OpIncLocalInt32), byte(slot), byte(slot>>8))
+					fusedAny = true
+					pc += 11
+					continue
+				}
+
+				// Pattern 2: GetLocal(s) + PushInt32(imm) + Lt + JumpIfFalse(rel)
+				if pc+14 <= len(code) &&
+					!isTarget[pc+3] && !isTarget[pc+8] && !isTarget[pc+9] &&
+					Opcode(code[pc+3]) == OpPushInt32 &&
+					Opcode(code[pc+8]) == OpLt &&
+					Opcode(code[pc+9]) == OpJumpIfFalse {
+					rel := readI32(code, pc+10)
+					oldTarget := pc + 14 + int(rel)
+					newCode = append(newCode, byte(OpLtLocalInt32JumpFalse),
+						code[pc+1], code[pc+2],
+						code[pc+4], code[pc+5], code[pc+6], code[pc+7])
+					patchPos := len(newCode)
+					newCode = append(newCode, 0, 0, 0, 0)
+					jFixups = append(jFixups, jumpFixup{newPatchPos: patchPos, oldTarget: oldTarget})
+					fusedAny = true
+					pc += 14
+					continue
+				}
+
+				// Pattern 3: GetLocal(sA) + GetLocal(sB) + Lt + JumpIfFalse(rel)
+				if pc+12 <= len(code) &&
+					!isTarget[pc+3] && !isTarget[pc+6] && !isTarget[pc+7] &&
+					Opcode(code[pc+3]) == OpGetLocal &&
+					isUncapturedLocal(fn, readU16(code, pc+4)) &&
+					Opcode(code[pc+6]) == OpLt &&
+					Opcode(code[pc+7]) == OpJumpIfFalse {
+					rel := readI32(code, pc+8)
+					oldTarget := pc + 12 + int(rel)
+					newCode = append(newCode, byte(OpLtLocalLocalJumpFalse),
+						code[pc+1], code[pc+2],
+						code[pc+4], code[pc+5])
+					patchPos := len(newCode)
+					newCode = append(newCode, 0, 0, 0, 0)
+					jFixups = append(jFixups, jumpFixup{newPatchPos: patchPos, oldTarget: oldTarget})
+					fusedAny = true
+					pc += 12
+					continue
+				}
+
+				// Pattern 4: GetLocal(s) + PushInt32(imm) + {Add, Sub, Mul, BitAnd, UShr}
+				if pc+9 <= len(code) &&
+					!isTarget[pc+3] && !isTarget[pc+8] &&
+					Opcode(code[pc+3]) == OpPushInt32 {
+					var fusedOp Opcode
+					switch Opcode(code[pc+8]) {
+					case OpAdd:
+						fusedOp = OpAddLocalInt32
+					case OpSub:
+						fusedOp = OpSubLocalInt32
+					case OpMul:
+						fusedOp = OpMulLocalInt32
+					case OpBitAnd:
+						fusedOp = OpBitAndLocalInt32
+					case OpUShr:
+						fusedOp = OpUShrLocalInt32
+					}
+					if fusedOp != 0 {
+						newCode = append(newCode, byte(fusedOp),
+							code[pc+1], code[pc+2],
+							code[pc+4], code[pc+5], code[pc+6], code[pc+7])
+						fusedAny = true
+						pc += 9
+						continue
+					}
+				}
+			}
+		}
+
+		// Copy non-fused instruction, recording jump/try fixups.
+		switch op {
+		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending:
+			rel := readI32(code, pc+1)
+			oldTarget := pc + sz + int(rel)
+			newCode = append(newCode, byte(op))
+			patchPos := len(newCode)
+			newCode = append(newCode, 0, 0, 0, 0)
+			jFixups = append(jFixups, jumpFixup{newPatchPos: patchPos, oldTarget: oldTarget})
+		case OpUnwindJump:
+			rel := readI32(code, pc+5)
+			oldTarget := pc + sz + int(rel)
+			newCode = append(newCode, code[pc:pc+5]...)
+			patchPos := len(newCode)
+			newCode = append(newCode, 0, 0, 0, 0)
+			jFixups = append(jFixups, jumpFixup{newPatchPos: patchPos, oldTarget: oldTarget})
+		case OpPushTry:
+			catchRel := readI32(code, pc+1)
+			finRel := readI32(code, pc+5)
+			catchTarget := -1
+			if catchRel != 0 {
+				catchTarget = pc + sz + int(catchRel)
+			}
+			finTarget := -1
+			if finRel != 0 {
+				finTarget = pc + sz + int(finRel)
+			}
+			newCode = append(newCode, byte(op))
+			patchPos := len(newCode)
+			newCode = append(newCode, 0, 0, 0, 0, 0, 0, 0, 0)
+			tFixups = append(tFixups, tryFixup{
+				newPatchPos:    patchPos,
+				oldCatchTarget: catchTarget,
+				oldFinTarget:   finTarget,
+			})
+		default:
+			newCode = append(newCode, code[pc:pc+sz]...)
+		}
+		pc += sz
+	}
+	if !fusedAny {
+		return
+	}
+	oldToNew[len(code)] = len(newCode)
+
+	for _, f := range jFixups {
+		newTarget := oldToNew[f.oldTarget]
+		rel := int32(newTarget - (f.newPatchPos + 4))
+		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(rel))
+	}
+	for _, f := range tFixups {
+		instEnd := f.newPatchPos + 8
+		var catchRel, finRel int32
+		if f.oldCatchTarget >= 0 {
+			catchRel = int32(oldToNew[f.oldCatchTarget] - instEnd)
+		}
+		if f.oldFinTarget >= 0 {
+			finRel = int32(oldToNew[f.oldFinTarget] - instEnd)
+		}
+		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(catchRel))
+		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
+	}
+
+	if len(fn.LineTable) > 0 {
+		outIdx := 0
+		for _, entry := range fn.LineTable {
+			oldIdx := int(entry.PC)
+			if oldIdx >= 0 && oldIdx < len(oldToNew) && oldToNew[oldIdx] >= 0 {
+				newPC := uint32(oldToNew[oldIdx])
+				if outIdx > 0 && fn.LineTable[outIdx-1].PC == newPC {
+					fn.LineTable[outIdx-1].Line = entry.Line
+					continue
+				}
+				fn.LineTable[outIdx] = LineEntry{PC: newPC, Line: entry.Line}
+				outIdx++
+			}
+		}
+		fn.LineTable = fn.LineTable[:outIdx]
+	}
+
+	fn.Code = newCode
 }

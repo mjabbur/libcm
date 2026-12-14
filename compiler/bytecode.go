@@ -215,6 +215,16 @@ const (
 	OpSetConstLocal  // [u16 slot] (val) -> throws ReferenceError if TDZ else TypeError
 	OpSetConstUpvalue // [u16 idx] (val) -> throws ReferenceError if TDZ else TypeError
 
+	// Perf Wave 2C: Fuel-exact uncaptured-local & numeric loop superinstructions
+	OpIncLocalInt32         // [u16 slot] fuses GetLocal+ToNumeric+Dup+UnitInc+SetLocal+Pop+Pop (7 fuel)
+	OpLtLocalInt32JumpFalse // [u16 slot, i32 imm, rel32] fuses GetLocal+PushInt32+Lt+JumpIfFalse (4 fuel)
+	OpLtLocalLocalJumpFalse // [u16 slotA, u16 slotB, rel32] fuses GetLocal+GetLocal+Lt+JumpIfFalse (4 fuel)
+	OpAddLocalInt32         // [u16 slot, i32 imm] fuses GetLocal+PushInt32+Add (3 fuel)
+	OpSubLocalInt32         // [u16 slot, i32 imm] fuses GetLocal+PushInt32+Sub (3 fuel)
+	OpMulLocalInt32         // [u16 slot, i32 imm] fuses GetLocal+PushInt32+Mul (3 fuel)
+	OpBitAndLocalInt32      // [u16 slot, i32 imm] fuses GetLocal+PushInt32+BitAnd (3 fuel)
+	OpUShrLocalInt32        // [u16 slot, i32 imm] fuses GetLocal+PushInt32+UShr (3 fuel)
+
 	opMax
 )
 
@@ -229,6 +239,8 @@ const (
 	FmtRel32                         // 4 bytes: int32 relative jump offset
 	FmtRel32x2                       // 8 bytes: int32 catchRel, int32 finallyRel
 	FmtU16U16Rel32                   // 8 bytes: uint16 tryCount, uint16 stackPops, int32 relOffset
+	FmtU16I32                        // 6 bytes: uint16 slot, int32 imm
+	FmtU16I32Rel32                   // 10 bytes: uint16 slot, int32 imm, int32 relOffset
 )
 
 // OpcodeInfo holds static metadata for an Opcode.
@@ -377,6 +389,14 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpSetProto:           {"SET_PROTO", FmtNone},
 	OpSetConstLocal:      {"SET_CONST_LOCAL", FmtU16},
 	OpSetConstUpvalue:    {"SET_CONST_UPVALUE", FmtU16},
+	OpIncLocalInt32:         {"INC_LOCAL_I32", FmtU16},
+	OpLtLocalInt32JumpFalse: {"LT_LOCAL_I32_JF", FmtU16I32Rel32},
+	OpLtLocalLocalJumpFalse: {"LT_LOCAL_LOCAL_JF", FmtU16U16Rel32},
+	OpAddLocalInt32:         {"ADD_LOCAL_I32", FmtU16I32},
+	OpSubLocalInt32:         {"SUB_LOCAL_I32", FmtU16I32},
+	OpMulLocalInt32:         {"MUL_LOCAL_I32", FmtU16I32},
+	OpBitAndLocalInt32:      {"BIT_AND_LOCAL_I32", FmtU16I32},
+	OpUShrLocalInt32:        {"USHR_LOCAL_I32", FmtU16I32},
 }
 
 // Info returns the static metadata for op.
@@ -401,8 +421,12 @@ func (op Opcode) InstSize() int {
 		return 3
 	case FmtI32, FmtU16U16, FmtRel32:
 		return 5
+	case FmtU16I32:
+		return 7
 	case FmtRel32x2, FmtU16U16Rel32:
 		return 9
+	case FmtU16I32Rel32:
+		return 11
 	default:
 		return 1
 	}
@@ -509,6 +533,15 @@ type FuncProto struct {
 	reboxSites    []reboxSite
 	parent        *FuncProto
 	parentScopeID int
+	rootScope     lexScope
+	inlineScopes  [1]*lexScope
+	inlineCode    [32]byte
+	inlineLines      [2]LineEntry
+	inlineConsts     [2]ConstValue
+	inlineNameRefs   [4]nameRef
+	inlineCaptured   [4]bool
+	inlineTDZ        [4]bool
+	inlineChildFuncs [4]*FuncProto
 }
 
 // ImportKind classifies a static ES import binding.
@@ -580,47 +613,81 @@ func newFuncProto(name string, parent *FuncProto) *FuncProto {
 		Name:          name,
 		ArgumentsSlot: -1,
 		parent:        parent,
+		rootScope: lexScope{
+			id:          0,
+			parentID:    -1,
+			isFuncScope: true,
+		},
 	}
-	// Scope 0 is always the function's root scope.
-	fn.scopes = append(fn.scopes, &lexScope{
-		id:          0,
-		parentID:    -1,
-		isFuncScope: true,
-		decls:       make(map[string]*varDecl),
-	})
+	fn.Code = fn.inlineCode[:0]
+	fn.LineTable = fn.inlineLines[:0]
+	fn.Consts = fn.inlineConsts[:0]
+	fn.nameRefs = fn.inlineNameRefs[:0]
+	fn.ChildFuncs = fn.inlineChildFuncs[:0]
+	fn.rootScope.declOrder = fn.rootScope.inlineDeclOrder[:0]
+	fn.inlineScopes[0] = &fn.rootScope
+	fn.scopes = fn.inlineScopes[:]
 	return fn
 }
 
 func (fn *FuncProto) addStringConst(s string) (uint16, error) {
-	if idx, ok := fn.constStrMap[s]; ok {
-		return idx, nil
+	if fn.constStrMap != nil {
+		if idx, ok := fn.constStrMap[s]; ok {
+			return idx, nil
+		}
+	} else {
+		for i := range fn.Consts {
+			if fn.Consts[i].Kind == ConstString && fn.Consts[i].Str == s {
+				return uint16(i), nil
+			}
+		}
 	}
 	if len(fn.Consts) >= math.MaxUint16 {
 		return 0, fmt.Errorf("constant pool overflow (> %d constants)", math.MaxUint16)
 	}
 	idx := uint16(len(fn.Consts))
 	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstString, Str: s})
-	if fn.constStrMap == nil {
-		fn.constStrMap = make(map[string]uint16)
+	if fn.constStrMap == nil && len(fn.Consts) >= 8 {
+		fn.constStrMap = make(map[string]uint16, len(fn.Consts)+4)
+		for i := range fn.Consts {
+			if fn.Consts[i].Kind == ConstString {
+				fn.constStrMap[fn.Consts[i].Str] = uint16(i)
+			}
+		}
+	} else if fn.constStrMap != nil {
+		fn.constStrMap[s] = idx
 	}
-	fn.constStrMap[s] = idx
 	return idx, nil
 }
 
 func (fn *FuncProto) addFloatConst(f float64) (uint16, error) {
 	bits := math.Float64bits(f)
-	if idx, ok := fn.constFloatMap[bits]; ok {
-		return idx, nil
+	if fn.constFloatMap != nil {
+		if idx, ok := fn.constFloatMap[bits]; ok {
+			return idx, nil
+		}
+	} else {
+		for i := range fn.Consts {
+			if fn.Consts[i].Kind == ConstFloat64 && math.Float64bits(fn.Consts[i].Float64) == bits {
+				return uint16(i), nil
+			}
+		}
 	}
 	if len(fn.Consts) >= math.MaxUint16 {
 		return 0, fmt.Errorf("constant pool overflow (> %d constants)", math.MaxUint16)
 	}
 	idx := uint16(len(fn.Consts))
 	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstFloat64, Float64: f})
-	if fn.constFloatMap == nil {
-		fn.constFloatMap = make(map[uint64]uint16)
+	if fn.constFloatMap == nil && len(fn.Consts) >= 8 {
+		fn.constFloatMap = make(map[uint64]uint16, len(fn.Consts)+4)
+		for i := range fn.Consts {
+			if fn.Consts[i].Kind == ConstFloat64 {
+				fn.constFloatMap[math.Float64bits(fn.Consts[i].Float64)] = uint16(i)
+			}
+		}
+	} else if fn.constFloatMap != nil {
+		fn.constFloatMap[bits] = idx
 	}
-	fn.constFloatMap[bits] = idx
 	return idx, nil
 }
 

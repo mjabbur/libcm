@@ -86,7 +86,7 @@ func (vm *VM) CollectGC() { vm.collectGC() }
 func (vm *VM) SuspendedFrames() []*SuspendedFrame { return vm.suspended }
 
 // PendingMicrotaskCount returns the number of queued microtasks.
-func (vm *VM) PendingMicrotaskCount() int { return len(vm.microtasks) }
+func (vm *VM) PendingMicrotaskCount() int { return len(vm.microtasks) - vm.microtaskHead }
 
 // ---- Host Function Registration & Async Host Call Table ----
 
@@ -246,7 +246,7 @@ func (vm *VM) RejectHostCallError(callID uint32, err error) error {
 // Start compiles src under opts and prepares the initial execution frame.
 // Call Step() to advance execution until StatusDone, StatusIdle, StatusOutOfFuel, or StatusOutOfMemory.
 func (vm *VM) Start(src string, opts compiler.CompileOptions) error {
-	cacheKey := fmt.Sprintf("%d:%s:%s", opts.Mode, opts.Filename, src)
+	cacheKey := unitCacheKey{mode: opts.Mode, filename: opts.Filename, src: src}
 	cu, ok := vm.unitCache[cacheKey]
 	if !ok {
 		unit, err := compiler.Compile(src, opts)
@@ -255,7 +255,7 @@ func (vm *VM) Start(src string, opts compiler.CompileOptions) error {
 		}
 		cu = cachedUnit{unit: unit}
 		if vm.unitCache == nil {
-			vm.unitCache = make(map[string]cachedUnit)
+			vm.unitCache = make(map[unitCacheKey]cachedUnit, 4)
 		}
 		vm.unitCache[cacheKey] = cu
 	}
@@ -281,7 +281,7 @@ func (vm *VM) startUnit(unit *compiler.CompiledUnit) error {
 }
 
 func (vm *VM) canReclaimAsyncTables() bool {
-	if len(vm.pendingHostCalls) != 0 || len(vm.microtasks) != 0 {
+	if len(vm.pendingHostCalls) != 0 || vm.hasPendingMicrotasks() {
 		return false
 	}
 	for _, pr := range vm.promises {
@@ -305,7 +305,7 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	vm.localsBuf = vm.localsBuf[:0]
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
-	vm.microtasks = vm.microtasks[:0]
+	vm.resetMicrotasks()
 	vm.pendingHostCalls = vm.pendingHostCalls[:0]
 	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
 	vm.topPromiseID = -1
@@ -319,6 +319,8 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	if (len(vm.promises) > 0 || len(vm.suspended) > 0) && vm.canReclaimAsyncTables() {
 		clear(vm.promises)
 		vm.promises = vm.promises[:0]
+		clear(vm.promiseSlab[:vm.promiseSlabPos])
+		vm.promiseSlabPos = 0
 		clear(vm.suspended)
 		vm.suspended = vm.suspended[:0]
 	}
@@ -471,7 +473,7 @@ func (vm *VM) clearActiveExecution() {
 	vm.localsBuf = vm.localsBuf[:0]
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
-	vm.microtasks = vm.microtasks[:0]
+	vm.resetMicrotasks()
 	vm.pendingHostCalls = vm.pendingHostCalls[:0]
 }
 

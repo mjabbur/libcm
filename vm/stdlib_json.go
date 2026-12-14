@@ -10,6 +10,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/value"
 )
@@ -986,7 +987,13 @@ func writeJSONString(sb *strings.Builder, s string) {
 // pass directly into arena cells, preserving exact source key insertion order,
 // strict RFC 8259 syntax validation, MaxJSONDepth, fuel metering, and GC rooting.
 func (vm *VM) parseJSONString(raw string) (value.Value, error) {
-	p := jsonParser{vm: vm, s: raw}
+	scanBudget := len(raw) * 4
+	if len(raw) > math.MaxInt/4 {
+		scanBudget = math.MaxInt
+	} else if scanBudget < 4096 {
+		scanBudget = 4096
+	}
+	p := jsonParser{vm: vm, s: raw, scanBudget: scanBudget}
 	val, err := p.parseValue(0)
 	if err != nil {
 		return value.Undefined(), err
@@ -999,10 +1006,68 @@ func (vm *VM) parseJSONString(raw string) (value.Value, error) {
 }
 
 type jsonParser struct {
-	vm  *VM
-	s   string
-	pos int
-	buf []byte
+	vm         *VM
+	s          string
+	pos        int
+	scanBudget int
+	buf        []byte
+}
+
+// countContainerEntries performs a zero-allocation byte scan over p.s[p.pos:]
+// to count top-level entries inside the current '[' or '{' container (starting
+// right after the opening delimiter and whitespace, where p.s[p.pos] != closeChar).
+// Returns 0 if the scan budget is exhausted or the container is malformed/unterminated.
+func (p *jsonParser) countContainerEntries(closeChar byte) uint32 {
+	if p.scanBudget <= 0 {
+		return 0
+	}
+	s := p.s
+	i := p.pos
+	n := len(s)
+	limit := n
+	if n-i > p.scanBudget {
+		limit = i + p.scanBudget
+	}
+	nest := 0
+	var count uint32 = 1
+	for i < limit {
+		b := s[i]
+		switch b {
+		case '"':
+			i++
+			for i < limit {
+				c := s[i]
+				if c == '"' {
+					i++
+					break
+				}
+				if c == '\\' {
+					i += 2
+					continue
+				}
+				i++
+			}
+			continue
+		case '{', '[':
+			nest++
+		case '}', ']':
+			if nest == 0 {
+				p.scanBudget -= (i - p.pos) + 1
+				if b == closeChar {
+					return count
+				}
+				return 0
+			}
+			nest--
+		case ',':
+			if nest == 0 {
+				count++
+			}
+		}
+		i++
+	}
+	p.scanBudget -= i - p.pos
+	return 0
 }
 
 func (p *jsonParser) syntaxError(msg string) error {
@@ -1089,7 +1154,14 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 		}
 		return value.ObjectRef(arrOff), nil
 	}
-	arrOff, err := p.vm.allocArray(4)
+	initCap := p.countContainerEntries(']')
+	if initCap == 0 {
+		initCap = 4
+	}
+	arrOff, err := p.vm.allocArray(initCap)
+	if err != nil && initCap > 4 && errors.Is(err, libcm.ErrOutOfMemory) {
+		arrOff, err = p.vm.allocArray(4)
+	}
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -1132,13 +1204,30 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 	if p.pos >= len(p.s) {
 		return value.Undefined(), p.syntaxError("Unterminated JSON object")
 	}
-	objOff, err := p.vm.allocObject(p.vm.arena.GetRoot(arena.RootObjectProto))
-	if err != nil {
-		return value.Undefined(), err
-	}
 	if p.s[p.pos] == '}' {
 		p.pos++
+		objOff, err := p.vm.allocObject(p.vm.arena.GetRoot(arena.RootObjectProto))
+		if err != nil {
+			return value.Undefined(), err
+		}
 		return value.ObjectRef(objOff), nil
+	}
+	protoOff := p.vm.arena.GetRoot(arena.RootObjectProto)
+	propCap := arena.PropTableCapForCount(p.countContainerEntries('}'))
+	var (
+		objOff uint32
+		err    error
+	)
+	if propCap > 0 {
+		objOff, err = p.vm.allocObjectWithPropCap(protoOff, propCap)
+		if err != nil && propCap > 4 && errors.Is(err, libcm.ErrOutOfMemory) {
+			objOff, err = p.vm.allocObject(p.vm.arena.GetRoot(arena.RootObjectProto))
+		}
+	} else {
+		objOff, err = p.vm.allocObject(protoOff)
+	}
+	if err != nil {
+		return value.Undefined(), err
 	}
 	po := len(p.vm.pinOffs)
 	p.vm.pinOffs = append(p.vm.pinOffs, objOff)
@@ -1446,7 +1535,20 @@ func (vm *VM) goToValueDepth(v any, depth int) (value.Value, error) {
 		}
 		return value.ObjectRef(arrOff), nil
 	case map[string]any:
-		objOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+		protoOff := vm.arena.GetRoot(arena.RootObjectProto)
+		propCap := arena.PropTableCapForCount(uint32(len(x)))
+		var (
+			objOff uint32
+			err    error
+		)
+		if propCap > 0 {
+			objOff, err = vm.allocObjectWithPropCap(protoOff, propCap)
+			if err != nil && propCap > 4 && errors.Is(err, libcm.ErrOutOfMemory) {
+				objOff, err = vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+			}
+		} else {
+			objOff, err = vm.allocObject(protoOff)
+		}
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1472,6 +1574,9 @@ func (vm *VM) goToValueDepth(v any, depth int) (value.Value, error) {
 // Config.MaxJSONDepth and Config.MaxOutputBytes.
 func (vm *VM) ValueToGo(v value.Value) (any, error) {
 	budget := vm.cfg.MaxOutputBytes
+	if !v.IsObject() {
+		return vm.valueToGoRec(v, 0, &budget, nil)
+	}
 	visiting := make(map[uint32]bool)
 	return vm.valueToGoRec(v, 0, &budget, visiting)
 }

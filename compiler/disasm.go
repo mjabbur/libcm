@@ -122,11 +122,25 @@ func disassembleFunc(b *strings.Builder, fn *FuncProto, path string) {
 			target := pc + size + int(rel)
 			fmt.Fprintf(b, " -> %04x (rel=%+d)", target, rel)
 		case FmtU16U16Rel32:
-			tc := readU16(code, pc+1)
-			sp := readU16(code, pc+3)
+			a := readU16(code, pc+1)
+			c := readU16(code, pc+3)
 			rel := readI32(code, pc+5)
 			target := pc + size + int(rel)
-			fmt.Fprintf(b, " tries=%d pops=%d -> %04x (rel=%+d)", tc, sp, target, rel)
+			if op == OpLtLocalLocalJumpFalse {
+				fmt.Fprintf(b, " local=%d local=%d -> %04x (rel=%+d)", a, c, target, rel)
+			} else {
+				fmt.Fprintf(b, " tries=%d pops=%d -> %04x (rel=%+d)", a, c, target, rel)
+			}
+		case FmtU16I32:
+			slot := readU16(code, pc+1)
+			imm := readI32(code, pc+3)
+			fmt.Fprintf(b, " local=%d imm=%d", slot, imm)
+		case FmtU16I32Rel32:
+			slot := readU16(code, pc+1)
+			imm := readI32(code, pc+3)
+			rel := readI32(code, pc+7)
+			target := pc + size + int(rel)
+			fmt.Fprintf(b, " local=%d imm=%d -> %04x (rel=%+d)", slot, imm, target, rel)
 		case FmtRel32x2:
 			catchRel := readI32(code, pc+1)
 			finRel := readI32(code, pc+5)

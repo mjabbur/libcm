@@ -16,10 +16,16 @@ import (
 // Compile parses, erases TypeScript types, emits stack bytecode, and resolves
 // all variables and closure upvalues for src in a single pass plus deferred resolution.
 func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
-	p := &parser{
-		lex:  NewLexer(src),
-		opts: opts,
+	var p parser
+	p.lex = Lexer{
+		src: src,
+		state: LexerState{
+			pos:  0,
+			line: 1,
+			col:  1,
+		},
 	}
+	p.opts = opts
 	if err := p.advance(); err != nil {
 		return nil, err
 	}
@@ -110,7 +116,7 @@ func (e *cfEntry) hasLabel(name string) bool {
 }
 
 type parser struct {
-	lex        *Lexer
+	lex        Lexer
 	opts       CompileOptions
 	cur        Token
 	fn         *FuncProto
@@ -315,13 +321,14 @@ func (p *parser) requireSemi() error {
 
 func (p *parser) pushScope(isFunc bool) int {
 	id := len(p.fn.scopes)
-	p.fn.scopes = append(p.fn.scopes, &lexScope{
+	sc := &lexScope{
 		id:          id,
 		parentID:    p.curScopeID,
 		isFuncScope: isFunc,
 		entryPC:     len(p.fn.Code),
-		decls:       make(map[string]*varDecl),
-	})
+	}
+	sc.declOrder = sc.inlineDeclOrder[:0]
+	p.fn.scopes = append(p.fn.scopes, sc)
 	p.curScopeID = id
 	return id
 }
@@ -354,7 +361,7 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 				targetScopeID = sid
 				break
 			}
-			if existing, ok := s.decls[name]; ok {
+			if existing, ok := s.lookupDecl(name); ok {
 				if existing.kind == varLet || existing.kind == varConst || existing.kind == varFunc {
 					return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
 				}
@@ -367,7 +374,7 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 	}
 	sc := p.fn.scopes[targetScopeID]
 	if targetScopeID > 0 && sc.isFuncScope && (kind == varLet || kind == varConst) {
-		if _, isParam := p.fn.scopes[0].decls[name]; isParam {
+		if _, isParam := p.fn.scopes[0].lookupDecl(name); isParam {
 			return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
 		}
 	}
@@ -376,7 +383,7 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 			return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
 		}
 	}
-	if existing, ok := sc.decls[name]; ok {
+	if existing, ok := sc.lookupDecl(name); ok {
 		isModuleTopLevel := p.opts.Mode == ModeModule && p.fn.parent == nil && targetScopeID == 0
 		if kind == varVar && (existing.kind == varVar || existing.kind == varParam || (!isModuleTopLevel && (targetScopeID == 0 || sc.isFuncScope) && existing.kind == varFunc)) {
 			return existing, nil
@@ -390,14 +397,8 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 	if kind == varParam || kind == varVar || kind == varFunc {
 		initPC = 0
 	}
-	d := &varDecl{
-		name:    name,
-		kind:    kind,
-		scopeID: targetScopeID,
-		initPC:  initPC,
-	}
-	sc.decls[name] = d
-	sc.declOrder = append(sc.declOrder, d)
+	d := sc.allocDecl(name, kind, targetScopeID, initPC)
+	sc.insertDecl(d)
 	return d, nil
 }
 
@@ -643,6 +644,9 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 func (p *parser) tryParseLabeledStmt(captureResult bool) (bool, error) {
 	if !p.isValidIdent() {
 		return false, p.syntaxErr(fmt.Sprintf("unexpected reserved word %q", p.cur.Lit))
+	}
+	if p.lex.state.pos <= len(p.lex.src) && strings.IndexByte(p.lex.src[p.lex.state.pos:], ':') < 0 {
+		return false, nil
 	}
 	cp := p.checkpoint()
 	label := p.cur.Lit

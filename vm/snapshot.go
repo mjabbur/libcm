@@ -175,19 +175,20 @@ func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProt
 // ExportIdleState captures a deterministic, self-contained SnapshotState from a VM
 // paused at StatusIdle. Returns libcm.ErrNotIdle if any active execution state remains.
 func (vm *VM) ExportIdleState() (*SnapshotState, error) {
+	pendingMT := vm.PendingMicrotaskCount()
 	if vm.status != StatusIdle ||
 		!vm.hasScript ||
 		len(vm.frames) != 0 ||
 		len(vm.stack) != 0 ||
 		len(vm.tryStack) != 0 ||
 		len(vm.pending) != 0 ||
-		len(vm.microtasks) != 0 ||
+		pendingMT != 0 ||
 		len(vm.pendingFinalizers) != 0 ||
 		len(vm.pinnedVals) != 0 ||
 		len(vm.pinnedOffs) != 0 ||
 		vm.nestingDepth != 0 {
 		return nil, fmt.Errorf("%w: status=%s frames=%d stack=%d microtasks=%d pins=%d/%d depth=%d",
-			libcm.ErrNotIdle, vm.status, len(vm.frames), len(vm.stack), len(vm.microtasks),
+			libcm.ErrNotIdle, vm.status, len(vm.frames), len(vm.stack), pendingMT,
 			len(vm.pinnedVals), len(vm.pinnedOffs), vm.nestingDepth)
 	}
 
@@ -233,9 +234,13 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 			Handled:  pr.handled,
 			Reported: pr.reported,
 		}
-		if len(pr.reactions) > 0 {
-			ps.Reactions = make([]ReactionSnapshot, len(pr.reactions))
-			for j, r := range pr.reactions {
+		reactionCount := len(pr.reactions)
+		if pr.hasFirstReaction {
+			reactionCount++
+		}
+		if reactionCount > 0 {
+			ps.Reactions = make([]ReactionSnapshot, 0, reactionCount)
+			appendReaction := func(r promiseReaction) {
 				combRef := int32(-1)
 				if r.combinator != nil {
 					idx, exists := combIndex[r.combinator]
@@ -251,7 +256,7 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 					}
 					combRef = idx
 				}
-				ps.Reactions[j] = ReactionSnapshot{
+				ps.Reactions = append(ps.Reactions, ReactionSnapshot{
 					Kind:              uint8(r.kind),
 					ChildPID:          r.childPID,
 					AsyncFrameID:      r.asyncFrameID,
@@ -260,7 +265,13 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 					OnFinally:         r.onFinally,
 					CombinatorRef:     combRef,
 					CombinatorElemIdx: r.combinatorIdx,
-				}
+				})
+			}
+			if pr.hasFirstReaction {
+				appendReaction(pr.firstReaction)
+			}
+			for _, r := range pr.reactions {
+				appendReaction(r)
 			}
 		}
 		promises[i] = ps
@@ -598,7 +609,9 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			reported: ps.Reported,
 		}
 		if len(ps.Reactions) > 0 {
-			pr.reactions = make([]promiseReaction, len(ps.Reactions))
+			if len(ps.Reactions) > 1 {
+				pr.reactions = make([]promiseReaction, len(ps.Reactions)-1)
+			}
 			for j, rs := range ps.Reactions {
 				if rs.Kind > uint8(reactAsyncGenYield) {
 					return fmt.Errorf("%w: promise[%d].reaction[%d] invalid kind %d", libcm.ErrSnapshotCorrupt, i, j, rs.Kind)
@@ -652,7 +665,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 							libcm.ErrSnapshotCorrupt, i, j, rs.ChildPID)
 					}
 				}
-				pr.reactions[j] = promiseReaction{
+				rx := promiseReaction{
 					kind:          reactionKind(rs.Kind),
 					childPID:      rs.ChildPID,
 					asyncFrameID:  rs.AsyncFrameID,
@@ -661,6 +674,12 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 					onFinally:     rs.OnFinally,
 					combinator:    comb,
 					combinatorIdx: rs.CombinatorElemIdx,
+				}
+				if j == 0 {
+					pr.firstReaction = rx
+					pr.hasFirstReaction = true
+				} else {
+					pr.reactions[j-1] = rx
 				}
 			}
 		}
@@ -862,7 +881,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.localsBuf = vm.localsBuf[:0]
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
-	vm.microtasks = vm.microtasks[:0]
+	vm.resetMicrotasks()
 	vm.pinnedVals = vm.pinnedVals[:0]
 	vm.pinnedOffs = vm.pinnedOffs[:0]
 	vm.pinVals = vm.pinVals[:0]
@@ -870,6 +889,8 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.nestingDepth = 0
 
 	vm.promises = promises
+	vm.promiseSlab = nil
+	vm.promiseSlabPos = 0
 	vm.suspended = suspended
 	vm.pendingHostCalls = pendingCalls
 	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
@@ -886,7 +907,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 	vm.stepCount = state.StepCount
 
-	vm.unitCache = make(map[string]cachedUnit)
+	vm.unitCache = make(map[unitCacheKey]cachedUnit)
 	vm.regexCache = make(map[string]*regexp.Regexp)
 	vm.regexOrder = nil
 

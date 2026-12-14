@@ -693,6 +693,31 @@ func (vm *VM) forEachArrayLike(thisVal *value.Value, isArr bool, n int64, skipHo
 	return nil
 }
 
+func (vm *VM) arrayReduceAdvance(thisVal value.Value, cur, end int64, right bool) (int64, bool) {
+	if right {
+		if cur >= sparseSkipThreshold {
+			prev, found, canSkip := vm.prevSparseIndex(thisVal, cur, 0)
+			if canSkip {
+				if !found {
+					return -1, false
+				}
+				return prev, true
+			}
+		}
+		return cur, cur >= 0
+	}
+	if end-cur > sparseSkipThreshold {
+		next, found, canSkip := vm.nextSparseIndex(thisVal, cur, end)
+		if canSkip {
+			if !found {
+				return end, false
+			}
+			return next, true
+		}
+	}
+	return cur, cur < end
+}
+
 func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (value.Value, error) {
 	method := "reduce"
 	if right {
@@ -708,17 +733,17 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 	if hasInit {
 		acc = args[1]
 	}
-	uT := vm.pinVal(&thisVal)
-	defer uT()
-	uCb := vm.pinVal(&cb)
-	defer uCb()
-	uAcc := vm.pinVal(&acc)
-	defer uAcc()
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, thisVal, cb, acc)
+	defer vm.popPinVals(pv)
 
-	n, isArr, err := vm.arrayLikeLen(&thisVal, method)
+	n, isArr, err := vm.arrayLikeLen(&vm.pinVals[pv], method)
 	if err != nil {
 		return value.Undefined(), err
 	}
+	thisVal = vm.pinVals[pv]
+	cb = vm.pinVals[pv+1]
+	acc = vm.pinVals[pv+2]
 	if !hasCb || !vm.isCallable(cb) {
 		return value.Undefined(), vm.throwNewError("TypeError", method+" requires a callback")
 	}
@@ -732,43 +757,19 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 		end = -1
 	}
 
-	advanceSparse := func(cur int64) (int64, bool) {
-		if right {
-			if cur >= sparseSkipThreshold {
-				prev, found, canSkip := vm.prevSparseIndex(thisVal, cur, 0)
-				if canSkip {
-					if !found {
-						return -1, false
-					}
-					return prev, true
-				}
-			}
-			return cur, cur >= 0
-		}
-		if end-cur > sparseSkipThreshold {
-			next, found, canSkip := vm.nextSparseIndex(thisVal, cur, end)
-			if canSkip {
-				if !found {
-					return end, false
-				}
-				return next, true
-			}
-		}
-		return cur, cur < end
-	}
-
 	if !hasInit {
 		foundInit := false
 		for idx != end {
 			var okJump bool
-			idx, okJump = advanceSparse(idx)
+			idx, okJump = vm.arrayReduceAdvance(thisVal, idx, end, right)
 			if !okJump {
 				break
 			}
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			ok, err := vm.arrayLikeHas(&thisVal, isArr, idx)
+			ok, err := vm.arrayLikeHas(&vm.pinVals[pv], isArr, idx)
+			thisVal = vm.pinVals[pv]
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -776,10 +777,12 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 				idx += step
 				continue
 			}
-			acc, err = vm.arrayLikeGet(&thisVal, isArr, idx)
+			acc, err = vm.arrayLikeGet(&vm.pinVals[pv], isArr, idx)
+			thisVal = vm.pinVals[pv]
 			if err != nil {
 				return value.Undefined(), err
 			}
+			vm.pinVals[pv+2] = acc
 			idx += step
 			foundInit = true
 			break
@@ -789,16 +792,24 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 		}
 	}
 
+	cbIsPlainClosure := false
+	if cb.IsObject() && vm.arena.CellKindOf(cb.RefOffset()) == arena.KindClosure {
+		tmplOff, _, _ := vm.arena.ClosureHandles(cb.RefOffset())
+		proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+		cbIsPlainClosure = !proto.IsClassCtor && !proto.IsAsync && !proto.IsGenerator
+	}
+
 	for idx != end {
 		var okJump bool
-		idx, okJump = advanceSparse(idx)
+		idx, okJump = vm.arrayReduceAdvance(thisVal, idx, end, right)
 		if !okJump {
 			break
 		}
 		if err := vm.chargeFuel(1); err != nil {
 			return value.Undefined(), err
 		}
-		ok, err := vm.arrayLikeHas(&thisVal, isArr, idx)
+		ok, err := vm.arrayLikeHas(&vm.pinVals[pv], isArr, idx)
+		thisVal = vm.pinVals[pv]
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -806,15 +817,42 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 			idx += step
 			continue
 		}
-		el, err := vm.arrayLikeGet(&thisVal, isArr, idx)
+		el, err := vm.arrayLikeGet(&vm.pinVals[pv], isArr, idx)
+		thisVal = vm.pinVals[pv]
+		cb = vm.pinVals[pv+1]
+		acc = vm.pinVals[pv+2]
 		if err != nil {
 			return value.Undefined(), err
 		}
-		next, err := vm.callValue(cb, value.Undefined(), []value.Value{acc, el, value.NumberOrInt32(float64(idx)), thisVal})
+		var next value.Value
+		if cbIsPlainClosure && cb.IsObject() && vm.arena.CellKindOf(cb.RefOffset()) == arena.KindClosure {
+			stopDepth := len(vm.frames)
+			off := cb.RefOffset()
+			tmplOff, _, _ := vm.arena.ClosureHandles(off)
+			protoID := vm.arena.CellFlagsOf(tmplOff)
+			proto := vm.protos[protoID]
+			_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+			var callArgs [4]value.Value
+			callArgs[0] = acc
+			callArgs[1] = el
+			callArgs[2] = value.NumberOrInt32(float64(idx))
+			callArgs[3] = thisVal
+			frame, err2 := vm.initFrame(proto, uint32(protoID)-proto.ProtoID, off, constsOff, value.Undefined(), callArgs[:], false, value.Undefined())
+			if err2 != nil {
+				return value.Undefined(), err2
+			}
+			vm.frames = append(vm.frames, frame)
+			next, err = vm.runLoop(stopDepth)
+		} else {
+			next, err = vm.callValue(cb, value.Undefined(), []value.Value{acc, el, value.NumberOrInt32(float64(idx)), thisVal})
+		}
+		thisVal = vm.pinVals[pv]
+		cb = vm.pinVals[pv+1]
 		if err != nil {
 			return value.Undefined(), err
 		}
 		acc = next
+		vm.pinVals[pv+2] = acc
 		idx += step
 	}
 	return acc, nil

@@ -316,6 +316,10 @@ func (a *Arena) FinRegUnregister(off uint32, token value.Value) bool {
 		if writeIdx != i {
 			dstOff := base + writeIdx*frEntrySize
 			copy(a.buf[dstOff:dstOff+frEntrySize], a.buf[eOff:eOff+frEntrySize])
+			if dstOff < a.baseEnd {
+				a.markBaseDirty(dstOff)
+				a.markBaseDirty(dstOff + frEntrySize - 1)
+			}
 		}
 		writeIdx++
 	}

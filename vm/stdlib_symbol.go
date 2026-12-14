@@ -1429,6 +1429,9 @@ func (vm *VM) initBuiltinIterators() error {
 	// Array.prototype[Symbol.iterator] === Array.prototype.values
 	arrProto := vm.arena.GetRoot(arena.RootArrayProto)
 	if valsFn, ok := vm.objectGetName(arrProto, "values"); ok {
+		if valsFn.IsObject() {
+			vm.setWellKnown(wkArrayValuesFn, valsFn.RefOffset())
+		}
 		if err := vm.objectDefineProp(arrProto, symIter, valsFn, arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 			return err
 		}
