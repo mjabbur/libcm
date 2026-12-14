@@ -281,19 +281,15 @@ func (r *Runtime) rwLocateDir(task, dir string) (host.OrderedObject, []rwSymbol,
 	}, syms, nil
 }
 
-// lib.rw.grep(query, dir = ".")
+// lib.rw.grep(query, dir = ".", opts?) or lib.rw.grep(dir, query, opts?)
 func (r *Runtime) opRWGrep(v *vm.VM, args []value.Value) (value.Value, error) {
 	runner, err := r.requireRipwire()
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
-	if len(args) < 1 || !args[0].IsString() {
-		return value.Undefined(), v.ThrowTypeError("lib.rw.grep(query, dir?) requires a query string")
-	}
-	query := v.Arena().ReadString(args[0].RefOffset())
-	dir := "."
-	if len(args) >= 2 && args[1].IsString() {
-		dir = v.Arena().ReadString(args[1].RefOffset())
+	query, dir, err := r.resolveRWGrepArgs(v, args)
+	if err != nil {
+		return value.Undefined(), err
 	}
 	resolved, err := r.resolvePath(dir)
 	if err != nil {
@@ -312,6 +308,39 @@ func (r *Runtime) opRWGrep(v *vm.VM, args []value.Value) (value.Value, error) {
 		{Key: "query", Value: query},
 		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
 	})
+}
+
+func (r *Runtime) resolveRWGrepArgs(v *vm.VM, args []value.Value) (query, dir string, err error) {
+	if len(args) < 1 || !args[0].IsString() {
+		return "", "", v.ThrowTypeError("lib.rw.grep(query, dir?) requires a query string")
+	}
+	s0 := v.Arena().ReadString(args[0].RefOffset())
+	query = s0
+	dir = "."
+	if len(args) >= 2 {
+		switch {
+		case args[1].IsString():
+			s1 := v.Arena().ReadString(args[1].RefOffset())
+			if r.isExistingWorkspacePath(s0) && !r.isExistingWorkspacePath(s1) {
+				dir = s0
+				query = s1
+			} else {
+				query = s0
+				dir = s1
+			}
+		case args[1].IsObject():
+			m, optErr := r.optsMap(v, args[1])
+			if optErr != nil {
+				return "", "", optErr
+			}
+			if p, ok := optString(m, "path"); ok && p != "" {
+				dir = p
+			} else if d, ok := optString(m, "dir"); ok && d != "" {
+				dir = d
+			}
+		}
+	}
+	return query, dir, nil
 }
 
 // lib.rw.blast(sym, dir = ".")

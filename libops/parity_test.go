@@ -937,3 +937,32 @@ func TestGitParityHelpersMock(t *testing.T) {
 		t.Fatalf("git.diff output not clamped/truncated: %#v", clamped)
 	}
 }
+
+func TestRWGrepArgOrders(t *testing.T) {
+	ws, _ := setupWorkspace(t)
+	realWS, _ := filepath.EvalSymlinks(ws)
+	srcDir := filepath.Join(realWS, "src")
+	runner := &fakeRipwire{fn: func(string, []string) (string, string, error) { return "hit", "", nil }}
+	v, _ := bindRuntime(t, libops.Config{WorkspaceRoot: ws, RipwireRunner: runner})
+
+	cases := []struct {
+		name, script, wantDir, wantQuery string
+	}{
+		{"query only", `lib.rw.grep("TODO")`, realWS, "TODO"},
+		{"canonical", `lib.rw.grep("TODO", "src")`, srcDir, "TODO"},
+		{"reversed", `lib.rw.grep("src", "TODO")`, srcDir, "TODO"},
+		{"reversed+opts", `lib.rw.grep("src", "TODO", { limit: 15 })`, srcDir, "TODO"},
+		{"reversed dot", `lib.rw.grep(".", "TODO")`, realWS, "TODO"},
+		{"opts.path", `lib.rw.grep("TODO", { path: "src" })`, srcDir, "TODO"},
+		{"opts.dir", `lib.rw.grep("TODO", { dir: "src" })`, srcDir, "TODO"},
+		{"both paths", `lib.rw.grep("docs", "src")`, srcDir, "docs"},
+	}
+	for _, tc := range cases {
+		res := asMap(t, evalScript(t, v, tc.script))
+		call := runner.lastCall()
+		if call.dir != tc.wantDir || !reflect.DeepEqual(call.args, []string{"--grep=" + tc.wantQuery}) || res["query"] != tc.wantQuery {
+			t.Fatalf("%s: call=%#v res=%#v", tc.name, call, res)
+		}
+	}
+}
+
