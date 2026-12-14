@@ -93,11 +93,14 @@ func (vm *VM) newPromise() (int32, value.Value, error) {
 		return -1, value.Undefined(), err
 	}
 	vm.arena.SetCellFlags(objOff, objFlagPromise)
-	uObj := vm.pinOff(&objOff)
-	defer uObj()
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, objOff)
 
 	pid := int32(len(vm.promises))
-	if err := vm.objectSetName(objOff, slotPromiseID, value.Int32(pid)); err != nil {
+	err = vm.objectSet(objOff, vm.atoms.slotPromiseID, value.Int32(pid))
+	objOff = vm.pinOffs[po]
+	vm.pinOffs = vm.pinOffs[:po]
+	if err != nil {
 		return -1, value.Undefined(), err
 	}
 	pr := &promiseRecord{
@@ -712,12 +715,30 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 		} else {
 			handler = r.onRejected
 		}
-		if !vm.isCallable(handler) {
-			if state == promiseFulfilled {
-				return vm.resolvePromise(r.childPID, val)
+		capPair := r.onFinally
+		uCP := vm.pinVal(&capPair)
+		defer uCP()
+		settleCap := func(isFul bool, v value.Value) error {
+			if capPair.IsObject() && vm.arena.CellKindOf(capPair.RefOffset()) == arena.KindArray {
+				idx := uint32(1)
+				if isFul {
+					idx = 0
+				}
+				fn := vm.arena.ArrayGet(capPair.RefOffset(), idx)
+				if vm.isCallable(fn) {
+					_, callErr := vm.callValue(fn, value.Undefined(), []value.Value{v})
+					return callErr
+				}
+				return nil
 			}
-			vm.rejectPromise(r.childPID, val)
+			if isFul {
+				return vm.resolvePromise(r.childPID, v)
+			}
+			vm.rejectPromise(r.childPID, v)
 			return nil
+		}
+		if !vm.isCallable(handler) {
+			return settleCap(state == promiseFulfilled, val)
 		}
 		uH := vm.pinVal(&handler)
 		defer uH()
@@ -728,12 +749,11 @@ func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.V
 			}
 			var sig jsThrowSignal
 			if errors.As(err, &sig) {
-				vm.rejectPromise(r.childPID, sig.val)
-				return nil
+				return settleCap(false, sig.val)
 			}
 			return err
 		}
-		return vm.resolvePromise(r.childPID, res)
+		return settleCap(true, res)
 
 	case reactFinally:
 		if !vm.isCallable(r.onFinally) {
@@ -1402,20 +1422,70 @@ func (vm *VM) initPromiseStdlib() error {
 		if len(args) > 1 {
 			onRej = args[1]
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		uF := vm.pinVal(&onFul)
 		defer uF()
 		uR := vm.pinVal(&onRej)
 		defer uR()
 
-		childPID, childVal, err := vm.newPromise()
+		if vm.isPromisePristine(thisVal) {
+			childPID, childVal, err := vm.newPromise()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			vm.attachReaction(pid, promiseReaction{
+				kind:        reactThen,
+				childPID:    childPID,
+				onFulfilled: onFul,
+				onRejected:  onRej,
+			})
+			return childVal, nil
+		}
+
+		speciesCtor, _, err := vm.speciesConstructor(thisVal, value.ObjectRef(vm.getWellKnown(wkPromiseCtor)))
 		if err != nil {
+			return value.Undefined(), err
+		}
+		uSC := vm.pinVal(&speciesCtor)
+		defer uSC()
+		childVal, capRes, capRej, childPID, err := vm.newPromiseCapability(speciesCtor)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if childPID >= 0 {
+			vm.attachReaction(pid, promiseReaction{
+				kind:        reactThen,
+				childPID:    childPID,
+				onFulfilled: onFul,
+				onRejected:  onRej,
+			})
+			return childVal, nil
+		}
+		uCV := vm.pinVal(&childVal)
+		defer uCV()
+		uCR := vm.pinVal(&capRes)
+		defer uCR()
+		uCJ := vm.pinVal(&capRej)
+		defer uCJ()
+		capArrOff, err := vm.allocArray(2)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uCA := vm.pinOff(&capArrOff)
+		defer uCA()
+		if _, err := vm.arrayPush(capArrOff, capRes); err != nil {
+			return value.Undefined(), err
+		}
+		if _, err := vm.arrayPush(capArrOff, capRej); err != nil {
 			return value.Undefined(), err
 		}
 		vm.attachReaction(pid, promiseReaction{
 			kind:        reactThen,
-			childPID:    childPID,
+			childPID:    pid,
 			onFulfilled: onFul,
 			onRejected:  onRej,
+			onFinally:   value.ObjectRef(capArrOff),
 		})
 		return childVal, nil
 	}); err != nil {
@@ -1549,6 +1619,9 @@ func (vm *VM) initPromiseStdlib() error {
 	}
 	if err := vm.defineSpeciesGetter(ctorOff); err != nil {
 		return err
+	}
+	if vm.getWellKnown(wkSymSpecies) != arena.NullOffset {
+		vm.promiseSpeciesNativeID = int32(len(vm.natives) - 1)
 	}
 
 	// Promise.resolve(value)
@@ -1801,6 +1874,54 @@ func (vm *VM) isBuiltinPromiseResolve(v value.Value) bool {
 	}
 	nidVal, ok := vm.arena.ObjectGet(v.RefOffset(), vm.atoms.slotNativeID)
 	return ok && nidVal.IsInt32() && nidVal.AsInt32() == vm.promiseResolveNativeID
+}
+
+// isPromisePristine reports whether v is a built-in Promise whose constructor
+// and Symbol.species lookup would resolve to the intrinsic Promise with zero
+// observable side effects (never invoking user getters or Proxy traps).
+func (vm *VM) isPromisePristine(v value.Value) bool {
+	if !v.IsObject() {
+		return false
+	}
+	off := v.RefOffset()
+	if vm.arena.CellKindOf(off) != arena.KindObject || (vm.arena.CellFlagsOf(off)&objFlagPromise) == 0 {
+		return false
+	}
+	if vm.arena.ObjectHas(off, vm.atoms.constructor) {
+		return false
+	}
+	promiseProto := vm.getWellKnown(wkPromiseProto)
+	if promiseProto == arena.NullOffset || vm.arena.ObjectProto(off) != promiseProto {
+		return false
+	}
+	promiseCtor := vm.getWellKnown(wkPromiseCtor)
+	if promiseCtor == arena.NullOffset {
+		return false
+	}
+	ctorVal, ctorFlags, ok := vm.arena.ObjectGetEntry(promiseProto, vm.atoms.constructor)
+	if !ok || (ctorFlags&arena.PropFlagAccessor) != 0 {
+		return false
+	}
+	if !ctorVal.IsObject() || ctorVal.RefOffset() != promiseCtor {
+		return false
+	}
+	symSpecies := vm.getWellKnown(wkSymSpecies)
+	if symSpecies == arena.NullOffset || vm.promiseSpeciesNativeID < 0 {
+		return false
+	}
+	spVal, spFlags, ok := vm.arena.ObjectGetEntry(promiseCtor, symSpecies)
+	if !ok || (spFlags&arena.PropFlagAccessor) == 0 || !spVal.IsInternal() {
+		return false
+	}
+	if vm.arena.CellKindOf(spVal.RefOffset()) != arena.KindAccessor {
+		return false
+	}
+	getterOff, _ := vm.arena.AccessorHandles(spVal.RefOffset())
+	if getterOff == arena.NullOffset {
+		return false
+	}
+	nidVal, ok := vm.arena.ObjectGet(getterOff, vm.atoms.slotNativeID)
+	return ok && nidVal.IsInt32() && nidVal.AsInt32() == vm.promiseSpeciesNativeID
 }
 
 // newPromiseCapability implements ES262 NewPromiseCapability(C).
@@ -2071,7 +2192,7 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 				uNP()
 				return closeAndReject(err)
 			}
-			if itemPID, ok := vm.getPromiseID(nextPromise); ok && vm.isBuiltinPromiseThen(thenFn) {
+			if itemPID, ok := vm.getPromiseID(nextPromise); ok && vm.isBuiltinPromiseThen(thenFn) && vm.isPromisePristine(nextPromise) {
 				if kind != reactRace {
 					fastComb.remaining++
 					fastComb.resultsArrOff = resultsArrVal.RefOffset()
@@ -2180,12 +2301,12 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 				uNP()
 				return value.Undefined(), err
 			}
-			onFul = capResolve
 			onRej, err = vm.makeCombElemFunc(stateVal, idx, 3, gateOff)
 			if err != nil {
 				uNP()
 				return value.Undefined(), err
 			}
+			onFul = capResolve
 		}
 		uOF := vm.pinVal(&onFul)
 		uOR := vm.pinVal(&onRej)

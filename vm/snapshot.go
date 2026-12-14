@@ -115,7 +115,7 @@ type SnapshotState struct {
 
 	Arena arena.Snapshot
 
-	HotAtoms       [39]uint32
+	HotAtoms       [40]uint32
 	Combinators    []CombinatorSnapshot
 	Promises       []PromiseSnapshot
 	Suspended      []SuspendedFrameSnapshot
@@ -211,7 +211,7 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 	}
 
 	// Capture hot atom offsets in fixed order.
-	var hotAtoms [39]uint32
+	var hotAtoms [40]uint32
 	for i, p := range vm.hotAtomPtrs() {
 		hotAtoms[i] = *p
 	}
@@ -339,6 +339,11 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 			Args:      argsCopy,
 			PromiseID: c.PromiseID,
 		}
+	}
+
+	if !vm.scriptHashValid {
+		vm.scriptHash = sha256.Sum256([]byte(vm.lastSrc))
+		vm.scriptHashValid = true
 	}
 
 	return &SnapshotState{
@@ -841,6 +846,8 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.natives = newNatives
 	vm.protos = allProtos
 	vm.scriptHash = state.ScriptHash
+	vm.lastSrc = scriptSource
+	vm.scriptHashValid = true
 	vm.scriptMode = opts.Mode
 	vm.scriptProtoBase = state.ScriptProtoBase
 	vm.hasScript = true
@@ -852,11 +859,14 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
+	vm.localsBuf = vm.localsBuf[:0]
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
 	vm.microtasks = vm.microtasks[:0]
 	vm.pinnedVals = vm.pinnedVals[:0]
 	vm.pinnedOffs = vm.pinnedOffs[:0]
+	vm.pinVals = vm.pinVals[:0]
+	vm.pinOffs = vm.pinOffs[:0]
 	vm.nestingDepth = 0
 
 	vm.promises = promises
@@ -884,7 +894,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	return vm.assertIdleInvariant()
 }
 
-func validateRestoredObjects(newArena *arena.Arena, hotAtoms [39]uint32, validCell func(uint32, arena.CellKind) bool) error {
+func validateRestoredObjects(newArena *arena.Arena, hotAtoms [40]uint32, validCell func(uint32, arena.CellKind) bool) error {
 	asyncGenQueueAtom := hotAtoms[30]
 	bufDataAtom := hotAtoms[31]
 	viewBufAtom := hotAtoms[32]

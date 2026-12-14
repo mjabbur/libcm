@@ -1731,6 +1731,9 @@ func (vm *VM) compileRE2(pattern, flags string) (*regexp.Regexp, error) {
 		vm.regexOrder = vm.regexOrder[1:]
 		delete(vm.regexCache, evict)
 	}
+	if vm.regexCache == nil {
+		vm.regexCache = make(map[string]*regexp.Regexp)
+	}
 	vm.regexCache[cacheKey] = re
 	vm.regexOrder = append(vm.regexOrder, cacheKey)
 	return re, nil

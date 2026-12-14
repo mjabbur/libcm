@@ -324,8 +324,40 @@ type tryFixup struct {
 	oldFinTarget   int
 }
 
+func clearPhase1State(fn *FuncProto) {
+	fn.scopes = nil
+	fn.nameRefs = nil
+	fn.hoistedFuncs = nil
+	fn.reboxSites = nil
+	fn.parent = nil
+	fn.constStrMap = nil
+	fn.constFloatMap = nil
+	fn.constBigIntMap = nil
+}
+
 func rewriteFuncBytecode(fn *FuncProto) error {
 	oldCode := fn.Code
+	// Non-function lexical scopes reset their let/const slots (and allocate fresh
+	// TDZ boxes for captured ones) on every scope entry, before any body code runs.
+	var resetByPC map[int][]uint16
+	for _, sc := range fn.scopes {
+		if sc.isFuncScope || sc.entryPC < 0 || sc.entryPC >= len(oldCode) {
+			continue
+		}
+		for _, d := range sc.declOrder {
+			if d.kind == varLet || d.kind == varConst {
+				if resetByPC == nil {
+					resetByPC = make(map[int][]uint16)
+				}
+				resetByPC[sc.entryPC] = append(resetByPC[sc.entryPC], d.slot)
+			}
+		}
+	}
+	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(fn.nameRefs) == 0 && len(resetByPC) == 0 {
+		clearPhase1State(fn)
+		return nil
+	}
+
 	newCode := make([]byte, 0, len(oldCode))
 	oldToNew := make(map[int]int, len(oldCode)/2+2)
 	var jFixups []jumpFixup
@@ -342,22 +374,6 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 		reboxByPC = make(map[int][]int)
 		for _, rs := range fn.reboxSites {
 			reboxByPC[rs.pc] = append(reboxByPC[rs.pc], rs.scopeID)
-		}
-	}
-	// Non-function lexical scopes reset their let/const slots (and allocate fresh
-	// TDZ boxes for captured ones) on every scope entry, before any body code runs.
-	var resetByPC map[int][]uint16
-	for _, sc := range fn.scopes {
-		if sc.isFuncScope || sc.entryPC < 0 || sc.entryPC >= len(oldCode) {
-			continue
-		}
-		for _, d := range sc.declOrder {
-			if d.kind == varLet || d.kind == varConst {
-				if resetByPC == nil {
-					resetByPC = make(map[int][]uint16)
-				}
-				resetByPC[sc.entryPC] = append(resetByPC[sc.entryPC], d.slot)
-			}
 		}
 	}
 
@@ -564,13 +580,6 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 	}
 
 	fn.Code = newCode
-	// Release Phase-1 compiler-only state.
-	fn.scopes = nil
-	fn.nameRefs = nil
-	fn.hoistedFuncs = nil
-	fn.reboxSites = nil
-	fn.parent = nil
-	fn.constStrMap = nil
-	fn.constFloatMap = nil
+	clearPhase1State(fn)
 	return nil
 }

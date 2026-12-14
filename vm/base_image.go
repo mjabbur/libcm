@@ -2,7 +2,6 @@ package vm
 
 import (
 	"fmt"
-	"regexp"
 	"time"
 
 	"github.com/mjabbur/libcm"
@@ -30,6 +29,7 @@ type BaseImage struct {
 	combElemNativeID       int32
 	promiseThenNativeID    int32
 	promiseResolveNativeID int32
+	promiseSpeciesNativeID int32
 }
 
 // ArenaBytes returns the size in bytes of the sealed base-image arena prefix.
@@ -67,6 +67,7 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 		combElemNativeID:       v.combElemNativeID,
 		promiseThenNativeID:    v.promiseThenNativeID,
 		promiseResolveNativeID: v.promiseResolveNativeID,
+		promiseSpeciesNativeID: v.promiseSpeciesNativeID,
 	}, nil
 }
 
@@ -80,20 +81,22 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 		return nil, err
 	}
 
-	cloned := img.arena.Clone()
 	targetLimit := cfg.MemoryLimitBytes &^ 7
+	if targetLimit < arena.MinMemoryLimit {
+		return nil, fmt.Errorf("%w: configured memory limit %d < minimum %d",
+			libcm.ErrOutOfMemory, cfg.MemoryLimitBytes, arena.MinMemoryLimit)
+	}
+	if targetLimit < img.arena.UsedBytes() {
+		return nil, fmt.Errorf("%w: configured memory limit %d < base image size %d",
+			libcm.ErrOutOfMemory, cfg.MemoryLimitBytes, img.arena.UsedBytes())
+	}
+
+	cloned := img.arena.Clone()
 	if targetLimit != cloned.LimitBytes() {
-		if targetLimit < cloned.UsedBytes() {
-			return nil, fmt.Errorf("%w: configured memory limit %d < base image size %d",
-				libcm.ErrOutOfMemory, cfg.MemoryLimitBytes, cloned.UsedBytes())
-		}
 		if err := cloned.SetLimit(targetLimit); err != nil {
 			return nil, err
 		}
 	}
-
-	natives := make([]nativeEntry, len(img.natives), len(img.natives)+16)
-	copy(natives, img.natives)
 
 	v := &VM{
 		arena:               cloned,
@@ -104,12 +107,9 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 		stack:               make([]value.Value, 0, 128),
 		tryStack:            make([]tryHandler, 0, 8),
 		pending:             make([]pendingCompletion, 0, 4),
-		natives:             natives,
+		natives:             img.natives[:len(img.natives):len(img.natives)],
 		atoms:               img.atoms,
-		unitCache:           make(map[string]cachedUnit),
-		regexCache:          make(map[string]*regexp.Regexp),
 		moduleResolver:      cfg.ModuleResolver,
-		modules:             make(map[string]*moduleRecord),
 		topPromiseID:        -1,
 		lastResult:          value.Undefined(),
 		stdlibNativeCount:   img.stdlibNativeCount,
@@ -122,6 +122,7 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 		combElemNativeID:       img.combElemNativeID,
 		promiseThenNativeID:    img.promiseThenNativeID,
 		promiseResolveNativeID: img.promiseResolveNativeID,
+		promiseSpeciesNativeID: img.promiseSpeciesNativeID,
 	}
 	for _, opt := range opts {
 		if opt != nil {

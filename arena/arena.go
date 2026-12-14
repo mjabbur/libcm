@@ -189,8 +189,10 @@ func (a *Arena) Clone() *Arena {
 	if cloneLen < a.top {
 		cloneLen = a.top
 	}
-	cloneBuf := make([]byte, cloneLen)
-	copy(cloneBuf[:a.top], a.buf[:a.top])
+	cloneBuf := make([]byte, 0, cloneLen)
+	cloneBuf = append(cloneBuf, a.buf[:a.top]...)
+	cloneBuf = cloneBuf[:cloneLen]
+	clear(cloneBuf[a.top:cloneLen])
 	return &Arena{
 		buf:         cloneBuf,
 		limit:       a.limit,

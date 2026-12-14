@@ -345,6 +345,8 @@ type callFrame struct {
 	constsOff   uint32 // KindValueArray of materialized constants for proto
 	pc          int
 	baseSP      int           // operand stack height on frame entry
+	baseLP      int           // start index in vm.localsBuf (-1 for standalone/non-pooled locals slice)
+	localCount  int           // number of slots reserved in vm.localsBuf when baseLP >= 0
 	thisVal     value.Value   // bound `this`
 	locals      []value.Value // local slots (captured slots hold InternalRef(KindBoxCell))
 	isNew       bool
@@ -421,6 +423,7 @@ type hotAtoms struct {
 	slotURLHref         uint32
 	slotURLParams       uint32
 	slotURLParamsOwner  uint32
+	this                uint32
 }
 
 type cachedUnit struct {
@@ -444,9 +447,10 @@ type VM struct {
 	fuelLimit uint64
 	nowFn     func() time.Time
 
-	frames   []callFrame
-	stack    []value.Value
-	tryStack []tryHandler
+	frames    []callFrame
+	stack     []value.Value
+	localsBuf []value.Value // contiguous pool for callFrame.locals
+	tryStack  []tryHandler
 	pending  []pendingCompletion
 
 	natives []nativeEntry
@@ -460,6 +464,9 @@ type VM struct {
 	// Temporary GC root pins held by Go native helpers across multi-step allocations.
 	pinnedVals []*value.Value
 	pinnedOffs []*uint32
+	// Value-slice GC root pin stack (zero-escape, zero-closure, remapped in-place by collectGC).
+	pinVals []value.Value
+	pinOffs []uint32
 
 	// Reusable GC root scratch buffer.
 	gcRootsBuf []uint32
@@ -495,7 +502,10 @@ type VM struct {
 	combElemNativeID       int32
 	promiseThenNativeID    int32
 	promiseResolveNativeID int32
+	promiseSpeciesNativeID int32
 	scriptHash          [32]byte
+	lastSrc             string
+	scriptHashValid     bool
 	scriptMode          compiler.CompileMode
 	scriptProtoBase     uint32
 	hasScript           bool
@@ -524,14 +534,18 @@ func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 		nowFn:        func() time.Time { return time.Unix(0, 0).UTC() },
 		frames:       make([]callFrame, 0, 16),
 		stack:        make([]value.Value, 0, 128),
+		localsBuf:    make([]value.Value, 0, 256),
+		pinVals:      make([]value.Value, 0, 32),
+		pinOffs:      make([]uint32, 0, 32),
 		tryStack:     make([]tryHandler, 0, 8),
 		pending:      make([]pendingCompletion, 0, 4),
 		unitCache:      make(map[string]cachedUnit),
 		regexCache:     make(map[string]*regexp.Regexp),
 		moduleResolver: cfg.ModuleResolver,
 		modules:        make(map[string]*moduleRecord),
-		topPromiseID:   -1,
-		lastResult:     value.Undefined(),
+		topPromiseID:           -1,
+		promiseSpeciesNativeID: -1,
+		lastResult:             value.Undefined(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -600,6 +614,7 @@ func (vm *VM) initHotAtoms() error {
 		{&vm.atoms.slotURLHref, slotURLHref},
 		{&vm.atoms.slotURLParams, slotURLParams},
 		{&vm.atoms.slotURLParamsOwner, slotURLParamsOwner},
+		{&vm.atoms.this, "this"},
 	}
 	for _, p := range pairs {
 		if err := intern(p.dst, p.s); err != nil {
@@ -609,8 +624,8 @@ func (vm *VM) initHotAtoms() error {
 	return nil
 }
 
-func (vm *VM) hotAtomPtrs() [39]*uint32 {
-	return [39]*uint32{
+func (vm *VM) hotAtomPtrs() [40]*uint32 {
+	return [40]*uint32{
 		&vm.atoms.empty,
 		&vm.atoms.length,
 		&vm.atoms.size,
@@ -650,10 +665,11 @@ func (vm *VM) hotAtomPtrs() [39]*uint32 {
 		&vm.atoms.slotURLHref,
 		&vm.atoms.slotURLParams,
 		&vm.atoms.slotURLParamsOwner,
+		&vm.atoms.this,
 	}
 }
 
-var hotAtomNames = [39]string{
+var hotAtomNames = [40]string{
 	"",
 	"length",
 	"size",
@@ -693,6 +709,7 @@ var hotAtomNames = [39]string{
 	slotURLHref,
 	slotURLParams,
 	slotURLParamsOwner,
+	"this",
 }
 
 func (vm *VM) lookupHotAtom(name string) (uint32, bool) {
@@ -727,6 +744,8 @@ func (vm *VM) lookupHotAtom(name string) (uint32, bool) {
 		return vm.atoms.prototype, true
 	case "constructor":
 		return vm.atoms.constructor, true
+	case "this":
+		return vm.atoms.this, true
 	case slotNativeID:
 		return vm.atoms.slotNativeID, true
 	case slotBoundTarget:
@@ -834,6 +853,7 @@ func (vm *VM) execUnit(unit *compiler.CompiledUnit) (value.Value, error) {
 
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
+	vm.localsBuf = vm.localsBuf[:0]
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
 
@@ -1020,6 +1040,23 @@ func (vm *VM) pinOff(p *uint32) func() {
 	}
 }
 
+func (vm *VM) popPinVals(saved int) {
+	vm.pinVals = vm.pinVals[:saved]
+}
+
+func (vm *VM) popPinOffs(saved int) {
+	vm.pinOffs = vm.pinOffs[:saved]
+}
+
+func (vm *VM) popFramesTo(depth int) {
+	for i := len(vm.frames) - 1; i >= depth; i-- {
+		if vm.frames[i].baseLP >= 0 {
+			vm.localsBuf = vm.localsBuf[:vm.frames[i].baseLP]
+		}
+	}
+	vm.frames = vm.frames[:depth]
+}
+
 // collectGC runs a safepoint mark-compact collection over the arena, rooting
 // all live VM operand stack slots, call frames, pending completions, and pinned handles.
 func (vm *VM) collectGC() {
@@ -1038,6 +1075,9 @@ func (vm *VM) collectGC() {
 	for _, v := range vm.stack {
 		addVal(v)
 	}
+	for _, lv := range vm.localsBuf {
+		addVal(lv)
+	}
 	for i := range vm.frames {
 		f := &vm.frames[i]
 		addOff(f.closureOff)
@@ -1045,8 +1085,10 @@ func (vm *VM) collectGC() {
 		addVal(f.thisVal)
 		addVal(f.newObj)
 		addVal(f.newTarget)
-		for _, lv := range f.locals {
-			addVal(lv)
+		if f.baseLP < 0 {
+			for _, lv := range f.locals {
+				addVal(lv)
+			}
 		}
 	}
 	for i := range vm.pending {
@@ -1057,6 +1099,12 @@ func (vm *VM) collectGC() {
 	}
 	for _, p := range vm.pinnedOffs {
 		addOff(*p)
+	}
+	for _, v := range vm.pinVals {
+		addVal(v)
+	}
+	for _, off := range vm.pinOffs {
+		addOff(off)
 	}
 	atomPtrs := vm.hotAtomPtrs()
 	for _, p := range atomPtrs {
@@ -1161,6 +1209,9 @@ func (vm *VM) collectGC() {
 		for i := range vm.stack {
 			vm.stack[i] = remapVal(vm.stack[i])
 		}
+		for i := range vm.localsBuf {
+			vm.localsBuf[i] = remapVal(vm.localsBuf[i])
+		}
 		for i := range vm.frames {
 			f := &vm.frames[i]
 			if f.closureOff != arena.NullOffset {
@@ -1172,8 +1223,10 @@ func (vm *VM) collectGC() {
 			f.thisVal = remapVal(f.thisVal)
 			f.newObj = remapVal(f.newObj)
 			f.newTarget = remapVal(f.newTarget)
-			for j := range f.locals {
-				f.locals[j] = remapVal(f.locals[j])
+			if f.baseLP < 0 {
+				for j := range f.locals {
+					f.locals[j] = remapVal(f.locals[j])
+				}
 			}
 		}
 		for i := range vm.pending {
@@ -1200,6 +1253,14 @@ func (vm *VM) collectGC() {
 				if *p != arena.NullOffset {
 					*p = remap(*p)
 				}
+			}
+		}
+		for i := range vm.pinVals {
+			vm.pinVals[i] = remapVal(vm.pinVals[i])
+		}
+		for i := range vm.pinOffs {
+			if vm.pinOffs[i] != arena.NullOffset {
+				vm.pinOffs[i] = remap(vm.pinOffs[i])
 			}
 		}
 		for _, p := range atomPtrs {
@@ -1358,11 +1419,13 @@ func (vm *VM) allocObject(proto uint32) (uint32, error) {
 	if err := vm.chargeFuel(2); err != nil {
 		return arena.NullOffset, err
 	}
-	unpin := vm.pinOff(&proto)
-	defer unpin()
 	off, err := vm.arena.AllocObject(proto)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, proto)
 		vm.collectGC()
+		proto = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
 		off, err = vm.arena.AllocObject(proto)
 	}
 	return off, err
@@ -1408,11 +1471,13 @@ func (vm *VM) allocBoxCell(val value.Value) (uint32, error) {
 	if err := vm.chargeFuel(1); err != nil {
 		return arena.NullOffset, err
 	}
-	unpin := vm.pinVal(&val)
-	defer unpin()
 	off, err := vm.arena.AllocBoxCell(val)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		pv := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, val)
 		vm.collectGC()
+		val = vm.pinVals[pv]
+		vm.pinVals = vm.pinVals[:pv]
 		off, err = vm.arena.AllocBoxCell(val)
 	}
 	return off, err
@@ -1422,15 +1487,15 @@ func (vm *VM) allocClosure(template, upvalues, proto uint32) (uint32, error) {
 	if err := vm.chargeFuel(2); err != nil {
 		return arena.NullOffset, err
 	}
-	u1 := vm.pinOff(&template)
-	defer u1()
-	u2 := vm.pinOff(&upvalues)
-	defer u2()
-	u3 := vm.pinOff(&proto)
-	defer u3()
 	off, err := vm.arena.AllocClosure(template, upvalues, proto)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, template, upvalues, proto)
 		vm.collectGC()
+		template = vm.pinOffs[po]
+		upvalues = vm.pinOffs[po+1]
+		proto = vm.pinOffs[po+2]
+		vm.pinOffs = vm.pinOffs[:po]
 		off, err = vm.arena.AllocClosure(template, upvalues, proto)
 	}
 	return off, err
@@ -1440,17 +1505,16 @@ func (vm *VM) allocFuncTemplate(nameAtom, bytecode, constants, lineTable uint32,
 	if err := vm.chargeFuel(2); err != nil {
 		return arena.NullOffset, err
 	}
-	u1 := vm.pinOff(&nameAtom)
-	defer u1()
-	u2 := vm.pinOff(&bytecode)
-	defer u2()
-	u3 := vm.pinOff(&constants)
-	defer u3()
-	u4 := vm.pinOff(&lineTable)
-	defer u4()
 	off, err := vm.arena.AllocFuncTemplate(nameAtom, bytecode, constants, lineTable, params, locals, upvals, flags)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, nameAtom, bytecode, constants, lineTable)
 		vm.collectGC()
+		nameAtom = vm.pinOffs[po]
+		bytecode = vm.pinOffs[po+1]
+		constants = vm.pinOffs[po+2]
+		lineTable = vm.pinOffs[po+3]
+		vm.pinOffs = vm.pinOffs[:po]
 		off, err = vm.arena.AllocFuncTemplate(nameAtom, bytecode, constants, lineTable, params, locals, upvals, flags)
 	}
 	return off, err
@@ -1460,15 +1524,18 @@ func (vm *VM) objectSet(objOff, keyAtom uint32, val value.Value) error {
 	if err := vm.chargeFuel(1); err != nil {
 		return err
 	}
-	u1 := vm.pinOff(&objOff)
-	defer u1()
-	u2 := vm.pinOff(&keyAtom)
-	defer u2()
-	u3 := vm.pinVal(&val)
-	defer u3()
 	err := vm.arena.ObjectSet(objOff, keyAtom, val)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, objOff, keyAtom)
+		vm.pinVals = append(vm.pinVals, val)
 		vm.collectGC()
+		objOff = vm.pinOffs[po]
+		keyAtom = vm.pinOffs[po+1]
+		val = vm.pinVals[pv]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
 		err = vm.arena.ObjectSet(objOff, keyAtom, val)
 	}
 	if err == nil && (objOff == vm.arena.GetRoot(arena.RootArrayProto) || objOff == vm.arena.GetRoot(arena.RootObjectProto)) && objOff != arena.NullOffset {
@@ -1485,15 +1552,18 @@ func (vm *VM) objectDefineProp(objOff, keyAtom uint32, val value.Value, flags ui
 	if err := vm.chargeFuel(1); err != nil {
 		return err
 	}
-	u1 := vm.pinOff(&objOff)
-	defer u1()
-	u2 := vm.pinOff(&keyAtom)
-	defer u2()
-	u3 := vm.pinVal(&val)
-	defer u3()
 	err := vm.arena.ObjectDefineProp(objOff, keyAtom, val, flags)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, objOff, keyAtom)
+		vm.pinVals = append(vm.pinVals, val)
 		vm.collectGC()
+		objOff = vm.pinOffs[po]
+		keyAtom = vm.pinOffs[po+1]
+		val = vm.pinVals[pv]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
 		err = vm.arena.ObjectDefineProp(objOff, keyAtom, val, flags)
 	}
 	if err == nil && (objOff == vm.arena.GetRoot(arena.RootArrayProto) || objOff == vm.arena.GetRoot(arena.RootObjectProto)) && objOff != arena.NullOffset {
@@ -1510,11 +1580,13 @@ func (vm *VM) allocSymbol(descAtom uint32, flags uint16) (uint32, error) {
 	if err := vm.chargeFuel(1); err != nil {
 		return arena.NullOffset, err
 	}
-	u1 := vm.pinOff(&descAtom)
-	defer u1()
 	off, err := vm.arena.AllocSymbol(descAtom, flags)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, descAtom)
 		vm.collectGC()
+		descAtom = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
 		off, err = vm.arena.AllocSymbol(descAtom, flags)
 	}
 	return off, err
@@ -1524,24 +1596,29 @@ func (vm *VM) allocAccessor(getter, setter uint32) (uint32, error) {
 	if err := vm.chargeFuel(1); err != nil {
 		return arena.NullOffset, err
 	}
-	u1 := vm.pinOff(&getter)
-	defer u1()
-	u2 := vm.pinOff(&setter)
-	defer u2()
 	off, err := vm.arena.AllocAccessor(getter, setter)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, getter, setter)
 		vm.collectGC()
+		getter = vm.pinOffs[po]
+		setter = vm.pinOffs[po+1]
+		vm.pinOffs = vm.pinOffs[:po]
 		off, err = vm.arena.AllocAccessor(getter, setter)
 	}
 	return off, err
 }
 
 func (vm *VM) objectSetName(objOff uint32, name string, val value.Value) error {
-	u1 := vm.pinOff(&objOff)
-	defer u1()
-	u2 := vm.pinVal(&val)
-	defer u2()
+	po := len(vm.pinOffs)
+	pv := len(vm.pinVals)
+	vm.pinOffs = append(vm.pinOffs, objOff)
+	vm.pinVals = append(vm.pinVals, val)
 	keyAtom, err := vm.internString(name)
+	objOff = vm.pinOffs[po]
+	val = vm.pinVals[pv]
+	vm.pinOffs = vm.pinOffs[:po]
+	vm.pinVals = vm.pinVals[:pv]
 	if err != nil {
 		return err
 	}
@@ -1563,13 +1640,17 @@ func (vm *VM) arrayPush(arrOff uint32, val value.Value) (uint32, error) {
 	if err := vm.chargeFuel(1); err != nil {
 		return 0, err
 	}
-	u1 := vm.pinOff(&arrOff)
-	defer u1()
-	u2 := vm.pinVal(&val)
-	defer u2()
 	n, err := vm.arena.ArrayPush(arrOff, val)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, arrOff)
+		vm.pinVals = append(vm.pinVals, val)
 		vm.collectGC()
+		arrOff = vm.pinOffs[po]
+		val = vm.pinVals[pv]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
 		n, err = vm.arena.ArrayPush(arrOff, val)
 	}
 	return n, err
@@ -1583,13 +1664,17 @@ func (vm *VM) arraySet(arrOff, idx uint32, val value.Value) error {
 }
 
 func (vm *VM) arraySetNoFuel(arrOff, idx uint32, val value.Value) error {
-	u1 := vm.pinOff(&arrOff)
-	defer u1()
-	u2 := vm.pinVal(&val)
-	defer u2()
 	err := vm.arena.ArraySet(arrOff, idx, val)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, arrOff)
+		vm.pinVals = append(vm.pinVals, val)
 		vm.collectGC()
+		arrOff = vm.pinOffs[po]
+		val = vm.pinVals[pv]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
 		err = vm.arena.ArraySet(arrOff, idx, val)
 	}
 	if err == nil && arrOff == vm.arena.GetRoot(arena.RootArrayProto) && arrOff != arena.NullOffset {

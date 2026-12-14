@@ -153,6 +153,9 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 		hasTLA:            (unit.Module != nil && unit.Module.HasTLA) || unit.Main.IsAsync,
 		topLevelPromiseID: -1,
 	}
+	if vm.modules == nil {
+		vm.modules = make(map[string]*moduleRecord)
+	}
 	vm.modules[resolvedID] = mod
 	vm.modList = append(vm.modList, mod)
 
@@ -674,6 +677,8 @@ func (vm *VM) executeSyncModule(m *moduleRecord) (value.Value, error) {
 		constsOff:   m.constsOff,
 		pc:          0,
 		baseSP:      baseSP,
+		baseLP:      -1,
+		localCount:  len(locals),
 		thisVal:     value.Undefined(),
 		locals:      locals,
 		suspendID:   -1,
@@ -682,7 +687,7 @@ func (vm *VM) executeSyncModule(m *moduleRecord) (value.Value, error) {
 	res, err := vm.runLoop(stopDepth)
 	if err != nil {
 		if len(vm.frames) > stopDepth {
-			vm.frames = vm.frames[:stopDepth]
+			vm.popFramesTo(stopDepth)
 		}
 		if len(vm.stack) > baseSP {
 			vm.stack = vm.stack[:baseSP]
@@ -710,17 +715,28 @@ func (vm *VM) executeAsyncModule(m *moduleRecord) error {
 	for i := range locals {
 		vm.pinnedVals = append(vm.pinnedVals, &locals[i])
 	}
+	prevFrames := len(vm.frames)
 	bodyPID, err := vm.startAsyncFrame(m.unit.Main, m.protoID, m.protoBaseID, arena.NullOffset, m.constsOff, value.Undefined(), nil)
 	vm.pinnedVals = vm.pinnedVals[:savedVals]
 	if err != nil {
 		return err
 	}
-	if len(vm.frames) > 0 {
-		f := &vm.frames[len(vm.frames)-1]
-		f.locals = locals
-		if f.suspendID >= 0 && int(f.suspendID) < len(vm.suspended) {
-			vm.suspended[f.suspendID].Locals = locals
-		}
+	if len(vm.frames) <= prevFrames {
+		vm.attachReaction(bodyPID, promiseReaction{
+			kind:      reactModuleEval,
+			moduleRef: m,
+		})
+		return nil
+	}
+	f := &vm.frames[len(vm.frames)-1]
+	if f.baseLP >= 0 {
+		vm.localsBuf = vm.localsBuf[:f.baseLP]
+		f.baseLP = -1
+	}
+	f.locals = locals
+	f.localCount = len(locals)
+	if f.suspendID >= 0 && int(f.suspendID) < len(vm.suspended) {
+		vm.suspended[f.suspendID].Locals = locals
 	}
 
 	vm.attachReaction(bodyPID, promiseReaction{
@@ -728,7 +744,7 @@ func (vm *VM) executeAsyncModule(m *moduleRecord) error {
 		moduleRef: m,
 	})
 
-	stopDepth := len(vm.frames) - 1
+	stopDepth := prevFrames
 	_, err = vm.runLoop(stopDepth)
 	if err != nil {
 		var settled asyncSettledSignal
@@ -1011,6 +1027,9 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoID uint16, pr
 	// Register entryMod in vm.modules so cyclic imports back to the entry module
 	// resolve to the same record instead of recompiling a duplicate.
 	if referrer != "" {
+		if vm.modules == nil {
+			vm.modules = make(map[string]*moduleRecord)
+		}
 		vm.modules[referrer] = entryMod
 	}
 	vm.modList = append(vm.modList, entryMod)

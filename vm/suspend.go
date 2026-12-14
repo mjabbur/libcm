@@ -109,7 +109,16 @@ func (vm *VM) captureFrame(frameIdx int, sf *SuspendedFrame) {
 	sf.ClosureOff = f.closureOff
 	sf.ConstsOff = f.constsOff
 	sf.ThisVal = f.thisVal
-	sf.Locals = f.locals
+	if f.baseLP >= 0 {
+		if len(f.locals) > 0 {
+			sf.Locals = append([]value.Value(nil), f.locals...)
+		} else {
+			sf.Locals = nil
+		}
+		vm.localsBuf = vm.localsBuf[:f.baseLP]
+	} else {
+		sf.Locals = f.locals
+	}
 
 	// Copy frame-local operand stack slice.
 	stackLen := len(vm.stack) - f.baseSP
@@ -193,6 +202,8 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 		constsOff:   constsOff,
 		pc:          sf.PC,
 		baseSP:      baseSP,
+		baseLP:      -1,
+		localCount:  len(sf.Locals),
 		thisVal:     sf.ThisVal,
 		locals:      sf.Locals,
 		newTarget:   newTarget,
@@ -276,7 +287,6 @@ func (vm *VM) startAsyncFrame(
 		ConstsOff:     constsOff,
 		ThisVal:       frame.thisVal,
 		PC:            0,
-		Locals:        frame.locals,
 		PromiseID:     pid,
 		InitialCall:   true,
 		DelegatedIter: value.Undefined(),
@@ -436,6 +446,7 @@ func (vm *VM) startGeneratorCall(
 	}
 
 	pc := 0
+	var sfLocals []value.Value
 	if proto.HasParamInit {
 		stopDepth := len(vm.frames)
 		frame.baseSP = len(vm.stack)
@@ -448,15 +459,24 @@ func (vm *VM) startGeneratorCall(
 			closureOff = f.closureOff
 			constsOff = f.constsOff
 			frame.thisVal = f.thisVal
-			frame.locals = f.locals
+			if len(f.locals) > 0 {
+				sfLocals = append([]value.Value(nil), f.locals...)
+			}
 			vm.stack = vm.stack[:f.baseSP]
-			vm.frames = vm.frames[:stopDepth]
+			vm.popFramesTo(stopDepth)
 		} else if runErr != nil {
 			if len(vm.frames) > stopDepth {
 				vm.stack = vm.stack[:vm.frames[stopDepth].baseSP]
-				vm.frames = vm.frames[:stopDepth]
+				vm.popFramesTo(stopDepth)
 			}
 			return value.Undefined(), runErr
+		}
+	} else {
+		if len(frame.locals) > 0 {
+			sfLocals = append([]value.Value(nil), frame.locals...)
+		}
+		if frame.baseLP >= 0 {
+			vm.localsBuf = vm.localsBuf[:frame.baseLP]
 		}
 	}
 
@@ -471,7 +491,7 @@ func (vm *VM) startGeneratorCall(
 		ConstsOff:          constsOff,
 		ThisVal:            frame.thisVal,
 		PC:                 pc,
-		Locals:             frame.locals,
+		Locals:             sfLocals,
 		PromiseID:          -1,
 		DelegatedIter:      value.Undefined(),
 		DelegatedAsyncIter: value.Undefined(),
@@ -975,6 +995,7 @@ func (vm *VM) startAsyncGeneratorCall(
 	}
 
 	pc := 0
+	var sfLocals []value.Value
 	if proto.HasParamInit {
 		stopDepth := len(vm.frames)
 		frame.baseSP = len(vm.stack)
@@ -987,15 +1008,24 @@ func (vm *VM) startAsyncGeneratorCall(
 			closureOff = f.closureOff
 			constsOff = f.constsOff
 			frame.thisVal = f.thisVal
-			frame.locals = f.locals
+			if len(f.locals) > 0 {
+				sfLocals = append([]value.Value(nil), f.locals...)
+			}
 			vm.stack = vm.stack[:f.baseSP]
-			vm.frames = vm.frames[:stopDepth]
+			vm.popFramesTo(stopDepth)
 		} else if runErr != nil {
 			if len(vm.frames) > stopDepth {
 				vm.stack = vm.stack[:vm.frames[stopDepth].baseSP]
-				vm.frames = vm.frames[:stopDepth]
+				vm.popFramesTo(stopDepth)
 			}
 			return value.Undefined(), runErr
+		}
+	} else {
+		if len(frame.locals) > 0 {
+			sfLocals = append([]value.Value(nil), frame.locals...)
+		}
+		if frame.baseLP >= 0 {
+			vm.localsBuf = vm.localsBuf[:frame.baseLP]
 		}
 	}
 
@@ -1010,7 +1040,7 @@ func (vm *VM) startAsyncGeneratorCall(
 		ConstsOff:          constsOff,
 		ThisVal:            frame.thisVal,
 		PC:                 pc,
-		Locals:             frame.locals,
+		Locals:             sfLocals,
 		PromiseID:          -1,
 		DelegatedIter:      value.Undefined(),
 		DelegatedAsyncIter: value.Undefined(),

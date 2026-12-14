@@ -1,7 +1,6 @@
 package vm
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -255,9 +254,13 @@ func (vm *VM) Start(src string, opts compiler.CompileOptions) error {
 			return err
 		}
 		cu = cachedUnit{unit: unit}
+		if vm.unitCache == nil {
+			vm.unitCache = make(map[string]cachedUnit)
+		}
 		vm.unitCache[cacheKey] = cu
 	}
-	vm.scriptHash = sha256.Sum256([]byte(src))
+	vm.lastSrc = src
+	vm.scriptHashValid = false
 	vm.scriptMode = opts.Mode
 	vm.hasScript = true
 	protoID, registered, err := vm.startUnitCached(cu)
@@ -299,6 +302,7 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	vm.status = StatusReady
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
+	vm.localsBuf = vm.localsBuf[:0]
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
 	vm.microtasks = vm.microtasks[:0]
@@ -464,6 +468,7 @@ func (vm *VM) RunAsync(src string, opts compiler.CompileOptions) (Status, value.
 func (vm *VM) clearActiveExecution() {
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
+	vm.localsBuf = vm.localsBuf[:0]
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
 	vm.microtasks = vm.microtasks[:0]
@@ -473,9 +478,9 @@ func (vm *VM) clearActiveExecution() {
 // assertIdleInvariant enforces the Phase 5 snapshot safety invariant at StatusIdle:
 // no Go-side temporary GC pins and zero active runLoop nesting.
 func (vm *VM) assertIdleInvariant() error {
-	if len(vm.pinnedVals) != 0 || len(vm.pinnedOffs) != 0 || vm.nestingDepth != 0 {
-		return fmt.Errorf("libcm: idle-point invariant violated (pinnedVals=%d pinnedOffs=%d nestingDepth=%d)",
-			len(vm.pinnedVals), len(vm.pinnedOffs), vm.nestingDepth)
+	if len(vm.pinnedVals) != 0 || len(vm.pinnedOffs) != 0 || len(vm.pinVals) != 0 || len(vm.pinOffs) != 0 || vm.nestingDepth != 0 {
+		return fmt.Errorf("libcm: idle-point invariant violated (pinnedVals=%d pinnedOffs=%d pinVals=%d pinOffs=%d nestingDepth=%d)",
+			len(vm.pinnedVals), len(vm.pinnedOffs), len(vm.pinVals), len(vm.pinOffs), vm.nestingDepth)
 	}
 	return nil
 }

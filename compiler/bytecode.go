@@ -577,12 +577,9 @@ type CompiledUnit struct {
 // newFuncProto creates an initialized FuncProto.
 func newFuncProto(name string, parent *FuncProto) *FuncProto {
 	fn := &FuncProto{
-		Name:           name,
-		ArgumentsSlot:  -1,
-		parent:         parent,
-		constStrMap:    make(map[string]uint16),
-		constFloatMap:  make(map[uint64]uint16),
-		constBigIntMap: make(map[string]uint16),
+		Name:          name,
+		ArgumentsSlot: -1,
+		parent:        parent,
 	}
 	// Scope 0 is always the function's root scope.
 	fn.scopes = append(fn.scopes, &lexScope{
@@ -603,6 +600,9 @@ func (fn *FuncProto) addStringConst(s string) (uint16, error) {
 	}
 	idx := uint16(len(fn.Consts))
 	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstString, Str: s})
+	if fn.constStrMap == nil {
+		fn.constStrMap = make(map[string]uint16)
+	}
 	fn.constStrMap[s] = idx
 	return idx, nil
 }
@@ -617,6 +617,9 @@ func (fn *FuncProto) addFloatConst(f float64) (uint16, error) {
 	}
 	idx := uint16(len(fn.Consts))
 	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstFloat64, Float64: f})
+	if fn.constFloatMap == nil {
+		fn.constFloatMap = make(map[uint64]uint16)
+	}
 	fn.constFloatMap[bits] = idx
 	return idx, nil
 }
@@ -630,6 +633,9 @@ func (fn *FuncProto) addBigIntConst(decStr string) (uint16, error) {
 	}
 	idx := uint16(len(fn.Consts))
 	fn.Consts = append(fn.Consts, ConstValue{Kind: ConstBigInt, Str: decStr})
+	if fn.constBigIntMap == nil {
+		fn.constBigIntMap = make(map[string]uint16)
+	}
 	fn.constBigIntMap[decStr] = idx
 	return idx, nil
 }
