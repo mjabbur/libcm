@@ -198,6 +198,73 @@ func matchSegments(pSegs, sSegs []string) bool {
 	return len(sSegs) == 0
 }
 
+// validateGlobPattern validates the non-glob prefix of a pattern and returns
+// a normalized pattern relative to baseDir. Glob metacharacters cannot be
+// passed to resolvePath directly, so resolving the static prefix is the
+// fail-closed equivalent for symlink confinement.
+func (r *Runtime) validateGlobPattern(pattern, cwd, baseDir string) (string, error) {
+	if err := checkGlobLexicalSafety(pattern); err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(pattern)
+	patternBase, err := r.normalizeGlobBase(pattern, clean, baseDir)
+	if err != nil {
+		return "", err
+	}
+	if err := r.resolveStaticGlobPrefix(patternBase, cwd); err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(patternBase), nil
+}
+
+func checkGlobLexicalSafety(pattern string) error {
+	if strings.ContainsRune(pattern, 0) {
+		return fmt.Errorf("%w: NUL byte in glob pattern", ErrSandboxEscape)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(pattern), "/") {
+		if seg == ".." {
+			return fmt.Errorf("%w: glob pattern %q contains '..'", ErrSandboxEscape, pattern)
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) normalizeGlobBase(pattern, clean, baseDir string) (string, error) {
+	if !filepath.IsAbs(clean) {
+		return clean, nil
+	}
+	if !isWithinRoot(r.resolvedRoot, clean) {
+		return "", fmt.Errorf("%w: glob pattern %q", ErrSandboxEscape, pattern)
+	}
+	rel, err := filepath.Rel(baseDir, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("%w: glob pattern %q is outside search directory", ErrSandboxEscape, pattern)
+	}
+	return rel, nil
+}
+
+func (r *Runtime) resolveStaticGlobPrefix(patternBase, cwd string) error {
+	// Resolve everything before the first metacharacter. This catches both
+	// lexical escapes and a static directory symlink that escapes the root.
+	parts := strings.Split(filepath.ToSlash(patternBase), "/")
+	static := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if hasGlobMeta(part) {
+			break
+		}
+		static = append(static, part)
+	}
+	if len(static) == 0 {
+		return nil
+	}
+	prefix := filepath.FromSlash(strings.Join(static, "/"))
+	if cwd != "." && cwd != "" && !filepath.IsAbs(prefix) {
+		prefix = filepath.Join(cwd, prefix)
+	}
+	_, err := r.resolvePath(prefix)
+	return err
+}
+
 func hasGlobMeta(s string) bool {
 	return strings.ContainsAny(s, "*?[")
 }

@@ -1,6 +1,7 @@
 package libops
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -25,6 +26,7 @@ func (r *Runtime) bindPureHelpers(v *vm.VM, libObj value.Value) error {
 		{"pick", r.opPick},
 		{"__dedupeKey", r.opDedupeKey},
 		{"compact", r.opCompact},
+		{"text", r.opText},
 	}
 	for _, m := range methods {
 		if err := setHostMethod(v, libObj, m.name, m.fn); err != nil {
@@ -528,4 +530,122 @@ func optBool(m map[string]any, key string) (bool, bool) {
 	}
 	b, ok := raw.(bool)
 	return b, ok
+}
+
+// lib.text(value) formats a value as raw unescaped text.
+func (r *Runtime) opText(v *vm.VM, args []value.Value) (value.Value, error) {
+	if len(args) == 0 {
+		return r.toValue(v, "")
+	}
+	arg := args[0]
+	if arg.IsString() {
+		return r.toValue(v, r.clampOutput(v.Arena().ReadString(arg.RefOffset())))
+	}
+	if arg.IsUndefined() || arg.IsNull() {
+		return r.toValue(v, "")
+	}
+	gv, err := r.toGo(v, arg)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	switch x := gv.(type) {
+	case string:
+		return r.toValue(v, r.clampOutput(x))
+	case []any:
+		if blocks, ok := sliceTextBlocks(x); ok {
+			return r.toValue(v, r.clampOutput(formatSliceTextBlocks(blocks)))
+		}
+		s, jerr := marshalIndentNoEscape(x)
+		if jerr != nil {
+			return r.toValue(v, r.clampOutput(v.ToString(arg)))
+		}
+		return r.toValue(v, r.clampOutput(s))
+	case map[string]any:
+		s, jerr := marshalIndentNoEscape(x)
+		if jerr != nil {
+			return r.toValue(v, r.clampOutput(v.ToString(arg)))
+		}
+		return r.toValue(v, r.clampOutput(s))
+	default:
+		return r.toValue(v, r.clampOutput(v.ToString(arg)))
+	}
+}
+
+type textSliceBlock struct {
+	path       string
+	start, end string
+	text       string
+}
+
+func sliceTextBlocks(gv []any) ([]textSliceBlock, bool) {
+	if len(gv) == 0 {
+		return nil, false
+	}
+	blocks := make([]textSliceBlock, 0, len(gv))
+	for _, el := range gv {
+		m, ok := el.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		p, okPath := optString(m, "path")
+		rawText, okText := m["text"]
+		if !okPath || !okText {
+			return nil, false
+		}
+		start := ""
+		if sv, ok := m["start"]; ok {
+			start = scalarText(sv)
+		}
+		end := ""
+		if ev, ok := m["end"]; ok {
+			end = scalarText(ev)
+		}
+		blocks = append(blocks, textSliceBlock{
+			path:  p,
+			start: start,
+			end:   end,
+			text:  scalarText(rawText),
+		})
+	}
+	return blocks, true
+}
+
+func scalarText(x any) string {
+	switch t := x.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case bool:
+		return strconv.FormatBool(t)
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(t)
+	default:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return fmt.Sprint(t)
+		}
+		return string(b)
+	}
+}
+
+func formatSliceTextBlocks(blocks []textSliceBlock) string {
+	parts := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		parts = append(parts, fmt.Sprintf("--- %s:%s-%s ---\n%s", b.path, b.start, b.end, b.text))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func marshalIndentNoEscape(x any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(x); err != nil {
+		return "", err
+	}
+	return strings.TrimRight(buf.String(), "\n"), nil
 }

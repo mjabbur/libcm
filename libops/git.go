@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,37 +33,37 @@ func (g *execGitRunner) RunGit(ctx context.Context, dir string, args []string) (
 	if g.ceilingDir != "" {
 		extraEnv = []string{"GIT_CEILING_DIRECTORIES=" + g.ceilingDir}
 	}
-	return runBoundedCommand(runCtx, dir, "git", fullArgs, extraEnv, g.maxOutputBytes)
+	maxOut := g.maxOutputBytes
+	if maxOut > 0 {
+		maxOut++
+	}
+	return runBoundedCommand(runCtx, dir, "git", fullArgs, extraEnv, maxOut)
 }
 
-// validateReadOnlyGitArgs enforces the strict read-only git subcommand allowlist
-// (status, diff --stat, log) and rejects flag-injection arguments fail-closed.
+// validateReadOnlyGitArgs enforces a default-deny, read-only git subcommand
+// allowlist (status, diff, log, worktree list) and rejects flag-injection
+// arguments fail-closed.
 func validateReadOnlyGitArgs(args []string) error {
 	if len(args) == 0 {
 		return errors.New("libcm/libops: empty git command")
 	}
+	for _, a := range args {
+		if strings.ContainsRune(a, 0) {
+			return errors.New("libcm/libops: NUL byte in git argument")
+		}
+	}
 	sub := args[0]
 	switch sub {
-	case "status", "log":
-	case "diff":
-		hasStat := false
-		for _, a := range args[1:] {
-			if a == "--stat" {
-				hasStat = true
-				break
-			}
-		}
-		if !hasStat {
-			return errors.New("libcm/libops: git diff requires --stat")
+	case "status", "log", "diff":
+	case "worktree":
+		if len(args) < 2 || args[1] != "list" {
+			return fmt.Errorf("libcm/libops: git worktree only allows the read-only %q subcommand", "list")
 		}
 	default:
 		return fmt.Errorf("libcm/libops: git subcommand %q is not allowlisted", sub)
 	}
 
 	for _, a := range args[1:] {
-		if strings.ContainsRune(a, 0) {
-			return errors.New("libcm/libops: NUL byte in git argument")
-		}
 		lower := strings.ToLower(a)
 		if lower == "-c" ||
 			strings.HasPrefix(lower, "--config") ||
@@ -71,7 +72,8 @@ func validateReadOnlyGitArgs(args []string) error {
 			strings.HasPrefix(lower, "--exec-path") ||
 			strings.HasPrefix(lower, "--upload-pack") ||
 			strings.HasPrefix(lower, "--output") ||
-			strings.HasPrefix(lower, "--ext-diff") {
+			strings.HasPrefix(lower, "--ext-diff") ||
+			strings.HasPrefix(lower, "--textconv") {
 			return fmt.Errorf("libcm/libops: disallowed git flag %q", a)
 		}
 	}
@@ -94,6 +96,9 @@ func (r *Runtime) bindGitHelpers(v *vm.VM, libObj value.Value) error {
 		{"diffStat", r.opGitDiffStat},
 		{"log", r.opGitLog},
 		{"multiStatus", r.opGitMultiStatus},
+		{"diff", r.opGitDiff},
+		{"worktrees", r.opGitWorktrees},
+		{"changedFiles", r.opGitChangedFiles},
 	}
 	for _, m := range methods {
 		if err := setHostMethod(v, gitObj, m.name, m.fn); err != nil {
@@ -404,4 +409,353 @@ func (r *Runtime) opGitMultiStatus(v *vm.VM, args []value.Value) (value.Value, e
 		results = append(results, st)
 	}
 	return r.toValue(v, results)
+}
+
+func unquoteGitPath(p string) string {
+	if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
+		if q, err := strconv.Unquote(p); err == nil {
+			return q
+		}
+		return p[1 : len(p)-1]
+	}
+	return p
+}
+
+// lib.git.diff(dir = ".", opts?)
+// opts: { staged?, cached?, stat?, ref?, base?, path?, paths? }
+func (r *Runtime) opGitDiff(v *vm.VM, args []value.Value) (value.Value, error) {
+	dir, opts, err := r.parseGitDirOpts(v, args)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	runner, resolved, err := r.resolveGitDir(v, dir)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	gitArgs, err := r.buildGitDiffArgs(v, opts)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	stdout, stderr, runErr := runner.RunGit(context.Background(), resolved, gitArgs)
+	if runErr != nil {
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("git diff failed: %s", gitErrMsg(stderr, runErr)))
+	}
+	out := r.clampOutput(stdout)
+	return r.toValue(v, host.OrderedObject{
+		{Key: "empty", Value: strings.TrimSpace(out) == ""},
+		{Key: "diff", Value: out},
+		{Key: "truncated", Value: len(out) < len(stdout)},
+	})
+}
+
+func (r *Runtime) parseGitDirOpts(v *vm.VM, args []value.Value) (string, map[string]any, error) {
+	dir := "."
+	if len(args) >= 1 && args[0].IsString() {
+		dir = v.Arena().ReadString(args[0].RefOffset())
+	}
+	if len(args) < 2 || !args[1].IsObject() {
+		return dir, map[string]any{}, nil
+	}
+	opts, err := r.optsMap(v, args[1])
+	if err != nil {
+		return "", nil, err
+	}
+	return dir, opts, nil
+}
+
+func (r *Runtime) resolveGitDir(v *vm.VM, dir string) (GitRunner, string, error) {
+	runner, err := r.requireGit()
+	if err != nil {
+		return nil, "", v.ThrowError(err.Error())
+	}
+	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return nil, "", v.ThrowError(err.Error())
+	}
+	return runner, resolved, nil
+}
+
+func (r *Runtime) buildGitDiffArgs(v *vm.VM, opts map[string]any) ([]string, error) {
+	gitArgs := []string{"diff", "--no-ext-diff"}
+	if optAnyBool(opts, "staged", "cached") {
+		gitArgs = append(gitArgs, "--cached")
+	}
+	if stat, _ := optBool(opts, "stat"); stat {
+		gitArgs = append(gitArgs, "--stat")
+	}
+	ref, err := validateGitRefOpt(v, opts, "lib.git.diff")
+	if err != nil {
+		return nil, err
+	}
+	if ref != "" {
+		gitArgs = append(gitArgs, ref)
+	}
+	pathspecs, err := r.collectGitDiffPaths(v, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(pathspecs) > 0 {
+		gitArgs = append(gitArgs, "--")
+		gitArgs = append(gitArgs, pathspecs...)
+	}
+	return gitArgs, nil
+}
+
+func (r *Runtime) collectGitDiffPaths(v *vm.VM, opts map[string]any) ([]string, error) {
+	var out []string
+	if spec, _ := optString(opts, "path"); spec != "" {
+		resolved, err := r.resolvePath(spec)
+		if err != nil {
+			return nil, v.ThrowError(err.Error())
+		}
+		out = append(out, r.relSlash(resolved))
+	}
+	rawPaths, hasPaths := opts["paths"]
+	if !hasPaths || rawPaths == nil {
+		return out, nil
+	}
+	arr, ok := rawPaths.([]any)
+	if !ok {
+		return nil, v.ThrowTypeError("lib.git.diff: paths must be an array of strings")
+	}
+	for _, elem := range arr {
+		p, ok := elem.(string)
+		if !ok {
+			return nil, v.ThrowTypeError("lib.git.diff: paths must contain strings")
+		}
+		resolved, err := r.resolvePath(p)
+		if err != nil {
+			return nil, v.ThrowError(err.Error())
+		}
+		out = append(out, r.relSlash(resolved))
+	}
+	return out, nil
+}
+
+func optAnyBool(opts map[string]any, keys ...string) bool {
+	for _, k := range keys {
+		if b, ok := optBool(opts, k); ok && b {
+			return true
+		}
+	}
+	return false
+}
+
+func validateGitRefOpt(v *vm.VM, opts map[string]any, fnName string) (string, error) {
+	ref, _ := optString(opts, "ref")
+	if ref == "" {
+		ref, _ = optString(opts, "base")
+	}
+	if ref != "" && (strings.HasPrefix(ref, "-") || strings.ContainsRune(ref, 0)) {
+		return "", v.ThrowTypeError(fnName + ": ref/base must not start with '-' or contain NUL")
+	}
+	return ref, nil
+}
+
+func gitErrMsg(stderr string, err error) string {
+	if msg := strings.TrimSpace(stderr); msg != "" {
+		return msg
+	}
+	return err.Error()
+}
+
+// lib.git.worktrees(dir = ".")
+func (r *Runtime) opGitWorktrees(v *vm.VM, args []value.Value) (value.Value, error) {
+	dir := "."
+	if len(args) >= 1 && args[0].IsString() {
+		dir = v.Arena().ReadString(args[0].RefOffset())
+	}
+	runner, resolved, err := r.resolveGitDir(v, dir)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	stdout, stderr, runErr := runner.RunGit(context.Background(), resolved, []string{"worktree", "list", "--porcelain"})
+	if runErr != nil {
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("git worktree list failed: %s", gitErrMsg(stderr, runErr)))
+	}
+	entries := parseWorktreePorcelain(stdout)
+	truncated := false
+	if len(entries) > r.cfg.MaxFiles {
+		entries = entries[:r.cfg.MaxFiles]
+		truncated = true
+	}
+	return r.toValue(v, host.OrderedObject{
+		{Key: "worktrees", Value: entries},
+		{Key: "truncated", Value: truncated},
+	})
+}
+
+type worktreeEntry struct {
+	path     string
+	head     string
+	branch   string
+	bare     bool
+	detached bool
+	locked   bool
+	prunable bool
+}
+
+func (w *worktreeEntry) toObject() host.OrderedObject {
+	return host.OrderedObject{
+		{Key: "path", Value: w.path},
+		{Key: "head", Value: w.head},
+		{Key: "branch", Value: w.branch},
+		{Key: "bare", Value: w.bare},
+		{Key: "detached", Value: w.detached},
+		{Key: "locked", Value: w.locked},
+		{Key: "prunable", Value: w.prunable},
+	}
+}
+
+func parseWorktreePorcelain(out string) []any {
+	entries := make([]any, 0)
+	var cur worktreeEntry
+	flush := func() {
+		if cur.path != "" {
+			entries = append(entries, cur.toObject())
+		}
+		cur = worktreeEntry{}
+	}
+	normalized := strings.ReplaceAll(out, "\r\n", "\n")
+	for _, raw := range strings.Split(normalized, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, "worktree ") {
+			flush()
+			cur.path = strings.TrimPrefix(line, "worktree ")
+			continue
+		}
+		applyWorktreeLine(&cur, line)
+	}
+	flush()
+	return entries
+}
+
+func applyWorktreeLine(cur *worktreeEntry, line string) {
+	switch {
+	case strings.HasPrefix(line, "HEAD "):
+		cur.head = strings.TrimPrefix(line, "HEAD ")
+	case strings.HasPrefix(line, "branch "):
+		cur.branch = strings.TrimPrefix(strings.TrimPrefix(line, "branch "), "refs/heads/")
+	case line == "bare":
+		cur.bare = true
+	case line == "detached":
+		cur.detached = true
+	case line == "locked" || strings.HasPrefix(line, "locked "):
+		cur.locked = true
+	case line == "prunable" || strings.HasPrefix(line, "prunable "):
+		cur.prunable = true
+	}
+}
+
+type changedFileItem struct {
+	status string
+	path   string
+}
+
+// lib.git.changedFiles(dir = ".", opts?)
+// opts: { staged?, cached?, ref?, base? }
+func (r *Runtime) opGitChangedFiles(v *vm.VM, args []value.Value) (value.Value, error) {
+	dir, opts, err := r.parseGitDirOpts(v, args)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	runner, resolved, err := r.resolveGitDir(v, dir)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	staged := optAnyBool(opts, "staged", "cached")
+	ref, err := validateGitRefOpt(v, opts, "lib.git.changedFiles")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	gitArgs, diffMode := buildChangedFilesArgs(staged, ref)
+	stdout, stderr, runErr := runner.RunGit(context.Background(), resolved, gitArgs)
+	if runErr != nil {
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("git %s failed: %s", gitArgs[0], gitErrMsg(stderr, runErr)))
+	}
+	files, truncated := parseChangedFilesOutput(stdout, diffMode, r.cfg.MaxFiles)
+	return r.toValue(v, host.OrderedObject{
+		{Key: "files", Value: files},
+		{Key: "truncated", Value: truncated},
+	})
+}
+
+func buildChangedFilesArgs(staged bool, ref string) ([]string, bool) {
+	if !staged && ref == "" {
+		return []string{"status", "--porcelain"}, false
+	}
+	args := []string{"diff", "--no-ext-diff", "--name-status"}
+	if staged {
+		args = append(args, "--cached")
+	}
+	if ref != "" {
+		args = append(args, ref)
+	}
+	return args, true
+}
+
+func parseChangedFilesOutput(stdout string, diffMode bool, maxFiles int) ([]any, bool) {
+	seen := make(map[string]bool)
+	items := make([]changedFileItem, 0)
+	for _, line := range splitLines(stdout) {
+		item, ok := parseChangedFileLine(line, diffMode)
+		if !ok || seen[item.path] {
+			continue
+		}
+		seen[item.path] = true
+		items = append(items, item)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].path < items[j].path })
+	truncated := false
+	if maxFiles > 0 && len(items) > maxFiles {
+		items = items[:maxFiles]
+		truncated = true
+	}
+	vals := make([]any, len(items))
+	for i, it := range items {
+		vals[i] = host.OrderedObject{
+			{Key: "status", Value: it.status},
+			{Key: "path", Value: it.path},
+		}
+	}
+	return vals, truncated
+}
+
+func parseChangedFileLine(line string, diffMode bool) (changedFileItem, bool) {
+	if diffMode {
+		return parseDiffNameStatusLine(line)
+	}
+	return parseStatusPorcelainLine(line)
+}
+
+func parseDiffNameStatusLine(line string) (changedFileItem, bool) {
+	if line == "" {
+		return changedFileItem{}, false
+	}
+	parts := strings.Split(line, "\t")
+	if len(parts) >= 2 {
+		status := strings.TrimSpace(parts[0])
+		path := unquoteGitPath(parts[len(parts)-1])
+		return changedFileItem{status: status, path: path}, path != ""
+	}
+	return changedFileItem{status: "M", path: unquoteGitPath(line)}, true
+}
+
+func parseStatusPorcelainLine(line string) (changedFileItem, bool) {
+	if len(line) < 4 {
+		return changedFileItem{}, false
+	}
+	status := strings.TrimSpace(line[:2])
+	p := line[3:]
+	if p == "" {
+		return changedFileItem{}, false
+	}
+	if idx := strings.Index(p, " -> "); idx >= 0 {
+		p = p[idx+4:]
+	}
+	return changedFileItem{status: status, path: unquoteGitPath(p)}, true
 }

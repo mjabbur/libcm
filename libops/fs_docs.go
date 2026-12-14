@@ -339,12 +339,9 @@ func (r *Runtime) globFiles(patternOrDir, cwd string, maxDepth, limit int) ([]st
 	var globPat string
 	if hasGlobMeta(patternOrDir) {
 		searchRoot = baseDir
-		globPat = filepath.ToSlash(patternOrDir)
-		// Reject explicit traversal in glob patterns fail-closed.
-		for _, seg := range strings.Split(globPat, "/") {
-			if seg == ".." {
-				return nil, fmt.Errorf("%w: glob pattern %q contains '..'", ErrSandboxEscape, patternOrDir)
-			}
+		globPat, err = r.validateGlobPattern(patternOrDir, cwd, baseDir)
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		target := patternOrDir
@@ -382,13 +379,10 @@ func (r *Runtime) globFiles(patternOrDir, cwd string, maxDepth, limit int) ([]st
 		relSlash := filepath.ToSlash(relFromBase)
 		depth := strings.Count(relSlash, "/") + 1
 
-		// Check symlinks so escaping symlinks are never traversed or returned.
+		// WalkDir does not follow symlinks. Escaping links outside a
+		// pattern's static, resolved prefix are harmless and skipped.
 		if d.Type()&os.ModeSymlink != 0 {
-			real, serr := filepath.EvalSymlinks(path)
-			if serr != nil || !isWithinRoot(r.resolvedRoot, filepath.Clean(real)) {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
+			if _, serr := r.resolvePath(path); serr != nil {
 				return nil
 			}
 		}

@@ -48,6 +48,9 @@ func (r *Runtime) bindRipwireHelpers(v *vm.VM, libObj value.Value) error {
 		{"blast", r.opRWBlast},
 		{"check", r.opRWCheck},
 		{"open", r.opRWOpen},
+		{"inspect", r.opRWInspect},
+		{"connect", r.opRWConnect},
+		{"multiCheck", r.opRWMultiCheck},
 	}
 	for _, m := range methods {
 		if err := setHostMethod(v, rwObj, m.name, m.fn); err != nil {
@@ -506,4 +509,203 @@ func (r *Runtime) opRWOpen(v *vm.VM, args []value.Value) (value.Value, error) {
 		{Key: "located", Value: located},
 		{Key: "slices", Value: slices},
 	})
+}
+
+func validateRipwireToken(kind, s string) error {
+	if strings.TrimSpace(s) == "" {
+		return fmt.Errorf("%s must not be empty", kind)
+	}
+	if strings.ContainsRune(s, 0) {
+		return fmt.Errorf("%s contains NUL byte", kind)
+	}
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("%s must not start with '-'", kind)
+	}
+	return nil
+}
+
+// lib.rw.inspect(symbol, dir?, opts?)
+func (r *Runtime) opRWInspect(v *vm.VM, args []value.Value) (value.Value, error) {
+	if len(args) < 1 || !args[0].IsString() {
+		return value.Undefined(), v.ThrowTypeError("lib.rw.inspect(symbol, dir?, opts?) requires a symbol string")
+	}
+	symbol := v.Arena().ReadString(args[0].RefOffset())
+	if err := validateRipwireToken("symbol", symbol); err != nil {
+		return value.Undefined(), v.ThrowTypeError(err.Error())
+	}
+	dir := "."
+	if len(args) >= 2 && args[1].IsString() {
+		dir = v.Arena().ReadString(args[1].RefOffset())
+	}
+	runner, err := r.requireRipwire()
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	stdout, stderr, runErr := runner.RunRipwire(context.Background(), resolved, []string{"--expand=" + symbol})
+	if runErr != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("ripwire inspect failed: %s", msg))
+	}
+	return r.toValue(v, host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolved)},
+		{Key: "symbol", Value: symbol},
+		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
+	})
+}
+
+// lib.rw.connect(symbols, dir?, opts?) or lib.rw.connect(a, b, dir?, opts?)
+func (r *Runtime) opRWConnect(v *vm.VM, args []value.Value) (value.Value, error) {
+	if len(args) < 1 {
+		return value.Undefined(), v.ThrowTypeError("lib.rw.connect requires symbols")
+	}
+	symbols, dir, err := parseConnectArgs(v, args)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	runner, err := r.requireRipwire()
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	stdout, stderr, runErr := runner.RunRipwire(context.Background(), resolved, []string{"--connect=" + strings.Join(symbols, ",")})
+	if runErr != nil {
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("ripwire connect failed: %s", ripwireErrMsg(stderr, runErr)))
+	}
+	symsAny := make([]any, len(symbols))
+	for i, s := range symbols {
+		symsAny[i] = s
+	}
+	return r.toValue(v, host.OrderedObject{
+		{Key: "symbols", Value: symsAny},
+		{Key: "path", Value: r.relSlash(resolved)},
+		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
+	})
+}
+
+func parseConnectArgs(v *vm.VM, args []value.Value) ([]string, string, error) {
+	if elems, ok := jsArrayElems(v, args[0]); ok {
+		return parseConnectArrayArgs(v, elems, args[1:])
+	}
+	if len(args) < 2 || !args[0].IsString() || !args[1].IsString() {
+		return nil, "", v.ThrowTypeError("lib.rw.connect requires a symbol array (2..16) or (a, b, dir?, opts?)")
+	}
+	a := v.Arena().ReadString(args[0].RefOffset())
+	b := v.Arena().ReadString(args[1].RefOffset())
+	if err := validateConnectSymbols([]string{a, b}); err != nil {
+		return nil, "", v.ThrowTypeError(err.Error())
+	}
+	dir := "."
+	if len(args) >= 3 && args[2].IsString() {
+		dir = v.Arena().ReadString(args[2].RefOffset())
+	}
+	return []string{a, b}, dir, nil
+}
+
+func parseConnectArrayArgs(v *vm.VM, elems, rest []value.Value) ([]string, string, error) {
+	if len(elems) < 2 || len(elems) > 16 {
+		return nil, "", v.ThrowTypeError("lib.rw.connect(symbols) requires 2 to 16 symbol names")
+	}
+	symbols := make([]string, len(elems))
+	for i, el := range elems {
+		if !el.IsString() {
+			return nil, "", v.ThrowTypeError("lib.rw.connect symbols must be strings")
+		}
+		symbols[i] = v.Arena().ReadString(el.RefOffset())
+	}
+	if err := validateConnectSymbols(symbols); err != nil {
+		return nil, "", v.ThrowTypeError(err.Error())
+	}
+	dir := "."
+	if len(rest) >= 1 && rest[0].IsString() {
+		dir = v.Arena().ReadString(rest[0].RefOffset())
+	}
+	return symbols, dir, nil
+}
+
+func validateConnectSymbols(symbols []string) error {
+	for _, s := range symbols {
+		if err := validateRipwireToken("symbol", s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ripwireErrMsg(stderr string, err error) string {
+	if msg := strings.TrimSpace(stderr); msg != "" {
+		return msg
+	}
+	return err.Error()
+}
+
+// lib.rw.multiCheck(dirs, opts?)
+func (r *Runtime) opRWMultiCheck(v *vm.VM, args []value.Value) (value.Value, error) {
+	if len(args) < 1 {
+		return value.Undefined(), v.ThrowTypeError("lib.rw.multiCheck(dirs[], opts?) requires an array of directories")
+	}
+	elems, ok := jsArrayElems(v, args[0])
+	if !ok {
+		return value.Undefined(), v.ThrowTypeError("lib.rw.multiCheck(dirs[], opts?) requires an array of directories")
+	}
+	runner, err := r.requireRipwire()
+	if err != nil {
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
+	resolvedDirs, err := r.resolveMultiCheckDirs(v, elems)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	results := make([]any, 0, len(resolvedDirs))
+	for _, resolved := range resolvedDirs {
+		results = append(results, r.runMultiCheckItem(runner, resolved))
+	}
+	return r.toValue(v, results)
+}
+
+func (r *Runtime) resolveMultiCheckDirs(v *vm.VM, elems []value.Value) ([]string, error) {
+	// Resolve every directory first so a sandbox escape anywhere in the batch
+	// fails the entire call closed, even beyond the MaxFiles cap.
+	resolvedDirs := make([]string, 0, len(elems))
+	for _, el := range elems {
+		if !el.IsString() {
+			return nil, v.ThrowTypeError("lib.rw.multiCheck directories must be strings")
+		}
+		dir := v.Arena().ReadString(el.RefOffset())
+		resolved, err := r.resolvePath(dir)
+		if err != nil {
+			return nil, v.ThrowError(err.Error())
+		}
+		resolvedDirs = append(resolvedDirs, resolved)
+	}
+	if len(resolvedDirs) > r.cfg.MaxFiles {
+		resolvedDirs = resolvedDirs[:r.cfg.MaxFiles]
+	}
+	return resolvedDirs, nil
+}
+
+func (r *Runtime) runMultiCheckItem(runner RipwireRunner, resolved string) host.OrderedObject {
+	stdout, stderr, runErr := runner.RunRipwire(context.Background(), resolved, []string{"--quality-delta"})
+	cleaned := r.clampOutput(stripRipwireLegend(stdout))
+	if cleaned == "" && stderr != "" {
+		cleaned = r.clampOutput(strings.TrimSpace(stderr))
+	}
+	item := host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolved)},
+		{Key: "ok", Value: runErr == nil},
+		{Key: "output", Value: cleaned},
+	}
+	if runErr != nil {
+		item = append(item, host.KV{Key: "error", Value: ripwireErrMsg(stderr, runErr)})
+	}
+	return item
 }

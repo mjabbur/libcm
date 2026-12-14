@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/mjabbur/libcm"
@@ -81,6 +82,11 @@ type Config struct {
 
 	// RipwireRunner optionally overrides ripwire execution (e.g., for deterministic testing).
 	RipwireRunner RipwireRunner
+
+	// AllowWrite gates all disk-mutating operations (default false = fail-closed).
+	// When false, batchReplace stages changes in memory only and CommitStaged /
+	// batchReplace({apply:true}) return ErrDisabled without touching any file.
+	AllowWrite bool
 }
 
 // DefaultConfig returns a conservative default Config with external subprocess runners disabled.
@@ -102,6 +108,11 @@ type Runtime struct {
 	resolvedRoot  string
 	gitRunner     GitRunner
 	ripwireRunner RipwireRunner
+
+	// Stage state for in-memory staged writes (guarded by stageMu).
+	stageMu     sync.Mutex
+	staged      map[string]*stagedEntry
+	stageRename func(oldPath, newPath string) error
 }
 
 // Config returns a copy of the normalized Config.
@@ -176,6 +187,7 @@ func Bind(v *vm.VM, cfg Config) (*Runtime, error) {
 	if err := rt.bindRipwireHelpers(v, libObj); err != nil {
 		return nil, err
 	}
+	rt.initStaged()
 
 	if err := v.SetGlobal("lib", libObj); err != nil {
 		return nil, err

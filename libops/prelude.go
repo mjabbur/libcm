@@ -8,6 +8,11 @@ const jsPrelude = `
 (function () {
 	const __groupByKey = lib.__groupByKey;
 	const __dedupeKey = lib.__dedupeKey;
+	const __scanFiles = lib.scanFiles;
+	const __scanFilesList = lib.__scanFilesList;
+	const __scanFileText = lib.__scanFileText;
+	delete lib.__scanFilesList;
+	delete lib.__scanFileText;
 
 	function isThenable(v) {
 		return v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function";
@@ -152,6 +157,36 @@ const jsPrelude = `
 			return out;
 		}
 		return __dedupeKey(items, fnOrKey);
+	};
+
+	lib.scanFiles = function scanFiles(patternOrPaths, fnOrOpts, maybeOpts) {
+		if (typeof fnOrOpts !== "function") {
+			return __scanFiles(patternOrPaths, fnOrOpts);
+		}
+		const opts = (maybeOpts && typeof maybeOpts === "object") ? maybeOpts : {};
+		const listed = __scanFilesList(patternOrPaths, opts);
+		const paths = listed.paths;
+		const maxBytes = listed.maxBytes;
+		const results = [];
+		let scanned = 0;
+		for (let i = 0; i < paths.length; i++) {
+			const file = paths[i];
+			const src = __scanFileText(file, maxBytes);
+			if (src === null) {
+				continue;
+			}
+			scanned++;
+			const val = fnOrOpts(src, file);
+			if (val !== null && val !== undefined) {
+				results.push(val);
+			}
+		}
+		return {
+			scanned: scanned,
+			matched: results.length,
+			truncated: listed.truncated,
+			results: results
+		};
 	};
 })();
 `
