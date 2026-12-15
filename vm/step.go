@@ -234,11 +234,25 @@ func (vm *VM) RejectHostCallError(callID uint32, err error) error {
 	if err != nil {
 		msg = err.Error()
 	}
-	errObj, allocErr := vm.newErrorObject("Error", msg)
-	if allocErr != nil {
-		return allocErr
+	return vm.RejectHostCallTypedError(callID, "Error", msg)
+}
+
+// RejectHostCallTypedError rejects the Promise associated with callID with a JS
+// error of the named constructor (e.g. "RangeError", "TypeError", "Error").
+func (vm *VM) RejectHostCallTypedError(callID uint32, errName, msg string) error {
+	call, ok := vm.takePendingHostCall(callID)
+	if !ok {
+		return fmt.Errorf("libcm: unknown pending host call ID %d", callID)
 	}
-	return vm.RejectHostCall(callID, errObj)
+	if errName == "" {
+		errName = "Error"
+	}
+	errObj, err := vm.newErrorObject(errName, msg)
+	if err != nil {
+		return err
+	}
+	vm.rejectPromise(call.PromiseID, errObj)
+	return nil
 }
 
 // ---- Step-Based Execution & Deadlock Detection ----

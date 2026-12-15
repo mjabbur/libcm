@@ -115,6 +115,7 @@ type ToolSpec struct {
 // EnvConfig configures the agent script environment bound onto a VM.
 type EnvConfig struct {
 	MaxOutputBytes int
+	MaxOutputItems int
 	MaxLogEntries  int
 	MaxLogBytes    int
 	Limits         ConvertLimits
@@ -127,10 +128,13 @@ type AgentEnv struct {
 	vm             *vm.VM
 	limits         ConvertLimits
 	maxOutputBytes int
+	maxOutputItems int
 	maxLogEntries  int
 	maxLogBytes    int
 	outputBytes    int
+	outputItems    int
 	logBytes       int
+	logEntries     int
 	outputs        []OutputItem
 	logs           []LogEntry
 	store          Store
@@ -150,12 +154,35 @@ func (e *AgentEnv) Logs() []LogEntry {
 	return out
 }
 
-// ResetOutputs clears accumulated outputs and logs (preserving Store state).
+func drainSlice[T any](s *[]T) []T {
+	if len(*s) == 0 {
+		return nil
+	}
+	out := append([]T(nil), *s...)
+	clear(*s)
+	*s = (*s)[:0]
+	return out
+}
+
+// DrainOutputs returns pending text/image output items and clears the pending
+// slice WITHOUT resetting cumulative per-run outputBytes/outputItems counters.
+func (e *AgentEnv) DrainOutputs() []OutputItem { return drainSlice(&e.outputs) }
+
+// DrainLogs returns pending structured console log entries and clears the
+// pending slice WITHOUT resetting cumulative per-run logBytes/logEntries counters.
+func (e *AgentEnv) DrainLogs() []LogEntry { return drainSlice(&e.logs) }
+
+// ResetOutputs clears accumulated outputs, logs, and cumulative per-run counters
+// (preserving Store state).
 func (e *AgentEnv) ResetOutputs() {
+	clear(e.outputs)
 	e.outputs = e.outputs[:0]
+	clear(e.logs)
 	e.logs = e.logs[:0]
 	e.outputBytes = 0
+	e.outputItems = 0
 	e.logBytes = 0
+	e.logEntries = 0
 }
 
 // Store returns the backing KV Store.
@@ -189,9 +216,21 @@ func (e *AgentEnv) DecodePendingCallArgs(callID uint32) ([]any, error) {
 }
 
 // ResolveToolCall converts goVal to an arena Value and resolves the pending host call.
+// If conversion fails due to a payload limit (ErrLimitExceeded) or unsupported type/cycle
+// (ErrType), the pending Promise is rejected with a catchable JS RangeError or TypeError
+// instead of failing the host step loop.
 func (e *AgentEnv) ResolveToolCall(callID uint32, goVal any) error {
 	val, err := GoToValue(e.vm, goVal, e.limits)
 	if err != nil {
+		if errors.Is(err, libcm.ErrOutOfMemory) || errors.Is(err, libcm.ErrOutOfFuel) {
+			return err
+		}
+		if errors.Is(err, ErrLimitExceeded) {
+			return e.vm.RejectHostCallTypedError(callID, "RangeError", err.Error())
+		}
+		if errors.Is(err, ErrType) {
+			return e.vm.RejectHostCallTypedError(callID, "TypeError", err.Error())
+		}
 		return err
 	}
 	return e.vm.ResolveHostCall(callID, val)
@@ -234,6 +273,10 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 	if maxOut <= 0 {
 		maxOut = 256 * 1024
 	}
+	maxOutItems := cfg.MaxOutputItems
+	if maxOutItems <= 0 {
+		maxOutItems = 100_000
+	}
 	maxLogEntries := cfg.MaxLogEntries
 	if maxLogEntries <= 0 {
 		maxLogEntries = 1000
@@ -250,6 +293,7 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 		vm:             v,
 		limits:         normalizeLimits(cfg.Limits),
 		maxOutputBytes: maxOut,
+		maxOutputItems: maxOutItems,
 		maxLogEntries:  maxLogEntries,
 		maxLogBytes:    maxLogBytes,
 		store:          st,
@@ -261,9 +305,13 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 		if len(args) > 0 {
 			s = v.ToString(args[0])
 		}
+		if env.outputItems >= env.maxOutputItems {
+			return value.Undefined(), v.ThrowRangeError(fmt.Sprintf("text() output exceeds MaxOutputItems (%d)", env.maxOutputItems))
+		}
 		if env.outputBytes+len(s) > env.maxOutputBytes {
 			return value.Undefined(), v.ThrowRangeError(fmt.Sprintf("text() output exceeds MaxOutputBytes (%d)", env.maxOutputBytes))
 		}
+		env.outputItems++
 		env.outputBytes += len(s)
 		env.outputs = append(env.outputs, OutputItem{
 			Kind: "text",
@@ -283,9 +331,13 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 		if err != nil {
 			return value.Undefined(), v.ThrowTypeError(err.Error())
 		}
+		if env.outputItems >= env.maxOutputItems {
+			return value.Undefined(), v.ThrowRangeError(fmt.Sprintf("image() output exceeds MaxOutputItems (%d)", env.maxOutputItems))
+		}
 		if env.outputBytes+len(b64)+len(mime) > env.maxOutputBytes {
 			return value.Undefined(), v.ThrowRangeError(fmt.Sprintf("image() output exceeds MaxOutputBytes (%d)", env.maxOutputBytes))
 		}
+		env.outputItems++
 		env.outputBytes += len(b64) + len(mime)
 		env.outputs = append(env.outputs, OutputItem{
 			Kind:     "image",
@@ -307,7 +359,7 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 	for _, lvl := range []string{"log", "info", "warn", "error", "debug"} {
 		level := lvl
 		fnVal, err := v.NewHostFunc(level, func(v *vm.VM, args []value.Value) (value.Value, error) {
-			if len(env.logs) >= env.maxLogEntries {
+			if env.logEntries >= env.maxLogEntries {
 				return value.Undefined(), nil
 			}
 			parts := make([]string, len(args))
@@ -322,6 +374,7 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 				}
 				msg = msg[:remain]
 			}
+			env.logEntries++
 			env.logBytes += len(msg)
 			env.logs = append(env.logs, LogEntry{Level: level, Message: msg})
 			return value.Undefined(), nil

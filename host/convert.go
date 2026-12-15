@@ -405,6 +405,10 @@ func valueToGoRec(v *vm.VM, val value.Value, depth int, st *convState, ordered b
 			return nil, err
 		}
 		n := a.ArrayLen(off)
+		remainNodes := st.limits.MaxNodes - st.nodes
+		if remainNodes < 0 || uint64(n) > uint64(remainNodes) {
+			return nil, fmt.Errorf("%w: array length %d exceeds MaxNodes (%d)", ErrLimitExceeded, n, st.limits.MaxNodes)
+		}
 		out := make([]any, n)
 		for i := uint32(0); i < n; i++ {
 			ev, err := valueToGoRec(v, a.ArrayGet(off, i), depth+1, st, ordered)

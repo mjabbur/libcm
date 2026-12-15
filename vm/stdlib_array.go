@@ -653,7 +653,7 @@ func (vm *VM) prepareArrayIter(thisVal *value.Value, args []value.Value, method 
 	return n, isArr, cb, cbThis, nil
 }
 
-func (vm *VM) forEachArrayLike(thisVal *value.Value, isArr bool, n int64, skipHoles bool, fn func(idx int64, el value.Value) (bool, error)) error {
+func (vm *VM) forEachArrayLike(thisVal *value.Value, isArr bool, n int64, skipHoles bool, fn func(idx int64, el *value.Value) (bool, error)) error {
 	for i := int64(0); i < n; i++ {
 		if skipHoles && n-i > sparseSkipThreshold {
 			nextIdx, found, canSkip := vm.nextSparseIndex(*thisVal, i, n)
@@ -681,7 +681,7 @@ func (vm *VM) forEachArrayLike(thisVal *value.Value, isArr bool, n int64, skipHo
 			return err
 		}
 		uEl := vm.pinVal(&el)
-		cont, err := fn(i, el)
+		cont, err := fn(i, &el)
 		uEl()
 		if err != nil {
 			return err
@@ -2089,8 +2089,8 @@ func (vm *VM) initArrayStdlib() error {
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el value.Value) (bool, error) {
-			_, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
+			_, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			return err == nil, err
 		}); err != nil {
 			return value.Undefined(), err
@@ -2121,8 +2121,8 @@ func (vm *VM) initArrayStdlib() error {
 		}
 		uR := vm.pinVal(&resVal)
 		defer uR()
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el value.Value) (bool, error) {
-			mapped, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
+			mapped, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}
@@ -2160,13 +2160,13 @@ func (vm *VM) initArrayStdlib() error {
 		uR := vm.pinVal(&resVal)
 		defer uR()
 		var outIdx int64
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el value.Value) (bool, error) {
-			keep, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
+			keep, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}
 			if vm.isTruthy(keep) {
-				if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, el); err != nil {
+				if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, *el); err != nil {
 					return false, err
 				}
 				outIdx++
@@ -2210,13 +2210,13 @@ func (vm *VM) initArrayStdlib() error {
 		found := value.Undefined()
 		uF := vm.pinVal(&found)
 		defer uF()
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, false, func(i int64, el value.Value) (bool, error) {
-			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, false, func(i int64, el *value.Value) (bool, error) {
+			ok, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}
 			if vm.isTruthy(ok) {
-				found = el
+				found = *el
 				return false, nil
 			}
 			return true, nil
@@ -2244,8 +2244,8 @@ func (vm *VM) initArrayStdlib() error {
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
 		foundIdx := value.Int32(-1)
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, false, func(i int64, el value.Value) (bool, error) {
-			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, false, func(i int64, el *value.Value) (bool, error) {
+			ok, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}
@@ -2278,8 +2278,8 @@ func (vm *VM) initArrayStdlib() error {
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
 		matched := false
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el value.Value) (bool, error) {
-			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
+			ok, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}
@@ -2312,8 +2312,8 @@ func (vm *VM) initArrayStdlib() error {
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
 		all := true
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el value.Value) (bool, error) {
-			ok, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
+			ok, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}
@@ -2453,8 +2453,8 @@ func (vm *VM) initArrayStdlib() error {
 		uR := vm.pinVal(&resVal)
 		defer uR()
 		var outIdx int64
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el value.Value) (bool, error) {
-			mapped, err := vm.callValue(cb, cbThis, []value.Value{el, value.NumberOrInt32(float64(i)), thisVal})
+		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
+			mapped, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			if err != nil {
 				return false, err
 			}

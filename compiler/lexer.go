@@ -726,6 +726,23 @@ func (l *Lexer) finishNumber(start, pos int, line, col uint32, lineTerm bool) (T
 
 func (l *Lexer) scanString(pos int, line, col uint32, lineTerm bool) (Token, error) {
 	quote := l.advance()
+	start := l.state.pos
+	rest := l.src[start:]
+	if endRel := strings.IndexByte(rest, quote); endRel >= 0 {
+		seg := rest[:endRel]
+		if strings.IndexByte(seg, '\\') < 0 && strings.IndexByte(seg, '\n') < 0 && strings.IndexByte(seg, '\r') < 0 {
+			l.state.pos = start + endRel + 1
+			l.state.col += uint32(endRel + 1)
+			return Token{
+				Kind:                 TokString,
+				Lit:                  seg,
+				Pos:                  pos,
+				Line:                 line,
+				Col:                  col,
+				LineTerminatorBefore: lineTerm,
+			}, nil
+		}
+	}
 	var sb strings.Builder
 	for l.state.pos < len(l.src) {
 		ch := l.peek()

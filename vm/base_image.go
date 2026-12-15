@@ -97,7 +97,17 @@ func (vm *VM) applyBaseImageFields(img *BaseImage, cfg libcm.Config) {
 	vm.fuelUsed = 0
 	vm.fuelLimit = cfg.FuelLimit
 	vm.nowFn = defaultNowFn
-	vm.natives = img.natives[:len(img.natives):len(img.natives)]
+	nBase := len(img.natives)
+	needCap := nBase + 32
+	if cap(vm.natives) < needCap {
+		vm.natives = make([]nativeEntry, nBase, needCap)
+	} else {
+		if len(vm.natives) > nBase {
+			clear(vm.natives[nBase:])
+		}
+		vm.natives = vm.natives[:nBase]
+	}
+	copy(vm.natives, img.natives)
 	vm.atoms = img.atoms
 	vm.moduleResolver = cfg.ModuleResolver
 	vm.topPromiseID = -1
