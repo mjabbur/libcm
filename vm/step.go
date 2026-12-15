@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -20,6 +21,7 @@ const (
 	StatusIdle        // paused waiting on >= 1 pending async host calls
 	StatusOutOfFuel
 	StatusOutOfMemory
+	StatusInterrupted
 )
 
 func (s Status) String() string {
@@ -36,6 +38,8 @@ func (s Status) String() string {
 		return "OutOfFuel"
 	case StatusOutOfMemory:
 		return "OutOfMemory"
+	case StatusInterrupted:
+		return "Interrupted"
 	default:
 		return fmt.Sprintf("Status(%d)", uint8(s))
 	}
@@ -289,9 +293,304 @@ func (vm *VM) Start(src string, opts compiler.CompileOptions) error {
 	return nil
 }
 
+// StartCompiled prepares execution of a pre-compiled unit without re-parsing.
+// The same *compiler.CompiledUnit may be reused across fresh VMs and ResetFromBase VMs.
+// Call Step() to advance execution until StatusDone, StatusIdle, StatusOutOfFuel,
+// StatusOutOfMemory, or StatusInterrupted.
+func (vm *VM) StartCompiled(unit *compiler.CompiledUnit) error {
+	if unit == nil {
+		return fmt.Errorf("libcm: nil compiled unit")
+	}
+	vm.lastSrc = ""
+	vm.scriptHashValid = false
+	vm.scriptMode = unit.Mode
+	vm.hasScript = true
+	return vm.startUnit(unit)
+}
+
 func (vm *VM) startUnit(unit *compiler.CompiledUnit) error {
 	_, _, err := vm.startUnitCached(cachedUnit{unit: unit})
 	return err
+}
+
+const (
+	maxBoundChainDepth = 256
+	maxBoundCallArgs   = 65536
+)
+
+type boundArgSeg struct {
+	arrOff uint32
+	length uint32
+}
+
+// unwrapBoundCall resolves nested bound function chains in O(N) without
+// allocating on the arena, enforcing call-depth and total-argument budgets.
+func (vm *VM) unwrapBoundCall(fn, thisVal value.Value, args []value.Value) (value.Value, value.Value, []value.Value, error) {
+	maxDepth := int(vm.cfg.MaxCallDepth)
+	if maxDepth <= 0 {
+		maxDepth = maxBoundChainDepth
+	}
+	totalArgs := len(args)
+	if totalArgs > maxBoundCallArgs {
+		errObj, err := vm.newErrorObject("RangeError", "Too many arguments passed to bound function")
+		if err != nil {
+			return value.Undefined(), value.Undefined(), nil, err
+		}
+		return value.Undefined(), value.Undefined(), nil, vm.makeRuntimeError(errObj)
+	}
+
+	var boundSegs []boundArgSeg
+	depth := 0
+	for fn.IsObject() {
+		off := fn.RefOffset()
+		if vm.arena.CellKindOf(off) != arena.KindObject || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) == 0 {
+			break
+		}
+		target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget)
+		if !hasBound {
+			break
+		}
+		depth++
+		if depth > maxDepth {
+			errObj, err := vm.newErrorObject("RangeError", "Maximum call stack size exceeded")
+			if err != nil {
+				return value.Undefined(), value.Undefined(), nil, err
+			}
+			return value.Undefined(), value.Undefined(), nil, vm.makeRuntimeError(errObj)
+		}
+		bThis, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundThis)
+		bArgsVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundArgs)
+		if bArgsVal.IsObject() && vm.arena.CellKindOf(bArgsVal.RefOffset()) == arena.KindArray {
+			arrOff := bArgsVal.RefOffset()
+			bn := vm.arena.ArrayLen(arrOff)
+			if bn > 0 {
+				if int(bn) > maxBoundCallArgs-totalArgs {
+					errObj, err := vm.newErrorObject("RangeError", "Too many arguments passed to bound function")
+					if err != nil {
+						return value.Undefined(), value.Undefined(), nil, err
+					}
+					return value.Undefined(), value.Undefined(), nil, vm.makeRuntimeError(errObj)
+				}
+				totalArgs += int(bn)
+				boundSegs = append(boundSegs, boundArgSeg{arrOff: arrOff, length: bn})
+			}
+		}
+		fn = target
+		thisVal = bThis
+	}
+
+	var callArgs []value.Value
+	if totalArgs > 0 {
+		callArgs = make([]value.Value, 0, totalArgs)
+		for i := len(boundSegs) - 1; i >= 0; i-- {
+			seg := boundSegs[i]
+			for j := uint32(0); j < seg.length; j++ {
+				callArgs = append(callArgs, vm.arena.ArrayGet(seg.arrOff, j))
+			}
+		}
+		callArgs = append(callArgs, args...)
+	}
+	return fn, thisVal, callArgs, nil
+}
+
+// StartCall prepares a top-level call to callable fn with receiver thisVal and args,
+// so the host can drive execution via Step() (including async functions, Promises,
+// microtasks, and RegisterAsyncHostFunc).
+func (vm *VM) StartCall(fn, thisVal value.Value, args ...value.Value) error {
+	vm.status = StatusReady
+	vm.frames = vm.frames[:0]
+	vm.stack = vm.stack[:0]
+	vm.localsBuf = vm.localsBuf[:0]
+	vm.tryStack = vm.tryStack[:0]
+	vm.pending = vm.pending[:0]
+	vm.resetMicrotasks()
+	vm.pendingHostCalls = vm.pendingHostCalls[:0]
+	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
+	vm.topPromiseID = -1
+	vm.lastResult = value.Undefined()
+	vm.exited = false
+	vm.exitCode = 0
+
+	var err error
+	fn, thisVal, callArgs, err := vm.unwrapBoundCall(fn, thisVal, args)
+	if err != nil {
+		return err
+	}
+
+	uFn := vm.pinVal(&fn)
+	defer uFn()
+	uThis := vm.pinVal(&thisVal)
+	defer uThis()
+	if len(callArgs) > 0 {
+		savedVals := len(vm.pinnedVals)
+		for i := range callArgs {
+			vm.pinnedVals = append(vm.pinnedVals, &callArgs[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
+	}
+
+	if !fn.IsObject() {
+		errObj, err := vm.newErrorObject("TypeError", fmt.Sprintf("%s is not a function", vm.toStringNoAlloc(fn)))
+		if err != nil {
+			return err
+		}
+		return vm.makeRuntimeError(errObj)
+	}
+
+	off := fn.RefOffset()
+	kind := vm.arena.CellKindOf(off)
+	if kind == arena.KindClosure {
+		tmplOff, _, _ := vm.arena.ClosureHandles(off)
+		protoID := vm.arena.CellFlagsOf(tmplOff)
+		proto := vm.protos[protoID]
+		if proto.IsClassCtor {
+			name := proto.Name
+			if name == "" {
+				name = "<anonymous>"
+			}
+			errObj, err := vm.newErrorObject("TypeError", fmt.Sprintf("Class constructor %s cannot be invoked without 'new'", name))
+			if err != nil {
+				return err
+			}
+			return vm.makeRuntimeError(errObj)
+		}
+		_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+		protoBaseID := uint32(protoID) - proto.ProtoID
+
+		if proto.IsAsync && proto.IsGenerator {
+			res, err := vm.startAsyncGeneratorCall(proto, protoID, protoBaseID, off, constsOff, thisVal, callArgs)
+			if err != nil {
+				var sig jsThrowSignal
+				if errors.As(err, &sig) {
+					return vm.makeRuntimeError(sig.val)
+				}
+				return err
+			}
+			vm.lastResult = res
+			return nil
+		}
+		if proto.IsAsync {
+			pid, err := vm.startAsyncFrame(proto, protoID, protoBaseID, off, constsOff, thisVal, callArgs)
+			if err != nil {
+				var sig jsThrowSignal
+				if errors.As(err, &sig) {
+					return vm.makeRuntimeError(sig.val)
+				}
+				return err
+			}
+			vm.topPromiseID = pid
+			return nil
+		}
+		if proto.IsGenerator {
+			res, err := vm.startGeneratorCall(proto, protoID, protoBaseID, off, constsOff, thisVal, callArgs)
+			if err != nil {
+				var sig jsThrowSignal
+				if errors.As(err, &sig) {
+					return vm.makeRuntimeError(sig.val)
+				}
+				return err
+			}
+			vm.lastResult = res
+			return nil
+		}
+		frame, err := vm.initFrame(proto, protoBaseID, off, constsOff, thisVal, callArgs, false, value.Undefined())
+		if err != nil {
+			var sig jsThrowSignal
+			if errors.As(err, &sig) {
+				return vm.makeRuntimeError(sig.val)
+			}
+			return err
+		}
+		vm.frames = append(vm.frames, frame)
+		return nil
+	}
+
+	if kind == arena.KindProxy || (kind == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) {
+		res, err := vm.callValue(fn, thisVal, callArgs)
+		if err != nil {
+			var sig jsThrowSignal
+			if errors.As(err, &sig) {
+				return vm.makeRuntimeError(sig.val)
+			}
+			return err
+		}
+		vm.lastResult = res
+		if pid, ok := vm.getPromiseID(res); ok {
+			vm.topPromiseID = pid
+		}
+		return nil
+	}
+
+	errObj, err := vm.newErrorObject("TypeError", fmt.Sprintf("%s is not a function", vm.toStringNoAlloc(fn)))
+	if err != nil {
+		return err
+	}
+	return vm.makeRuntimeError(errObj)
+}
+
+// Call invokes callable fn with receiver thisVal and args synchronously to completion,
+// draining microtasks. If the call returns a Promise that settles synchronously or via
+// microtasks, Call unwraps and returns its fulfilled value or rejection RuntimeError.
+// If the returned Promise remains pending, Call returns the Promise value itself.
+func (vm *VM) Call(fn, thisVal value.Value, args ...value.Value) (value.Value, error) {
+	if len(vm.frames) > 0 {
+		// Re-entrant call from inside a synchronous host function: preserve outer frames.
+		uFn := vm.pinVal(&fn)
+		defer uFn()
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		var callArgs []value.Value
+		if len(args) > 0 {
+			callArgs = make([]value.Value, len(args))
+			copy(callArgs, args)
+			savedVals := len(vm.pinnedVals)
+			for i := range callArgs {
+				vm.pinnedVals = append(vm.pinnedVals, &callArgs[i])
+			}
+			defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
+		}
+		res, err := vm.callValue(fn, thisVal, callArgs)
+		if err != nil {
+			var sig jsThrowSignal
+			if errors.As(err, &sig) {
+				return value.Undefined(), vm.makeRuntimeError(sig.val)
+			}
+			return value.Undefined(), err
+		}
+		return res, nil
+	}
+
+	if err := vm.StartCall(fn, thisVal, args...); err != nil {
+		return value.Undefined(), err
+	}
+	st, val, err := vm.Step()
+	if err != nil {
+		if errors.Is(err, libcm.ErrDeadlock) && vm.topPromiseID >= 0 && int(vm.topPromiseID) < len(vm.promises) {
+			if pr := vm.promises[vm.topPromiseID]; pr != nil && pr.objOff != arena.NullOffset {
+				return value.ObjectRef(pr.objOff), nil
+			}
+		}
+		return value.Undefined(), err
+	}
+	if st == StatusIdle {
+		if vm.topPromiseID >= 0 && int(vm.topPromiseID) < len(vm.promises) {
+			if pr := vm.promises[vm.topPromiseID]; pr != nil && pr.objOff != arena.NullOffset {
+				return value.ObjectRef(pr.objOff), nil
+			}
+		}
+		return vm.lastResult, nil
+	}
+	if state, res, ok := vm.PromiseInfo(val); ok {
+		switch state {
+		case PromiseFulfilled:
+			return res, nil
+		case PromiseRejected:
+			return value.Undefined(), vm.makeRuntimeError(res)
+		default:
+			return val, nil
+		}
+	}
+	return val, nil
 }
 
 func (vm *VM) canReclaimAsyncTables() bool {
@@ -343,9 +642,6 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 		vm.scriptProtoBase = uint32(len(vm.protos))
 		return 0, false, nil
 	}
-	if unit.Filename != "" && unit.Main.ModuleID == "" {
-		setModuleIDTree(unit.Main, unit.Filename)
-	}
 
 	var protoID uint16
 	if cu.registered && int(cu.protoID) < len(vm.protos) && vm.protos[cu.protoID] == unit.Main && vm.getTemplateOff(cu.protoID) != arena.NullOffset {
@@ -362,6 +658,9 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	tmplOff := vm.getTemplateOff(protoID)
 	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
 	protoBaseID := uint32(protoID) - unit.Main.ProtoID
+	if unit.Filename != "" && unit.Main.ModuleID != unit.Filename {
+		vm.setProtoBaseModuleID(protoBaseID, unit.Filename)
+	}
 
 	if unit.Module != nil {
 		evalPID, err := vm.prepareEntryModule(unit, protoID, protoBaseID, constsOff)
@@ -403,6 +702,9 @@ func (vm *VM) Step() (st Status, val value.Value, err error) {
 	if vm.exited {
 		return StatusDone, value.Undefined(), nil
 	}
+	if vm.interrupted.Load() {
+		return StatusInterrupted, value.Undefined(), vm.interruptErr()
+	}
 
 	if len(vm.frames) > 0 {
 		res, err := vm.runLoop(0)
@@ -411,6 +713,9 @@ func (vm *VM) Step() (st Status, val value.Value, err error) {
 			if errors.As(err, &es) {
 				vm.clearActiveExecution()
 				return StatusDone, value.Undefined(), nil
+			}
+			if errors.Is(err, libcm.ErrInterrupted) {
+				return StatusInterrupted, value.Undefined(), err
 			}
 			if errors.Is(err, libcm.ErrOutOfFuel) {
 				return StatusOutOfFuel, value.Undefined(), libcm.ErrOutOfFuel
@@ -436,6 +741,9 @@ func (vm *VM) Step() (st Status, val value.Value, err error) {
 		if errors.As(err, &es) {
 			vm.clearActiveExecution()
 			return StatusDone, value.Undefined(), nil
+		}
+		if errors.Is(err, libcm.ErrInterrupted) {
+			return StatusInterrupted, value.Undefined(), err
 		}
 		if errors.Is(err, libcm.ErrOutOfFuel) {
 			return StatusOutOfFuel, value.Undefined(), libcm.ErrOutOfFuel
@@ -679,4 +987,234 @@ func (vm *VM) RegExpParts(v value.Value) (pattern, flags string, ok bool) {
 		flags = vm.arena.ReadString(flVal.RefOffset())
 	}
 	return pattern, flags, true
+}
+
+// IsArray reports whether v is a JS Array object.
+func (vm *VM) IsArray(v value.Value) bool {
+	return v.IsObject() && vm.arena.CellKindOf(v.RefOffset()) == arena.KindArray
+}
+
+func (vm *VM) objectKeysInternal(v value.Value, enumerableOnly bool, limit int, hasLimit bool) ([]string, bool) {
+	if !v.IsObject() {
+		return nil, false
+	}
+	off := v.RefOffset()
+	ck := vm.arena.CellKindOf(off)
+	if ck == arena.KindArray {
+		n := vm.arena.ArrayLen(off)
+		extra := uint64(0)
+		if !enumerableOnly {
+			extra = 1
+		}
+		totalCap := uint64(n) + extra
+		initCap := int(totalCap)
+		if hasLimit && totalCap > uint64(limit)+1 {
+			initCap = limit + 1
+		}
+		out := make([]string, 0, initCap)
+		for i := uint32(0); i < n; i++ {
+			if !vm.arena.ArrayGet(off, i).IsHole() {
+				out = append(out, strconv.FormatUint(uint64(i), 10))
+				if hasLimit && len(out) > limit {
+					return out, true
+				}
+			}
+		}
+		if !enumerableOnly {
+			out = append(out, "length")
+			if hasLimit && len(out) > limit {
+				return out, true
+			}
+		}
+		return out, false
+	}
+	if ck != arena.KindObject && ck != arena.KindClosure {
+		return nil, false
+	}
+	var atoms []uint32
+	if hasLimit && limit >= 0 {
+		if enumerableOnly {
+			atoms = vm.arena.ObjectKeysEnumerableLimited(off, limit, true)
+		} else {
+			atoms = vm.arena.ObjectKeysLimited(off, limit, true)
+		}
+	} else {
+		if enumerableOnly {
+			atoms = vm.arena.ObjectKeysEnumerable(off)
+		} else {
+			atoms = vm.arena.ObjectKeys(off)
+		}
+	}
+	initCap := len(atoms)
+	if hasLimit && initCap > limit+1 {
+		initCap = limit + 1
+	}
+	out := make([]string, 0, initCap)
+	for _, k := range atoms {
+		s := vm.arena.ReadString(k)
+		if isInternalKey(s) {
+			continue
+		}
+		out = append(out, s)
+		if hasLimit && len(out) > limit {
+			return out, true
+		}
+	}
+	return out, false
+}
+
+// ObjectKeys returns the own enumerable non-internal string property keys of v
+// in insertion order (matching Object.keys). Returns nil for non-objects.
+func (vm *VM) ObjectKeys(v value.Value) []string {
+	keys, _ := vm.objectKeysInternal(v, true, 0, false)
+	return keys
+}
+
+// ObjectKeysLimited returns the own enumerable non-internal string property keys
+// of v in insertion order, stopping enumeration as soon as len(keys) > limit and
+// reporting exceeded=true. Returns nil, false for non-objects.
+func (vm *VM) ObjectKeysLimited(v value.Value, limit int) (keys []string, exceeded bool) {
+	if limit < 0 {
+		limit = 0
+	}
+	return vm.objectKeysInternal(v, true, limit, true)
+}
+
+// ObjectOwnKeys returns all own non-internal string property keys of v
+// (including non-enumerable properties, matching Object.getOwnPropertyNames).
+// Returns nil for non-objects.
+func (vm *VM) ObjectOwnKeys(v value.Value) []string {
+	keys, _ := vm.objectKeysInternal(v, false, 0, false)
+	return keys
+}
+
+// ObjectHasOwn reports whether v has an own property named key.
+func (vm *VM) ObjectHasOwn(v value.Value, key string) bool {
+	if !v.IsObject() {
+		return false
+	}
+	off := v.RefOffset()
+	ck := vm.arena.CellKindOf(off)
+	if ck == arena.KindArray {
+		if key == "length" {
+			return true
+		}
+		idx, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || strconv.FormatUint(idx, 10) != key {
+			return false
+		}
+		return uint32(idx) < vm.arena.ArrayLen(off) && !vm.arena.ArrayGet(off, uint32(idx)).IsHole()
+	}
+	if ck != arena.KindObject && ck != arena.KindClosure {
+		return false
+	}
+	keyAtom, ok := vm.findKeyAtom(key)
+	if !ok {
+		return false
+	}
+	return vm.arena.ObjectHas(off, keyAtom)
+}
+
+// ObjectDefineProp defines or updates an own data property key on obj with explicit
+// writable, enumerable, and configurable attributes.
+func (vm *VM) ObjectDefineProp(obj value.Value, key string, val value.Value, writable, enumerable, configurable bool) error {
+	if !obj.IsObject() {
+		return fmt.Errorf("libcm: ObjectDefineProp target is not an object")
+	}
+	ck := vm.arena.CellKindOf(obj.RefOffset())
+	if ck != arena.KindObject && ck != arena.KindClosure {
+		return fmt.Errorf("libcm: ObjectDefineProp target is not an object")
+	}
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	uVal := vm.pinVal(&val)
+	defer uVal()
+
+	keyAtom, err := vm.internString(key)
+	if err != nil {
+		return err
+	}
+	flags := arena.PropFlagLive
+	if writable {
+		flags |= arena.PropFlagWritable
+	}
+	if enumerable {
+		flags |= arena.PropFlagEnumerable
+	}
+	if configurable {
+		flags |= arena.PropFlagConfigurable
+	}
+	return vm.objectDefineProp(obj.RefOffset(), keyAtom, val, flags)
+}
+
+// DeleteGlobal deletes an own property named name from the global object.
+// Returns true if the property existed and was removed.
+func (vm *VM) DeleteGlobal(name string) bool {
+	globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
+	if globalOff == arena.NullOffset {
+		return false
+	}
+	keyAtom, ok := vm.findKeyAtom(name)
+	if !ok {
+		return false
+	}
+	return vm.arena.ObjectDelete(globalOff, keyAtom)
+}
+
+func (vm *VM) freezeObject(v value.Value) error {
+	if !v.IsObject() {
+		return nil
+	}
+	uV := vm.pinVal(&v)
+	off := v.RefOffset()
+	if vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
+		var err error
+		off, err = vm.ensureClosureMeta(off)
+		if err != nil {
+			uV()
+			return err
+		}
+	}
+	uV()
+	vm.arena.SetCellFlags(off, vm.arena.CellFlagsOf(off)|objFlagFrozen)
+	return nil
+}
+
+// FreezeObject freezes a JS object, array, or function using the exact semantics of Object.freeze.
+func (vm *VM) FreezeObject(v value.Value) {
+	if !v.IsObject() {
+		return
+	}
+	uV := vm.pinVal(&v)
+	err := vm.freezeObject(v)
+	uV()
+	if err != nil {
+		vm.arena.SetCellFlags(v.RefOffset(), vm.arena.CellFlagsOf(v.RefOffset())|objFlagFrozen)
+	}
+}
+
+// PromiseState represents the settlement state of a JS Promise.
+type PromiseState uint8
+
+const (
+	PromisePending   PromiseState = PromiseState(promisePending)
+	PromiseFulfilled PromiseState = PromiseState(promiseFulfilled)
+	PromiseRejected  PromiseState = PromiseState(promiseRejected)
+)
+
+// PromiseInfo reports whether v is a JS Promise and returns its state and settled value/reason.
+// When state is PromisePending, result is value.Undefined().
+func (vm *VM) PromiseInfo(v value.Value) (state PromiseState, result value.Value, ok bool) {
+	pid, isP := vm.getPromiseID(v)
+	if !isP || int(pid) < 0 || int(pid) >= len(vm.promises) {
+		return 0, value.Undefined(), false
+	}
+	pr := vm.promises[pid]
+	if pr == nil {
+		return 0, value.Undefined(), false
+	}
+	if pr.state == promisePending {
+		return PromisePending, value.Undefined(), true
+	}
+	return PromiseState(pr.state), pr.result, true
 }

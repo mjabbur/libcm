@@ -82,7 +82,19 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 	if err := resolveUnit(unit); err != nil {
 		return nil, err
 	}
+	SetModuleIDTree(unit.Main, opts.Filename)
 	return unit, nil
+}
+
+// SetModuleIDTree assigns id to fn and all nested child functions when id is non-empty.
+func SetModuleIDTree(fn *FuncProto, id string) {
+	if fn == nil || id == "" {
+		return
+	}
+	fn.ModuleID = id
+	for _, child := range fn.ChildFuncs {
+		SetModuleIDTree(child, id)
+	}
 }
 
 type cfKind uint8

@@ -10,6 +10,10 @@ var (
 	// ErrOutOfFuel is returned when VM execution exhausts Config.FuelLimit.
 	ErrOutOfFuel = errors.New("libcm: out of fuel")
 
+	// ErrInterrupted is returned when VM execution is interrupted cooperatively
+	// by the host via VM.Interrupt. It is uncatchable by guest JS/TS code.
+	ErrInterrupted = errors.New("libcm: interrupted")
+
 	// ErrDeadlock is returned when the microtask queue drains with zero pending host calls
 	// while the top-level execution promise remains unsettled.
 	ErrDeadlock = errors.New("libcm: unsettled promise deadlock")

@@ -95,14 +95,29 @@ func (vm *VM) findModuleNamespace(off uint32) *moduleRecord {
 	return nil
 }
 
-func setModuleIDTree(fn *compiler.FuncProto, id string) {
-	if fn == nil {
+func (vm *VM) setProtoBaseModuleID(protoBaseID uint32, id string) {
+	if id == "" {
 		return
 	}
-	fn.ModuleID = id
-	for _, child := range fn.ChildFuncs {
-		setModuleIDTree(child, id)
+	if vm.protoModuleIDs == nil {
+		vm.protoModuleIDs = make(map[uint32]string)
 	}
+	vm.protoModuleIDs[protoBaseID] = id
+}
+
+func (vm *VM) frameModuleID(f *callFrame) string {
+	if f == nil {
+		return ""
+	}
+	if vm.protoModuleIDs != nil {
+		if id, ok := vm.protoModuleIDs[f.protoBaseID]; ok {
+			return id
+		}
+	}
+	if f.proto != nil {
+		return f.proto.ModuleID
+	}
+	return ""
 }
 
 // loadModuleGraph resolves, compiles, and caches a module and all of its static
@@ -126,11 +141,13 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 	if err != nil {
 		return nil, err
 	}
-	setModuleIDTree(unit.Main, resolvedID)
-
 	protoID, err := vm.registerProtoTree(unit.Main)
 	if err != nil {
 		return nil, err
+	}
+	protoBaseID := uint32(protoID) - unit.Main.ProtoID
+	if resolvedID != "" && unit.Main.ModuleID != resolvedID {
+		vm.setProtoBaseModuleID(protoBaseID, resolvedID)
 	}
 	tmplOff := vm.getTemplateOff(protoID)
 	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
@@ -139,7 +156,7 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 		id:                resolvedID,
 		unit:              unit,
 		protoID:           protoID,
-		protoBaseID:       uint32(protoID) - unit.Main.ProtoID,
+		protoBaseID:       protoBaseID,
 		constsOff:         constsOff,
 		state:             modStateUnlinked,
 		deps:              make(map[string]*moduleRecord),
@@ -1004,7 +1021,9 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoID uint16, pr
 		return -1, vm.makeRuntimeError(errObj)
 	}
 	referrer := unit.Filename
-	setModuleIDTree(unit.Main, referrer)
+	if referrer != "" && unit.Main.ModuleID != referrer {
+		vm.setProtoBaseModuleID(protoBaseID, referrer)
+	}
 
 	entryMod := &moduleRecord{
 		id:                referrer,

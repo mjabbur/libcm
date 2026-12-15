@@ -224,6 +224,7 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.exited = false
 	vm.exitCode = 0
 	vm.nestingDepth = 0
+	vm.ClearInterrupt()
 
 	vm.status = StatusReady
 	vm.scriptHash = [32]byte{}
@@ -237,6 +238,7 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	clear(vm.modList)
 	vm.modList = vm.modList[:0]
 	vm.modBoxGetters = vm.modBoxGetters[:0]
+	clear(vm.protoModuleIDs)
 	vm.nextAsyncEvalOrder = 0
 
 	vm.applyBaseImageFields(img, cfg)

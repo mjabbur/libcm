@@ -9,6 +9,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mjabbur/libcm"
@@ -35,6 +36,20 @@ func (e *RuntimeError) Error() string {
 
 func (e *RuntimeError) Unwrap() error {
 	return libcm.ErrRuntime
+}
+
+// interruptError wraps libcm.ErrInterrupted together with an optional host-supplied cause
+// so both errors.Is(err, libcm.ErrInterrupted) and errors.Is(err, cause) hold.
+type interruptError struct {
+	cause error
+}
+
+func (e *interruptError) Error() string {
+	return libcm.ErrInterrupted.Error() + ": " + e.cause.Error()
+}
+
+func (e *interruptError) Unwrap() []error {
+	return []error{libcm.ErrInterrupted, e.cause}
 }
 
 // Option configures optional VM behavior.
@@ -500,6 +515,10 @@ type VM struct {
 	exitCode         int
 	nestingDepth     int
 
+	// Cooperative host interrupt state (thread-safe via atomics).
+	interrupted  atomic.Bool
+	interruptVal atomic.Pointer[error]
+
 	// Phase 5: Idle-point snapshot metadata & static internal native IDs.
 	status              Status
 	stdlibNativeCount   uint32
@@ -525,6 +544,7 @@ type VM struct {
 	modules            map[string]*moduleRecord
 	modList            []*moduleRecord // insertion order for deterministic GC rooting
 	modBoxGetters      []uint32        // module namespace live-binding KindBoxCell offsets indexed by getter slot
+	protoModuleIDs     map[uint32]string // VM-local module ID overrides keyed by protoBaseID
 	nextAsyncEvalOrder uint64          // monotonic counter for ES2022 [[AsyncEvaluation]] ordering
 }
 
@@ -1416,9 +1436,48 @@ func (vm *VM) collectGC() {
 	}
 }
 
+// Interrupt cooperatively interrupts VM execution from any goroutine.
+// If err is nil, execution terminates with libcm.ErrInterrupted; otherwise the
+// returned error wraps both libcm.ErrInterrupted and err.
+func (vm *VM) Interrupt(err error) {
+	if vm == nil {
+		return
+	}
+	var wrapped error
+	switch {
+	case err == nil:
+		wrapped = libcm.ErrInterrupted
+	case errors.Is(err, libcm.ErrInterrupted):
+		wrapped = err
+	default:
+		wrapped = &interruptError{cause: err}
+	}
+	vm.interruptVal.Store(&wrapped)
+	vm.interrupted.Store(true)
+}
+
+// ClearInterrupt resets any pending cooperative interrupt state on the VM.
+func (vm *VM) ClearInterrupt() {
+	if vm == nil {
+		return
+	}
+	vm.interrupted.Store(false)
+	vm.interruptVal.Store(nil)
+}
+
+func (vm *VM) interruptErr() error {
+	if p := vm.interruptVal.Load(); p != nil && *p != nil {
+		return *p
+	}
+	return libcm.ErrInterrupted
+}
+
 // ---- Fuel Metering & GC-Retrying Arena Wrappers ----
 
 func (vm *VM) chargeFuel(cost uint64) error {
+	if vm.interrupted.Load() {
+		return vm.interruptErr()
+	}
 	vm.fuelUsed += cost
 	if vm.fuelUsed > vm.fuelLimit {
 		return libcm.ErrOutOfFuel
@@ -1679,11 +1738,15 @@ func (vm *VM) objectSetName(objOff uint32, name string, val value.Value) error {
 	return vm.objectSet(objOff, keyAtom, val)
 }
 
-func (vm *VM) objectGetName(objOff uint32, name string) (value.Value, bool) {
+func (vm *VM) findKeyAtom(name string) (uint32, bool) {
 	if atom, ok := vm.lookupHotAtom(name); ok && atom != arena.NullOffset {
-		return vm.arena.ObjectGet(objOff, atom)
+		return atom, true
 	}
-	keyAtom, ok := vm.arena.FindInternedString(name)
+	return vm.arena.FindInternedString(name)
+}
+
+func (vm *VM) objectGetName(objOff uint32, name string) (value.Value, bool) {
+	keyAtom, ok := vm.findKeyAtom(name)
 	if !ok {
 		return value.Undefined(), false
 	}

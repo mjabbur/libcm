@@ -271,14 +271,22 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 		hasCaptured bool
 		frameDirty  = true
 	)
+	if vm.interrupted.Load() {
+		return value.Undefined(), vm.interruptErr()
+	}
 	for len(vm.frames) > stopDepth {
 		vm.fuelUsed++
 		if vm.fuelUsed > vm.fuelLimit {
 			return value.Undefined(), libcm.ErrOutOfFuel
 		}
 		vm.stepCount++
-		if vm.stepCount&0x3F == 0 && vm.arena.GCPending() {
-			vm.collectGC()
+		if vm.stepCount&0x3F == 0 {
+			if vm.interrupted.Load() {
+				return value.Undefined(), vm.interruptErr()
+			}
+			if vm.arena.GCPending() {
+				vm.collectGC()
+			}
 		}
 
 		if frameDirty {
@@ -1817,7 +1825,7 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 		case compiler.OpImportDynamic:
 			specVal := vm.stack[len(vm.stack)-1]
 			vm.stack = vm.stack[:len(vm.stack)-1]
-			referrer := f.proto.ModuleID
+			referrer := vm.frameModuleID(f)
 			pVal, err := vm.opImportDynamic(specVal, referrer)
 			if err != nil {
 				execErr = err
@@ -1825,7 +1833,7 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 				vm.stack = append(vm.stack, pVal)
 			}
 		case compiler.OpImportMeta:
-			metaVal, err := vm.opImportMeta(f.proto.ModuleID)
+			metaVal, err := vm.opImportMeta(vm.frameModuleID(f))
 			if err != nil {
 				execErr = err
 			} else {

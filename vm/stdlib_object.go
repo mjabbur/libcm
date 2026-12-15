@@ -550,17 +550,11 @@ func (vm *VM) initObjectStdlib() error {
 		}
 		if args[0].IsObject() {
 			uA := vm.pinVal(&args[0])
-			off := args[0].RefOffset()
-			if vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
-				var err error
-				off, err = vm.ensureClosureMeta(off)
-				if err != nil {
-					uA()
-					return value.Undefined(), err
-				}
-			}
+			err := vm.freezeObject(args[0])
 			uA()
-			vm.arena.SetCellFlags(off, vm.arena.CellFlagsOf(off)|objFlagFrozen)
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		return args[0], nil
 	}); err != nil {

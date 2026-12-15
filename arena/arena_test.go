@@ -612,3 +612,65 @@ func TestResetFromBasePreservesFinalizers(t *testing.T) {
 		t.Fatal("destination aliases source finalizers")
 	}
 }
+
+func TestObjectKeysLimited(t *testing.T) {
+	a, err := New(128 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	obj, err := a.AllocObject(NullOffset)
+	if err != nil {
+		t.Fatalf("AllocObject: %v", err)
+	}
+
+	internalAtom, err := a.InternString("\x00slot")
+	if err != nil {
+		t.Fatalf("InternString internal: %v", err)
+	}
+	if err := a.ObjectSet(obj, internalAtom, value.Int32(1)); err != nil {
+		t.Fatalf("ObjectSet internal: %v", err)
+	}
+
+	hiddenAtom, err := a.InternString("hidden")
+	if err != nil {
+		t.Fatalf("InternString hidden: %v", err)
+	}
+	if err := a.ObjectDefineProp(obj, hiddenAtom, value.Int32(2), 0); err != nil {
+		t.Fatalf("ObjectDefineProp hidden: %v", err)
+	}
+
+	const total = 200
+	for i := 0; i < total; i++ {
+		atom, err := a.InternString(fmt.Sprintf("k_%03d", i))
+		if err != nil {
+			t.Fatalf("InternString(%d): %v", i, err)
+		}
+		if err := a.ObjectSet(obj, atom, value.Int32(int32(i))); err != nil {
+			t.Fatalf("ObjectSet(%d): %v", i, err)
+		}
+	}
+
+	readKeys := func(atoms []uint32) []string {
+		out := make([]string, len(atoms))
+		for i, k := range atoms {
+			out[i] = a.ReadString(k)
+		}
+		return out
+	}
+
+	if got := readKeys(a.ObjectKeysEnumerableLimited(obj, 3, true)); !reflect.DeepEqual(got, []string{"k_000", "k_001", "k_002", "k_003"}) {
+		t.Fatalf("ObjectKeysEnumerableLimited(3, true) = %v, want [k_000 k_001 k_002 k_003]", got)
+	}
+	if got := readKeys(a.ObjectKeysEnumerableLimited(obj, 0, true)); !reflect.DeepEqual(got, []string{"k_000"}) {
+		t.Fatalf("ObjectKeysEnumerableLimited(0, true) = %v, want [k_000]", got)
+	}
+	if got := readKeys(a.ObjectKeysLimited(obj, 2, true)); !reflect.DeepEqual(got, []string{"hidden", "k_000", "k_001"}) {
+		t.Fatalf("ObjectKeysLimited(2, true) = %v, want [hidden k_000 k_001]", got)
+	}
+	if got := readKeys(a.ObjectKeysLimited(obj, 2, false)); !reflect.DeepEqual(got, []string{"\x00slot", "hidden", "k_000"}) {
+		t.Fatalf("ObjectKeysLimited(2, false) = %v, want [\\x00slot hidden k_000]", got)
+	}
+	if got := a.ObjectKeysEnumerableLimited(obj, -1, true); len(got) != total {
+		t.Fatalf("ObjectKeysEnumerableLimited(-1, true) len = %d, want %d", len(got), total)
+	}
+}

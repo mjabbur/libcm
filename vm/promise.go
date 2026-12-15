@@ -628,6 +628,9 @@ func (vm *VM) DrainFinalizers() error {
 // callbacks in FIFO order until both queues are empty or a fatal error occurs.
 func (vm *VM) drainMicrotasks() error {
 	for vm.microtaskHead < len(vm.microtasks) || len(vm.pendingFinalizers) > 0 {
+		if vm.interrupted.Load() {
+			return vm.interruptErr()
+		}
 		if vm.microtaskHead < len(vm.microtasks) {
 			if err := vm.chargeFuel(1); err != nil {
 				return err
@@ -665,7 +668,7 @@ func (vm *VM) drainMicrotasks() error {
 		uCb()
 		if err != nil {
 			var es exitSignal
-			if errors.As(err, &es) || errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) {
+			if errors.As(err, &es) || errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) || errors.Is(err, libcm.ErrInterrupted) {
 				return err
 			}
 			var sig jsThrowSignal
@@ -1537,7 +1540,7 @@ func (vm *VM) attachFinallyContinuation(finPID, childPID int32, origState promis
 }
 
 func isFatalVMError(err error) bool {
-	if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) || errors.Is(err, libcm.ErrUnsupportedSyntax) {
+	if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) || errors.Is(err, libcm.ErrInterrupted) || errors.Is(err, libcm.ErrUnsupportedSyntax) {
 		return true
 	}
 	var es exitSignal

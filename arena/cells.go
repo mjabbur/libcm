@@ -1029,7 +1029,62 @@ func (a *Arena) ObjectDelete(objOff, keyAtom uint32) bool {
 	return true
 }
 
-func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bool, skipPrivate bool) []uint32 {
+type orderedPropKey struct {
+	order uint32
+	key   uint32
+}
+
+func limitedMaxKeys(limit int) int {
+	if limit < 0 {
+		return 0
+	}
+	if limit == math.MaxInt {
+		return math.MaxInt
+	}
+	return limit + 1
+}
+
+// pushBoundedOrderedKey keeps at most maxKeys entries with the smallest order
+// using a max-heap rooted at entries[0].
+func pushBoundedOrderedKey(entries []orderedPropKey, item orderedPropKey, maxKeys int) []orderedPropKey {
+	if len(entries) < maxKeys {
+		entries = append(entries, item)
+		idx := len(entries) - 1
+		for idx > 0 {
+			parent := (idx - 1) / 2
+			if entries[parent].order >= entries[idx].order {
+				break
+			}
+			entries[parent], entries[idx] = entries[idx], entries[parent]
+			idx = parent
+		}
+		return entries
+	}
+	if item.order >= entries[0].order {
+		return entries
+	}
+	entries[0] = item
+	idx := 0
+	n := len(entries)
+	for {
+		left := 2*idx + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && entries[right].order > entries[left].order {
+			largest = right
+		}
+		if entries[idx].order >= entries[largest].order {
+			break
+		}
+		entries[idx], entries[largest] = entries[largest], entries[idx]
+		idx = largest
+	}
+	return entries
+}
+
+func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bool, skipPrivate bool, skipInternal bool, maxKeys int) []uint32 {
 	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
 		return nil
@@ -1038,12 +1093,12 @@ func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bo
 	if count == 0 {
 		return nil
 	}
-	type orderedKey struct {
-		order uint32
-		key   uint32
+	capHint := int(count)
+	if maxKeys > 0 && (capHint < 0 || capHint > maxKeys) {
+		capHint = maxKeys
 	}
 	capVal := a.getU32(tableOff + ptCapOff)
-	entries := make([]orderedKey, 0, count)
+	entries := make([]orderedPropKey, 0, capHint)
 	for i := uint32(0); i < capVal; i++ {
 		eOff := tableOff + ptEntriesOff + i*ptEntrySize
 		k := a.getU32(eOff + ptEntryKeyOff)
@@ -1057,11 +1112,21 @@ func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bo
 		if skipPrivate && kk == KindSymbol && (a.CellFlagsOf(k)&SymFlagPrivate) != 0 {
 			continue
 		}
+		if skipInternal && kk == KindString {
+			if b, ok := a.StringFirstByte(k); ok && b == 0 {
+				continue
+			}
+		}
 		flg := a.getU32(eOff + ptEntryFlgOff)
 		if onlyEnum && (flg&PropFlagEnumerable) == 0 {
 			continue
 		}
-		entries = append(entries, orderedKey{order: flg >> propOrderShift, key: k})
+		item := orderedPropKey{order: flg >> propOrderShift, key: k}
+		if maxKeys > 0 {
+			entries = pushBoundedOrderedKey(entries, item, maxKeys)
+		} else {
+			entries = append(entries, item)
+		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].order < entries[j].order })
 	keys := make([]uint32, len(entries))
@@ -1073,7 +1138,14 @@ func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bo
 
 // ObjectKeys returns the own string property keyAtom offsets of objOff in insertion order.
 func (a *Arena) ObjectKeys(objOff uint32) []uint32 {
-	return a.objectKeysFiltered(objOff, KindString, false, true)
+	return a.objectKeysFiltered(objOff, KindString, false, true, false, 0)
+}
+
+// ObjectKeysLimited returns up to limit+1 own string property keyAtom offsets of
+// objOff in insertion order (or all when limit < 0). When skipInternal is true,
+// keys starting with NUL (0x00) are excluded before applying the limit.
+func (a *Arena) ObjectKeysLimited(objOff uint32, limit int, skipInternal bool) []uint32 {
+	return a.objectKeysFiltered(objOff, KindString, false, true, skipInternal, limitedMaxKeys(limit))
 }
 
 // ObjectForEachStringKey invokes fn for every own string keyAtom stored in objOff's property table
@@ -1099,17 +1171,24 @@ func (a *Arena) ObjectForEachStringKey(objOff uint32, fn func(keyAtom uint32)) {
 
 // ObjectKeysEnumerable returns the own enumerable string property keyAtom offsets of objOff in insertion order.
 func (a *Arena) ObjectKeysEnumerable(objOff uint32) []uint32 {
-	return a.objectKeysFiltered(objOff, KindString, true, true)
+	return a.objectKeysFiltered(objOff, KindString, true, true, false, 0)
+}
+
+// ObjectKeysEnumerableLimited returns up to limit+1 own enumerable string property
+// keyAtom offsets of objOff in insertion order (or all when limit < 0). When
+// skipInternal is true, keys starting with NUL (0x00) are excluded before applying the limit.
+func (a *Arena) ObjectKeysEnumerableLimited(objOff uint32, limit int, skipInternal bool) []uint32 {
+	return a.objectKeysFiltered(objOff, KindString, true, true, skipInternal, limitedMaxKeys(limit))
 }
 
 // ObjectSymbolKeys returns the own non-private KindSymbol property key offsets of objOff in insertion order.
 func (a *Arena) ObjectSymbolKeys(objOff uint32) []uint32 {
-	return a.objectKeysFiltered(objOff, KindSymbol, false, true)
+	return a.objectKeysFiltered(objOff, KindSymbol, false, true, false, 0)
 }
 
 // ObjectSymbolKeysEnumerable returns the own enumerable non-private KindSymbol property key offsets of objOff in insertion order.
 func (a *Arena) ObjectSymbolKeysEnumerable(objOff uint32) []uint32 {
-	return a.objectKeysFiltered(objOff, KindSymbol, true, true)
+	return a.objectKeysFiltered(objOff, KindSymbol, true, true, false, 0)
 }
 
 // ---- BoxCell (Captured Closure Upvalue) ----
