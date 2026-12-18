@@ -4,8 +4,6 @@ import (
 	"math"
 	"strings"
 	"unicode"
-	"unicode/utf16"
-	"unicode/utf8"
 
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/value"
@@ -75,6 +73,9 @@ func (vm *VM) initStringStdlib() error {
 	} else if err := vm.objectSetName(sp, slotPrimitiveVal, value.StringRef(emptyAtom)); err != nil {
 		return err
 	}
+	if err := vm.objectDefineProp(sp, vm.atoms.length, value.Int32(0), arena.PropFlagLive); err != nil {
+		return err
+	}
 
 	if err := vm.setMethod(sp, "toString", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		if thisVal.IsString() {
@@ -116,16 +117,15 @@ func (vm *VM) initStringStdlib() error {
 			}
 			return value.StringRef(off), nil
 		}
-		var sb strings.Builder
-		sb.WriteString(s)
+		out := s
 		for i := range args {
 			part, err := vm.toStringVal(args[i])
 			if err != nil {
 				return value.Undefined(), err
 			}
-			sb.WriteString(part)
+			out = concatWTF8(out, part)
 		}
-		off, err := vm.allocString(sb.String())
+		off, err := vm.allocString(out)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -163,14 +163,7 @@ func (vm *VM) initStringStdlib() error {
 		}
 		var out string
 		if end > start {
-			startB, ok1 := utf16ToByteOffset(s, int(start))
-			endB, ok2 := utf16ToByteOffset(s, int(end))
-			if ok1 && ok2 && endB > startB {
-				out = s[startB:endB]
-			} else {
-				u16 := utf16.Encode([]rune(s))
-				out = string(utf16.Decode(u16[int(start):int(end)]))
-			}
+			out = SliceWTF8ByUTF16(s, int(start), int(end))
 		}
 		off, err := vm.allocString(out)
 		if err != nil {
@@ -227,14 +220,7 @@ func (vm *VM) initStringStdlib() error {
 		}
 		var out string
 		if end > start {
-			startB, ok1 := utf16ToByteOffset(s, start)
-			endB, ok2 := utf16ToByteOffset(s, end)
-			if ok1 && ok2 && endB > startB {
-				out = s[startB:endB]
-			} else {
-				u16 := utf16.Encode([]rune(s))
-				out = string(utf16.Decode(u16[start:end]))
-			}
+			out = SliceWTF8ByUTF16(s, start, end)
 		}
 		off, err := vm.allocString(out)
 		if err != nil {
@@ -316,16 +302,53 @@ func (vm *VM) initStringStdlib() error {
 
 		var parts []string
 		if sep == "" {
-			for _, r := range s {
-				if limit >= 0 && len(parts) >= limit {
-					break
+			if isASCIIWTF8(s) {
+				n := len(s)
+				if limit >= 0 && limit < n {
+					n = limit
 				}
-				parts = append(parts, string(r))
+				parts = make([]string, n)
+				for i := 0; i < n; i++ {
+					parts[i] = s[i : i+1]
+				}
+			} else {
+				pos := 0
+				var pending uint16
+				for {
+					if limit >= 0 && len(parts) >= limit {
+						break
+					}
+					unit, newPos, newPending, ok := nextUTF16CodeUnit(s, pos, pending)
+					if !ok {
+						break
+					}
+					pos, pending = newPos, newPending
+					if unit < 0x80 {
+						parts = append(parts, string(byte(unit)))
+					} else {
+						parts = append(parts, string(appendUTF16UnitWTF8(nil, unit)))
+					}
+				}
 			}
-		} else {
+		} else if isASCIIWTF8(s) && isASCIIWTF8(sep) {
 			parts = strings.Split(s, sep)
 			if limit >= 0 && len(parts) > limit {
 				parts = parts[:limit]
+			}
+		} else {
+			sepLen := utf16Len(sep)
+			cur := 0
+			for {
+				if limit >= 0 && len(parts) >= limit {
+					break
+				}
+				idx := wtf8IndexUTF16(s, sep, cur)
+				if idx < 0 {
+					parts = append(parts, SliceWTF8ByUTF16(s, cur, utf16Len(s)))
+					break
+				}
+				parts = append(parts, SliceWTF8ByUTF16(s, cur, idx))
+				cur = idx + sepLen
 			}
 		}
 
@@ -460,11 +483,10 @@ func (vm *VM) initStringStdlib() error {
 		if searchLen+pos > sLen {
 			return value.Bool(false), nil
 		}
-		byteOff, ok := utf16ToByteOffset(s, pos)
-		if !ok {
-			return value.Bool(false), nil
+		if isASCIIWTF8(s) && isASCIIWTF8(search) {
+			return value.Bool(strings.HasPrefix(s[pos:], search)), nil
 		}
-		return value.Bool(strings.HasPrefix(s[byteOff:], search)), nil
+		return value.Bool(SliceWTF8ByUTF16(s, pos, pos+searchLen) == search), nil
 	}); err != nil {
 		return err
 	}
@@ -511,11 +533,10 @@ func (vm *VM) initStringStdlib() error {
 		if start < 0 {
 			return value.Bool(false), nil
 		}
-		endB, ok := utf16ToByteOffset(s, end)
-		if !ok {
-			return value.Bool(false), nil
+		if isASCIIWTF8(s) && isASCIIWTF8(search) {
+			return value.Bool(strings.HasSuffix(s[:end], search)), nil
 		}
-		return value.Bool(strings.HasSuffix(s[:endB], search)), nil
+		return value.Bool(SliceWTF8ByUTF16(s, start, end) == search), nil
 	}); err != nil {
 		return err
 	}
@@ -557,11 +578,10 @@ func (vm *VM) initStringStdlib() error {
 				pos = int(pf)
 			}
 		}
-		byteOff, ok := utf16ToByteOffset(s, pos)
-		if !ok {
-			return value.Bool(search == ""), nil
+		if isASCIIWTF8(s) && isASCIIWTF8(search) {
+			return value.Bool(strings.Contains(s[pos:], search)), nil
 		}
-		return value.Bool(strings.Contains(s[byteOff:], search)), nil
+		return value.Bool(wtf8IndexUTF16(s, search, pos) >= 0), nil
 	}); err != nil {
 		return err
 	}
@@ -587,8 +607,8 @@ func (vm *VM) initStringStdlib() error {
 				return value.Undefined(), err
 			}
 		}
+		sLen := utf16Len(s)
 		pos := 0
-		runes := []rune(s)
 		if len(args) > 1 && !args[1].IsUndefined() {
 			posF, err := vm.toIntegerOrInfinity(args[1])
 			if err != nil {
@@ -596,24 +616,19 @@ func (vm *VM) initStringStdlib() error {
 			}
 			if math.IsInf(posF, -1) || posF <= 0 {
 				pos = 0
-			} else if math.IsInf(posF, 1) || posF >= float64(len(runes)) {
-				pos = len(runes)
+			} else if math.IsInf(posF, 1) || posF >= float64(sLen) {
+				pos = sLen
 			} else {
 				pos = int(posF)
 			}
 		}
-		if pos >= len(runes) {
+		if pos >= sLen {
 			if search == "" {
-				return value.Int32(int32(len(runes))), nil
+				return value.Int32(int32(sLen)), nil
 			}
 			return value.Int32(-1), nil
 		}
-		sub := string(runes[pos:])
-		bIdx := strings.Index(sub, search)
-		if bIdx < 0 {
-			return value.Int32(-1), nil
-		}
-		return value.Int32(int32(pos + utf8.RuneCountInString(sub[:bIdx]))), nil
+		return value.Int32(int32(wtf8IndexUTF16(s, search, pos))), nil
 	}); err != nil {
 		return err
 	}
@@ -653,19 +668,7 @@ func (vm *VM) initStringStdlib() error {
 		if search == "" {
 			return value.Int32(int32(pos)), nil
 		}
-		endPos := pos + utf16Len(search)
-		if endPos > sLen {
-			endPos = sLen
-		}
-		endByte, ok := utf16ToByteOffset(s, endPos)
-		if !ok {
-			endByte = len(s)
-		}
-		bIdx := strings.LastIndex(s[:endByte], search)
-		if bIdx < 0 {
-			return value.Int32(-1), nil
-		}
-		return value.Int32(int32(byteOffsetToUTF16(s, bIdx))), nil
+		return value.Int32(int32(wtf8LastIndexUTF16(s, search, pos))), nil
 	}); err != nil {
 		return err
 	}
@@ -884,9 +887,11 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		count := 0
+		isZero := true
+		isInf := false
+		var f float64
 		if len(args) > 0 && !args[0].IsUndefined() {
-			f, err := vm.toIntegerOrInfinity(args[0])
+			f, err = vm.toIntegerOrInfinity(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -894,23 +899,47 @@ func (vm *VM) initStringStdlib() error {
 				return value.Undefined(), vm.throwNewError("RangeError", "Invalid repeat count")
 			}
 			if f > 0 {
-				if f > float64(maxRepeatBytes) {
-					return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.repeat exceeds 64 KiB cap")
-				}
-				count = int(f)
+				isZero = false
 			}
 		}
-		if count == 0 || len(s) == 0 {
+		if isZero || len(s) == 0 {
 			off, err := vm.allocString("")
 			if err != nil {
 				return value.Undefined(), err
 			}
 			return value.StringRef(off), nil
 		}
+		if isInf || f > float64(maxRepeatBytes) {
+			return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.repeat exceeds 64 KiB cap")
+		}
+		count := int(f)
 		if len(s) > maxRepeatBytes || count > maxRepeatBytes/len(s) {
 			return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.repeat exceeds 64 KiB cap")
 		}
-		off, err := vm.allocString(strings.Repeat(s, count))
+		var out string
+		if count == 1 {
+			out = s
+		} else if len(s) >= 6 && s[len(s)-3] == 0xED && s[0] == 0xED {
+			mid := concatWTF8(s[len(s)-3:], s[:3])
+			if len(mid) == 4 {
+				var sb strings.Builder
+				sb.Grow(len(s)*count - 2*(count-1))
+				sb.WriteString(s[:len(s)-3])
+				for i := 0; i < count-1; i++ {
+					sb.WriteString(mid)
+					if len(s) > 6 {
+						sb.WriteString(s[3 : len(s)-3])
+					}
+				}
+				sb.WriteString(s[3:])
+				out = sb.String()
+			} else {
+				out = strings.Repeat(s, count)
+			}
+		} else {
+			out = strings.Repeat(s, count)
+		}
+		off, err := vm.allocString(out)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -920,6 +949,11 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethodLen(sp, "charAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.charAt called on null or undefined")
 		}
@@ -934,16 +968,22 @@ func (vm *VM) initStringStdlib() error {
 				return value.Undefined(), err
 			}
 		}
-		u16 := utf16.Encode([]rune(s))
-		if posF < 0 || posF >= float64(len(u16)) || math.IsInf(posF, 0) {
+		if posF < 0 || math.IsInf(posF, 0) || posF > float64(len(s)*2) {
 			off, err := vm.internString("")
 			if err != nil {
 				return value.Undefined(), err
 			}
 			return value.StringRef(off), nil
 		}
-		idx := int(posF)
-		off, err := vm.allocString(string(utf16.Decode(u16[idx : idx+1])))
+		ch, ok := utf16CharAt(s, int(posF))
+		if !ok {
+			off, err := vm.internString("")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		off, err := vm.allocString(ch)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -969,11 +1009,14 @@ func (vm *VM) initStringStdlib() error {
 				return value.Undefined(), err
 			}
 		}
-		u16 := utf16.Encode([]rune(s))
-		if posF < 0 || posF >= float64(len(u16)) || math.IsInf(posF, 0) {
+		if posF < 0 || math.IsInf(posF, 0) || posF > float64(len(s)*2) {
 			return value.Number(math.NaN()), nil
 		}
-		return value.Int32(int32(u16[int(posF)])), nil
+		unit, ok := UTF16UnitAt(s, int(posF))
+		if !ok {
+			return value.Number(math.NaN()), nil
+		}
+		return value.Int32(int32(unit)), nil
 	}); err != nil {
 		return err
 	}
@@ -988,8 +1031,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		u16 := utf16.Encode([]rune(s))
-		n := len(u16)
+		n := utf16Len(s)
 		var posF float64
 		if len(args) > 0 && !args[0].IsUndefined() {
 			posF, err = vm.toIntegerOrInfinity(args[0])
@@ -1015,7 +1057,11 @@ func (vm *VM) initStringStdlib() error {
 		if k < 0 || k >= int64(n) {
 			return value.Undefined(), nil
 		}
-		off, err := vm.allocString(string(utf16.Decode(u16[k : k+1])))
+		ch, ok := utf16CharAt(s, int(k))
+		if !ok {
+			return value.Undefined(), nil
+		}
+		off, err := vm.allocString(ch)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1024,6 +1070,11 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(sp, "codePointAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.codePointAt called on null or undefined")
 		}
@@ -1033,33 +1084,20 @@ func (vm *VM) initStringStdlib() error {
 		}
 		pos := 0
 		if len(args) > 0 && !args[0].IsUndefined() {
-			f, err := vm.toNumberVal(args[0])
+			f, err := vm.toIntegerOrInfinity(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if !math.IsNaN(f) {
-				if math.IsInf(f, 1) {
-					return value.Undefined(), nil
-				}
-				if math.IsInf(f, -1) {
-					return value.Undefined(), nil
-				}
-				pos = int(math.Trunc(f))
+			if math.IsInf(f, 0) || f < 0 || f > float64(len(s)*2) {
+				return value.Undefined(), nil
 			}
+			pos = int(f)
 		}
-		u16 := utf16.Encode([]rune(s))
-		if pos < 0 || pos >= len(u16) {
+		cp, ok := codePointAtWTF8(s, pos)
+		if !ok {
 			return value.Undefined(), nil
 		}
-		first := u16[pos]
-		if first >= 0xD800 && first <= 0xDBFF && pos+1 < len(u16) {
-			second := u16[pos+1]
-			if second >= 0xDC00 && second <= 0xDFFF {
-				cp := utf16.DecodeRune(rune(first), rune(second))
-				return value.Int32(int32(cp)), nil
-			}
-		}
-		return value.Int32(int32(first)), nil
+		return value.Int32(int32(cp)), nil
 	}); err != nil {
 		return err
 	}
@@ -1071,12 +1109,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		for _, r := range s {
-			if r >= 0xD800 && r <= 0xDFFF {
-				return value.Bool(false), nil
-			}
-		}
-		return value.Bool(true), nil
+		return value.Bool(isWellFormedWTF8(s)), nil
 	}); err != nil {
 		return err
 	}
@@ -1088,7 +1121,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		off, err := vm.allocString(strings.ToValidUTF8(s, "\uFFFD"))
+		off, err := vm.allocString(toWellFormedWTF8(s))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1097,6 +1130,11 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(sp, "localeCompare", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.localeCompare called on null or undefined")
 		}
@@ -1113,13 +1151,14 @@ func (vm *VM) initStringStdlib() error {
 		} else {
 			b = "undefined"
 		}
-		if a < b {
-			return value.Int32(-1), nil
+		if err := vm.chargeFuel(1 + uint64(len(a)+len(b))/32); err != nil {
+			return value.Undefined(), err
 		}
-		if a > b {
-			return value.Int32(1), nil
+		if !isASCIIWTF8(a) || !isASCIIWTF8(b) {
+			a = unicodeNormalizeWTF8(a, "NFD")
+			b = unicodeNormalizeWTF8(b, "NFD")
 		}
-		return value.Int32(0), nil
+		return value.Int32(int32(compareStringUTF16(a, b))), nil
 	}); err != nil {
 		return err
 	}
@@ -1156,6 +1195,11 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(sp, "normalize", 0, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.normalize called on null or undefined")
 		}
@@ -1163,8 +1207,9 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
+		form := "NFC"
 		if len(args) > 0 && !args[0].IsUndefined() {
-			form, err := vm.toStringVal(args[0])
+			form, err = vm.toStringVal(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -1174,7 +1219,14 @@ func (vm *VM) initStringStdlib() error {
 				return value.Undefined(), vm.throwNewError("RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")
 			}
 		}
-		off, err := vm.allocString(s)
+		if err := vm.chargeFuel(1 + uint64(len(s))/32); err != nil {
+			return value.Undefined(), err
+		}
+		normStr, ok := unicodeNormalizeWTF8Bounded(s, form, vm.cfg.MaxOutputBytes)
+		if !ok {
+			return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.normalize output exceeds MaxOutputBytes")
+		}
+		off, err := vm.allocString(normStr)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1240,7 +1292,7 @@ func (vm *VM) initStringStdlib() error {
 			}
 			u16[i] = uint16(vm.toUint32(value.Number(f)))
 		}
-		off, err := vm.allocString(string(utf16.Decode(u16)))
+		off, err := vm.allocString(EncodeUTF16ToWTF8(u16))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1249,7 +1301,12 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(ctorOff, "fromCodePoint", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		var sb strings.Builder
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+		buf := make([]byte, 0, len(args)*3)
 		for _, a := range args {
 			f, err := vm.toNumberVal(a)
 			if err != nil {
@@ -1258,9 +1315,9 @@ func (vm *VM) initStringStdlib() error {
 			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f > 0x10FFFF {
 				return value.Undefined(), vm.throwNewError("RangeError", "Invalid code point")
 			}
-			sb.WriteRune(rune(int32(f)))
+			buf = AppendCodePointWTF8(buf, rune(int32(f)))
 		}
-		off, err := vm.allocString(sb.String())
+		off, err := vm.AllocStringBytes(buf)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1269,6 +1326,11 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(ctorOff, "raw", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		var template value.Value = value.Undefined()
 		if len(args) > 0 {
 			template = args[0]
@@ -1314,7 +1376,7 @@ func (vm *VM) initStringStdlib() error {
 		if len(args) > 1 {
 			numSubs = int64(len(args) - 1)
 		}
-		var sb strings.Builder
+		out := ""
 		for nextIndex := int64(0); nextIndex < literalSegments; nextIndex++ {
 			segVal, err := vm.getElem(rawObj, value.NumberOrInt32(float64(nextIndex)))
 			if err != nil {
@@ -1324,7 +1386,7 @@ func (vm *VM) initStringStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			sb.WriteString(segStr)
+			out = concatWTF8(out, segStr)
 			if nextIndex+1 == literalSegments {
 				break
 			}
@@ -1333,10 +1395,10 @@ func (vm *VM) initStringStdlib() error {
 				if err != nil {
 					return value.Undefined(), err
 				}
-				sb.WriteString(subStr)
+				out = concatWTF8(out, subStr)
 			}
 		}
-		off, err := vm.allocString(sb.String())
+		off, err := vm.allocString(out)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1389,34 +1451,35 @@ func isFinalSigma(runes []rune, idx int) bool {
 }
 
 func jsToLowerCase(s string) string {
-	isASCII := true
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			isASCII = false
-			break
-		}
-	}
-	if isASCII {
+	if isASCIIWTF8(s) {
 		return strings.ToLower(s)
 	}
-	runes := []rune(s)
-	var sb strings.Builder
-	sb.Grow(len(s))
+	runes := make([]rune, 0, len(s))
+	for pos := 0; pos < len(s); {
+		r, sz := decodeWTF8Unit(s, pos)
+		runes = append(runes, r)
+		pos += sz
+	}
+	buf := make([]byte, 0, len(s))
 	for i, r := range runes {
+		if r >= 0xD800 && r <= 0xDFFF {
+			buf = AppendCodePointWTF8(buf, r)
+			continue
+		}
 		switch r {
 		case 0x0130: // İ
-			sb.WriteString("\u0069\u0307")
+			buf = append(buf, "\u0069\u0307"...)
 		case 0x03A3: // Σ
 			if isFinalSigma(runes, i) {
-				sb.WriteRune(0x03C2)
+				buf = AppendCodePointWTF8(buf, 0x03C2)
 			} else {
-				sb.WriteRune(0x03C3)
+				buf = AppendCodePointWTF8(buf, 0x03C3)
 			}
 		default:
-			sb.WriteRune(unicode.ToLower(r))
+			buf = AppendCodePointWTF8(buf, unicode.ToLower(r))
 		}
 	}
-	return sb.String()
+	return string(buf)
 }
 
 var specialUpperMap = map[rune]string{
@@ -1477,38 +1540,41 @@ var specialUpperMap = map[rune]string{
 }
 
 func jsToUpperCase(s string) string {
-	isASCII := true
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			isASCII = false
-			break
-		}
-	}
-	if isASCII {
+	if isASCIIWTF8(s) {
 		return strings.ToUpper(s)
 	}
-	var sb strings.Builder
-	sb.Grow(len(s))
-	for _, r := range s {
+	buf := make([]byte, 0, len(s))
+	for pos := 0; pos < len(s); {
+		r, sz := decodeWTF8Unit(s, pos)
+		pos += sz
+		if r >= 0xD800 && r <= 0xDFFF {
+			buf = AppendCodePointWTF8(buf, r)
+			continue
+		}
 		if m, ok := specialUpperMap[r]; ok {
-			sb.WriteString(m)
+			buf = append(buf, m...)
 		} else if r >= 0x1F80 && r <= 0x1F8F {
-			sb.WriteRune(0x1F08 + (r-0x1F80)%8)
-			sb.WriteRune(0x0399)
+			buf = AppendCodePointWTF8(buf, 0x1F08+(r-0x1F80)%8)
+			buf = AppendCodePointWTF8(buf, 0x0399)
 		} else if r >= 0x1F90 && r <= 0x1F9F {
-			sb.WriteRune(0x1F28 + (r-0x1F90)%8)
-			sb.WriteRune(0x0399)
+			buf = AppendCodePointWTF8(buf, 0x1F28+(r-0x1F90)%8)
+			buf = AppendCodePointWTF8(buf, 0x0399)
 		} else if r >= 0x1FA0 && r <= 0x1FAF {
-			sb.WriteRune(0x1F68 + (r-0x1FA0)%8)
-			sb.WriteRune(0x0399)
+			buf = AppendCodePointWTF8(buf, 0x1F68+(r-0x1FA0)%8)
+			buf = AppendCodePointWTF8(buf, 0x0399)
 		} else {
-			sb.WriteRune(unicode.ToUpper(r))
+			buf = AppendCodePointWTF8(buf, unicode.ToUpper(r))
 		}
 	}
-	return sb.String()
+	return string(buf)
 }
 
 func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (value.Value, error) {
+	savedPins := len(vm.pinnedVals)
+	for i := range args {
+		vm.pinnedVals = append(vm.pinnedVals, &args[i])
+	}
+	defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 	name := "padEnd"
 	if start {
 		name = "padStart"
@@ -1539,7 +1605,7 @@ func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (va
 			return value.Undefined(), err
 		}
 	}
-	padU16 := utf16.Encode([]rune(padStr))
+	padU16 := decodeWTF8ToUTF16(padStr)
 	if len(padU16) == 0 {
 		off, err := vm.allocString(s)
 		if err != nil {
@@ -1556,12 +1622,12 @@ func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (va
 	for i := 0; i < needed; i++ {
 		pad[i] = padU16[i%len(padU16)]
 	}
-	padOut := string(utf16.Decode(pad))
+	padOut := EncodeUTF16ToWTF8(pad)
 	var out string
 	if start {
-		out = padOut + s
+		out = concatWTF8(padOut, s)
 	} else {
-		out = s + padOut
+		out = concatWTF8(s, padOut)
 	}
 	off, err := vm.allocString(out)
 	if err != nil {
@@ -1658,53 +1724,60 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 			if err != nil {
 				return value.Undefined(), err
 			}
-			off, err := vm.allocString(s[:idx] + sub + s[idx+len(searchStr):])
+			off, err := vm.allocString(concatWTF8(concatWTF8(s[:idx], sub), s[idx+len(searchStr):]))
 			if err != nil {
 				return value.Undefined(), err
 			}
 			return value.StringRef(off), nil
 		}
 		if searchStr == "" {
-			var sb strings.Builder
-			pos := 0
-			for _, r := range s {
-				sub, err := vm.getSubstitutionUTF16("", s, byteOffsetToUTF16(s, pos), nil, nil, value.Undefined(), replStr)
+			out := make([]byte, 0, len(s))
+			posByte := 0
+			var pending uint16
+			u16Pos := 0
+			for {
+				unit, newPos, newPending, ok := nextUTF16CodeUnit(s, posByte, pending)
+				if !ok {
+					break
+				}
+				sub, err := vm.getSubstitutionUTF16("", s, u16Pos, nil, nil, value.Undefined(), replStr)
 				if err != nil {
 					return value.Undefined(), err
 				}
-				sb.WriteString(sub)
-				sb.WriteRune(r)
-				pos += utf8.RuneLen(r)
+				out = appendWTF8(out, sub)
+				out = appendUTF16UnitWTF8(out, unit)
+				posByte, pending = newPos, newPending
+				u16Pos++
 			}
 			sub, err := vm.getSubstitutionUTF16("", s, utf16Len(s), nil, nil, value.Undefined(), replStr)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			sb.WriteString(sub)
-			off, err := vm.allocString(sb.String())
+			out = appendWTF8(out, sub)
+			off, err := vm.allocString(string(out))
 			if err != nil {
 				return value.Undefined(), err
 			}
 			return value.StringRef(off), nil
 		}
-		var sb strings.Builder
+		out := make([]byte, 0, len(s))
 		pos := 0
 		for {
 			idx := strings.Index(s[pos:], searchStr)
 			if idx < 0 {
-				sb.WriteString(s[pos:])
+				out = appendWTF8(out, s[pos:])
 				break
 			}
 			absIdx := pos + idx
-			sb.WriteString(s[pos:absIdx])
+			out = appendWTF8(out, s[pos:absIdx])
 			sub, err := vm.getSubstitutionUTF16(searchStr, s, byteOffsetToUTF16(s, absIdx), nil, nil, value.Undefined(), replStr)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			sb.WriteString(sub)
+			out = appendWTF8(out, sub)
 			pos = absIdx + len(searchStr)
 		}
-		off, err := vm.allocString(sb.String())
+		off, err := vm.allocString(string(out))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1712,53 +1785,60 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 	}
 
 	// String search with callback replacer.
-	var sb strings.Builder
+	out := make([]byte, 0, len(s))
 	pos := 0
 	for {
 		idx := strings.Index(s[pos:], searchStr)
 		if idx < 0 {
-			sb.WriteString(s[pos:])
+			out = appendWTF8(out, s[pos:])
 			break
 		}
 		absIdx := pos + idx
-		sb.WriteString(s[pos:absIdx])
+		out = appendWTF8(out, s[pos:absIdx])
 		mOff, err := vm.allocString(searchStr)
 		if err != nil {
 			return value.Undefined(), err
 		}
+		uM := vm.pinOff(&mOff)
 		sOff, err := vm.allocString(s)
 		if err != nil {
+			uM()
 			return value.Undefined(), err
 		}
+		uS := vm.pinOff(&sOff)
 		res, err := vm.callValue(replVal, value.Undefined(), []value.Value{
 			value.StringRef(mOff),
 			value.Int32(int32(byteOffsetToUTF16(s, absIdx))),
 			value.StringRef(sOff),
 		})
+		uS()
+		uM()
 		if err != nil {
 			return value.Undefined(), err
 		}
+		uRes := vm.pinVal(&res)
 		resStr, err := vm.toStringVal(res)
+		uRes()
 		if err != nil {
 			return value.Undefined(), err
 		}
-		sb.WriteString(resStr)
+		out = appendWTF8(out, resStr)
 		if searchStr == "" {
 			if absIdx >= len(s) {
 				break
 			}
-			_, w := utf8.DecodeRuneInString(s[absIdx:])
-			sb.WriteString(s[absIdx : absIdx+w])
+			_, w := decodeWTF8Unit(s, absIdx)
+			out = appendWTF8(out, s[absIdx:absIdx+w])
 			pos = absIdx + w
 		} else {
 			pos = absIdx + len(searchStr)
 		}
 		if !all {
-			sb.WriteString(s[pos:])
+			out = appendWTF8(out, s[pos:])
 			break
 		}
 	}
-	off, err := vm.allocString(sb.String())
+	off, err := vm.allocString(string(out))
 	if err != nil {
 		return value.Undefined(), err
 	}

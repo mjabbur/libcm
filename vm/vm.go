@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +15,7 @@ import (
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/compiler"
+	"github.com/mjabbur/libcm/internal/jsregexp"
 	"github.com/mjabbur/libcm/value"
 )
 
@@ -92,13 +92,13 @@ func WithUnhandledRejectionHandler(fn func(vm *VM, reason value.Value)) Option {
 
 // Object cell header flags (stored in the 16-bit CellHeader flags field of KindObject / KindArray).
 const (
-	objFlagFrozen   uint16 = 1 << 0
-	objFlagNativeFn uint16 = 1 << 1
-	objFlagMap      uint16 = 1 << 2
-	objFlagSet      uint16 = 1 << 3
-	objFlagRegExp   uint16 = 1 << 4
-	objFlagDate     uint16 = 1 << 5
-	objFlagError     uint16 = 1 << 6
+	objFlagFrozen      uint16 = 1 << 0
+	objFlagNativeFn    uint16 = 1 << 1
+	objFlagMap         uint16 = 1 << 2
+	objFlagSet         uint16 = 1 << 3
+	objFlagRegExp      uint16 = 1 << 4
+	objFlagDate        uint16 = 1 << 5
+	objFlagError       uint16 = 1 << 6
 	objFlagIter        uint16 = 1 << 7
 	objFlagPromise     uint16 = 1 << 8
 	objFlagGenerator   uint16 = 1 << 9
@@ -251,27 +251,29 @@ const (
 	wkSymReplace
 	wkSymSearch
 	wkSymSplit
+	// Wave 4: Lazy WeakMap for Proxy [[PrivateElements]]
+	wkProxyPrivs
 	wkCount
 )
 
 // Internal hidden property keys (prefixed with NUL byte so they are never enumerable or JSON-visible).
 const (
-	slotNativeID     = "\x00nid"
-	slotMapEntries   = "\x00entries"
-	slotSetEntries   = "\x00entries"
-	slotRegexSource  = "\x00source"
-	slotRegexFlags   = "\x00flags"
-	slotDateMs       = "\x00ms"
-	slotIterKind     = "\x00ikind"
-	slotIterTarget   = "\x00itarget"
-	slotIterIndex    = "\x00iidx"
-	slotIterExtra    = "\x00iextra"
-	slotIterNext     = "\x00inext"
-	slotFuncName     = "\x00fname"
-	slotFuncLength   = "\x00flen"
-	slotBoundTarget = "\x00btarget"
-	slotBoundThis   = "\x00bthis"
-	slotBoundArgs   = "\x00bargs"
+	slotNativeID        = "\x00nid"
+	slotMapEntries      = "\x00entries"
+	slotSetEntries      = "\x00entries"
+	slotRegexSource     = "\x00source"
+	slotRegexFlags      = "\x00flags"
+	slotDateMs          = "\x00ms"
+	slotIterKind        = "\x00ikind"
+	slotIterTarget      = "\x00itarget"
+	slotIterIndex       = "\x00iidx"
+	slotIterExtra       = "\x00iextra"
+	slotIterNext        = "\x00inext"
+	slotFuncName        = "\x00fname"
+	slotFuncLength      = "\x00flen"
+	slotBoundTarget     = "\x00btarget"
+	slotBoundThis       = "\x00bthis"
+	slotBoundArgs       = "\x00bargs"
 	slotPromiseID       = "\x00pid"
 	slotAlreadyResolved = "\x00ares"
 	slotGenID           = "\x00gid"
@@ -402,33 +404,33 @@ type pendingCompletion struct {
 // hotAtoms stores pre-interned arena offsets for frequently accessed property
 // names and internal slots, eliminating per-op string allocation and interning.
 type hotAtoms struct {
-	empty           uint32
-	length          uint32
-	size            uint32
-	source          uint32
-	flags           uint32
-	global          uint32
-	ignoreCase      uint32
-	multiline       uint32
-	sticky          uint32
-	lastIndex       uint32
-	name            uint32
-	message         uint32
-	stack           uint32
-	prototype       uint32
-	constructor     uint32
-	slotNativeID    uint32
-	slotBoundTarget uint32
-	slotBoundThis   uint32
-	slotBoundArgs   uint32
-	slotRegexSource uint32
-	slotRegexFlags  uint32
-	slotMapEntries  uint32
-	slotSetEntries  uint32
-	slotDateMs      uint32
-	slotIterKind    uint32
-	slotIterTarget  uint32
-	slotIterIndex   uint32
+	empty               uint32
+	length              uint32
+	size                uint32
+	source              uint32
+	flags               uint32
+	global              uint32
+	ignoreCase          uint32
+	multiline           uint32
+	sticky              uint32
+	lastIndex           uint32
+	name                uint32
+	message             uint32
+	stack               uint32
+	prototype           uint32
+	constructor         uint32
+	slotNativeID        uint32
+	slotBoundTarget     uint32
+	slotBoundThis       uint32
+	slotBoundArgs       uint32
+	slotRegexSource     uint32
+	slotRegexFlags      uint32
+	slotMapEntries      uint32
+	slotSetEntries      uint32
+	slotDateMs          uint32
+	slotIterKind        uint32
+	slotIterTarget      uint32
+	slotIterIndex       uint32
 	slotPromiseID       uint32
 	slotAlreadyResolved uint32
 	slotGenID           uint32
@@ -496,15 +498,15 @@ type VM struct {
 	stack     []value.Value
 	localsBuf []value.Value // contiguous pool for callFrame.locals
 	tryStack  []tryHandler
-	pending  []pendingCompletion
+	pending   []pendingCompletion
 
 	baseNatives []nativeEntry // immutable stdlib native table shared with BaseImage (nil when created via New)
 	natives     []nativeEntry // VM-local natives (all entries when baseNatives==nil, or post-base entries at id >= len(baseNatives))
 	protos      []*compiler.FuncProto
-	atoms   hotAtoms
+	atoms       hotAtoms
 
 	unitCache  map[unitCacheKey]cachedUnit
-	regexCache map[string]*regexp.Regexp
+	regexCache map[string]*jsregexp.Program
 	regexOrder []string
 
 	// Temporary GC root pins held by Go native helpers across multi-step allocations.
@@ -537,45 +539,45 @@ type VM struct {
 	pendingRejectCheck   []int32
 	onUnhandledRejection func(vm *VM, reason value.Value)
 	nextHostCallID       uint32
-	topPromiseID     int32
-	lastResult       value.Value
-	exited           bool
-	exitCode         int
-	nestingDepth     int
+	topPromiseID         int32
+	lastResult           value.Value
+	exited               bool
+	exitCode             int
+	nestingDepth         int
 
 	// Cooperative host interrupt state (thread-safe via atomics).
 	interrupted  atomic.Bool
 	interruptVal atomic.Pointer[error]
 
 	// Phase 5: Idle-point snapshot metadata & static internal native IDs.
-	status              Status
-	stdlibNativeCount   uint32
-	baseABIFP           [3][32]byte
-	hasBaseABIFP        bool
-	boundNativeID       int32
-	resolveNativeID     int32
-	rejectNativeID      int32
-	finallyPassNativeID int32
-	revokeProxyNativeID int32
+	status                 Status
+	stdlibNativeCount      uint32
+	baseABIFP              [3][32]byte
+	hasBaseABIFP           bool
+	boundNativeID          int32
+	resolveNativeID        int32
+	rejectNativeID         int32
+	finallyPassNativeID    int32
+	revokeProxyNativeID    int32
 	capExecNativeID        int32
 	combElemNativeID       int32
 	promiseThenNativeID    int32
 	promiseResolveNativeID int32
 	promiseSpeciesNativeID int32
-	scriptHash          [32]byte
-	lastSrc             string
-	scriptHashValid     bool
-	scriptMode          compiler.CompileMode
-	scriptProtoBase     uint32
-	hasScript           bool
+	scriptHash             [32]byte
+	lastSrc                string
+	scriptHashValid        bool
+	scriptMode             compiler.CompileMode
+	scriptProtoBase        uint32
+	hasScript              bool
 
 	// Phase A3.2: ES Module loader, cache & live bindings.
 	moduleResolver     ModuleResolver
 	modules            map[string]*moduleRecord
-	modList            []*moduleRecord // insertion order for deterministic GC rooting
-	modBoxGetters      []uint32        // module namespace live-binding KindBoxCell offsets indexed by getter slot
+	modList            []*moduleRecord   // insertion order for deterministic GC rooting
+	modBoxGetters      []uint32          // module namespace live-binding KindBoxCell offsets indexed by getter slot
 	protoModuleIDs     map[uint32]string // VM-local module ID overrides keyed by protoBaseID
-	nextAsyncEvalOrder uint64          // monotonic counter for ES2022 [[AsyncEvaluation]] ordering
+	nextAsyncEvalOrder uint64            // monotonic counter for ES2022 [[AsyncEvaluation]] ordering
 }
 
 var (

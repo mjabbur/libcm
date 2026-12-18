@@ -54,8 +54,6 @@ func TestWave8B_RegExpEarlyErrorClassification(t *testing.T) {
 		pattern string
 		flags   string
 	}{
-		{"valid_backref_annexb", `(a)\1`, ""},
-		{"valid_backref_unicode", `(a)\1`, "u"},
 		{"lookbehind", `(?<=a)b`, ""},
 	}
 	for _, tc := range unsupportedCases {
@@ -72,6 +70,11 @@ func TestWave8B_RegExpEarlyErrorClassification(t *testing.T) {
 		pattern string
 		flags   string
 	}{
+		{"valid_backref_annexb", `(a)\1`, ""},
+		{"valid_backref_unicode", `(a)\1`, "u"},
+		{"valid_named_group_backref", `(?<w>a)\k<w>`, ""},
+		{"valid_lookahead", `foo(?=bar)`, ""},
+		{"valid_neg_lookahead", `foo(?!bar)`, "u"},
 		{"u_syntax_char_escapes", `\^\$\\\.\*\+\?\(\)\[\]\{\}\|\/`, "u"},
 		{"u_escaped_dash_in_class", `[\-]`, "u"},
 		{"u_surrogate_pair_escape", `\uD800\uDC00`, "u"},

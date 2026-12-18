@@ -147,7 +147,10 @@ type yamlValue struct {
 //   - `key: |` / `key: >` block scalars (joined into a single scalar)
 //   - nested mappings introduced by a bare `key:` line, as used by `negative:`
 func parseYAMLSubset(text string) (map[string]yamlValue, error) {
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
+	normalizeFrontmatterIndent(lines)
 	out := make(map[string]yamlValue, 8)
 
 	for i := 0; i < len(lines); i++ {
@@ -381,6 +384,42 @@ func parseNestedMapping(rest []string) (map[string]string, int) {
 		consumed++
 	}
 	return fields, consumed
+}
+
+// normalizeFrontmatterIndent strips common leading indentation from uniformly
+// indented frontmatter blocks (e.g., Test262 files with a leading space before
+// `description: >`), while still rejecting single stray indented lines.
+func normalizeFrontmatterIndent(lines []string) {
+	minIndent := -1
+	nonEmpty := 0
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		nonEmpty++
+		ind := indentOf(line)
+		if minIndent < 0 || ind < minIndent {
+			minIndent = ind
+		}
+	}
+	if minIndent <= 0 {
+		return
+	}
+	if minIndent > 1 && nonEmpty <= 1 {
+		return
+	}
+	for i, line := range lines {
+		if len(line) <= minIndent {
+			if strings.TrimSpace(line) == "" {
+				lines[i] = ""
+			}
+			continue
+		}
+		if indentOf(line) >= minIndent {
+			lines[i] = line[minIndent:]
+		}
+	}
 }
 
 func indentOf(line string) int {

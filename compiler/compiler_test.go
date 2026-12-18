@@ -127,12 +127,8 @@ func TestFailClosedRejections(t *testing.T) {
 		{"decorator", `@sealed const x = 1;`},
 		{"ts_namespace", `namespace Foo { export const x = 1; }`},
 		{"ts_enum", `enum Color { Red, Green }`},
-		{"regex_pos_lookahead", `const r = /foo(?=bar)/;`},
-		{"regex_neg_lookahead", `const r = /foo(?!bar)/;`},
 		{"regex_pos_lookbehind", `const r = /(?<=foo)bar/;`},
 		{"regex_neg_lookbehind", `const r = /(?<!foo)bar/;`},
-		{"regex_backref", `const r = /([a-z]+)\1/;`},
-		{"regex_named_backref", `const r = /(?<w>[a-z]+)\k<w>/;`},
 	}
 
 	for _, tc := range tests {
@@ -145,6 +141,26 @@ func TestFailClosedRejections(t *testing.T) {
 			if !errors.Is(err, libcm.ErrUnsupportedSyntax) {
 				t.Fatalf("expected ErrUnsupportedSyntax for %q, got: %v", tc.src, err)
 			}
+		})
+	}
+
+	supportedRegExp := []struct {
+		name string
+		src  string
+	}{
+		{"regex_pos_lookahead", `const r = /foo(?=bar)/;`},
+		{"regex_neg_lookahead", `const r = /foo(?!bar)/;`},
+		{"regex_backref", `const r = /([a-z]+)\1/;`},
+		{"regex_named_backref", `const r = /(?<w>[a-z]+)\k<w>/;`},
+	}
+	for _, tc := range supportedRegExp {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			unit, err := compiler.Compile(tc.src, compiler.CompileOptions{Mode: compiler.ModeScript})
+			if err != nil {
+				t.Fatalf("expected clean compile for %q, got: %v", tc.src, err)
+			}
+			assertNoUnresolvedNames(t, unit.Main)
 		})
 	}
 }

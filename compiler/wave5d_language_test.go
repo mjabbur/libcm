@@ -107,7 +107,6 @@ func TestWave5D_ParserAndRegExpEarlyErrors(t *testing.T) {
 		src  string
 	}{
 		{"regexp_lookbehind", `/(?<!a)b/;`},
-		{"regexp_lookahead", `/(?=a)b/;`},
 	}
 	for _, tc := range unsupported {
 		t.Run("unsupported/"+tc.name, func(t *testing.T) {
@@ -127,6 +126,7 @@ func TestWave5D_ParserAndRegExpEarlyErrors(t *testing.T) {
 		{"comment_single_ls", "// comment\u2028const x = 1;"},
 		{"zwnbsp_whitespace", "/a/\uFEFF;"},
 		{"regexp_valid_mod", `/(?i:a)/;`},
+		{"regexp_lookahead", `/(?=a)b/;`},
 		{"new_target_nested_fn_arrow", `function f() { return () => new.target; }`},
 	}
 	for _, tc := range valid {

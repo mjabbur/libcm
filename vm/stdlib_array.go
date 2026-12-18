@@ -2609,7 +2609,7 @@ func (vm *VM) initArrayStdlib() error {
 				if err := vm.chargeFuel(1 + uint64(end-start)/64); err != nil {
 					return value.Undefined(), err
 				}
-				for k := start; k < end; k++ {
+				for k := end - 1; k >= start; k-- {
 					if err := vm.arraySetNoFuel(thisVal.RefOffset(), uint32(k), fillVal); err != nil {
 						return value.Undefined(), err
 					}

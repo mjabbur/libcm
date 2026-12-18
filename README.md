@@ -27,6 +27,7 @@ Beyond the core stackless arena VM, fuel metering, host bridge, `libops` codemod
 - `host/` — Direct `GoToValue` / `ValueToGo` marshaling, host tool bridge, and base-image cloning.
 - `libops/` — Built-in `lib.*` codemode prelude and host adapter contracts.
 - `snapshot/` — Idle-point durable heap/coroutine serializer and validator (`FormatVersion = 3`).
+- `internal/jsregexp/` — Pure-Go ECMAScript RegExp parser, compiler, and iterative backtracking VM with fuel metering.
 - `internal/oracle/` — Behavioral differential test harness and golden agent-codemode corpus (`testdata/corpus/`).
 - `internal/test262/` — Opt-in pure-Go ECMAScript Test262 conformance runner.
 
@@ -40,13 +41,13 @@ LIBCM_TEST262_DIR=/path/to/test262 go test -v -run Test262Baseline ./internal/te
 
 Verified baseline against `tc39/test262` (24 workers, `testFuelLimit = 5_000_000`):
 - **Discovered:** `53,999` · **Skipped (cut-list):** `15,628` · **Executed:** `38,371`
-- **Passed:** `37,618 / 38,371` (**`98.04%`**)
-  - `language`: **`98.87%`** (`21,016 / 21,257`)
-  - `built-ins`: **`97.02%`** (`16,490 / 16,997`)
+- **Passed:** `37,747 / 38,371` (**`98.37%`**)
+  - `language`: **`98.93%`** (`21,029 / 21,257`)
+  - `built-ins`: **`97.70%`** (`16,606 / 16,997`)
   - `harness`: **`95.73%`** (`112 / 117`)
-- **Panics:** **`0`** · **Out-of-memory:** **`0`** · **Out-of-fuel:** `20`
+- **Panics:** **`0`** · **Out-of-memory:** **`0`** · **Out-of-fuel:** `15`
 
-Skipped tests reflect the explicit security/scope cut-list (`Temporal`, `intl402`, `staging`, `annexB`, `noStrict`, `eval`, `new Function`, `with`, `Atomics`, `SharedArrayBuffer`, `cross-realm`). Of the `733` remaining non-OOF failures in executed tests, `639` exercise cut-listed runtime constructs (`Function`/`new Function`/`AsyncFunction` dynamic compilation, RE2 backreferences/lookaheads, or frozen built-in intrinsics), leaving `< 100` in-scope failures (~`99.7%` effective pass rate on the in-scope subset).
+Skipped tests reflect the explicit security/scope cut-list (`Temporal`, `intl402`, `staging`, `annexB`, `noStrict`, `eval`, `new Function`, `with`, `Atomics`, `SharedArrayBuffer`, `cross-realm`). Of the `624` remaining non-passing tests (`609` failures + `15` OOFs), `594` exercise fail-closed/out-of-scope constructs (`eval`, `new Function`, `Function`-family constructors, `ShadowRealm`, omitted `$262` realm/eval hooks, `import.meta`, `import-attributes`), `12` exercise the unskipped `/v` RegExp flag (`CharacterClassEscapes`), `3` are harness/runner-locked items, and `15` hit the `5M`-step fuel cap (0 in-scope engine/stdlib failures remaining).
 
 ## Performance Highlights (Perf Wave 3)
 

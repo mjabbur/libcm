@@ -21,6 +21,34 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 	}
 	uKey := vm.pinOff(&keyAtom)
 	defer uKey()
+	if vm.arena.CellKindOf(obj.RefOffset()) == arena.KindProxy {
+		descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+		if err != nil {
+			return err
+		}
+		uDesc := vm.pinOff(&descOff)
+		defer uDesc()
+		if err := vm.objectSetName(descOff, "value", val); err != nil {
+			return err
+		}
+		if err := vm.objectSetName(descOff, "enumerable", value.Bool((flBits&1) != 0)); err != nil {
+			return err
+		}
+		if err := vm.objectSetName(descOff, "writable", value.Bool((flBits&2) != 0)); err != nil {
+			return err
+		}
+		if err := vm.objectSetName(descOff, "configurable", value.Bool((flBits&4) != 0)); err != nil {
+			return err
+		}
+		ok, err := vm.proxyDefineProperty(obj.RefOffset(), vm.keyAtomToValue(keyAtom), value.ObjectRef(descOff))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s on proxy", vm.keyAtomLabel(keyAtom)))
+		}
+		return nil
+	}
 	if len(vm.modList) > 0 && vm.arena.CellKindOf(obj.RefOffset()) == arena.KindObject {
 		if mod, isDeferred := vm.findModuleNamespaceEx(obj.RefOffset()); mod != nil {
 			ok, err := vm.moduleNsDefineOwnProperty(
@@ -82,6 +110,47 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 	isSetter := (flBits & 1) != 0
 	isEnum := (flBits & 2) != 0
 	isPrivate := vm.arena.CellKindOf(keyAtom) == arena.KindSymbol && (vm.arena.CellFlagsOf(keyAtom)&arena.SymFlagPrivate) != 0
+	isProxy := vm.arena.CellKindOf(obj.RefOffset()) == arena.KindProxy
+	if !isPrivate && isProxy {
+		descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+		if err != nil {
+			return err
+		}
+		uDesc := vm.pinOff(&descOff)
+		defer uDesc()
+		accProp := "get"
+		if isSetter {
+			accProp = "set"
+		}
+		if err := vm.objectSetName(descOff, accProp, fnVal); err != nil {
+			return err
+		}
+		if err := vm.objectSetName(descOff, "enumerable", value.Bool(isEnum)); err != nil {
+			return err
+		}
+		if err := vm.objectSetName(descOff, "configurable", value.Bool(true)); err != nil {
+			return err
+		}
+		ok, err := vm.proxyDefineProperty(obj.RefOffset(), vm.keyAtomToValue(keyAtom), value.ObjectRef(descOff))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s on proxy", vm.keyAtomLabel(keyAtom)))
+		}
+		return nil
+	}
+	targetOff := obj.RefOffset()
+	if isPrivate && isProxy {
+		var err error
+		targetOff, err = vm.getOrCreateProxyPrivBag(targetOff)
+		if err != nil {
+			return err
+		}
+	}
+	uTarget := vm.pinOff(&targetOff)
+	defer uTarget()
+
 	flags := arena.PropFlagLive | arena.PropFlagAccessor
 	if !isPrivate {
 		flags |= arena.PropFlagConfigurable
@@ -92,7 +161,7 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 
 	// Merge with an existing accessor on the same key if present.
 	var gOff, sOff uint32
-	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
+	if curVal, curFl, found := vm.arena.ObjectGetEntry(targetOff, keyAtom); found {
 		if !isPrivate && (curFl&arena.PropFlagConfigurable) == 0 {
 			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
 		}
@@ -104,7 +173,7 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 		} else if isPrivate {
 			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot initialize private accessor %s twice on the same object", vm.keyAtomLabel(keyAtom)))
 		}
-	} else {
+	} else if !isProxy {
 		ext, err := vm.isExtensibleVal(obj)
 		if err != nil {
 			return err
@@ -112,6 +181,7 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 		if !ext {
 			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s, object is not extensible", vm.keyAtomLabel(keyAtom)))
 		}
+		targetOff = obj.RefOffset()
 	}
 	if isSetter {
 		sOff = fnVal.RefOffset()
@@ -136,11 +206,14 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 				keyStr = "[" + desc + "]"
 			}
 		}
-		if err := vm.setAnonymousFuncName(fnVal, prefix+keyStr); err != nil {
+		uAcc := vm.pinOff(&accOff)
+		err := vm.setAnonymousFuncName(fnVal, prefix+keyStr)
+		uAcc()
+		if err != nil {
 			return err
 		}
 	}
-	return vm.objectDefineProp(obj.RefOffset(), keyAtom, value.InternalRef(accOff), flags)
+	return vm.objectDefineProp(targetOff, keyAtom, value.InternalRef(accOff), flags)
 }
 
 func (vm *VM) execSetupClass(ctorVal, superVal value.Value, hasSuper bool) (value.Value, value.Value, error) {
@@ -412,20 +485,20 @@ func (vm *VM) execSuperSetFromProto(superProto uint32, recv value.Value, keyAtom
 	defer uProto()
 
 	if pVal, pFl, found := vm.lookupProtoChainEntry(superProto, keyAtom); found {
-			if (pFl & arena.PropFlagAccessor) != 0 {
-				var setter uint32
-				if pVal.IsInternal() {
-					_, setter = vm.arena.AccessorHandles(pVal.RefOffset())
-				}
-				if setter == arena.NullOffset {
-					return vm.throwNewError("TypeError", fmt.Sprintf("Cannot set property %s which has only a getter", vm.keyAtomLabel(keyAtom)))
-				}
-				_, err := vm.callValue(value.ObjectRef(setter), recv, []value.Value{val})
-				return err
+		if (pFl & arena.PropFlagAccessor) != 0 {
+			var setter uint32
+			if pVal.IsInternal() {
+				_, setter = vm.arena.AccessorHandles(pVal.RefOffset())
 			}
-			if (pFl & arena.PropFlagWritable) == 0 {
-				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot assign to read only property '%s'", vm.keyAtomLabel(keyAtom)))
+			if setter == arena.NullOffset {
+				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot set property %s which has only a getter", vm.keyAtomLabel(keyAtom)))
 			}
+			_, err := vm.callValue(value.ObjectRef(setter), recv, []value.Value{val})
+			return err
+		}
+		if (pFl & arena.PropFlagWritable) == 0 {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot assign to read only property '%s'", vm.keyAtomLabel(keyAtom)))
+		}
 	}
 	if recv.IsObject() {
 		if mod, isDeferred := vm.findModuleNamespaceEx(recv.RefOffset()); mod != nil {
@@ -447,42 +520,108 @@ func (vm *VM) execSuperSetFromProto(superProto uint32, recv value.Value, keyAtom
 	return vm.setPropertyAtom(recv, keyAtom, val)
 }
 
+func (vm *VM) getProxyPrivBag(proxyOff uint32) uint32 {
+	wmOff := vm.getWellKnown(wkProxyPrivs)
+	if wmOff == arena.NullOffset {
+		return arena.NullOffset
+	}
+	v, ok := vm.arena.WeakMapGet(wmOff, value.ObjectRef(proxyOff))
+	if !ok || !v.IsObject() {
+		return arena.NullOffset
+	}
+	return v.RefOffset()
+}
+
+func (vm *VM) getOrCreateProxyPrivBag(proxyOff uint32) (uint32, error) {
+	uP := vm.pinOff(&proxyOff)
+	defer uP()
+	wmOff := vm.getWellKnown(wkProxyPrivs)
+	if wmOff == arena.NullOffset {
+		var err error
+		wmOff, err = vm.allocWeakMapCell(4)
+		if err != nil {
+			return arena.NullOffset, err
+		}
+		vm.setWellKnownVal(wkProxyPrivs, value.InternalRef(wmOff))
+	}
+	if v, ok := vm.arena.WeakMapGet(wmOff, value.ObjectRef(proxyOff)); ok && v.IsObject() {
+		return v.RefOffset(), nil
+	}
+	uWM := vm.pinOff(&wmOff)
+	defer uWM()
+	bagOff, err := vm.allocObject(arena.NullOffset)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	uBag := vm.pinOff(&bagOff)
+	defer uBag()
+	if !vm.arena.WeakMapSet(wmOff, value.ObjectRef(proxyOff), value.ObjectRef(bagOff)) {
+		newWM, err := vm.weakMapGrow(wmOff)
+		if err != nil {
+			return arena.NullOffset, err
+		}
+		wmOff = newWM
+		vm.setWellKnownVal(wkProxyPrivs, value.InternalRef(wmOff))
+		vm.arena.WeakMapSet(wmOff, value.ObjectRef(proxyOff), value.ObjectRef(bagOff))
+	}
+	return bagOff, nil
+}
+
 func (vm *VM) execDefinePrivateField(obj, privSym, val value.Value, flBits uint16) error {
 	if !obj.IsObject() || !privSym.IsSymbol() {
 		return vm.throwNewError("TypeError", "Cannot define private field on non-object")
 	}
-	if vm.arena.ObjectHas(obj.RefOffset(), privSym.RefOffset()) {
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	uSym := vm.pinVal(&privSym)
+	defer uSym()
+	uVal := vm.pinVal(&val)
+	defer uVal()
+
+	targetOff := obj.RefOffset()
+	isProxy := vm.arena.CellKindOf(targetOff) == arena.KindProxy
+	if isProxy {
+		var err error
+		targetOff, err = vm.getOrCreateProxyPrivBag(targetOff)
+		if err != nil {
+			return err
+		}
+	}
+	if vm.arena.ObjectHas(targetOff, privSym.RefOffset()) {
 		return vm.throwNewError("TypeError", fmt.Sprintf("Cannot initialize private field %s twice on the same object", vm.symbolToString(privSym.RefOffset())))
 	}
-	uObj := vm.pinVal(&obj)
-	uSym := vm.pinVal(&privSym)
-	uVal := vm.pinVal(&val)
-	ext, err := vm.isExtensibleVal(obj)
-	uVal()
-	uSym()
-	uObj()
-	if err != nil {
-		return err
-	}
-	if !ext {
-		return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define private field %s on non-extensible object", vm.symbolToString(privSym.RefOffset())))
+	if !isProxy {
+		ext, err := vm.isExtensibleVal(obj)
+		if err != nil {
+			return err
+		}
+		if !ext {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define private field %s on non-extensible object", vm.symbolToString(privSym.RefOffset())))
+		}
+		targetOff = obj.RefOffset()
 	}
 	flags := arena.PropFlagLive
 	if flBits&1 != 0 {
 		flags |= arena.PropFlagWritable
 	}
-	return vm.objectDefineProp(obj.RefOffset(), privSym.RefOffset(), val, flags)
+	return vm.objectDefineProp(targetOff, privSym.RefOffset(), val, flags)
 }
 
 func (vm *VM) execGetPrivate(obj, privSym value.Value) (value.Value, error) {
 	if !obj.IsObject() || !privSym.IsSymbol() {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private member from non-object")
 	}
-	ck := vm.arena.CellKindOf(obj.RefOffset())
-	if ck != arena.KindObject && ck != arena.KindClosure {
+	targetOff := obj.RefOffset()
+	ck := vm.arena.CellKindOf(targetOff)
+	if ck == arena.KindProxy {
+		targetOff = vm.getProxyPrivBag(targetOff)
+		if targetOff == arena.NullOffset {
+			return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private member from an object whose class did not declare it")
+		}
+	} else if ck != arena.KindObject && ck != arena.KindClosure {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private member from an object whose class did not declare it")
 	}
-	val, fl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), privSym.RefOffset())
+	val, fl, found := vm.arena.ObjectGetEntry(targetOff, privSym.RefOffset())
 	if !found {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private member from an object whose class did not declare it")
 	}
@@ -503,11 +642,17 @@ func (vm *VM) execSetPrivate(obj, privSym, val value.Value) error {
 	if !obj.IsObject() || !privSym.IsSymbol() {
 		return vm.throwNewError("TypeError", "Cannot write private member to non-object")
 	}
-	ck := vm.arena.CellKindOf(obj.RefOffset())
-	if ck != arena.KindObject && ck != arena.KindClosure {
+	targetOff := obj.RefOffset()
+	ck := vm.arena.CellKindOf(targetOff)
+	if ck == arena.KindProxy {
+		targetOff = vm.getProxyPrivBag(targetOff)
+		if targetOff == arena.NullOffset {
+			return vm.throwNewError("TypeError", "Cannot write private member to an object whose class did not declare it")
+		}
+	} else if ck != arena.KindObject && ck != arena.KindClosure {
 		return vm.throwNewError("TypeError", "Cannot write private member to an object whose class did not declare it")
 	}
-	curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), privSym.RefOffset())
+	curVal, curFl, found := vm.arena.ObjectGetEntry(targetOff, privSym.RefOffset())
 	if !found {
 		return vm.throwNewError("TypeError", "Cannot write private member to an object whose class did not declare it")
 	}
@@ -525,5 +670,5 @@ func (vm *VM) execSetPrivate(obj, privSym, val value.Value) error {
 	if (curFl & arena.PropFlagWritable) == 0 {
 		return vm.throwNewError("TypeError", "Cannot assign to read only private method")
 	}
-	return vm.objectSet(obj.RefOffset(), privSym.RefOffset(), val)
+	return vm.objectSet(targetOff, privSym.RefOffset(), val)
 }

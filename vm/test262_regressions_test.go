@@ -333,7 +333,7 @@ func TestWave1DOrdinaryToPrimitiveAndDiagnostics(t *testing.T) {
 
 		return {
 			strCustom: String(new CustomError("boom")),
-			tplCustom: ` + "`${new CustomError(\"tpl\")}`" + `,
+			tplCustom: `+"`${new CustomError(\"tpl\")}`"+`,
 			addCustom: "" + new CustomError("add"),
 			subStr: String(sub),
 			errLikeProto: Error.prototype.toString.call(errLike),
@@ -343,7 +343,9 @@ func TestWave1DOrdinaryToPrimitiveAndDiagnostics(t *testing.T) {
 			reStr: String(/abc/gi),
 			fnStr: typeof String(() => {}),
 			dateMs: new Date(1234).valueOf(),
-			dateIso: String(new Date(0)),
+			dateIso:      new Date(0).toISOString(),
+			dateHasYear:  String(new Date(0)).includes("1970") || String(new Date(0)).includes("1969"),
+			dateDay21970: String(new Date(86400000)).includes("1970"),
 			nullProtoThrew,
 		};
 	})()`).(map[string]any)
@@ -361,6 +363,8 @@ func TestWave1DOrdinaryToPrimitiveAndDiagnostics(t *testing.T) {
 		"fnStr":          "string",
 		"dateMs":         float64(1234),
 		"dateIso":        "1970-01-01T00:00:00.000Z",
+		"dateHasYear":    true,
+		"dateDay21970":   true,
 		"nullProtoThrew": true,
 	}
 	for k, want := range checks {
@@ -798,6 +802,81 @@ true;
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent BaseImage eval failed: %v", err)
+	}
+}
+
+func TestWave4ConformanceRegressions(t *testing.T) {
+	res := evalJSONHelper(t, `(() => {
+		const lone = String.fromCharCode(0xD800);
+		const loneOk = lone.codePointAt(0) === 0xD800 && !lone.isWellFormed() && lone.toWellFormed() === "\uFFFD";
+
+		let toFixedRangeErr = false;
+		try { (1).toFixed(200); } catch (e) { toFixedRangeErr = e instanceof RangeError; }
+
+		const immTA = new Uint8Array(new ArrayBuffer(2).transferToImmutable());
+		let immThrew = false;
+		try { "use strict"; immTA[0] = 1; } catch (e) { immThrew = e instanceof TypeError; }
+
+		const reBackref = /(a)\1/i.exec("aA")?.[0] === "aA";
+		const reLookahead = /\w+(?=:)/.exec("k:v")?.[0] === "k" && /foo(?!bar)/.exec("foobar foobaz")?.[0] === "foo";
+		const reMod = /(?i:abc)def/.test("ABCdef") && !/(?i:abc)def/.test("ABCDEF");
+		const reEsc = RegExp.escape("\uD800") === "\\ud800";
+
+		return {
+			loneOk,
+			toFixedRangeErr,
+			immThrew,
+			reBackref,
+			reLookahead,
+			reMod,
+			reEsc,
+		};
+	})()`).(map[string]any)
+	for k, v := range res {
+		if v != true {
+			t.Fatalf("Wave4 regression check %s = %#v, want true", k, v)
+		}
+	}
+}
+
+// Regression test: RegExp[Symbol.replace] substitution (getSubstitutionUTF16) and
+// String.prototype.replaceAll must merge adjacent high/low surrogates into canonical WTF-8
+// rather than leaving two separate 3-byte surrogate sequences.
+func TestWave4RegExpSurrogateSubstitutionMerging(t *testing.T) {
+	res := evalJSONHelper(t, `(() => {
+		const astral = "\uD800\uDC00";
+		const rMatch = "\uD800".replace(/./, "$&\uDC00");
+		const rGroup = "(\uD800)".replace(/(\uD800)/, "$1\uDC00");
+		const rPrefix = "\uD800x".replace(/x/, "$\x60\uDC00");
+		const rSuffix = "\uD800xy".replace(/x/, "\uD800$'");
+		const fakeRx = {
+			[Symbol.replace]: RegExp.prototype[Symbol.replace],
+			exec() {
+				if (this.done) return null;
+				this.done = true;
+				const a = ["x"];
+				a.index = 0;
+				a.groups = { g: "\uD800" };
+				return a;
+			},
+		};
+		const rNamed = "x".replace(fakeRx, "$<g>\uDC00");
+		const rAllStr = "\uD800x\uDC00".replaceAll("x", "");
+		const rAllFn = "\uD800x\uDC00".replaceAll("x", () => "");
+		return {
+			rMatchOk: rMatch === astral && rMatch.codePointAt(0) === 0x10000,
+			rGroupOk: rGroup === "(" + astral + ")" && rGroup.codePointAt(1) === 0x10000,
+			rPrefixOk: rPrefix === "\uD800" + astral && rPrefix.codePointAt(1) === 0x10000,
+			rSuffixOk: rSuffix === "\uD800\uD800yy",
+			rNamedOk: rNamed === astral && rNamed.codePointAt(0) === 0x10000,
+			rAllStrOk: rAllStr === astral && rAllStr.codePointAt(0) === 0x10000,
+			rAllFnOk: rAllFn === astral && rAllFn.codePointAt(0) === 0x10000,
+		};
+	})()`).(map[string]any)
+	for k, v := range res {
+		if v != true {
+			t.Fatalf("%s = %#v, want true", k, v)
+		}
 	}
 }
 

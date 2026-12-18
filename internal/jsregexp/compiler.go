@@ -1,0 +1,596 @@
+package jsregexp
+
+import (
+	"fmt"
+	"math"
+	"sort"
+
+	"github.com/mjabbur/libcm"
+)
+
+type opcode uint8
+
+const (
+	opMatch opcode = iota
+	opFail
+	opJump
+	opSplit
+	opChar
+	opDot
+	opClass
+	opAnchor
+	opSaveStart
+	opSaveEnd
+	opBackref
+	opLoopInit
+	opLoopStepGreedy
+	opLoopStepLazy
+	opLoopEnterBody
+	opLoopEnd
+	opRepeatAtomGreedy
+	opRepeatAtomLazy
+	opLookaheadStart
+	opLookaheadEnd
+)
+
+type inst struct {
+	op       opcode
+	mods     Modifiers
+	cp       uint32
+	arg      int // target PC, group index, class index, or loop ID
+	arg2     int // second target PC, lastCap, or afterPC
+	minQ     uint64
+	maxQ     int64
+	minWidth uint64
+}
+
+type compiledClass struct {
+	invert      bool
+	ignoreCase  bool
+	unicode     bool
+	ranges      []CodeRange
+	builtins    []BuiltinClassKind
+	props       []UnicodePropMatcher
+	asciiBitmap [2]uint64
+}
+
+func newCompiledClass(n *ClassNode, unicodeMode bool) compiledClass {
+	cc := compiledClass{
+		invert:     n.Invert,
+		ignoreCase: n.Mods.IgnoreCase,
+		unicode:    unicodeMode,
+		builtins:   append([]BuiltinClassKind(nil), n.Builtins...),
+		props:      append([]UnicodePropMatcher(nil), n.Props...),
+	}
+	if len(n.Ranges) > 0 {
+		ranges := append([]CodeRange(nil), n.Ranges...)
+		sort.Slice(ranges, func(i, j int) bool {
+			if ranges[i].Lo != ranges[j].Lo {
+				return ranges[i].Lo < ranges[j].Lo
+			}
+			return ranges[i].Hi < ranges[j].Hi
+		})
+		merged := make([]CodeRange, 0, len(ranges))
+		for _, r := range ranges {
+			if len(merged) == 0 || r.Lo > merged[len(merged)-1].Hi+1 {
+				merged = append(merged, r)
+			} else if r.Hi > merged[len(merged)-1].Hi {
+				merged[len(merged)-1].Hi = r.Hi
+			}
+		}
+		cc.ranges = merged
+	}
+	for c := uint32(0); c < 128; c++ {
+		if cc.matchesSlow(c) {
+			cc.asciiBitmap[c>>6] |= 1 << (c & 63)
+		}
+	}
+	return cc
+}
+
+func (cc *compiledClass) matches(cp uint32) bool {
+	if cp < 128 {
+		return (cc.asciiBitmap[cp>>6] & (1 << (cp & 63))) != 0
+	}
+	return cc.matchesSlow(cp)
+}
+
+func (cc *compiledClass) matchesSlow(cp uint32) bool {
+	matched := false
+	for _, b := range cc.builtins {
+		if matchBuiltinClass(b, cp, cc.ignoreCase, cc.unicode) {
+			matched = true
+			break
+		}
+	}
+	if !matched && (len(cc.ranges) > 0 || len(cc.props) > 0) {
+		if cc.ignoreCase {
+			matched = AnyFoldMatches(cp, cc.unicode, cc.matchRangesOrProps)
+		} else {
+			matched = cc.matchRangesOrProps(cp)
+		}
+	}
+	if cc.invert {
+		return !matched
+	}
+	return matched
+}
+
+func (cc *compiledClass) matchRangesOrProps(cp uint32) bool {
+	if len(cc.ranges) > 0 {
+		if len(cc.ranges) <= 8 {
+			for _, r := range cc.ranges {
+				if cp >= r.Lo && cp <= r.Hi {
+					return true
+				}
+			}
+		} else {
+			lo, hi := 0, len(cc.ranges)-1
+			for lo <= hi {
+				mid := (lo + hi) >> 1
+				r := cc.ranges[mid]
+				if cp < r.Lo {
+					hi = mid - 1
+				} else if cp > r.Hi {
+					lo = mid + 1
+				} else {
+					return true
+				}
+			}
+		}
+	}
+	for _, pr := range cc.props {
+		if pr.Matches(cp) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchBuiltinClass(b BuiltinClassKind, cp uint32, ignoreCase, unicodeMode bool) bool {
+	switch b {
+	case ClassDigit:
+		return cp >= '0' && cp <= '9'
+	case ClassNonDigit:
+		return !(cp >= '0' && cp <= '9')
+	case ClassSpace:
+		return IsWhiteSpaceOrLineTerm(cp)
+	case ClassNonSpace:
+		return !IsWhiteSpaceOrLineTerm(cp)
+	case ClassWord:
+		return IsWordChar(cp, ignoreCase, unicodeMode)
+	case ClassNonWord:
+		return !IsWordChar(cp, ignoreCase, unicodeMode)
+	}
+	return false
+}
+
+// Program is a compiled, immutable, goroutine-safe ECMAScript RegExp bytecode program.
+type Program struct {
+	NumCaptures     int
+	GroupNames      []string       // 0-indexed over capture groups 1..NumCaptures ("" if unnamed); nil if no named groups
+	GroupIndex      map[string]int // group name -> 1-based capture index; nil if no named groups
+	Flags           string
+	ParsedFlags     Flags
+	Instructions    []inst
+	CanFastLinear   bool
+	classes         []compiledClass
+	numLoops        int
+	mustStartZero   bool
+	pureLiteral     []uint32
+	pureLiteralMods Modifiers
+	hasPureLiteral  bool
+}
+
+// Compile parses and compiles an ECMAScript RegExp pattern and flags into a Program.
+func Compile(pattern, flags string) (*Program, error) {
+	pat, err := Parse(pattern, flags)
+	if err != nil {
+		return nil, err
+	}
+	c := &compiler{
+		unicode: pat.Flags.Unicode,
+	}
+	c.emit(inst{op: opSaveStart, arg: 0})
+	if err := c.compileNode(pat.Root, 0); err != nil {
+		return nil, err
+	}
+	c.emit(inst{op: opSaveEnd, arg: 0})
+	c.emit(inst{op: opMatch})
+
+	prog := &Program{
+		NumCaptures:   pat.NumCaptures,
+		GroupNames:    pat.GroupNames,
+		GroupIndex:    pat.GroupIndex,
+		Flags:         pat.Flags.Canonical,
+		ParsedFlags:   pat.Flags,
+		Instructions:  c.insts,
+		CanFastLinear: isFastLinear(pat.Root),
+		classes:       c.classes,
+		numLoops:      c.numLoops,
+		mustStartZero: startsWithZeroAnchor(pat.Root),
+	}
+	if lit, mods, ok := extractPureLiteral(pat.Root); ok && pat.NumCaptures == 0 {
+		prog.pureLiteral = lit
+		prog.pureLiteralMods = mods
+		prog.hasPureLiteral = true
+		prog.CanFastLinear = true
+	}
+	return prog, nil
+}
+
+type compiler struct {
+	unicode  bool
+	insts    []inst
+	classes  []compiledClass
+	numLoops int
+}
+
+func (c *compiler) emit(in inst) int {
+	idx := len(c.insts)
+	c.insts = append(c.insts, in)
+	return idx
+}
+
+func (c *compiler) compileNode(n Node, depth int) error {
+	if depth > maxPatternDepth*4 {
+		return fmt.Errorf("%w: RegExp compile depth exceeded", libcm.ErrSyntax)
+	}
+	switch v := n.(type) {
+	case *EmptyNode:
+		return nil
+	case *LiteralNode:
+		c.emit(inst{op: opChar, cp: v.CP, mods: v.Mods})
+		return nil
+	case *DotNode:
+		c.emit(inst{op: opDot, mods: v.Mods})
+		return nil
+	case *AnchorNode:
+		c.emit(inst{op: opAnchor, arg: int(v.Kind), mods: v.Mods})
+		return nil
+	case *ClassNode:
+		clsIdx := len(c.classes)
+		c.classes = append(c.classes, newCompiledClass(v, c.unicode))
+		c.emit(inst{op: opClass, arg: clsIdx, mods: v.Mods})
+		return nil
+	case *BackrefNode:
+		c.emit(inst{op: opBackref, arg: v.Index, mods: v.Mods})
+		return nil
+	case *SeqNode:
+		for _, item := range v.Items {
+			if err := c.compileNode(item, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *DisjunctionNode:
+		// Chain opSplit(alt[i], nextAlt) ... opJump(end)
+		if len(v.Alts) == 0 {
+			return nil
+		}
+		if len(v.Alts) == 1 {
+			return c.compileNode(v.Alts[0], depth+1)
+		}
+		jumpsToEnd := make([]int, 0, len(v.Alts)-1)
+		for i := 0; i < len(v.Alts)-1; i++ {
+			splitPC := c.emit(inst{op: opSplit})
+			c.insts[splitPC].arg = len(c.insts)
+			if err := c.compileNode(v.Alts[i], depth+1); err != nil {
+				return err
+			}
+			jmpPC := c.emit(inst{op: opJump})
+			jumpsToEnd = append(jumpsToEnd, jmpPC)
+			c.insts[splitPC].arg2 = len(c.insts)
+		}
+		if err := c.compileNode(v.Alts[len(v.Alts)-1], depth+1); err != nil {
+			return err
+		}
+		endPC := len(c.insts)
+		for _, j := range jumpsToEnd {
+			c.insts[j].arg = endPC
+		}
+		return nil
+	case *GroupNode:
+		if v.CaptureIndex > 0 {
+			c.emit(inst{op: opSaveStart, arg: v.CaptureIndex})
+			if err := c.compileNode(v.Body, depth+1); err != nil {
+				return err
+			}
+			c.emit(inst{op: opSaveEnd, arg: v.CaptureIndex})
+			return nil
+		}
+		return c.compileNode(v.Body, depth+1)
+	case *LookaheadNode:
+		laStartPC := c.emit(inst{op: opLookaheadStart})
+		if v.Negative {
+			c.insts[laStartPC].arg = 1
+		}
+		if err := c.compileNode(v.Body, depth+1); err != nil {
+			return err
+		}
+		c.emit(inst{op: opLookaheadEnd})
+		c.insts[laStartPC].arg2 = len(c.insts)
+		return nil
+	case *QuantifierNode:
+		return c.compileQuantifier(v, depth+1)
+	default:
+		return fmt.Errorf("%w: unknown RegExp AST node", libcm.ErrSyntax)
+	}
+}
+
+func (c *compiler) compileQuantifier(q *QuantifierNode, depth int) error {
+	if q.Max == 0 {
+		return nil
+	}
+	if q.Min == 1 && q.Max == 1 {
+		return c.compileNode(q.Body, depth)
+	}
+	// Fast O(1)-stack repeat for single deterministic non-capturing atoms (Literal, Dot, Class).
+	if atomInst, ok := c.singleAtomInst(q.Body); ok {
+		atomPC := c.emit(atomInst) // placeholder instruction NOT executed directly; read by repeat op?
+		// Better: place opRepeatAtom* FIRST and store the atom's inst right after it, jumping over it, OR store class/cp directly on opRepeatAtom*!
+		// Even cleaner: emit opRepeatAtom*, followed by atomInst (skipped over via pc += 2)!
+		c.insts[atomPC] = inst{
+			op:   opRepeatAtomGreedy,
+			minQ: q.Min,
+			maxQ: q.Max,
+		}
+		if !q.Greedy {
+			c.insts[atomPC].op = opRepeatAtomLazy
+		}
+		c.emit(atomInst)
+		return nil
+	}
+
+	loopID := c.numLoops
+	c.numLoops++
+	firstCap, lastCap := captureRange(q.Body)
+	minW := minNodeWidth(q.Body)
+
+	c.emit(inst{
+		op:       opLoopInit,
+		arg:      loopID,
+		minQ:     q.Min,
+		minWidth: minW,
+	})
+	headPC := len(c.insts)
+	if q.Greedy {
+		stepPC := c.emit(inst{
+			op:   opLoopStepGreedy,
+			arg:  loopID,
+			minQ: q.Min,
+			maxQ: q.Max,
+		})
+		// Encode capture range on opLoopStepGreedy via minWidth/cp or separate?
+		// Let's pack firstCap in cp (uint32) and lastCap in minWidth (uint64) since arg2 is afterPC!
+		c.insts[stepPC].cp = uint32(firstCap)
+		c.insts[stepPC].minWidth = uint64(lastCap)
+		if err := c.compileNode(q.Body, depth); err != nil {
+			return err
+		}
+		c.emit(inst{
+			op:   opLoopEnd,
+			arg:  loopID,
+			arg2: headPC,
+			minQ: q.Min,
+		})
+		c.insts[stepPC].arg2 = len(c.insts)
+	} else {
+		stepPC := c.emit(inst{
+			op:   opLoopStepLazy,
+			arg:  loopID,
+			minQ: q.Min,
+			maxQ: q.Max,
+		})
+		c.emit(inst{
+			op:       opLoopEnterBody,
+			arg:      loopID,
+			cp:       uint32(firstCap),
+			minWidth: uint64(lastCap),
+		})
+		if err := c.compileNode(q.Body, depth); err != nil {
+			return err
+		}
+		c.emit(inst{
+			op:   opLoopEnd,
+			arg:  loopID,
+			arg2: headPC,
+			minQ: q.Min,
+		})
+		c.insts[stepPC].arg2 = len(c.insts)
+	}
+	return nil
+}
+
+func (c *compiler) singleAtomInst(n Node) (inst, bool) {
+	switch v := n.(type) {
+	case *LiteralNode:
+		return inst{op: opChar, cp: v.CP, mods: v.Mods}, true
+	case *DotNode:
+		return inst{op: opDot, mods: v.Mods}, true
+	case *ClassNode:
+		clsIdx := len(c.classes)
+		c.classes = append(c.classes, newCompiledClass(v, c.unicode))
+		return inst{op: opClass, arg: clsIdx, mods: v.Mods}, true
+	case *GroupNode:
+		if v.CaptureIndex == 0 {
+			return c.singleAtomInst(v.Body)
+		}
+	}
+	return inst{}, false
+}
+
+func captureRange(n Node) (first, last int) {
+	first = 0
+	last = -1
+	var walk func(Node)
+	walk = func(cur Node) {
+		switch v := cur.(type) {
+		case *GroupNode:
+			if v.CaptureIndex > 0 {
+				if first == 0 || v.CaptureIndex < first {
+					first = v.CaptureIndex
+				}
+				if v.CaptureIndex > last {
+					last = v.CaptureIndex
+				}
+			}
+			walk(v.Body)
+		case *SeqNode:
+			for _, it := range v.Items {
+				walk(it)
+			}
+		case *DisjunctionNode:
+			for _, alt := range v.Alts {
+				walk(alt)
+			}
+		case *LookaheadNode:
+			walk(v.Body)
+		case *QuantifierNode:
+			walk(v.Body)
+		}
+	}
+	walk(n)
+	return first, last
+}
+
+func minNodeWidth(n Node) uint64 {
+	switch v := n.(type) {
+	case *EmptyNode, *AnchorNode, *LookaheadNode, *BackrefNode:
+		return 0
+	case *LiteralNode:
+		if v.CP > 0xFFFF {
+			return 2
+		}
+		return 1
+	case *DotNode, *ClassNode:
+		return 1
+	case *GroupNode:
+		return minNodeWidth(v.Body)
+	case *SeqNode:
+		var total uint64
+		for _, it := range v.Items {
+			w := minNodeWidth(it)
+			if total > math.MaxInt64-w {
+				return math.MaxInt64
+			}
+			total += w
+		}
+		return total
+	case *DisjunctionNode:
+		if len(v.Alts) == 0 {
+			return 0
+		}
+		best := minNodeWidth(v.Alts[0])
+		for _, alt := range v.Alts[1:] {
+			if w := minNodeWidth(alt); w < best {
+				best = w
+			}
+		}
+		return best
+	case *QuantifierNode:
+		if v.Min == 0 {
+			return 0
+		}
+		bw := minNodeWidth(v.Body)
+		if bw == 0 {
+			return 0
+		}
+		if v.Min > math.MaxInt64/bw {
+			return math.MaxInt64
+		}
+		return v.Min * bw
+	}
+	return 0
+}
+
+func startsWithZeroAnchor(n Node) bool {
+	switch v := n.(type) {
+	case *AnchorNode:
+		return v.Kind == AnchorStart && !v.Mods.Multiline
+	case *SeqNode:
+		return len(v.Items) > 0 && startsWithZeroAnchor(v.Items[0])
+	case *GroupNode:
+		return startsWithZeroAnchor(v.Body)
+	case *DisjunctionNode:
+		if len(v.Alts) == 0 {
+			return false
+		}
+		for _, alt := range v.Alts {
+			if !startsWithZeroAnchor(alt) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isFastLinear(n Node) bool {
+	switch v := n.(type) {
+	case *EmptyNode, *LiteralNode, *DotNode, *AnchorNode, *ClassNode:
+		return true
+	case *BackrefNode, *LookaheadNode:
+		return false
+	case *GroupNode:
+		return isFastLinear(v.Body)
+	case *SeqNode:
+		for _, it := range v.Items {
+			if !isFastLinear(it) {
+				return false
+			}
+		}
+		return true
+	case *DisjunctionNode:
+		for _, alt := range v.Alts {
+			if !isFastLinear(alt) {
+				return false
+			}
+		}
+		return true
+	case *QuantifierNode:
+		// Nested quantifiers or nullable groups with capture resets require full VM.
+		if _, ok := v.Body.(*QuantifierNode); ok {
+			return false
+		}
+		if f, _ := captureRange(v.Body); f > 0 {
+			return false
+		}
+		return isFastLinear(v.Body)
+	}
+	return false
+}
+
+func extractPureLiteral(n Node) ([]uint32, Modifiers, bool) {
+	switch v := n.(type) {
+	case *EmptyNode:
+		return nil, Modifiers{}, true
+	case *LiteralNode:
+		return []uint32{v.CP}, v.Mods, true
+	case *SeqNode:
+		if len(v.Items) == 0 {
+			return nil, Modifiers{}, true
+		}
+		var out []uint32
+		var mods Modifiers
+		first := true
+		for _, it := range v.Items {
+			lit, m, ok := extractPureLiteral(it)
+			if !ok {
+				return nil, Modifiers{}, false
+			}
+			if len(lit) == 0 {
+				continue
+			}
+			if first {
+				mods = m
+				first = false
+			} else if mods.IgnoreCase != m.IgnoreCase {
+				return nil, Modifiers{}, false
+			}
+			out = append(out, lit...)
+		}
+		return out, mods, true
+	}
+	return nil, Modifiers{}, false
+}

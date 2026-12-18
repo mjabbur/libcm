@@ -379,13 +379,13 @@ func resolveName(fn *FuncProto, scopeID int, name string) (resolveKind, uint16, 
 		return resGlobal, 0, nil, nil
 	}
 	isLocal := parentKind == resLocal
-		if isLocal && decl != nil {
-			decl.captured = true
-			if int(decl.slot) < len(fn.parent.CapturedLocals) {
-				fn.parent.CapturedLocals[decl.slot] = true
-				fn.parent.HasCapturedLocal = true
-			}
+	if isLocal && decl != nil {
+		decl.captured = true
+		if int(decl.slot) < len(fn.parent.CapturedLocals) {
+			fn.parent.CapturedLocals[decl.slot] = true
+			fn.parent.HasCapturedLocal = true
 		}
+	}
 	uvIdx, err := addUpvalue(fn, UpvalueDesc{
 		Name:    name,
 		IsLocal: isLocal,
@@ -515,7 +515,7 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 				oldCode[pc] = byte(newOp)
 				oldCode[pc+1] = byte(idx)
 				oldCode[pc+2] = byte(idx >> 8)
-			case OpSetName:
+			case OpSetName, OpSetNameChecked:
 				refIdx := readU16(oldCode, pc+1)
 				ref := fn.nameRefs[refIdx]
 				kind, idx, decl, err := resolveName(fn, int(ref.scopeID), ref.name)
@@ -542,7 +542,11 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 							return err
 						}
 						idx = cidx
-						newOp = OpSetGlobal
+						if op == OpSetNameChecked {
+							newOp = OpSetGlobalChecked
+						} else {
+							newOp = OpSetGlobal
+						}
 					}
 				}
 				oldCode[pc] = byte(newOp)
@@ -568,6 +572,26 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 				oldCode[pc] = byte(newOp)
 				oldCode[pc+1] = byte(idx)
 				oldCode[pc+2] = byte(idx >> 8)
+			case OpPreResolveSetName:
+				refIdx := readU16(oldCode, pc+1)
+				ref := fn.nameRefs[refIdx]
+				kind, _, _, err := resolveName(fn, int(ref.scopeID), ref.name)
+				if err != nil {
+					return err
+				}
+				if kind == resGlobal {
+					cidx, err := fn.addStringConst(ref.name)
+					if err != nil {
+						return err
+					}
+					oldCode[pc] = byte(OpCheckGlobalExists)
+					oldCode[pc+1] = byte(cidx)
+					oldCode[pc+2] = byte(cidx >> 8)
+				} else {
+					oldCode[pc] = byte(OpNop)
+					oldCode[pc+1] = 0
+					oldCode[pc+2] = 0
+				}
 			}
 			pc += size
 		}
@@ -699,7 +723,7 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 				}
 			}
 
-		case OpSetName:
+		case OpSetName, OpSetNameChecked:
 			refIdx := readU16(oldCode, oldPC+1)
 			ref := fn.nameRefs[refIdx]
 			kind, idx, decl, err := resolveName(fn, int(ref.scopeID), ref.name)
@@ -726,7 +750,11 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 				if err != nil {
 					return err
 				}
-				newCode = append(newCode, byte(OpSetGlobal), byte(cidx), byte(cidx>>8))
+				if op == OpSetNameChecked {
+					newCode = append(newCode, byte(OpSetGlobalChecked), byte(cidx), byte(cidx>>8))
+				} else {
+					newCode = append(newCode, byte(OpSetGlobal), byte(cidx), byte(cidx>>8))
+				}
 			}
 
 		case OpInitName:
@@ -742,6 +770,21 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 					return err
 				}
 				newCode = append(newCode, byte(OpDeclareGlobal), byte(cidx), byte(cidx>>8))
+			}
+
+		case OpPreResolveSetName:
+			refIdx := readU16(oldCode, oldPC+1)
+			ref := fn.nameRefs[refIdx]
+			kind, _, _, err := resolveName(fn, int(ref.scopeID), ref.name)
+			if err != nil {
+				return err
+			}
+			if kind == resGlobal {
+				cidx, err := fn.addStringConst(ref.name)
+				if err != nil {
+					return err
+				}
+				newCode = append(newCode, byte(OpCheckGlobalExists), byte(cidx), byte(cidx>>8))
 			}
 
 		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending:
@@ -965,6 +1008,11 @@ func peepholeOptimize(fn *FuncProto, s *resolveScratch) {
 		oldToNew[pc] = int32(len(newCode))
 		op := Opcode(code[pc])
 		sz := op.InstSize()
+		if op == OpNop {
+			fusedAny = true
+			pc += sz
+			continue
+		}
 
 		if op == OpGetLocal {
 			slot := readU16(code, pc+1)

@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/internal/jsregexp"
 	"github.com/mjabbur/libcm/value"
 )
 
@@ -188,15 +188,15 @@ func (e *cfEntry) hasLabel(name string) bool {
 }
 
 type parser struct {
-	lex        Lexer
-	opts       CompileOptions
-	cur        Token
-	fn         *FuncProto
-	curScopeID int
-	cfStack    []*cfEntry
-	tempSeq    int
-	classStack []*classContext
-	superStack  []superContext
+	lex                Lexer
+	opts               CompileOptions
+	cur                Token
+	fn                 *FuncProto
+	curScopeID         int
+	cfStack            []*cfEntry
+	tempSeq            int
+	classStack         []*classContext
+	superStack         []superContext
 	module             *ModuleMeta
 	inParams           bool
 	inFieldInit        bool
@@ -205,6 +205,7 @@ type parser struct {
 	pendingClassName   string
 	stmtDepth          int
 	speculative        int
+	prevEnd            int
 	cs                 *compileScratch
 }
 
@@ -286,12 +287,20 @@ func (p *parser) emitUnwindTo(targetIdx int, line uint32) (tryCount uint16, oute
 }
 
 func (p *parser) advance() error {
+	p.prevEnd = p.lex.state.pos
 	tok, err := p.lex.Next()
 	if err != nil {
 		return err
 	}
 	p.cur = tok
 	return nil
+}
+
+func (p *parser) sourceSlice(start, end int) string {
+	if start < 0 || end < start || end > len(p.lex.src) {
+		return ""
+	}
+	return p.lex.src[start:end]
 }
 
 func (p *parser) syntaxErr(msg string) error {
@@ -601,7 +610,7 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 		if !allowDecl {
 			return p.syntaxErr("function declaration cannot appear in a single-statement context")
 		}
-		return p.parseFuncDecl(false)
+		return p.parseFuncDecl(false, p.cur.Pos)
 	case TokWith:
 		cp := p.checkpoint()
 		if err := p.advance(); err != nil {
@@ -663,83 +672,84 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 		// async function, interface, type, declare, namespace, using, or label:
 		if !p.cur.Escaped {
 			switch p.cur.Lit {
-		case "async":
-			cp := p.checkpoint()
-			if err := p.advance(); err != nil {
-				return err
-			}
-			if p.cur.Kind == TokFunction && !p.cur.LineTerminatorBefore {
-				if !allowDecl {
-					return p.syntaxErr("async function declaration cannot appear in a single-statement context")
-				}
-				return p.parseFuncDecl(true)
-			}
-			p.restore(cp)
-		case "interface":
-			cp := p.checkpoint()
-			if err := p.advance(); err != nil {
-				return err
-			}
-			if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
-				p.restore(cp)
-				return p.skipInterfaceDecl()
-			}
-			p.restore(cp)
-		case "type":
-			cp := p.checkpoint()
-			if err := p.advance(); err != nil {
-				return err
-			}
-			if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
+			case "async":
+				asyncStart := p.cur.Pos
+				cp := p.checkpoint()
 				if err := p.advance(); err != nil {
 					return err
 				}
-				if p.cur.Kind == TokAssign || p.cur.Kind == TokLt {
-					p.restore(cp)
-					return p.skipTypeAliasDecl()
+				if p.cur.Kind == TokFunction && !p.cur.LineTerminatorBefore {
+					if !allowDecl {
+						return p.syntaxErr("async function declaration cannot appear in a single-statement context")
+					}
+					return p.parseFuncDecl(true, asyncStart)
 				}
-			}
-			p.restore(cp)
-		case "declare":
-			cp := p.checkpoint()
-			if err := p.advance(); err != nil {
-				return err
-			}
-			if !p.cur.LineTerminatorBefore && (p.cur.Kind == TokConst || p.cur.Kind == TokLet ||
-				p.cur.Kind == TokVar || p.cur.Kind == TokFunction || p.cur.Kind == TokClass ||
-				p.cur.Kind == TokEnum || p.cur.Kind == TokIdent) {
 				p.restore(cp)
-				return p.skipDeclareDecl()
+			case "interface":
+				cp := p.checkpoint()
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
+					p.restore(cp)
+					return p.skipInterfaceDecl()
+				}
+				p.restore(cp)
+			case "type":
+				cp := p.checkpoint()
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
+					if err := p.advance(); err != nil {
+						return err
+					}
+					if p.cur.Kind == TokAssign || p.cur.Kind == TokLt {
+						p.restore(cp)
+						return p.skipTypeAliasDecl()
+					}
+				}
+				p.restore(cp)
+			case "declare":
+				cp := p.checkpoint()
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if !p.cur.LineTerminatorBefore && (p.cur.Kind == TokConst || p.cur.Kind == TokLet ||
+					p.cur.Kind == TokVar || p.cur.Kind == TokFunction || p.cur.Kind == TokClass ||
+					p.cur.Kind == TokEnum || p.cur.Kind == TokIdent) {
+					p.restore(cp)
+					return p.skipDeclareDecl()
+				}
+				p.restore(cp)
+			case "namespace":
+				cp := p.checkpoint()
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
+					return p.unsupportedErr("TypeScript 'namespace' is not supported")
+				}
+				p.restore(cp)
+			case "abstract":
+				cp := p.checkpoint()
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokClass && !p.cur.LineTerminatorBefore {
+					return p.parseClassDecl()
+				}
+				p.restore(cp)
+			case "using":
+				cp := p.checkpoint()
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
+					return p.unsupportedErr("'using' declarations are not supported")
+				}
+				p.restore(cp)
 			}
-			p.restore(cp)
-		case "namespace":
-			cp := p.checkpoint()
-			if err := p.advance(); err != nil {
-				return err
-			}
-			if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
-				return p.unsupportedErr("TypeScript 'namespace' is not supported")
-			}
-			p.restore(cp)
-		case "abstract":
-			cp := p.checkpoint()
-			if err := p.advance(); err != nil {
-				return err
-			}
-			if p.cur.Kind == TokClass && !p.cur.LineTerminatorBefore {
-				return p.parseClassDecl()
-			}
-			p.restore(cp)
-		case "using":
-			cp := p.checkpoint()
-			if err := p.advance(); err != nil {
-				return err
-			}
-			if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
-				return p.unsupportedErr("'using' declarations are not supported")
-			}
-			p.restore(cp)
-		}
 		}
 		// Check for labeled statement: `ident: stmt` (supports stacked labels `a: b: stmt`)
 		if handled, err := p.tryParseLabeledStmt(captureResult); handled || err != nil {
@@ -2946,8 +2956,11 @@ func (p *parser) parseTryStmt() error {
 	return nil
 }
 
-func (p *parser) parseFuncDecl(isAsync bool) error {
+func (p *parser) parseFuncDecl(isAsync bool, startPos int) error {
 	line := p.cur.Line
+	if startPos < 0 {
+		startPos = p.cur.Pos
+	}
 	if err := p.advance(); err != nil { // consume 'function'
 		return err
 	}
@@ -2974,6 +2987,7 @@ func (p *parser) parseFuncDecl(isAsync bool) error {
 	if err != nil {
 		return err
 	}
+	p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(startPos, p.prevEnd)
 	sc := p.fn.scopes[p.curScopeID]
 	sc.hasHoisted = true
 	p.fn.hoistedFuncs = append(p.fn.hoistedFuncs, hoistedFunc{
@@ -3425,535 +3439,19 @@ func (p *parser) validateAccessorParams(fn *FuncProto, isGet, isSet bool) error 
 	return nil
 }
 
-// TranslateRegExpPattern validates fail-closed JS RegExp constraints (rejecting
-// lookarounds and backreferences) and translates supported JS RegExp escapes
-// and empty character classes into Go RE2 syntax.
+// TranslateRegExpPattern validates ECMAScript RegExp syntax and constraints
+// (failing closed on lookbehinds and named capturing groups) via jsregexp.
 func TranslateRegExpPattern(pattern, flags string) (string, error) {
-	isUnicode := strings.ContainsRune(flags, 'u')
-	var sb strings.Builder
-	sb.Grow(len(pattern))
-	numCaps := countRegExpCapturingParens(pattern)
-	inClass := false
-	hasLeftAtom := false
-	prevClassEsc := false
-	pendingDash := false
-
-	parseHex := func(s string) (uint32, bool) {
-		var v uint32
-		for i := 0; i < len(s); i++ {
-			c := s[i]
-			var d uint32
-			switch {
-			case c >= '0' && c <= '9':
-				d = uint32(c - '0')
-			case c >= 'a' && c <= 'f':
-				d = uint32(c-'a') + 10
-			case c >= 'A' && c <= 'F':
-				d = uint32(c-'A') + 10
-			default:
-				return 0, false
-			}
-			v = (v << 4) | d
-		}
-		return v, true
+	if err := jsregexp.Validate(pattern, flags); err != nil {
+		return "", err
 	}
-
-	recordClassAtom := func(isClassEsc bool) error {
-		if !inClass {
-			return nil
-		}
-		if pendingDash {
-			if isUnicode && isClassEsc {
-				return fmt.Errorf("%w: invalid character class range in unicode RegExp", libcm.ErrSyntax)
-			}
-			pendingDash = false
-			hasLeftAtom = false
-			prevClassEsc = false
-			return nil
-		}
-		hasLeftAtom = true
-		prevClassEsc = isClassEsc
-		return nil
-	}
-
-	for i := 0; i < len(pattern); i++ {
-		ch := pattern[i]
-		if ch == '\\' {
-			if i+1 >= len(pattern) {
-				return "", fmt.Errorf("%w: trailing backslash in RegExp", libcm.ErrSyntax)
-			}
-			next := pattern[i+1]
-			if next >= '1' && next <= '9' {
-				if inClass {
-					if isUnicode {
-						return "", fmt.Errorf("%w: invalid decimal escape '\\%c' in unicode RegExp class", libcm.ErrSyntax, next)
-					}
-				} else {
-					j := i + 1
-					val := 0
-					for j < len(pattern) && pattern[j] >= '0' && pattern[j] <= '9' {
-						if val <= numCaps {
-							val = val*10 + int(pattern[j]-'0')
-						}
-						j++
-					}
-					if isUnicode && val > numCaps {
-						return "", fmt.Errorf("%w: invalid decimal escape '\\%s' in unicode RegExp", libcm.ErrSyntax, pattern[i+1:j])
-					}
-					return "", fmt.Errorf("%w: RegExp backreference '\\%c' is not supported", libcm.ErrUnsupportedSyntax, next)
-				}
-			}
-			if !inClass && next == 'k' && i+2 < len(pattern) && pattern[i+2] == '<' {
-				return "", fmt.Errorf("%w: RegExp named backreference '\\k<...>' is not supported", libcm.ErrUnsupportedSyntax)
-			}
-			isClassEsc := false
-			switch next {
-			case '/':
-				sb.WriteByte('/')
-				i++
-			case 'b':
-				if inClass {
-					sb.WriteString(`\x08`)
-				} else {
-					sb.WriteString(`\b`)
-				}
-				i++
-			case '0':
-				if i+2 >= len(pattern) || pattern[i+2] < '0' || pattern[i+2] > '9' {
-					sb.WriteString(`\x00`)
-					i++
-				} else if isUnicode {
-					return "", fmt.Errorf("%w: invalid escape sequence '\\0' followed by digit in unicode RegExp", libcm.ErrSyntax)
-				} else {
-					sb.WriteByte('\\')
-					sb.WriteByte('0')
-					i++
-				}
-			case 'c':
-				if i+2 < len(pattern) {
-					c := pattern[i+2]
-					if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-						fmt.Fprintf(&sb, `\x%02x`, c&0x1F)
-						i += 2
-						if err := recordClassAtom(false); err != nil {
-							return "", err
-						}
-						continue
-					}
-				}
-				if isUnicode {
-					return "", fmt.Errorf("%w: invalid control escape in unicode RegExp", libcm.ErrSyntax)
-				}
-				sb.WriteString(`\c`)
-				i++
-			case 'x':
-				if i+3 < len(pattern) {
-					if _, ok := parseHex(pattern[i+2 : i+4]); ok {
-						sb.WriteString(pattern[i : i+4])
-						i += 3
-						if err := recordClassAtom(false); err != nil {
-							return "", err
-						}
-						continue
-					}
-				}
-				if isUnicode {
-					return "", fmt.Errorf("%w: invalid hex escape in unicode RegExp", libcm.ErrSyntax)
-				}
-				sb.WriteByte('x')
-				i++
-			case 'u':
-				if isUnicode && i+2 < len(pattern) && pattern[i+2] == '{' {
-					end := i + 3
-					for end < len(pattern) && pattern[end] != '}' {
-						end++
-					}
-					if end >= len(pattern) || end == i+3 {
-						return "", fmt.Errorf("%w: invalid unicode escape in RegExp", libcm.ErrSyntax)
-					}
-					hexStr := pattern[i+3 : end]
-					v, err := strconv.ParseUint(hexStr, 16, 32)
-					if err != nil || v > 0x10FFFF {
-						return "", fmt.Errorf("%w: unicode code point out of range in RegExp", libcm.ErrSyntax)
-					}
-					fmt.Fprintf(&sb, `\x{%X}`, v)
-					i = end
-					if err := recordClassAtom(false); err != nil {
-						return "", err
-					}
-					continue
-				}
-				if i+5 < len(pattern) {
-					if h1, ok := parseHex(pattern[i+2 : i+6]); ok {
-						if isUnicode && h1 >= 0xD800 && h1 <= 0xDBFF && i+11 < len(pattern) && pattern[i+6] == '\\' && pattern[i+7] == 'u' {
-							if h2, ok2 := parseHex(pattern[i+8 : i+12]); ok2 && h2 >= 0xDC00 && h2 <= 0xDFFF {
-								cp := 0x10000 + ((h1 - 0xD800) << 10) + (h2 - 0xDC00)
-								fmt.Fprintf(&sb, `\x{%X}`, cp)
-								i += 11
-								if err := recordClassAtom(false); err != nil {
-									return "", err
-								}
-								continue
-							}
-						}
-						fmt.Fprintf(&sb, `\x{%X}`, h1)
-						i += 5
-						if err := recordClassAtom(false); err != nil {
-							return "", err
-						}
-						continue
-					}
-				}
-				if isUnicode {
-					return "", fmt.Errorf("%w: invalid unicode escape in RegExp", libcm.ErrSyntax)
-				}
-				sb.WriteByte('u')
-				i++
-			case 'd', 'D', 's', 'S', 'w', 'W':
-				isClassEsc = true
-				sb.WriteByte('\\')
-				sb.WriteByte(next)
-				i++
-			case 'p', 'P':
-				if isUnicode {
-					if i+2 >= len(pattern) || pattern[i+2] != '{' {
-						return "", fmt.Errorf("%w: invalid unicode property escape in RegExp", libcm.ErrSyntax)
-					}
-					end := i + 3
-					for end < len(pattern) && pattern[end] != '}' {
-						end++
-					}
-					if end >= len(pattern) || end == i+3 {
-						return "", fmt.Errorf("%w: invalid unicode property escape in RegExp", libcm.ErrSyntax)
-					}
-					sb.WriteString(pattern[i : end+1])
-					i = end
-					if err := recordClassAtom(true); err != nil {
-						return "", err
-					}
-					continue
-				}
-				sb.WriteByte('\\')
-				sb.WriteByte(next)
-				i++
-			default:
-				if isUnicode && !isValidUnicodeRegExpIdentityEscape(next, inClass) {
-					return "", fmt.Errorf("%w: invalid escape sequence '\\%c' in unicode RegExp", libcm.ErrSyntax, next)
-				}
-				sb.WriteByte('\\')
-				sb.WriteByte(next)
-				i++
-			}
-			if err := recordClassAtom(isClassEsc); err != nil {
-				return "", err
-			}
-			continue
-		}
-		if ch == '[' && !inClass {
-			if i+1 < len(pattern) && pattern[i+1] == ']' {
-				sb.WriteString(`[^\s\S]`)
-				i++
-				continue
-			}
-			if i+2 < len(pattern) && pattern[i+1] == '^' && pattern[i+2] == ']' {
-				sb.WriteString(`[\s\S]`)
-				i += 2
-				continue
-			}
-			inClass = true
-			hasLeftAtom = false
-			prevClassEsc = false
-			pendingDash = false
-			sb.WriteByte('[')
-			if i+1 < len(pattern) && pattern[i+1] == '^' {
-				sb.WriteByte('^')
-				i++
-			}
-			continue
-		}
-		if ch == ']' && inClass {
-			inClass = false
-			hasLeftAtom = false
-			prevClassEsc = false
-			pendingDash = false
-			sb.WriteByte(']')
-			continue
-		}
-		if inClass {
-			if ch == '-' {
-				if !hasLeftAtom {
-					hasLeftAtom = true
-					prevClassEsc = false
-				} else if pendingDash {
-					pendingDash = false
-					hasLeftAtom = false
-					prevClassEsc = false
-				} else if i+1 < len(pattern) && pattern[i+1] == ']' {
-					hasLeftAtom = false
-					prevClassEsc = false
-				} else {
-					if isUnicode && prevClassEsc {
-						return "", fmt.Errorf("%w: invalid character class range in unicode RegExp", libcm.ErrSyntax)
-					}
-					pendingDash = true
-				}
-			} else {
-				if err := recordClassAtom(false); err != nil {
-					return "", err
-				}
-			}
-			sb.WriteByte(ch)
-			continue
-		}
-		if isUnicode {
-			if ch == ']' || ch == '}' {
-				return "", fmt.Errorf("%w: lone syntax character '%c' in unicode RegExp", libcm.ErrSyntax, ch)
-			}
-			if ch == '{' {
-				endIdx, ok := parseRegExpQuantifier(pattern, i)
-				if !ok {
-					return "", fmt.Errorf("%w: invalid quantifier '{' in unicode RegExp", libcm.ErrSyntax)
-				}
-				sb.WriteString(pattern[i : endIdx+1])
-				i = endIdx
-				continue
-			}
-		}
-		if !inClass && ch == '(' && i+1 < len(pattern) && pattern[i+1] == '?' {
-			if i+2 < len(pattern) {
-				c2 := pattern[i+2]
-				if c2 == '=' || c2 == '!' || (c2 == '<' && i+3 < len(pattern) && (pattern[i+3] == '=' || pattern[i+3] == '!')) {
-					isLookbehind := c2 == '<'
-					endIdx, closed := findClosingParenRegExp(pattern, i)
-					if !closed {
-						return "", fmt.Errorf("%w: unterminated group in RegExp", libcm.ErrSyntax)
-					}
-					hasQuantifier := endIdx+1 < len(pattern) && (pattern[endIdx+1] == '?' || pattern[endIdx+1] == '*' || pattern[endIdx+1] == '+' || pattern[endIdx+1] == '{')
-					if hasQuantifier && (isLookbehind || isUnicode) {
-						return "", fmt.Errorf("%w: quantified assertion in RegExp", libcm.ErrSyntax)
-					}
-					if isLookbehind {
-						return "", fmt.Errorf("%w: RegExp lookbehind assertion '(?<%c...)' is not supported", libcm.ErrUnsupportedSyntax, pattern[i+3])
-					}
-					return "", fmt.Errorf("%w: RegExp lookahead assertion '(?%c...)' is not supported", libcm.ErrUnsupportedSyntax, c2)
-				}
-				if c2 != ':' && c2 != '<' {
-					colonIdx, emptyRemDash, err := validateRegExpModifiers(pattern, i+2)
-					if err != nil {
-						return "", err
-					}
-					if emptyRemDash {
-						sb.WriteString("(?")
-						sb.WriteString(pattern[i+2 : colonIdx-1])
-						sb.WriteByte(':')
-						i = colonIdx
-						continue
-					}
-				}
-			}
-		}
-		sb.WriteByte(ch)
-	}
-	if inClass {
-		return "", fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
-	}
-	return sb.String(), nil
+	return pattern, nil
 }
 
-func countRegExpCapturingParens(pattern string) int {
-	count := 0
-	inCls := false
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		if c == '\\' {
-			i++
-			continue
-		}
-		if inCls {
-			if c == ']' {
-				inCls = false
-			}
-			continue
-		}
-		if c == '[' {
-			inCls = true
-			continue
-		}
-		if c == '(' {
-			if i+1 < len(pattern) && pattern[i+1] == '?' {
-				if i+2 < len(pattern) && pattern[i+2] == '<' && (i+3 >= len(pattern) || (pattern[i+3] != '=' && pattern[i+3] != '!')) {
-					count++
-				}
-				continue
-			}
-			count++
-		}
-	}
-	return count
-}
-
-func isValidUnicodeRegExpIdentityEscape(c byte, inClass bool) bool {
-	switch c {
-	case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/',
-		'f', 'n', 'r', 't', 'v':
-		return true
-	case 'B':
-		return !inClass
-	case '-':
-		return inClass
-	}
-	return false
-}
-
-func parseRegExpQuantifier(pattern string, openIdx int) (int, bool) {
-	j := openIdx + 1
-	if j >= len(pattern) || pattern[j] < '0' || pattern[j] > '9' {
-		return 0, false
-	}
-	minStart := j
-	for j < len(pattern) && pattern[j] >= '0' && pattern[j] <= '9' {
-		j++
-	}
-	if j >= len(pattern) {
-		return 0, false
-	}
-	if pattern[j] == '}' {
-		return j, true
-	}
-	if pattern[j] != ',' {
-		return 0, false
-	}
-	j++
-	if j >= len(pattern) {
-		return 0, false
-	}
-	if pattern[j] == '}' {
-		return j, true
-	}
-	maxStart := j
-	for j < len(pattern) && pattern[j] >= '0' && pattern[j] <= '9' {
-		j++
-	}
-	if j >= len(pattern) || pattern[j] != '}' || j == maxStart {
-		return 0, false
-	}
-	// Compare decimal strings cleanly without overflow risk
-	minStr := strings.TrimLeft(pattern[minStart:maxStart-1], "0")
-	maxStr := strings.TrimLeft(pattern[maxStart:j], "0")
-	if len(minStr) > len(maxStr) || (len(minStr) == len(maxStr) && minStr > maxStr) {
-		return 0, false
-	}
-	return j, true
-}
-
-func findClosingParenRegExp(pattern string, openIdx int) (int, bool) {
-	depth := 0
-	inCls := false
-	for j := openIdx; j < len(pattern); j++ {
-		c := pattern[j]
-		if c == '\\' {
-			j++
-			continue
-		}
-		if inCls {
-			if c == ']' {
-				inCls = false
-			}
-			continue
-		}
-		if c == '[' {
-			inCls = true
-			continue
-		}
-		if c == '(' {
-			depth++
-		} else if c == ')' {
-			depth--
-			if depth == 0 {
-				return j, true
-			}
-		}
-	}
-	return 0, false
-}
-
-func validateRegExpModifiers(pattern string, start int) (colonIdx int, emptyRemDash bool, err error) {
-	var addMask, remMask int
-	seenDash := false
-	foundColon := false
-	for j := start; j < len(pattern); j++ {
-		c := pattern[j]
-		if c == ':' {
-			foundColon = true
-			colonIdx = j
-			break
-		}
-		if c == '-' {
-			if seenDash {
-				return 0, false, fmt.Errorf("%w: duplicate '-' in RegExp modifiers", libcm.ErrSyntax)
-			}
-			seenDash = true
-			continue
-		}
-		var bit int
-		switch c {
-		case 'i':
-			bit = 1
-		case 'm':
-			bit = 2
-		case 's':
-			bit = 4
-		default:
-			return 0, false, fmt.Errorf("%w: invalid RegExp modifier %q", libcm.ErrSyntax, c)
-		}
-		if !seenDash {
-			if (addMask & bit) != 0 {
-				return 0, false, fmt.Errorf("%w: duplicate RegExp modifier %q", libcm.ErrSyntax, c)
-			}
-			addMask |= bit
-		} else {
-			if (remMask & bit) != 0 {
-				return 0, false, fmt.Errorf("%w: duplicate RegExp modifier %q", libcm.ErrSyntax, c)
-			}
-			remMask |= bit
-		}
-	}
-	if !foundColon {
-		return 0, false, fmt.Errorf("%w: missing ':' in RegExp modifiers", libcm.ErrSyntax)
-	}
-	if addMask == 0 && remMask == 0 {
-		return 0, false, fmt.Errorf("%w: empty RegExp modifiers", libcm.ErrSyntax)
-	}
-	if (addMask & remMask) != 0 {
-		return 0, false, fmt.Errorf("%w: conflicting RegExp modifiers", libcm.ErrSyntax)
-	}
-	return colonIdx, seenDash && remMask == 0, nil
-}
-
-// validateRegExp enforces fail-closed rejection of JS-only regex features
-// unsupported by Go's linear-time RE2 engine (lookarounds and backreferences)
-// and validates flags and syntax.
+// validateRegExp validates ECMAScript RegExp flags and syntax at compile time.
 func validateRegExp(pattern, flags string, line, col uint32) error {
-	var seen [128]bool
-	for i := 0; i < len(flags); i++ {
-		f := flags[i]
-		switch f {
-		case 'g', 'i', 'm', 's', 'u', 'y', 'd', 'v':
-			if seen[f] {
-				return fmt.Errorf("%w: duplicate RegExp flag %q at line %d:%d", libcm.ErrSyntax, f, line, col)
-			}
-			seen[f] = true
-		default:
-			return fmt.Errorf("%w: invalid RegExp flag %q at line %d:%d", libcm.ErrSyntax, f, line, col)
-		}
-	}
-
-	re2Pattern, err := TranslateRegExpPattern(pattern, flags)
-	if err != nil {
+	if err := jsregexp.Validate(pattern, flags); err != nil {
 		return fmt.Errorf("%w at line %d:%d", err, line, col)
-	}
-	if _, err := regexp.Compile(re2Pattern); err != nil {
-		return fmt.Errorf("%w: invalid RegExp /%s/%s: %v at line %d:%d", libcm.ErrSyntax, pattern, flags, err, line, col)
 	}
 	return nil
 }

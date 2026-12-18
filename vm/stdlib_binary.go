@@ -2293,7 +2293,7 @@ func (vm *VM) initTypedArrayStdlib() error {
 	}
 
 	taFindHelper := func(vm *VM, thisVal value.Value, args []value.Value, name string, reverse, returnIdx bool) (value.Value, error) {
-		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype." + name); err != nil {
+		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype."+name); err != nil {
 			return value.Undefined(), err
 		}
 		if len(args) == 0 || !vm.isCallable(args[0]) {
@@ -3216,8 +3216,13 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		if _, err := vm.validateTypedArrayForWrite(outObj, "%TypedArray%.of"); err != nil {
+		outOff, err := vm.validateTypedArrayForWrite(outObj, "%TypedArray%.of")
+		if err != nil {
 			return value.Undefined(), err
+		}
+		_, _, _, outLen, _ := vm.typedArrayOutOfBounds(outOff)
+		if outLen < uint32(len(args)) {
+			return value.Undefined(), vm.throwNewError("TypeError", "%TypedArray%.of constructor returned too small TypedArray")
 		}
 		uOut := vm.pinVal(&outObj)
 		defer uOut()
@@ -4073,11 +4078,46 @@ func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (valu
 					ok2 && aiNext.IsObject() && aiNext.RefOffset() == vm.getWellKnown(wkArrayIterNextFn) {
 					n := vm.arena.ArrayLen(arrOff)
 					dense := true
+					allNum := !isBigIntTypedArray(spec.kind)
 					for i := uint32(0); i < n; i++ {
-						if _, has := vm.arena.ArrayHasDenseElem(arrOff, i); !has {
+						v, has := vm.arena.ArrayHasDenseElem(arrOff, i)
+						if !has {
 							dense = false
 							break
 						}
+						if allNum && !v.IsNumber() {
+							allNum = false
+						}
+					}
+					if dense && allNum {
+						if err := vm.chargeFuel(1 + uint64(n)/64); err != nil {
+							return value.Undefined(), err
+						}
+						bufOff, err := vm.newArrayBuffer(n * spec.elemSize)
+						if err != nil {
+							return value.Undefined(), err
+						}
+						taOff, err := vm.newTypedArrayView(spec.kind, bufOff, 0, n)
+						if err != nil {
+							return value.Undefined(), err
+						}
+						srcOff := first.RefOffset()
+						_, curBuf, _, _ := vm.typedArrayRawInfo(taOff)
+						raw := vm.arrayBufferSlice(curBuf)
+						for i := uint32(0); i < n; i++ {
+							v := vm.arena.ArrayGet(srcOff, i)
+							var f float64
+							if v.IsInt32() {
+								f = float64(v.AsInt32())
+							} else {
+								f = v.AsFloat64()
+							}
+							pos := i * spec.elemSize
+							if uint64(pos)+uint64(spec.elemSize) <= uint64(len(raw)) {
+								writeTypedElem(raw[pos:pos+spec.elemSize], spec.kind, f)
+							}
+						}
+						return value.ObjectRef(taOff), nil
 					}
 					if dense {
 						useArrayFast = true

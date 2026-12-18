@@ -4,15 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
-	"github.com/mjabbur/libcm/compiler"
+	"github.com/mjabbur/libcm/internal/jsregexp"
 	"github.com/mjabbur/libcm/value"
 )
 
@@ -1748,46 +1748,17 @@ func (vm *VM) initSetStdlib() error {
 	return vm.defineGlobal("Set", value.ObjectRef(ctorOff))
 }
 
-// ---- RegExp (Go stdlib RE2, LRU-cached, linear-time, fail-closed) ----
+// ---- RegExp (Pure-Go jsregexp, bounded cache, fuel-metered) ----
 
-func (vm *VM) compileRE2(pattern, flags string) (*regexp.Regexp, error) {
-	// Validate flags (JS subset supported by RE2: g, i, m, s, u, y).
-	seen := make(map[rune]bool)
-	var goFlags strings.Builder
-	for _, r := range flags {
-		if seen[r] {
-			return nil, vm.throwNewError("SyntaxError", "Invalid regular expression flags")
-		}
-		seen[r] = true
-		switch r {
-		case 'i':
-			goFlags.WriteByte('i')
-		case 'm':
-			goFlags.WriteByte('m')
-		case 's':
-			goFlags.WriteByte('s')
-		case 'g', 'u', 'y', 'd':
-			// Handled at VM layer or default UTF-8 in Go RE2.
-		default:
-			return nil, vm.throwNewError("SyntaxError", "Invalid regular expression flag: "+string(r))
-		}
-	}
-
+func (vm *VM) compileJSRegExp(pattern, flags string) (*jsregexp.Program, error) {
 	cacheKey := flags + "\x00" + pattern
-	if re, ok := vm.regexCache[cacheKey]; ok {
-		return re, nil
+	if prog, ok := vm.regexCache[cacheKey]; ok {
+		return prog, nil
 	}
 
-	goPat, err := compiler.TranslateRegExpPattern(pattern, flags)
+	prog, err := jsregexp.Compile(pattern, flags)
 	if err != nil {
 		return nil, vm.throwNewError("SyntaxError", err.Error())
-	}
-	if goFlags.Len() > 0 {
-		goPat = "(?" + goFlags.String() + ")" + goPat
-	}
-	re, err := regexp.Compile(goPat)
-	if err != nil {
-		return nil, vm.throwNewError("SyntaxError", "Invalid regular expression: "+err.Error())
 	}
 
 	if len(vm.regexOrder) >= maxRegexCacheEntries {
@@ -1796,15 +1767,30 @@ func (vm *VM) compileRE2(pattern, flags string) (*regexp.Regexp, error) {
 		delete(vm.regexCache, evict)
 	}
 	if vm.regexCache == nil {
-		vm.regexCache = make(map[string]*regexp.Regexp)
+		vm.regexCache = make(map[string]*jsregexp.Program)
 	}
-	vm.regexCache[cacheKey] = re
+	vm.regexCache[cacheKey] = prog
 	vm.regexOrder = append(vm.regexOrder, cacheKey)
-	return re, nil
+	return prog, nil
+}
+
+func appendWTF8(buf []byte, s string) []byte {
+	if len(s) == 0 {
+		return buf
+	}
+	if len(s) >= 3 && s[0] == 0xED && s[1] >= 0xB0 && s[1] <= 0xBF && s[2] >= 0x80 && s[2] <= 0xBF {
+		if hi, ok := bufEndsWithHighSurrogateWTF8(buf); ok {
+			lo := uint32(0xD000 | (uint32(s[1]&0x3F) << 6) | uint32(s[2]&0x3F))
+			astral := rune(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+			buf = utf8.AppendRune(buf[:len(buf)-3], astral)
+			return append(buf, s[3:]...)
+		}
+	}
+	return append(buf, s...)
 }
 
 func canonicalRegExpFlags(flags string) string {
-	const order = "dgimsuvy"
+	const order = "dgimsuy"
 	var sb strings.Builder
 	for i := 0; i < len(order); i++ {
 		if strings.IndexByte(flags, order[i]) >= 0 {
@@ -1821,10 +1807,12 @@ func escapeRegExpPattern(pat string) string {
 	var sb strings.Builder
 	sb.Grow(len(pat))
 	escaped := false
-	for _, r := range pat {
+	for pos := 0; pos < len(pat); {
+		r, sz := decodeWTF8Unit(pat, pos)
 		if r == '\\' {
 			sb.WriteByte('\\')
 			escaped = !escaped
+			pos += sz
 			continue
 		}
 		if r == '/' && !escaped {
@@ -1838,18 +1826,20 @@ func escapeRegExpPattern(pat string) string {
 		} else if r == '\u2029' {
 			sb.WriteString(`\u2029`)
 		} else {
-			sb.WriteRune(r)
+			sb.WriteString(pat[pos : pos+sz])
 		}
 		escaped = false
+		pos += sz
 	}
 	return sb.String()
 }
 
 func (vm *VM) newRegExpObject(pattern, flags string) (value.Value, error) {
-	if _, err := vm.compileRE2(pattern, flags); err != nil {
+	prog, err := vm.compileJSRegExp(pattern, flags)
+	if err != nil {
 		return value.Undefined(), err
 	}
-	flags = canonicalRegExpFlags(flags)
+	flags = prog.Flags
 	objOff, err := vm.allocObject(vm.getWellKnown(wkRegExpProto))
 	if err != nil {
 		return value.Undefined(), err
@@ -1877,17 +1867,17 @@ func (vm *VM) newRegExpObject(pattern, flags string) (value.Value, error) {
 	return value.ObjectRef(objOff), nil
 }
 
-func (vm *VM) getCompiledRegExp(reOff uint32) (*regexp.Regexp, string, error) {
+func (vm *VM) getCompiledRegExp(reOff uint32) (*jsregexp.Program, string, error) {
 	srcV, _ := vm.objectGetName(reOff, slotRegexSource)
 	flgV, _ := vm.objectGetName(reOff, slotRegexFlags)
 	pat := vm.toStringNoAlloc(srcV)
 	flags := vm.toStringNoAlloc(flgV)
-	re, err := vm.compileRE2(pat, flags)
-	return re, flags, err
+	prog, err := vm.compileJSRegExp(pat, flags)
+	return prog, flags, err
 }
 
-func (vm *VM) buildMatchArray(re *regexp.Regexp, input string, loc []int) (value.Value, error) {
-	groups := len(loc) / 2
+func (vm *VM) buildMatchArray(prog *jsregexp.Program, input string, caps []int) (value.Value, error) {
+	groups := len(caps) / 2
 	arrOff, err := vm.allocArray(uint32(groups))
 	if err != nil {
 		return value.Undefined(), err
@@ -1895,13 +1885,13 @@ func (vm *VM) buildMatchArray(re *regexp.Regexp, input string, loc []int) (value
 	uA := vm.pinOff(&arrOff)
 	defer uA()
 	for i := 0; i < groups; i++ {
-		s, e := loc[2*i], loc[2*i+1]
+		s, e := caps[2*i], caps[2*i+1]
 		if s < 0 {
 			if _, err := vm.arrayPush(arrOff, value.Undefined()); err != nil {
 				return value.Undefined(), err
 			}
 		} else {
-			gOff, err := vm.allocString(input[s:e])
+			gOff, err := vm.allocString(SliceWTF8ByUTF16(input, s, e))
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -1916,8 +1906,7 @@ func (vm *VM) buildMatchArray(re *regexp.Regexp, input string, loc []int) (value
 	}
 	uIdx := vm.pinOff(&idxAtom)
 	defer uIdx()
-	idxU16 := byteOffsetToUTF16(input, loc[0])
-	if err := vm.objectDefineProp(arrOff, idxAtom, value.Int32(int32(idxU16)), arena.PropFlagDefault); err != nil {
+	if err := vm.objectDefineProp(arrOff, idxAtom, value.NumberOrInt32(float64(caps[0])), arena.PropFlagDefault); err != nil {
 		return value.Undefined(), err
 	}
 	inAtom, err := vm.internString("input")
@@ -1934,44 +1923,40 @@ func (vm *VM) buildMatchArray(re *regexp.Regexp, input string, loc []int) (value
 		return value.Undefined(), err
 	}
 
-	var groupsVal value.Value = value.Undefined()
-	if re != nil {
-		names := re.SubexpNames()
-		hasNamed := false
-		for i := 1; i < len(names) && i < groups; i++ {
-			if names[i] != "" {
-				hasNamed = true
-				break
-			}
+	groupsVal := value.Undefined()
+	if prog != nil && len(prog.GroupIndex) > 0 {
+		grpOff, err := vm.allocObject(arena.NullOffset)
+		if err != nil {
+			return value.Undefined(), err
 		}
-		if hasNamed {
-			grpOff, err := vm.allocObject(arena.NullOffset)
+		uG := vm.pinOff(&grpOff)
+		for i, name := range prog.GroupNames {
+			if name == "" {
+				continue
+			}
+			capIdx := uint32(i + 1)
+			if int(capIdx) >= groups {
+				continue
+			}
+			val := vm.arena.ArrayGet(arrOff, capIdx)
+			uV := vm.pinVal(&val)
+			nameAtom, err := vm.internString(name)
 			if err != nil {
+				uV()
+				uG()
 				return value.Undefined(), err
 			}
-			uG := vm.pinOff(&grpOff)
-			for i := 1; i < len(names) && i < groups; i++ {
-				if names[i] == "" {
-					continue
-				}
-				val := vm.arena.ArrayGet(arrOff, uint32(i))
-				uV := vm.pinVal(&val)
-				nameAtom, err := vm.internString(names[i])
-				if err != nil {
-					uV()
-					uG()
-					return value.Undefined(), err
-				}
-				err = vm.objectDefineProp(grpOff, nameAtom, val, arena.PropFlagDefault)
-				uV()
-				if err != nil {
-					uG()
-					return value.Undefined(), err
-				}
+			uNA := vm.pinOff(&nameAtom)
+			err = vm.objectDefineProp(grpOff, nameAtom, val, arena.PropFlagDefault)
+			uNA()
+			uV()
+			if err != nil {
+				uG()
+				return value.Undefined(), err
 			}
-			groupsVal = value.ObjectRef(grpOff)
-			uG()
 		}
+		groupsVal = value.ObjectRef(grpOff)
+		uG()
 	}
 	uGV := vm.pinVal(&groupsVal)
 	defer uGV()
@@ -1985,30 +1970,13 @@ func (vm *VM) buildMatchArray(re *regexp.Regexp, input string, loc []int) (value
 	return value.ObjectRef(arrOff), nil
 }
 
-func (vm *VM) execRegExpOnce(re *regexp.Regexp, input string, startIdx int) (value.Value, error) {
-	if startIdx < 0 {
-		startIdx = 0
-	}
-	if startIdx > len(input) {
-		return value.Null(), nil
-	}
-	loc := re.FindStringSubmatchIndex(input[startIdx:])
-	if loc == nil {
-		return value.Null(), nil
-	}
-	for i := range loc {
-		if loc[i] >= 0 {
-			loc[i] += startIdx
-		}
-	}
-	return vm.buildMatchArray(re, input, loc)
-}
-
 func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value, error) {
 	if !thisVal.IsObject() || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagRegExp) == 0 {
 		return value.Undefined(), vm.throwNewError("TypeError", "RegExpBuiltinExec called on non-RegExp")
 	}
-	re, flags, err := vm.getCompiledRegExp(thisVal.RefOffset())
+	uT := vm.pinVal(&thisVal)
+	defer uT()
+	prog, flags, err := vm.getCompiledRegExp(thisVal.RefOffset())
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -2020,18 +1988,15 @@ func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value,
 	if err != nil {
 		return value.Undefined(), err
 	}
-	isGlobal := strings.Contains(flags, "g")
-	isSticky := strings.Contains(flags, "y")
+	isGlobal := strings.IndexByte(flags, 'g') >= 0
+	isSticky := strings.IndexByte(flags, 'y') >= 0
 	useLastIndex := isGlobal || isSticky
 	if !useLastIndex {
 		lastIndex = 0
 	}
-	var startByte int
-	var ok bool
-	if lastIndex <= int64(len(input)*2) {
-		startByte, ok = utf16ToByteOffset(input, int(lastIndex))
-	}
-	if !ok {
+	var u16Buf [64]uint16
+	u16, _ := jsregexp.DecodeWTF8ToUTF16Into(input, u16Buf[:0])
+	if lastIndex > int64(len(u16)) {
 		if useLastIndex {
 			if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
 				return value.Undefined(), err
@@ -2039,27 +2004,27 @@ func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value,
 		}
 		return value.Null(), nil
 	}
-	loc := re.FindStringSubmatchIndex(input[startByte:])
-	if loc == nil || (isSticky && loc[0] != 0) {
+	caps, matched, err := prog.FindIndex(u16, int(lastIndex), isSticky, vm.chargeFuel)
+	if err != nil {
+		if errors.Is(err, jsregexp.ErrOutOfFuel) {
+			return value.Undefined(), libcm.ErrOutOfFuel
+		}
+		return value.Undefined(), err
+	}
+	if !matched {
 		if useLastIndex {
 			if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
 				return value.Undefined(), err
 			}
 		}
 		return value.Null(), nil
-	}
-	for i := range loc {
-		if loc[i] >= 0 {
-			loc[i] += startByte
-		}
 	}
 	if useLastIndex {
-		endU16 := byteOffsetToUTF16(input, loc[1])
-		if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(int32(endU16))); err != nil {
+		if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.NumberOrInt32(float64(caps[1]))); err != nil {
 			return value.Undefined(), err
 		}
 	}
-	return vm.buildMatchArray(re, input, loc)
+	return vm.buildMatchArray(prog, input, caps)
 }
 
 func (vm *VM) regExpExecVal(rx, inputVal value.Value) (value.Value, error) {
@@ -2096,31 +2061,36 @@ func (vm *VM) regExpExecVal(rx, inputVal value.Value) (value.Value, error) {
 func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []string, hasCaptures []bool, namedCaptures value.Value, repl string) (string, error) {
 	uNamed := vm.pinVal(&namedCaptures)
 	defer uNamed()
-	var sb strings.Builder
-	sb.Grow(len(repl))
+	out := make([]byte, 0, len(repl))
 	nCaps := len(captures)
+	strLenU16 := utf16Len(str)
+	matchedLenU16 := utf16Len(matched)
 	for i := 0; i < len(repl); i++ {
 		if repl[i] != '$' || i+1 >= len(repl) {
-			sb.WriteByte(repl[i])
+			j := strings.IndexByte(repl[i+1:], '$')
+			if j < 0 {
+				out = appendWTF8(out, repl[i:])
+				break
+			}
+			out = appendWTF8(out, repl[i:i+1+j])
+			i += j
 			continue
 		}
 		next := repl[i+1]
 		switch {
 		case next == '$':
-			sb.WriteByte('$')
+			out = append(out, '$')
 			i++
 		case next == '&':
-			sb.WriteString(matched)
+			out = appendWTF8(out, matched)
 			i++
 		case next == '`':
-			posB, _ := utf16ToByteOffset(str, posU16)
-			sb.WriteString(str[:posB])
+			out = appendWTF8(out, SliceWTF8ByUTF16(str, 0, posU16))
 			i++
 		case next == '\'':
-			tailU16 := posU16 + utf16Len(matched)
-			if tailU16 < utf16Len(str) {
-				tailB, _ := utf16ToByteOffset(str, tailU16)
-				sb.WriteString(str[tailB:])
+			tailU16 := posU16 + matchedLenU16
+			if tailU16 < strLenU16 {
+				out = appendWTF8(out, SliceWTF8ByUTF16(str, tailU16, strLenU16))
 			}
 			i++
 		case next >= '0' && next <= '9':
@@ -2128,7 +2098,7 @@ func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []s
 				nn := int(next-'0')*10 + int(repl[i+2]-'0')
 				if nn >= 1 && nn <= nCaps {
 					if hasCaptures[nn-1] {
-						sb.WriteString(captures[nn-1])
+						out = appendWTF8(out, captures[nn-1])
 					}
 					i += 2
 					continue
@@ -2137,21 +2107,21 @@ func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []s
 			n := int(next - '0')
 			if n >= 1 && n <= nCaps {
 				if hasCaptures[n-1] {
-					sb.WriteString(captures[n-1])
+					out = appendWTF8(out, captures[n-1])
 				}
 				i++
 			} else {
-				sb.WriteByte('$')
+				out = append(out, '$')
 			}
 		case next == '<':
 			if !namedCaptures.IsObject() {
-				sb.WriteString("$<")
+				out = append(out, "$<"...)
 				i++
 				continue
 			}
 			end := strings.IndexByte(repl[i+2:], '>')
 			if end < 0 {
-				sb.WriteString("$<")
+				out = append(out, "$<"...)
 				i++
 				continue
 			}
@@ -2165,14 +2135,14 @@ func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []s
 				if err != nil {
 					return "", err
 				}
-				sb.WriteString(gs)
+				out = appendWTF8(out, gs)
 			}
 			i += 2 + end
 		default:
-			sb.WriteByte('$')
+			out = append(out, '$')
 		}
 	}
-	return sb.String(), nil
+	return string(out), nil
 }
 
 func (vm *VM) initRegExpStdlib() error {
@@ -2399,10 +2369,10 @@ func (vm *VM) initRegExpStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if !strings.Contains(flagsStr, "g") {
+			if strings.IndexByte(flagsStr, 'g') < 0 {
 				return vm.regExpExecVal(thisVal, sVal)
 			}
-			fullUnicode := strings.Contains(flagsStr, "u") || strings.Contains(flagsStr, "v")
+			fullUnicode := strings.IndexByte(flagsStr, 'u') >= 0 || strings.IndexByte(flagsStr, 'v') >= 0
 			if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
 				return value.Undefined(), err
 			}
@@ -2412,6 +2382,8 @@ func (vm *VM) initRegExpStdlib() error {
 			}
 			uA := vm.pinOff(&arrOff)
 			defer uA()
+			var u16 []uint16
+			haveU16 := false
 			for {
 				if err := vm.chargeFuel(1); err != nil {
 					return value.Undefined(), err
@@ -2452,7 +2424,16 @@ func (vm *VM) initRegExpStdlib() error {
 					if err != nil {
 						return value.Undefined(), err
 					}
-					nextIdx := advanceStringIndexUTF16(vm.arena.ReadString(sVal.RefOffset()), thisIdx, fullUnicode)
+					if !haveU16 {
+						u16, _ = jsregexp.DecodeWTF8ToUTF16(vm.arena.ReadString(sVal.RefOffset()))
+						haveU16 = true
+					}
+					var nextIdx int64
+					if thisIdx >= int64(len(u16)) {
+						nextIdx = thisIdx + 1
+					} else {
+						nextIdx = int64(jsregexp.AdvanceStringIndex(u16, int(thisIdx), fullUnicode))
+					}
 					if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.NumberOrInt32(float64(nextIdx))); err != nil {
 						return value.Undefined(), err
 					}
@@ -2672,10 +2653,10 @@ func (vm *VM) initRegExpStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			global := strings.Contains(flagsStr, "g")
+			global := strings.IndexByte(flagsStr, 'g') >= 0
 			fullUnicode := false
 			if global {
-				fullUnicode = strings.Contains(flagsStr, "u") || strings.Contains(flagsStr, "v")
+				fullUnicode = strings.IndexByte(flagsStr, 'u') >= 0 || strings.IndexByte(flagsStr, 'v') >= 0
 				if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.Int32(0)); err != nil {
 					return value.Undefined(), err
 				}
@@ -2688,6 +2669,8 @@ func (vm *VM) initRegExpStdlib() error {
 			uRA := vm.pinOff(&resArrOff)
 			defer uRA()
 
+			var u16 []uint16
+			haveU16 := false
 			for {
 				if err := vm.chargeFuel(1); err != nil {
 					return value.Undefined(), err
@@ -2725,7 +2708,16 @@ func (vm *VM) initRegExpStdlib() error {
 					if err != nil {
 						return value.Undefined(), err
 					}
-					nextIdx := advanceStringIndexUTF16(vm.arena.ReadString(sVal.RefOffset()), thisIdx, fullUnicode)
+					if !haveU16 {
+						u16, _ = jsregexp.DecodeWTF8ToUTF16(vm.arena.ReadString(sVal.RefOffset()))
+						haveU16 = true
+					}
+					var nextIdx int64
+					if thisIdx >= int64(len(u16)) {
+						nextIdx = thisIdx + 1
+					} else {
+						nextIdx = int64(jsregexp.AdvanceStringIndex(u16, int(thisIdx), fullUnicode))
+					}
 					if err := vm.setPropertyAtom(thisVal, vm.atoms.lastIndex, value.NumberOrInt32(float64(nextIdx))); err != nil {
 						return value.Undefined(), err
 					}
@@ -2735,7 +2727,7 @@ func (vm *VM) initRegExpStdlib() error {
 			srcStr := vm.arena.ReadString(sVal.RefOffset())
 			srcLenU16 := utf16Len(srcStr)
 			nextSrcPos := 0
-			var out strings.Builder
+			var out []byte
 			idxAtom, err := vm.internString("index")
 			if err != nil {
 				return value.Undefined(), err
@@ -2909,18 +2901,15 @@ func (vm *VM) initRegExpStdlib() error {
 				uRes()
 
 				if pos >= nextSrcPos {
-					startB, _ := utf16ToByteOffset(srcStr, nextSrcPos)
-					endB, _ := utf16ToByteOffset(srcStr, pos)
-					out.WriteString(srcStr[startB:endB])
-					out.WriteString(replacement)
+					out = appendWTF8(out, SliceWTF8ByUTF16(srcStr, nextSrcPos, pos))
+					out = appendWTF8(out, replacement)
 					nextSrcPos = pos + matchLenU16
 				}
 			}
 			if nextSrcPos < srcLenU16 {
-				startB, _ := utf16ToByteOffset(srcStr, nextSrcPos)
-				out.WriteString(srcStr[startB:])
+				out = appendWTF8(out, SliceWTF8ByUTF16(srcStr, nextSrcPos, srcLenU16))
 			}
-			outOff, err := vm.allocString(out.String())
+			outOff, err := vm.allocString(string(out))
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -3018,7 +3007,8 @@ func (vm *VM) initRegExpStdlib() error {
 			}
 
 			srcStr := vm.arena.ReadString(sVal.RefOffset())
-			sizeU16 := int64(utf16Len(srcStr))
+			u16, _ := jsregexp.DecodeWTF8ToUTF16(srcStr)
+			sizeU16 := int64(len(u16))
 			if sizeU16 == 0 {
 				z, err := vm.regExpExecVal(splitter, sVal)
 				if err != nil {
@@ -3048,7 +3038,7 @@ func (vm *VM) initRegExpStdlib() error {
 					return value.Undefined(), err
 				}
 				if z.IsNull() {
-					q = advanceStringIndexUTF16(vm.arena.ReadString(sVal.RefOffset()), q, unicodeMatching)
+					q = int64(jsregexp.AdvanceStringIndex(u16, int(q), unicodeMatching))
 					continue
 				}
 				uZ := vm.pinVal(&z)
@@ -3067,13 +3057,11 @@ func (vm *VM) initRegExpStdlib() error {
 				}
 				if e == p {
 					uZ()
-					q = advanceStringIndexUTF16(vm.arena.ReadString(sVal.RefOffset()), q, unicodeMatching)
+					q = int64(jsregexp.AdvanceStringIndex(u16, int(q), unicodeMatching))
 					continue
 				}
 				curSrc := vm.arena.ReadString(sVal.RefOffset())
-				pB, _ := utf16ToByteOffset(curSrc, int(p))
-				qB, _ := utf16ToByteOffset(curSrc, int(q))
-				subOff, err := vm.allocString(curSrc[pB:qB])
+				subOff, err := vm.allocString(SliceWTF8ByUTF16(curSrc, int(p), int(q)))
 				if err != nil {
 					uZ()
 					return value.Undefined(), err
@@ -3127,8 +3115,7 @@ func (vm *VM) initRegExpStdlib() error {
 			}
 
 			curSrc := vm.arena.ReadString(sVal.RefOffset())
-			pB, _ := utf16ToByteOffset(curSrc, int(p))
-			tailOff, err := vm.allocString(curSrc[pB:])
+			tailOff, err := vm.allocString(SliceWTF8ByUTF16(curSrc, int(p), int(sizeU16)))
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -3286,8 +3273,11 @@ func (vm *VM) initRegExpStdlib() error {
 			sb.WriteByte(hexDigits[(u>>4)&0x0f])
 			sb.WriteByte(hexDigits[u&0x0f])
 		}
-		for i, r := range s {
-			if i == 0 && ((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')) {
+		for pos := 0; pos < len(s); {
+			r, sz := decodeWTF8Unit(s, pos)
+			isFirst := pos == 0
+			pos += sz
+			if isFirst && ((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')) {
 				writeHex2(byte(r))
 				continue
 			}
@@ -3337,6 +3327,42 @@ func (vm *VM) initRegExpStdlib() error {
 }
 
 // ---- Date (Host-Seeded Deterministic Clock) ----
+
+func makeUTCDateMsRaw(y, m, d, h, min, sec, ms float64) float64 {
+	ym := y + math.Floor(m/12)
+	mn := int(m - math.Floor(m/12)*12)
+	if mn < 0 {
+		mn += 12
+	}
+	dayFromYear := func(yr float64) float64 {
+		return 365*(yr-1970) + math.Floor((yr-1969)/4) - math.Floor((yr-1901)/100) + math.Floor((yr-1601)/400)
+	}
+	var monthDays = [12]float64{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334}
+	day := dayFromYear(ym) + monthDays[mn]
+	if mn >= 2 && dayFromYear(ym+1)-dayFromYear(ym) == 366 {
+		day++
+	}
+	day += d - 1
+	makeTime := ((h*3600000 + min*60000) + sec*1000) + ms
+	return day*86400000 + makeTime
+}
+
+func formatJSYear(y int) string {
+	if y < 0 {
+		return fmt.Sprintf("-%04d", -y)
+	}
+	return fmt.Sprintf("%04d", y)
+}
+
+func formatToDateString(ms float64) string {
+	if math.IsNaN(ms) || math.IsInf(ms, 0) || math.Abs(ms) > 8.64e15 {
+		return "Invalid Date"
+	}
+	t := time.UnixMilli(int64(ms))
+	return fmt.Sprintf("%s %s %02d %s %s",
+		t.Format("Mon"), t.Format("Jan"), t.Day(), formatJSYear(t.Year()),
+		t.Format("15:04:05 GMT-0700 (MST)"))
+}
 
 func parseJSISODate(s string, timeClip func(float64) float64) (float64, bool) {
 	pos := 0
@@ -3442,12 +3468,14 @@ func parseJSISODate(s string, timeClip func(float64) float64) (float64, bool) {
 		}
 	}
 
-	loc := time.UTC
+	hasZone := !hasTime
+	tzOffsetMs := 0.0
 	if pos < len(s) {
 		switch s[pos] {
 		case 'Z':
 			pos++
-			loc = time.UTC
+			hasZone = true
+			tzOffsetMs = 0
 		case '+', '-':
 			if !hasTime {
 				return math.NaN(), true
@@ -3466,18 +3494,24 @@ func parseJSISODate(s string, timeClip func(float64) float64) (float64, bool) {
 			if !ok || tzH > 23 || tzM > 59 {
 				return math.NaN(), true
 			}
-			loc = time.FixedZone("", sign*(tzH*3600+tzM*60))
+			hasZone = true
+			tzOffsetMs = float64(sign*(tzH*3600+tzM*60)) * 1000
 		default:
 			return 0, false
 		}
-	} else if hasTime {
-		loc = time.Local
 	}
 	if pos != len(s) {
 		return 0, false
 	}
 
-	t := time.Date(year, time.Month(month), day, hour, min, sec, ms*1e6, loc)
+	if hasZone {
+		raw := makeUTCDateMsRaw(float64(year), float64(month-1), float64(day), float64(hour), float64(min), float64(sec), float64(ms)) - tzOffsetMs
+		return timeClip(raw), true
+	}
+	if math.Abs(float64(year)) > 300000 {
+		return math.NaN(), true
+	}
+	t := time.Date(year, time.Month(month), day, hour, min, sec, ms*1e6, time.Local)
 	return timeClip(float64(t.UnixMilli())), true
 }
 
@@ -3487,12 +3521,22 @@ func (vm *VM) dateToISOString(dateOff uint32) (string, error) {
 		return "", vm.throwNewError("RangeError", "Invalid time value")
 	}
 	f := msVal.AsFloat64()
-	if math.IsNaN(f) || math.IsInf(f, 0) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > 8.64e15 {
 		return "", vm.throwNewError("RangeError", "Invalid time value")
 	}
 	ms := int64(f)
 	t := time.UnixMilli(ms).UTC()
-	return t.Format("2006-01-02T15:04:05.000Z"), nil
+	y := t.Year()
+	var yearStr string
+	if y < 0 {
+		yearStr = fmt.Sprintf("-%06d", -y)
+	} else if y > 9999 {
+		yearStr = fmt.Sprintf("+%06d", y)
+	} else {
+		yearStr = fmt.Sprintf("%04d", y)
+	}
+	return fmt.Sprintf("%s-%02d-%02dT%02d:%02d:%02d.%03dZ",
+		yearStr, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond()/1e6), nil
 }
 
 func (vm *VM) initDateStdlib() error {
@@ -3513,9 +3557,10 @@ func (vm *VM) initDateStdlib() error {
 		if !thisVal.IsObject() || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagDate) == 0 {
 			return value.Undefined(), vm.throwNewError("TypeError", "Date.prototype.toString called on non-Date")
 		}
-		s, err := vm.dateToISOString(thisVal.RefOffset())
-		if err != nil {
-			s = "Invalid Date"
+		msVal, ok := vm.objectGetName(thisVal.RefOffset(), slotDateMs)
+		s := "Invalid Date"
+		if ok {
+			s = formatToDateString(msVal.AsFloat64())
 		}
 		off, err := vm.allocString(s)
 		if err != nil {
@@ -3586,22 +3631,7 @@ func (vm *VM) initDateStdlib() error {
 		sec = math.Trunc(sec)
 		ms = math.Trunc(ms)
 		if loc == time.UTC {
-			ym := y + math.Floor(m/12)
-			mn := int(m - math.Floor(m/12)*12)
-			if mn < 0 {
-				mn += 12
-			}
-			dayFromYear := func(yr float64) float64 {
-				return 365*(yr-1970) + math.Floor((yr-1969)/4) - math.Floor((yr-1901)/100) + math.Floor((yr-1601)/400)
-			}
-			var monthDays = [12]float64{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334}
-			day := dayFromYear(ym) + monthDays[mn]
-			if mn >= 2 && dayFromYear(ym+1)-dayFromYear(ym) == 366 {
-				day++
-			}
-			day += d - 1
-			makeTime := ((h*3600000 + min*60000) + sec*1000) + ms
-			return timeClip(day*86400000 + makeTime)
+			return timeClip(makeUTCDateMsRaw(y, m, d, h, min, sec, ms))
 		}
 		if math.Abs(y) > 1e8 || math.Abs(m) > 1e9 || math.Abs(d) > 1e10 ||
 			math.Abs(h) > 1e12 || math.Abs(min) > 1e14 || math.Abs(sec) > 1e15 || math.Abs(ms) > 1e17 {
@@ -3847,12 +3877,6 @@ func (vm *VM) initDateStdlib() error {
 			return value.StringRef(off), nil
 		})
 	}
-	formatJSYear := func(y int) string {
-		if y < 0 {
-			return fmt.Sprintf("-%04d", -y)
-		}
-		return fmt.Sprintf("%04d", y)
-	}
 	dateFormatMethod("toDateString", func(t time.Time) string {
 		return fmt.Sprintf("%s %s %02d %s", t.Format("Mon"), t.Format("Jan"), t.Day(), formatJSYear(t.Year()))
 	})
@@ -3963,8 +3987,7 @@ func (vm *VM) initDateStdlib() error {
 	}
 	ctorOff, err := vm.registerNativeCtor("Date", 7, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
-			t := vm.nowFn().UTC()
-			off, err := vm.allocString(t.Format(time.RFC3339))
+			off, err := vm.allocString(formatToDateString(float64(vm.nowFn().UnixMilli())))
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -4172,6 +4195,18 @@ func hexDigitVal(b byte) (byte, bool) {
 
 func encodeURIString(s string, keepReserved bool) (string, bool) {
 	const hex = "0123456789ABCDEF"
+	// Fast scan: if every byte is unescaped (or allowed reserved), return s with zero allocations.
+	allSafe := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x80 || (!isURIUnescaped(b) && !(keepReserved && isURIReservedOrHash(b))) {
+			allSafe = false
+			break
+		}
+	}
+	if allSafe {
+		return s, true
+	}
 	var sb strings.Builder
 	sb.Grow(len(s))
 	for i := 0; i < len(s); {
@@ -4194,12 +4229,11 @@ func encodeURIString(s string, keepReserved bool) (string, bool) {
 		if r >= 0xD800 && r <= 0xDFFF {
 			return "", false
 		}
-		var buf [4]byte
-		n := utf8.EncodeRune(buf[:], r)
-		for j := 0; j < n; j++ {
+		for j := 0; j < width; j++ {
+			c := s[i+j]
 			sb.WriteByte('%')
-			sb.WriteByte(hex[buf[j]>>4])
-			sb.WriteByte(hex[buf[j]&0x0f])
+			sb.WriteByte(hex[c>>4])
+			sb.WriteByte(hex[c&0x0f])
 		}
 		i += width
 	}
@@ -4207,6 +4241,9 @@ func encodeURIString(s string, keepReserved bool) (string, bool) {
 }
 
 func decodeURIString(s string, keepReserved bool) (string, bool) {
+	if strings.IndexByte(s, '%') < 0 {
+		return s, true
+	}
 	var sb strings.Builder
 	sb.Grow(len(s))
 	parseHexByte := func(pos int) (byte, bool) {
@@ -4278,11 +4315,17 @@ func (vm *VM) initURIStdlib() error {
 	regURI := func(name string, encode bool, keepReserved bool) error {
 		return vm.setMethodLen(g, name, 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 			in := "undefined"
+			argIsStr := false
 			if len(args) > 0 {
-				var err error
-				in, err = vm.toStringVal(args[0])
-				if err != nil {
-					return value.Undefined(), err
+				if args[0].IsString() {
+					in = vm.arena.ReadString(args[0].RefOffset())
+					argIsStr = true
+				} else {
+					var err error
+					in, err = vm.toStringVal(args[0])
+					if err != nil {
+						return value.Undefined(), err
+					}
 				}
 			}
 			var out string
@@ -4294,6 +4337,9 @@ func (vm *VM) initURIStdlib() error {
 			}
 			if !ok {
 				return value.Undefined(), vm.throwNewError("URIError", "URI malformed")
+			}
+			if argIsStr && out == in {
+				return args[0], nil
 			}
 			off, err := vm.allocString(out)
 			if err != nil {

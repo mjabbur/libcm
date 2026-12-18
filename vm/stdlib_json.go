@@ -332,11 +332,7 @@ func truncateJSONSpaceString(s string) string {
 	if isASCII {
 		return s[:10]
 	}
-	u16 := utf16.Encode([]rune(s))
-	if len(u16) > 10 {
-		u16 = u16[:10]
-	}
-	return string(utf16.Decode(u16))
+	return SliceWTF8ByUTF16(s, 0, 10)
 }
 
 func (vm *VM) collectReplacerAllowList(replacer value.Value) ([]string, error) {
@@ -1302,6 +1298,20 @@ func writeJSONStringBytes(buf []byte, s []byte) []byte {
 			start = i
 			continue
 		}
+		if b == 0xED && i+2 < len(s) {
+			b1, b2 := s[i+1], s[i+2]
+			if b1 >= 0xA0 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF {
+				if start < i {
+					buf = append(buf, s[start:i]...)
+				}
+				cp := uint16(0xD000 | (uint32(b1&0x3F) << 6) | uint32(b2&0x3F))
+				const hex = "0123456789abcdef"
+				buf = append(buf, '\\', 'u', hex[cp>>12], hex[(cp>>8)&0x0f], hex[(cp>>4)&0x0f], hex[cp&0x0f])
+				i += 3
+				start = i
+				continue
+			}
+		}
 		r, w := utf8.DecodeRune(s[i:])
 		if r == utf8.RuneError && w == 1 {
 			if start < i {
@@ -1920,7 +1930,7 @@ func (p *jsonParser) parseStringEscaped(start, i int) (string, error) {
 					}
 				}
 			}
-			buf = utf8.AppendRune(buf, r1)
+			buf = AppendCodePointWTF8(buf, r1)
 		default:
 			return "", p.syntaxError("Invalid escape character in JSON string")
 		}

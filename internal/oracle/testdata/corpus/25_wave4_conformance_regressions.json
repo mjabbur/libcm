@@ -1,0 +1,37 @@
+{
+  "id": "25_wave4_conformance_regressions",
+  "category": "stdlib",
+  "description": "Wave 4 Test262 conformance fixes: WTF-8 lone surrogates, Unicode normalize/localeCompare, TypedArrays, Proxy+class elements, Function intrinsics, Date, optional call, and strict global assign",
+  "mode": "js",
+  "source": "(() => {\n  const lone = String.fromCharCode(0xD800);\n  const loneCodePoint = lone.codePointAt(0);\n  const loneAt = lone.at(0) === lone;\n  const wellFormedOk = !lone.isWellFormed() && lone.toWellFormed() === \"\\uFFFD\" && \"abc\".isWellFormed();\n  const jsonSurrogate = JSON.stringify(lone) === '\"\\\\ud800\"' && JSON.parse('\"\\\\uD800\"') === lone;\n\n  const normNFC = \"o\\u0308\".normalize(\"NFC\") === \"\\u00F6\";\n  const normNFD = \"\\u00F6\".normalize(\"NFD\") === \"o\\u0308\";\n  const normNFKC = \"\\uFB01\".normalize(\"NFKC\") === \"fi\";\n  const normNFKD = \"\\u212B\".normalize(\"NFKD\") === \"A\\u030A\";\n  const localeEq = \"o\\u0308\".localeCompare(\"\\u00F6\") === 0;\n\n  const repeatEmpty = \"\".repeat(2147483647) === \"\";\n  const strProtoLen = typeof String.prototype.length === \"number\" && String.prototype.length === 0;\n\n  let protoSetterCalled = false;\n  Object.defineProperty(Float64Array.prototype, \"0\", {\n    configurable: true,\n    set() { protoSetterCalled = true; }\n  });\n  const ta = new Float64Array(1);\n  ta[0] = 42;\n  ta[\"0.5\"] = 99;\n  delete Float64Array.prototype[\"0\"];\n\n  const immTA = new Uint8Array(new ArrayBuffer(2).transferToImmutable());\n  let immWriteThrew = false;\n  try { \"use strict\"; immTA[0] = 1; } catch (e) { immWriteThrew = e instanceof TypeError; }\n\n  let ofSmallThrew = false;\n  try {\n    Uint8Array.of.call(function () { return new Uint8Array(1); }, 1, 2, 3);\n  } catch (e) {\n    ofSmallThrew = e instanceof TypeError;\n  }\n\n  let getterTrapCalled = false;\n  const pGet = new Proxy({}, { defineProperty(t, k, d) { getterTrapCalled = true; return Reflect.defineProperty(t, k, d); } });\n  Object.prototype.__defineGetter__.call(pGet, \"x\", () => 7);\n\n  class ProxyBase { constructor() { return new Proxy(this, { defineProperty(t, k, d) { return Reflect.defineProperty(t, k, d); } }); } }\n  class SubProxy extends ProxyBase {\n    pub = 11;\n    #priv = 22;\n    getPriv() { return this.#priv; }\n  }\n  const sp = new SubProxy();\n\n  const frozenTarget = Object.freeze({ k: 1 });\n  const pSet = new Proxy(frozenTarget, { set() { return true; } });\n  let proxySetInvariantThrew = false;\n  try { pSet.k = 2; } catch (e) { proxySetInvariantThrew = e instanceof TypeError; }\n\n  const genFn = function* () {};\n  const asyncGenFn = async function* () {};\n  const asyncFn = async function () {};\n  const fnIntrinsics = (\n    Object.getPrototypeOf(genFn).constructor.name === \"GeneratorFunction\" &&\n    Object.getPrototypeOf(asyncGenFn).constructor.name === \"AsyncGeneratorFunction\" &&\n    asyncFn.constructor.name === \"AsyncFunction\" &&\n    Object.getPrototypeOf(asyncFn)[Symbol.toStringTag] === \"AsyncFunction\" &&\n    !Object.getOwnPropertyDescriptor(Object.getPrototypeOf(genFn), \"constructor\").writable\n  );\n  const compMethod = ({ [\"m\" + 1]() { return 1; } }).m1;\n  const compToStringOk = typeof compMethod.toString() === \"string\" && compMethod.toString().includes(\"return 1\");\n\n  const maxDateMs = Date.parse(\"+275760-09-13T00:00:00.000Z\");\n  const negYearStr = new Date(-62167219200000).toString();\n  const negYearOk = typeof negYearStr === \"string\" && negYearStr.includes(\"-0001\");\n\n  const optHolder = { _b: 5, fn() { return this._b; } };\n  const optCallThis = (optHolder?.fn)();\n\n  let undeclaredAssignThrew = false;\n  try {\n    (function () { \"use strict\"; __w4Undeclared = (this.__w4Undeclared = 5); }).call(globalThis);\n  } catch (e) {\n    undeclaredAssignThrew = e instanceof ReferenceError;\n  } finally {\n    delete globalThis.__w4Undeclared;\n  }\n\n  return {\n    loneCodePoint,\n    loneAt,\n    wellFormedOk,\n    jsonSurrogate,\n    normNFC,\n    normNFD,\n    normNFKC,\n    normNFKD,\n    localeEq,\n    repeatEmpty,\n    strProtoLen,\n    protoSetterUnreachable: !protoSetterCalled,\n    immWriteThrew,\n    ofSmallThrew,\n    getterTrapCalled,\n    subProxyPub: sp.pub,\n    subProxyPriv: sp.getPriv(),\n    proxySetInvariantThrew,\n    fnIntrinsics,\n    compToStringOk,\n    maxDateMs,\n    negYearOk,\n    optCallThis,\n    undeclaredAssignThrew\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "loneCodePoint": 55296,
+      "loneAt": true,
+      "wellFormedOk": true,
+      "jsonSurrogate": true,
+      "normNFC": true,
+      "normNFD": true,
+      "normNFKC": true,
+      "normNFKD": true,
+      "localeEq": true,
+      "repeatEmpty": true,
+      "strProtoLen": true,
+      "protoSetterUnreachable": true,
+      "immWriteThrew": true,
+      "ofSmallThrew": true,
+      "getterTrapCalled": true,
+      "subProxyPub": 11,
+      "subProxyPriv": 22,
+      "proxySetInvariantThrew": true,
+      "fnIntrinsics": true,
+      "compToStringOk": true,
+      "maxDateMs": 8640000000000000,
+      "negYearOk": true,
+      "optCallThis": 5,
+      "undeclaredAssignThrew": true
+    }
+  },
+  "oracle_skip": ["bun", "node", "qjs"]
+}

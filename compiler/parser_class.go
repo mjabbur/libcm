@@ -47,6 +47,7 @@ func (p *parser) popSuperCtx() {
 
 // parseClassDecl parses `class Name [<T>] [extends Base] [implements ...] { ... }`.
 func (p *parser) parseClassDecl() error {
+	classStart := p.cur.Pos
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'class'
 		return err
@@ -62,7 +63,7 @@ func (p *parser) parseClassDecl() error {
 	if err != nil {
 		return err
 	}
-	if err := p.parseClassTail(name, false, line); err != nil {
+	if err := p.parseClassTail(name, false, classStart, line); err != nil {
 		return err
 	}
 	p.emitInitName(name, p.curScopeID, decl, line)
@@ -71,6 +72,7 @@ func (p *parser) parseClassDecl() error {
 
 // parseClassExpr parses `class [Name] [<T>] [extends Base] [implements ...] { ... }`.
 func (p *parser) parseClassExpr() error {
+	classStart := p.cur.Pos
 	inferredName := p.pendingClassName
 	p.pendingClassName = ""
 	line := p.cur.Line
@@ -90,7 +92,7 @@ func (p *parser) parseClassExpr() error {
 			return err
 		}
 	}
-	return p.parseClassTailEx(name, true, inferredName, line)
+	return p.parseClassTailEx(name, true, inferredName, classStart, line)
 }
 
 func isTSClassModifier(lit string) bool {
@@ -363,11 +365,11 @@ type classMemberRec struct {
 	line       uint32
 }
 
-func (p *parser) parseClassTail(name string, isExpr bool, line uint32) error {
-	return p.parseClassTailEx(name, isExpr, "", line)
+func (p *parser) parseClassTail(name string, isExpr bool, classStart int, line uint32) error {
+	return p.parseClassTailEx(name, isExpr, "", classStart, line)
 }
 
-func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string, line uint32) error {
+func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string, classStart int, line uint32) error {
 	// Optional TS generic type parameters `class Box<T>`
 	p.trySkipTypeParams()
 
@@ -629,6 +631,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		}
 
 		// Parse `async` / `*` / `get` / `set`
+		methodStart := p.cur.Pos
 		if p.isContextual("async") {
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
@@ -828,6 +831,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 				if err != nil {
 					return err
 				}
+				p.fn.ChildFuncs[fnIdx].SourceText = p.sourceSlice(methodStart, p.prevEnd)
 				if err := p.validateAccessorParams(p.fn.ChildFuncs[fnIdx], isGet, isSet); err != nil {
 					return err
 				}
@@ -873,6 +877,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			if err != nil {
 				return err
 			}
+			p.fn.ChildFuncs[fnIdx].SourceText = p.sourceSlice(methodStart, p.prevEnd)
 			if err := p.validateAccessorParams(p.fn.ChildFuncs[fnIdx], isGet, isSet); err != nil {
 				return err
 			}
@@ -991,6 +996,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	if err := p.expect(TokRBrace); err != nil {
 		return err
 	}
+	classEnd := p.prevEnd
 
 	// Finish instance field initializer closure if present.
 	// Private methods/accessors must be defined on the instance before any field initializer runs.
@@ -1058,6 +1064,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	}
 
 	// Setup class constructor & prototype chain.
+	p.fn.ChildFuncs[ctorIdx].SourceText = p.sourceSlice(classStart, classEnd)
 	p.fn.emitU16(OpNewClosure, ctorIdx, line)
 	var setupFlags uint16
 	if hasSuper {

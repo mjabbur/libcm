@@ -559,6 +559,17 @@ func (vm *VM) initFunctionProto() error {
 		if !vm.isCallable(thisVal) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Function.prototype.toString requires that 'this' be a Function")
 		}
+		if thisVal.IsObject() && vm.arena.CellKindOf(thisVal.RefOffset()) == arena.KindClosure {
+			tmplOff, _, _ := vm.arena.ClosureHandles(thisVal.RefOffset())
+			pid := int(vm.arena.CellFlagsOf(tmplOff))
+			if pid < len(vm.protos) && vm.protos[pid] != nil && vm.protos[pid].SourceText != "" {
+				off, err := vm.allocString(vm.protos[pid].SourceText)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				return value.StringRef(off), nil
+			}
+		}
 		off, err := vm.allocString("function () { [native code] }")
 		if err != nil {
 			return value.Undefined(), err
@@ -763,6 +774,45 @@ func (vm *VM) initFunctionProto() error {
 	}
 	if err := vm.objectDefineProp(fp, vm.atoms.constructor, value.ObjectRef(ctorOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return err
+	}
+
+	// Intrinsic-only function-family constructors (%GeneratorFunction%, %AsyncGeneratorFunction%, %AsyncFunction%).
+	// Fail-closed on invocation/construction, matching `Function`.
+	for _, spec := range []struct {
+		name string
+		wk   uint32
+	}{
+		{"GeneratorFunction", wkGeneratorFunctionProto},
+		{"AsyncGeneratorFunction", wkAsyncGeneratorFunctionProto},
+		{"AsyncFunction", wkAsyncFunctionProto},
+	} {
+		subCtorOff, err := vm.registerNativeCtor(spec.name, 1, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			return value.Undefined(), libcm.ErrUnsupportedSyntax
+		})
+		if err != nil {
+			return err
+		}
+		uSub := vm.pinOff(&subCtorOff)
+		if _, err := vm.setPrototypeOfBool(value.ObjectRef(subCtorOff), value.ObjectRef(ctorOff)); err != nil {
+			uSub()
+			return err
+		}
+		subProtoOff := vm.getWellKnown(spec.wk)
+		if subProtoOff != arena.NullOffset {
+			uProto := vm.pinOff(&subProtoOff)
+			if err := vm.objectDefineProp(subCtorOff, vm.atoms.prototype, value.ObjectRef(subProtoOff), arena.PropFlagLive); err != nil {
+				uProto()
+				uSub()
+				return err
+			}
+			if err := vm.objectDefineProp(subProtoOff, vm.atoms.constructor, value.ObjectRef(subCtorOff), arena.PropFlagConfigurable); err != nil {
+				uProto()
+				uSub()
+				return err
+			}
+			uProto()
+		}
+		uSub()
 	}
 
 	return vm.defineGlobal("Function", value.ObjectRef(ctorOff))

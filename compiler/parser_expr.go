@@ -17,6 +17,7 @@ const (
 	lhsPrivate
 	lhsSuperProp
 	lhsSuperElem
+	lhsOptMember
 )
 
 type lhsInfo struct {
@@ -81,6 +82,7 @@ func (p *parser) parseAssignExprLHS(allowIn bool) (lhsInfo, error) {
 
 	// Arrow functions: `x => ...`, `(a, b) => ...`, `async (...) => ...`, `<T>(...) => ...`
 	if isArrow, isAsync := p.tryDetectArrow(); isArrow {
+		arrowStart := p.cur.Pos
 		line := p.cur.Line
 		if isAsync {
 			if err := p.advance(); err != nil { // consume 'async'
@@ -91,6 +93,7 @@ func (p *parser) parseAssignExprLHS(allowIn bool) (lhsInfo, error) {
 		if err != nil {
 			return lhsInfo{}, err
 		}
+		p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(arrowStart, p.prevEnd)
 		p.fn.emitU16(OpNewClosure, childIdx, line)
 		return lhsInfo{}, nil
 	}
@@ -177,6 +180,10 @@ func (p *parser) emitAssignment(lhs lhsInfo, opKind TokenKind, allowIn bool, lin
 
 	// Simple assignment `=`
 	if opKind == TokAssign {
+		if lhs.kind == lhsIdent {
+			refIdx := p.addNameRef(lhs.name, lhs.scopeID, line)
+			p.fn.emitU16(OpPreResolveSetName, refIdx, line)
+		}
 		isAnon := lhs.kind == lhsIdent && !lhs.inParens && p.isAnonymousFunctionExpr()
 		if lhs.kind == lhsIdent && !lhs.inParens && p.cur.Kind == TokClass {
 			p.pendingClassName = lhs.name
@@ -191,7 +198,12 @@ func (p *parser) emitAssignment(lhs lhsInfo, opKind TokenKind, allowIn bool, lin
 				return err
 			}
 		}
-		p.emitLHSStore(lhs, line)
+		if lhs.kind == lhsIdent {
+			refIdx := p.addNameRef(lhs.name, lhs.scopeID, line)
+			p.fn.emitU16(OpSetNameChecked, refIdx, line)
+		} else {
+			p.emitLHSStore(lhs, line)
+		}
 		return nil
 	}
 
@@ -283,11 +295,11 @@ func (p *parser) emitLogicalAssignment(lhs lhsInfo, opKind TokenKind, allowIn bo
 
 	case lhsProp:
 		// Stack on entry: [obj]
-		p.fn.emitOp(OpDup, line)                  // [obj, obj]
+		p.fn.emitOp(OpDup, line)                   // [obj, obj]
 		p.fn.emitU16(OpGetProp, lhs.propIdx, line) // [obj, oldVal]
-		p.fn.emitOp(OpDup, line)                  // [obj, oldVal, oldVal]
-		skipJump := p.fn.emitJump(jumpOp, line)   // [obj, oldVal]
-		p.fn.emitOp(OpPop, line)                  // [obj]
+		p.fn.emitOp(OpDup, line)                   // [obj, oldVal, oldVal]
+		skipJump := p.fn.emitJump(jumpOp, line)    // [obj, oldVal]
+		p.fn.emitOp(OpPop, line)                   // [obj]
 		if err := p.parseAssignExpr(allowIn); err != nil {
 			return err
 		}
@@ -1114,7 +1126,7 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 				if err := p.checkUnsupportedCallTarget(lhs); err != nil {
 					return lhsInfo{}, err
 				}
-				if lhs.kind == lhsProp || lhs.kind == lhsElem || lhs.kind == lhsSuperProp || lhs.kind == lhsSuperElem {
+				if lhs.kind == lhsProp || lhs.kind == lhsElem || lhs.kind == lhsSuperProp || lhs.kind == lhsSuperElem || lhs.kind == lhsOptMember {
 					if err := p.emitOptionalMethodCall(lhs, &optShortJumps, line); err != nil {
 						return lhsInfo{}, err
 					}
@@ -1189,6 +1201,52 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 			lhs = lhsInfo{kind: lhsNone}
 
 		default:
+			if inOptChain && p.cur.Kind == TokRParen && (lhs.kind == lhsProp || lhs.kind == lhsElem || lhs.kind == lhsPrivate || lhs.kind == lhsSuperProp || lhs.kind == lhsSuperElem) {
+				tmpThis := p.newTempName()
+				tmpDecl, err := p.declareVar(tmpThis, varLet, p.curScopeID)
+				if err != nil {
+					return lhsInfo{}, err
+				}
+				switch lhs.kind {
+				case lhsProp:
+					origOp := Opcode(p.fn.Code[lhs.codePos])
+					p.rewindLHS(lhs)
+					p.fn.emitOp(OpDup, line)
+					p.emitInitName(tmpThis, p.curScopeID, tmpDecl, line)
+					p.fn.emitU16(origOp, lhs.propIdx, line)
+				case lhsElem:
+					p.rewindLHS(lhs)
+					p.fn.emitOp(OpGetElemMethod, line)
+					p.emitInitName(tmpThis, p.curScopeID, tmpDecl, line)
+				case lhsPrivate:
+					p.rewindLHS(lhs)
+					tmpSym := p.newTempName()
+					symDecl, err := p.declareVar(tmpSym, varLet, p.curScopeID)
+					if err != nil {
+						return lhsInfo{}, err
+					}
+					p.emitInitName(tmpSym, p.curScopeID, symDecl, line)
+					p.fn.emitOp(OpDup, line)
+					p.emitInitName(tmpThis, p.curScopeID, tmpDecl, line)
+					p.emitGetName(tmpSym, p.curScopeID, line)
+					p.fn.emitOp(OpGetPrivate, line)
+				case lhsSuperProp, lhsSuperElem:
+					p.emitGetName("this", p.curScopeID, line)
+					p.emitInitName(tmpThis, p.curScopeID, tmpDecl, line)
+				}
+				if len(optShortJumps) > 0 {
+					endJump := p.fn.emitJump(OpJump, line)
+					for _, j := range optShortJumps {
+						p.fn.patchJump(j)
+					}
+					p.fn.emitOp(OpPop, line)
+					p.fn.emitOp(OpPushUndef, line)
+					p.fn.emitOp(OpDup, line)
+					p.emitInitName(tmpThis, p.curScopeID, tmpDecl, line)
+					p.fn.patchJump(endJump)
+				}
+				return lhsInfo{kind: lhsOptMember, name: tmpThis, scopeID: p.curScopeID, line: line, inOptChain: true}, nil
+			}
 			finishOptChain(line)
 			if inOptChain {
 				return lhsInfo{kind: lhsNone}, nil
@@ -1238,6 +1296,10 @@ func (p *parser) emitOptionalMethodCall(lhs lhsInfo, optShortJumps *[]int, line 
 	case lhsSuperProp, lhsSuperElem:
 		// Stack already has [fn]; push `this` and swap to [this, fn].
 		p.emitGetName("this", p.curScopeID, line)
+		p.fn.emitOp(OpSwap, line)
+	case lhsOptMember:
+		// Stack already has [fn]; push saved receiver and swap to [obj, fn].
+		p.emitGetName(lhs.name, lhs.scopeID, line)
 		p.fn.emitOp(OpSwap, line)
 	}
 	// Stack is [obj, fn]; check fn != null && fn != undefined.
@@ -1323,7 +1385,7 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 		return nil
 	}
 
-	if hasSpread || calleeLHS.kind == lhsProp || calleeLHS.kind == lhsElem || calleeLHS.kind == lhsPrivate || calleeLHS.kind == lhsSuperProp || calleeLHS.kind == lhsSuperElem {
+	if hasSpread || calleeLHS.kind == lhsProp || calleeLHS.kind == lhsElem || calleeLHS.kind == lhsPrivate || calleeLHS.kind == lhsSuperProp || calleeLHS.kind == lhsSuperElem || calleeLHS.kind == lhsOptMember {
 		// Stack layout for OpCallSpread: [callee, thisVal, argsArr]
 		switch calleeLHS.kind {
 		case lhsProp:
@@ -1344,13 +1406,16 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 				return err
 			}
 			p.emitInitName(tmpSym, p.curScopeID, symDecl, line) // [obj]
-			p.fn.emitOp(OpDup, line)                             // [obj, obj]
-			p.emitGetName(tmpSym, p.curScopeID, line)            // [obj, obj, privSym]
-			p.fn.emitOp(OpGetPrivate, line)                      // [obj, callee]
-			p.fn.emitOp(OpSwap, line)                            // [callee, obj]
+			p.fn.emitOp(OpDup, line)                            // [obj, obj]
+			p.emitGetName(tmpSym, p.curScopeID, line)           // [obj, obj, privSym]
+			p.fn.emitOp(OpGetPrivate, line)                     // [obj, callee]
+			p.fn.emitOp(OpSwap, line)                           // [callee, obj]
 		case lhsSuperProp, lhsSuperElem:
 			// Stack already has [callee]; push `this` as receiver!
 			p.emitGetName("this", p.curScopeID, line)
+		case lhsOptMember:
+			// Stack already has [callee]; push saved receiver!
+			p.emitGetName(calleeLHS.name, calleeLHS.scopeID, line)
 		default:
 			p.fn.emitOp(OpPushUndef, line) // thisVal
 		}
@@ -1645,12 +1710,13 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 	case TokIdent, TokAwait:
 		// `async function (...) { ... }` expression
 		if p.cur.Kind == TokIdent && p.isContextual("async") {
+			asyncStart := p.cur.Pos
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return lhsInfo{}, err
 			}
 			if p.cur.Kind == TokFunction && !p.cur.LineTerminatorBefore {
-				return lhsInfo{kind: lhsNone}, p.parseFuncExpr(true)
+				return lhsInfo{kind: lhsNone}, p.parseFuncExpr(true, asyncStart)
 			}
 			p.restore(cp)
 		}
@@ -1712,7 +1778,7 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		return lhsInfo{kind: lhsNone}, p.parseObjectLiteral()
 
 	case TokFunction:
-		return lhsInfo{kind: lhsNone}, p.parseFuncExpr(false)
+		return lhsInfo{kind: lhsNone}, p.parseFuncExpr(false, p.cur.Pos)
 
 	case TokNew:
 		return lhsInfo{kind: lhsNone}, p.parseNewExpr()
@@ -1784,7 +1850,7 @@ func (p *parser) parseTemplateLiteral() error {
 
 func (p *parser) parseTaggedTemplate(calleeLHS lhsInfo, line uint32) error {
 	useCallWithThis := calleeLHS.kind == lhsElem || calleeLHS.kind == lhsPrivate ||
-		calleeLHS.kind == lhsSuperProp || calleeLHS.kind == lhsSuperElem
+		calleeLHS.kind == lhsSuperProp || calleeLHS.kind == lhsSuperElem || calleeLHS.kind == lhsOptMember
 	if calleeLHS.kind == lhsProp {
 		p.rewindLHS(calleeLHS)
 	} else if useCallWithThis {
@@ -1807,6 +1873,8 @@ func (p *parser) parseTaggedTemplate(calleeLHS lhsInfo, line uint32) error {
 			p.fn.emitOp(OpSwap, line)
 		case lhsSuperProp, lhsSuperElem:
 			p.emitGetName("this", p.curScopeID, line)
+		case lhsOptMember:
+			p.emitGetName(calleeLHS.name, calleeLHS.scopeID, line)
 		}
 	}
 
@@ -1993,6 +2061,7 @@ func (p *parser) parseObjectLiteral() error {
 		}
 
 		// Check for `get prop() {}` / `set prop(v) {}` / `async method() {}` / `*genMethod() {}`
+		propStart := p.cur.Pos
 		isAsyncMethod := false
 		isGenMethod := false
 		isGetter := false
@@ -2053,6 +2122,7 @@ func (p *parser) parseObjectLiteral() error {
 				if err != nil {
 					return err
 				}
+				p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(propStart, p.prevEnd)
 				if err := p.validateAccessorParams(p.fn.ChildFuncs[childIdx], isGetter, isSetter); err != nil {
 					return err
 				}
@@ -2077,6 +2147,7 @@ func (p *parser) parseObjectLiteral() error {
 					if err != nil {
 						return err
 					}
+					p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(propStart, p.prevEnd)
 					p.fn.ChildFuncs[childIdx].IsMethod = true
 					p.fn.emitOp(OpToPropertyKey, propLine)
 					p.fn.emitU16(OpNewClosure, childIdx, propLine)
@@ -2146,6 +2217,7 @@ func (p *parser) parseObjectLiteral() error {
 				if err != nil {
 					return err
 				}
+				p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(propStart, p.prevEnd)
 				if err := p.validateAccessorParams(p.fn.ChildFuncs[childIdx], isGetter, isSetter); err != nil {
 					return err
 				}
@@ -2168,6 +2240,7 @@ func (p *parser) parseObjectLiteral() error {
 				if err != nil {
 					return err
 				}
+				p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(propStart, p.prevEnd)
 				p.fn.ChildFuncs[childIdx].IsMethod = true
 				p.fn.emitU16(OpNewClosure, childIdx, propLine)
 				p.fn.emitU16(OpDefineMethod, cidx, propLine)
@@ -2227,8 +2300,11 @@ func (p *parser) parseObjectLiteral() error {
 	return p.expect(TokRBrace)
 }
 
-func (p *parser) parseFuncExpr(isAsync bool) error {
+func (p *parser) parseFuncExpr(isAsync bool, startPos int) error {
 	line := p.cur.Line
+	if startPos < 0 {
+		startPos = p.cur.Pos
+	}
 	if err := p.advance(); err != nil { // consume 'function'
 		return err
 	}
@@ -2271,6 +2347,7 @@ func (p *parser) parseFuncExpr(isAsync bool) error {
 			p.popScope()
 			return err
 		}
+		p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(startPos, p.prevEnd)
 		p.fn.emitU16(OpNewClosure, childIdx, line)
 		p.fn.emitOp(OpDup, line)
 		p.emitInitName(name, p.curScopeID, decl, line)
@@ -2281,6 +2358,7 @@ func (p *parser) parseFuncExpr(isAsync bool) error {
 	if err != nil {
 		return err
 	}
+	p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(startPos, p.prevEnd)
 	p.fn.emitU16(OpNewClosure, childIdx, line)
 	return nil
 }

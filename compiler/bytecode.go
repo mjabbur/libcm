@@ -202,17 +202,17 @@ const (
 	OpToPropertyKey // (val) -> string/symbol key via ToPropertyKey
 
 	// Wave 4D: Spread new, new.target, delete super, ToPropertyKey-once elem, numeric update
-	OpNewSpread   // (ctor, argsArr) -> obj
-	OpNewTarget   // () -> newTarget
-	OpThrowRefErr // () -> throws ReferenceError (unsupported reference to super)
-	OpGetElemKeep // (obj, rawKey) -> (obj, propKey, val)
-	OpToNumeric   // (val) -> number/bigint (via ToNumeric)
-	OpUnitInc     // (numeric) -> numeric + 1
-	OpUnitDec       // (numeric) -> numeric - 1
-	OpCopyParamVars // () -> () (copies shadowed param slots into body var scope)
-	OpSetFuncNameKey // (key, val) -> (key, val) (SetFunctionName from runtime property key)
-	OpSetProto       // (obj, val) -> obj (sets [[Prototype]] if val is Object or Null)
-	OpSetConstLocal  // [u16 slot] (val) -> throws ReferenceError if TDZ else TypeError
+	OpNewSpread       // (ctor, argsArr) -> obj
+	OpNewTarget       // () -> newTarget
+	OpThrowRefErr     // () -> throws ReferenceError (unsupported reference to super)
+	OpGetElemKeep     // (obj, rawKey) -> (obj, propKey, val)
+	OpToNumeric       // (val) -> number/bigint (via ToNumeric)
+	OpUnitInc         // (numeric) -> numeric + 1
+	OpUnitDec         // (numeric) -> numeric - 1
+	OpCopyParamVars   // () -> () (copies shadowed param slots into body var scope)
+	OpSetFuncNameKey  // (key, val) -> (key, val) (SetFunctionName from runtime property key)
+	OpSetProto        // (obj, val) -> obj (sets [[Prototype]] if val is Object or Null)
+	OpSetConstLocal   // [u16 slot] (val) -> throws ReferenceError if TDZ else TypeError
 	OpSetConstUpvalue // [u16 idx] (val) -> throws ReferenceError if TDZ else TypeError
 
 	// Perf Wave 2C: Fuel-exact uncaptured-local & numeric loop superinstructions
@@ -232,6 +232,13 @@ const (
 	// Wave 3 (Onda 3): import.defer()
 	OpImportDefer // (specifier) -> promise
 
+	// Wave 4: Pre-resolved global assignment check & Function.prototype.toString SourceText
+	OpNop               // [u16 unused] () -> () (3-byte no-op placeholder)
+	OpPreResolveSetName // [u16 refIdx] (rewritten to OpCheckGlobalExists or OpNop)
+	OpCheckGlobalExists // [u16 nameIdx] () -> (bool) (records whether global property exists pre-RHS)
+	OpSetNameChecked    // [u16 refIdx] (rewritten to OpSetGlobalChecked or OpSetLocal/OpSetUpvalue)
+	OpSetGlobalChecked  // [u16 nameIdx] (resolvedBool, val) -> (val) (throws ReferenceError if !resolvedBool)
+
 	opMax
 )
 
@@ -239,16 +246,16 @@ const (
 type OperandFormat uint8
 
 const (
-	FmtNone     OperandFormat = iota // 0 bytes
-	FmtU16                           // 2 bytes: uint16
-	FmtI32                           // 4 bytes: int32
-	FmtU16U16                        // 4 bytes: uint16, uint16
-	FmtRel32                         // 4 bytes: int32 relative jump offset
-	FmtRel32x2                       // 8 bytes: int32 catchRel, int32 finallyRel
-	FmtU16U16Rel32                   // 8 bytes: uint16 tryCount, uint16 stackPops, int32 relOffset
-	FmtU16I32                        // 6 bytes: uint16 slot, int32 imm
-	FmtU16Rel32                      // 6 bytes: uint16 slot, int32 relOffset
-	FmtU16I32Rel32                   // 10 bytes: uint16 slot, int32 imm, int32 relOffset
+	FmtNone        OperandFormat = iota // 0 bytes
+	FmtU16                              // 2 bytes: uint16
+	FmtI32                              // 4 bytes: int32
+	FmtU16U16                           // 4 bytes: uint16, uint16
+	FmtRel32                            // 4 bytes: int32 relative jump offset
+	FmtRel32x2                          // 8 bytes: int32 catchRel, int32 finallyRel
+	FmtU16U16Rel32                      // 8 bytes: uint16 tryCount, uint16 stackPops, int32 relOffset
+	FmtU16I32                           // 6 bytes: uint16 slot, int32 imm
+	FmtU16Rel32                         // 6 bytes: uint16 slot, int32 relOffset
+	FmtU16I32Rel32                      // 10 bytes: uint16 slot, int32 imm, int32 relOffset
 )
 
 // OpcodeInfo holds static metadata for an Opcode.
@@ -258,145 +265,145 @@ type OpcodeInfo struct {
 }
 
 var opcodeTable = [opMax]OpcodeInfo{
-	OpPushUndef:        {"PUSH_UNDEF", FmtNone},
-	OpPushNull:         {"PUSH_NULL", FmtNone},
-	OpPushTrue:         {"PUSH_TRUE", FmtNone},
-	OpPushFalse:        {"PUSH_FALSE", FmtNone},
-	OpPushInt32:        {"PUSH_INT32", FmtI32},
-	OpPushConst:        {"PUSH_CONST", FmtU16},
-	OpPushHole:         {"PUSH_HOLE", FmtNone},
-	OpNewObject:        {"NEW_OBJECT", FmtNone},
-	OpNewArray:         {"NEW_ARRAY", FmtU16},
-	OpNewRegExp:        {"NEW_REGEXP", FmtU16U16},
-	OpNewClosure:       {"NEW_CLOSURE", FmtU16},
-	OpPop:              {"POP", FmtNone},
-	OpDup:              {"DUP", FmtNone},
-	OpDup2:             {"DUP2", FmtNone},
-	OpSwap:             {"SWAP", FmtNone},
-	OpRot3:             {"ROT3", FmtNone},
-	OpRot4:             {"ROT4", FmtNone},
-	OpGetLocal:         {"GET_LOCAL", FmtU16},
-	OpSetLocal:         {"SET_LOCAL", FmtU16},
-	OpInitLocal:        {"INIT_LOCAL", FmtU16},
-	OpCheckTDZ:         {"CHECK_TDZ", FmtU16},
-	OpReboxLocal:       {"REBOX_LOCAL", FmtU16},
-	OpResetLocal:       {"RESET_LOCAL", FmtU16},
-	OpGetUpvalue:       {"GET_UPVALUE", FmtU16},
-	OpSetUpvalue:       {"SET_UPVALUE", FmtU16},
-	OpInitUpvalue:      {"INIT_UPVALUE", FmtU16},
-	OpGetGlobal:        {"GET_GLOBAL", FmtU16},
-	OpGetGlobalSoft:    {"GET_GLOBAL_SOFT", FmtU16},
-	OpSetGlobal:        {"SET_GLOBAL", FmtU16},
-	OpDeclareGlobal:    {"DECLARE_GLOBAL", FmtU16},
-	OpGetName:          {"GET_NAME", FmtU16},
-	OpGetNameSoft:      {"GET_NAME_SOFT", FmtU16},
-	OpSetName:          {"SET_NAME", FmtU16},
-	OpInitName:         {"INIT_NAME", FmtU16},
-	OpGetProp:          {"GET_PROP", FmtU16},
-	OpSetProp:          {"SET_PROP", FmtU16},
-	OpGetElem:          {"GET_ELEM", FmtNone},
-	OpSetElem:          {"SET_ELEM", FmtNone},
-	OpDeleteProp:       {"DELETE_PROP", FmtU16},
-	OpDeleteElem:       {"DELETE_ELEM", FmtNone},
-	OpGetPropOpt:       {"GET_PROP_OPT", FmtU16},
-	OpGetElemOpt:       {"GET_ELEM_OPT", FmtNone},
-	OpArrayPush:        {"ARRAY_PUSH", FmtNone},
-	OpArraySpread:      {"ARRAY_SPREAD", FmtNone},
-	OpObjectSpread:     {"OBJECT_SPREAD", FmtNone},
-	OpDefineMethod:     {"DEFINE_METHOD", FmtU16},
-	OpAdd:              {"ADD", FmtNone},
-	OpSub:              {"SUB", FmtNone},
-	OpMul:              {"MUL", FmtNone},
-	OpDiv:              {"DIV", FmtNone},
-	OpMod:              {"MOD", FmtNone},
-	OpExp:              {"EXP", FmtNone},
-	OpNeg:              {"NEG", FmtNone},
-	OpPos:              {"POS", FmtNone},
-	OpNot:              {"NOT", FmtNone},
-	OpBitNot:           {"BIT_NOT", FmtNone},
-	OpBitAnd:           {"BIT_AND", FmtNone},
-	OpBitOr:            {"BIT_OR", FmtNone},
-	OpBitXor:           {"BIT_XOR", FmtNone},
-	OpShl:              {"SHL", FmtNone},
-	OpShr:              {"SHR", FmtNone},
-	OpUShr:             {"USHR", FmtNone},
-	OpEq:               {"EQ", FmtNone},
-	OpNeq:              {"NEQ", FmtNone},
-	OpStrictEq:         {"STRICT_EQ", FmtNone},
-	OpStrictNeq:        {"STRICT_NEQ", FmtNone},
-	OpLt:               {"LT", FmtNone},
-	OpLte:              {"LTE", FmtNone},
-	OpGt:               {"GT", FmtNone},
-	OpGte:              {"GTE", FmtNone},
-	OpTypeof:           {"TYPEOF", FmtNone},
-	OpInstanceof:       {"INSTANCEOF", FmtNone},
-	OpIn:               {"IN", FmtNone},
-	OpVoid:             {"VOID", FmtNone},
-	OpJump:             {"JUMP", FmtRel32},
-	OpJumpIfFalse:      {"JUMP_IF_FALSE", FmtRel32},
-	OpJumpIfTrue:       {"JUMP_IF_TRUE", FmtRel32},
-	OpJumpIfNullish:    {"JUMP_IF_NULLISH", FmtRel32},
-	OpJumpIfNotNullish: {"JUMP_IF_NOT_NULLISH", FmtRel32},
-	OpPushTry:          {"PUSH_TRY", FmtRel32x2},
-	OpPopTry:           {"POP_TRY", FmtNone},
-	OpThrow:            {"THROW", FmtNone},
-	OpEndFinally:       {"END_FINALLY", FmtRel32},
-	OpUnwindJump:       {"UNWIND_JUMP", FmtU16U16Rel32},
-	OpPopPending:       {"POP_PENDING", FmtRel32},
-	OpReturn:           {"RETURN", FmtNone},
-	OpReturnUndef:      {"RETURN_UNDEF", FmtNone},
-	OpCall:             {"CALL", FmtU16},
-	OpCallMethod:       {"CALL_METHOD", FmtU16U16},
-	OpCallSpread:       {"CALL_SPREAD", FmtNone},
-	OpNew:              {"NEW", FmtU16},
-	OpGetIter:          {"GET_ITER", FmtNone},
-	OpIterNext:         {"ITER_NEXT", FmtNone},
-	OpForInInit:        {"FOR_IN_INIT", FmtNone},
-	OpForInNext:        {"FOR_IN_NEXT", FmtNone},
-	OpAwait:              {"AWAIT", FmtNone},
-	OpYield:              {"YIELD", FmtNone},
-	OpYieldStar:          {"YIELD_STAR", FmtNone},
-	OpDefineProp:         {"DEFINE_PROP", FmtU16},
-	OpDefineAccessor:     {"DEFINE_ACCESSOR", FmtU16},
-	OpSetupClass:         {"SETUP_CLASS", FmtU16},
-	OpCallWithThis:       {"CALL_WITH_THIS", FmtU16},
-	OpSuperCall:          {"SUPER_CALL", FmtU16},
-	OpSuperCallSpread:    {"SUPER_CALL_SPREAD", FmtNone},
-	OpSuperGetProp:       {"SUPER_GET_PROP", FmtU16},
-	OpSuperGetElem:       {"SUPER_GET_ELEM", FmtNone},
-	OpSuperSetProp:       {"SUPER_SET_PROP", FmtU16},
-	OpSuperSetElem:       {"SUPER_SET_ELEM", FmtNone},
-	OpNewPrivateSym:      {"NEW_PRIVATE_SYM", FmtU16},
-	OpDefinePrivateField: {"DEFINE_PRIVATE_FIELD", FmtU16},
-	OpGetPrivate:         {"GET_PRIVATE", FmtNone},
-	OpSetPrivate:         {"SET_PRIVATE", FmtNone},
-	OpHasPrivate:         {"HAS_PRIVATE", FmtNone},
-	OpGetAsyncIter:       {"GET_ASYNC_ITER", FmtNone},
-	OpAsyncIterNext:      {"ASYNC_ITER_NEXT", FmtNone},
-	OpIterResult:         {"ITER_RESULT", FmtNone},
-	OpToString:           {"TO_STRING", FmtNone},
-	OpImportDynamic:      {"IMPORT_DYNAMIC", FmtNone},
-	OpImportMeta:         {"IMPORT_META", FmtNone},
-	OpGenStart:           {"GEN_START", FmtNone},
-	OpIterClose:          {"ITER_CLOSE", FmtNone},
-	OpIterCloseAbrupt:    {"ITER_CLOSE_ABRUPT", FmtNone},
-	OpSetFuncName:        {"SET_FUNC_NAME", FmtU16},
-	OpObjectRest:         {"OBJECT_REST", FmtNone},
-	OpRequireObj:         {"REQUIRE_OBJ", FmtNone},
-	OpBuildTemplate:      {"BUILD_TEMPLATE", FmtU16U16},
-	OpToPropertyKey:      {"TO_PROPERTY_KEY", FmtNone},
-	OpNewSpread:          {"NEW_SPREAD", FmtNone},
-	OpNewTarget:          {"NEW_TARGET", FmtNone},
-	OpThrowRefErr:        {"THROW_REF_ERR", FmtNone},
-	OpGetElemKeep:        {"GET_ELEM_KEEP", FmtNone},
-	OpToNumeric:          {"TO_NUMERIC", FmtNone},
-	OpUnitInc:            {"UNIT_INC", FmtNone},
-	OpUnitDec:            {"UNIT_DEC", FmtNone},
-	OpCopyParamVars:      {"COPY_PARAM_VARS", FmtNone},
-	OpSetFuncNameKey:     {"SET_FUNC_NAME_KEY", FmtNone},
-	OpSetProto:           {"SET_PROTO", FmtNone},
-	OpSetConstLocal:      {"SET_CONST_LOCAL", FmtU16},
-	OpSetConstUpvalue:    {"SET_CONST_UPVALUE", FmtU16},
+	OpPushUndef:             {"PUSH_UNDEF", FmtNone},
+	OpPushNull:              {"PUSH_NULL", FmtNone},
+	OpPushTrue:              {"PUSH_TRUE", FmtNone},
+	OpPushFalse:             {"PUSH_FALSE", FmtNone},
+	OpPushInt32:             {"PUSH_INT32", FmtI32},
+	OpPushConst:             {"PUSH_CONST", FmtU16},
+	OpPushHole:              {"PUSH_HOLE", FmtNone},
+	OpNewObject:             {"NEW_OBJECT", FmtNone},
+	OpNewArray:              {"NEW_ARRAY", FmtU16},
+	OpNewRegExp:             {"NEW_REGEXP", FmtU16U16},
+	OpNewClosure:            {"NEW_CLOSURE", FmtU16},
+	OpPop:                   {"POP", FmtNone},
+	OpDup:                   {"DUP", FmtNone},
+	OpDup2:                  {"DUP2", FmtNone},
+	OpSwap:                  {"SWAP", FmtNone},
+	OpRot3:                  {"ROT3", FmtNone},
+	OpRot4:                  {"ROT4", FmtNone},
+	OpGetLocal:              {"GET_LOCAL", FmtU16},
+	OpSetLocal:              {"SET_LOCAL", FmtU16},
+	OpInitLocal:             {"INIT_LOCAL", FmtU16},
+	OpCheckTDZ:              {"CHECK_TDZ", FmtU16},
+	OpReboxLocal:            {"REBOX_LOCAL", FmtU16},
+	OpResetLocal:            {"RESET_LOCAL", FmtU16},
+	OpGetUpvalue:            {"GET_UPVALUE", FmtU16},
+	OpSetUpvalue:            {"SET_UPVALUE", FmtU16},
+	OpInitUpvalue:           {"INIT_UPVALUE", FmtU16},
+	OpGetGlobal:             {"GET_GLOBAL", FmtU16},
+	OpGetGlobalSoft:         {"GET_GLOBAL_SOFT", FmtU16},
+	OpSetGlobal:             {"SET_GLOBAL", FmtU16},
+	OpDeclareGlobal:         {"DECLARE_GLOBAL", FmtU16},
+	OpGetName:               {"GET_NAME", FmtU16},
+	OpGetNameSoft:           {"GET_NAME_SOFT", FmtU16},
+	OpSetName:               {"SET_NAME", FmtU16},
+	OpInitName:              {"INIT_NAME", FmtU16},
+	OpGetProp:               {"GET_PROP", FmtU16},
+	OpSetProp:               {"SET_PROP", FmtU16},
+	OpGetElem:               {"GET_ELEM", FmtNone},
+	OpSetElem:               {"SET_ELEM", FmtNone},
+	OpDeleteProp:            {"DELETE_PROP", FmtU16},
+	OpDeleteElem:            {"DELETE_ELEM", FmtNone},
+	OpGetPropOpt:            {"GET_PROP_OPT", FmtU16},
+	OpGetElemOpt:            {"GET_ELEM_OPT", FmtNone},
+	OpArrayPush:             {"ARRAY_PUSH", FmtNone},
+	OpArraySpread:           {"ARRAY_SPREAD", FmtNone},
+	OpObjectSpread:          {"OBJECT_SPREAD", FmtNone},
+	OpDefineMethod:          {"DEFINE_METHOD", FmtU16},
+	OpAdd:                   {"ADD", FmtNone},
+	OpSub:                   {"SUB", FmtNone},
+	OpMul:                   {"MUL", FmtNone},
+	OpDiv:                   {"DIV", FmtNone},
+	OpMod:                   {"MOD", FmtNone},
+	OpExp:                   {"EXP", FmtNone},
+	OpNeg:                   {"NEG", FmtNone},
+	OpPos:                   {"POS", FmtNone},
+	OpNot:                   {"NOT", FmtNone},
+	OpBitNot:                {"BIT_NOT", FmtNone},
+	OpBitAnd:                {"BIT_AND", FmtNone},
+	OpBitOr:                 {"BIT_OR", FmtNone},
+	OpBitXor:                {"BIT_XOR", FmtNone},
+	OpShl:                   {"SHL", FmtNone},
+	OpShr:                   {"SHR", FmtNone},
+	OpUShr:                  {"USHR", FmtNone},
+	OpEq:                    {"EQ", FmtNone},
+	OpNeq:                   {"NEQ", FmtNone},
+	OpStrictEq:              {"STRICT_EQ", FmtNone},
+	OpStrictNeq:             {"STRICT_NEQ", FmtNone},
+	OpLt:                    {"LT", FmtNone},
+	OpLte:                   {"LTE", FmtNone},
+	OpGt:                    {"GT", FmtNone},
+	OpGte:                   {"GTE", FmtNone},
+	OpTypeof:                {"TYPEOF", FmtNone},
+	OpInstanceof:            {"INSTANCEOF", FmtNone},
+	OpIn:                    {"IN", FmtNone},
+	OpVoid:                  {"VOID", FmtNone},
+	OpJump:                  {"JUMP", FmtRel32},
+	OpJumpIfFalse:           {"JUMP_IF_FALSE", FmtRel32},
+	OpJumpIfTrue:            {"JUMP_IF_TRUE", FmtRel32},
+	OpJumpIfNullish:         {"JUMP_IF_NULLISH", FmtRel32},
+	OpJumpIfNotNullish:      {"JUMP_IF_NOT_NULLISH", FmtRel32},
+	OpPushTry:               {"PUSH_TRY", FmtRel32x2},
+	OpPopTry:                {"POP_TRY", FmtNone},
+	OpThrow:                 {"THROW", FmtNone},
+	OpEndFinally:            {"END_FINALLY", FmtRel32},
+	OpUnwindJump:            {"UNWIND_JUMP", FmtU16U16Rel32},
+	OpPopPending:            {"POP_PENDING", FmtRel32},
+	OpReturn:                {"RETURN", FmtNone},
+	OpReturnUndef:           {"RETURN_UNDEF", FmtNone},
+	OpCall:                  {"CALL", FmtU16},
+	OpCallMethod:            {"CALL_METHOD", FmtU16U16},
+	OpCallSpread:            {"CALL_SPREAD", FmtNone},
+	OpNew:                   {"NEW", FmtU16},
+	OpGetIter:               {"GET_ITER", FmtNone},
+	OpIterNext:              {"ITER_NEXT", FmtNone},
+	OpForInInit:             {"FOR_IN_INIT", FmtNone},
+	OpForInNext:             {"FOR_IN_NEXT", FmtNone},
+	OpAwait:                 {"AWAIT", FmtNone},
+	OpYield:                 {"YIELD", FmtNone},
+	OpYieldStar:             {"YIELD_STAR", FmtNone},
+	OpDefineProp:            {"DEFINE_PROP", FmtU16},
+	OpDefineAccessor:        {"DEFINE_ACCESSOR", FmtU16},
+	OpSetupClass:            {"SETUP_CLASS", FmtU16},
+	OpCallWithThis:          {"CALL_WITH_THIS", FmtU16},
+	OpSuperCall:             {"SUPER_CALL", FmtU16},
+	OpSuperCallSpread:       {"SUPER_CALL_SPREAD", FmtNone},
+	OpSuperGetProp:          {"SUPER_GET_PROP", FmtU16},
+	OpSuperGetElem:          {"SUPER_GET_ELEM", FmtNone},
+	OpSuperSetProp:          {"SUPER_SET_PROP", FmtU16},
+	OpSuperSetElem:          {"SUPER_SET_ELEM", FmtNone},
+	OpNewPrivateSym:         {"NEW_PRIVATE_SYM", FmtU16},
+	OpDefinePrivateField:    {"DEFINE_PRIVATE_FIELD", FmtU16},
+	OpGetPrivate:            {"GET_PRIVATE", FmtNone},
+	OpSetPrivate:            {"SET_PRIVATE", FmtNone},
+	OpHasPrivate:            {"HAS_PRIVATE", FmtNone},
+	OpGetAsyncIter:          {"GET_ASYNC_ITER", FmtNone},
+	OpAsyncIterNext:         {"ASYNC_ITER_NEXT", FmtNone},
+	OpIterResult:            {"ITER_RESULT", FmtNone},
+	OpToString:              {"TO_STRING", FmtNone},
+	OpImportDynamic:         {"IMPORT_DYNAMIC", FmtNone},
+	OpImportMeta:            {"IMPORT_META", FmtNone},
+	OpGenStart:              {"GEN_START", FmtNone},
+	OpIterClose:             {"ITER_CLOSE", FmtNone},
+	OpIterCloseAbrupt:       {"ITER_CLOSE_ABRUPT", FmtNone},
+	OpSetFuncName:           {"SET_FUNC_NAME", FmtU16},
+	OpObjectRest:            {"OBJECT_REST", FmtNone},
+	OpRequireObj:            {"REQUIRE_OBJ", FmtNone},
+	OpBuildTemplate:         {"BUILD_TEMPLATE", FmtU16U16},
+	OpToPropertyKey:         {"TO_PROPERTY_KEY", FmtNone},
+	OpNewSpread:             {"NEW_SPREAD", FmtNone},
+	OpNewTarget:             {"NEW_TARGET", FmtNone},
+	OpThrowRefErr:           {"THROW_REF_ERR", FmtNone},
+	OpGetElemKeep:           {"GET_ELEM_KEEP", FmtNone},
+	OpToNumeric:             {"TO_NUMERIC", FmtNone},
+	OpUnitInc:               {"UNIT_INC", FmtNone},
+	OpUnitDec:               {"UNIT_DEC", FmtNone},
+	OpCopyParamVars:         {"COPY_PARAM_VARS", FmtNone},
+	OpSetFuncNameKey:        {"SET_FUNC_NAME_KEY", FmtNone},
+	OpSetProto:              {"SET_PROTO", FmtNone},
+	OpSetConstLocal:         {"SET_CONST_LOCAL", FmtU16},
+	OpSetConstUpvalue:       {"SET_CONST_UPVALUE", FmtU16},
 	OpIncLocalInt32:         {"INC_LOCAL_I32", FmtU16},
 	OpLtLocalInt32JumpFalse: {"LT_LOCAL_I32_JF", FmtU16I32Rel32},
 	OpLtLocalLocalJumpFalse: {"LT_LOCAL_LOCAL_JF", FmtU16U16Rel32},
@@ -410,6 +417,11 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpGetElemMethod:         {"GET_ELEM_METHOD", FmtNone},
 	OpIncLocalInt32Jump:     {"INC_LOCAL_I32_JMP", FmtU16Rel32},
 	OpImportDefer:           {"IMPORT_DEFER", FmtNone},
+	OpNop:                   {"NOP", FmtU16},
+	OpPreResolveSetName:     {"PRE_RESOLVE_SET_NAME", FmtU16},
+	OpCheckGlobalExists:     {"CHECK_GLOBAL_EXISTS", FmtU16},
+	OpSetNameChecked:        {"SET_NAME_CHECKED", FmtU16},
+	OpSetGlobalChecked:      {"SET_GLOBAL_CHECKED", FmtU16},
 }
 
 var opSizeTable [256]uint8
@@ -523,46 +535,47 @@ type ParamVarCopy struct {
 
 // FuncProto is the compiled bytecode prototype for a script, function, arrow, or generator.
 type FuncProto struct {
-	ProtoID        uint32 // deterministic pre-order ID assigned at compile time
-	Name           string
-	ParamCount     uint16
-	ExpectedArgs   uint16 // ES262 ExpectedArgumentCount (non-rest params before first default)
-	LocalCount     uint16
-	HasRestParam   bool
-	IsAsync        bool
-	IsGenerator    bool
-	IsArrow          bool
-	NeedsArrowEnv    bool
-	IsMethod         bool
-	IsClassCtor      bool
-	IsDerivedCtor    bool
-	HasParamInit     bool
-	HasCapturedLocal bool
-	ArgumentsSlot    int32  // local slot for `arguments` object, or -1 if unused
-	ModuleID       string // logical referrer ID for modules (used by dynamic import())
-	Code           []byte
-	Consts         []ConstValue
-	Upvalues       []UpvalueDesc
-	CapturedLocals []bool // true for each local slot captured by a child closure
-	LocalTDZ       []bool // true for each lexical (let/const) local slot starting in TDZ
+	ProtoID           uint32 // deterministic pre-order ID assigned at compile time
+	Name              string
+	ParamCount        uint16
+	ExpectedArgs      uint16 // ES262 ExpectedArgumentCount (non-rest params before first default)
+	LocalCount        uint16
+	HasRestParam      bool
+	IsAsync           bool
+	IsGenerator       bool
+	IsArrow           bool
+	NeedsArrowEnv     bool
+	IsMethod          bool
+	IsClassCtor       bool
+	IsDerivedCtor     bool
+	HasParamInit      bool
+	HasCapturedLocal  bool
+	ArgumentsSlot     int32  // local slot for `arguments` object, or -1 if unused
+	ModuleID          string // logical referrer ID for modules (used by dynamic import())
+	Code              []byte
+	Consts            []ConstValue
+	Upvalues          []UpvalueDesc
+	CapturedLocals    []bool // true for each local slot captured by a child closure
+	LocalTDZ          []bool // true for each lexical (let/const) local slot starting in TDZ
 	LineTable         []LineEntry
 	ChildFuncs        []*FuncProto
 	ParamToBodyCopies []ParamVarCopy
 	GlobalLex         []string // top-level ModeScript lexical declaration names (let/const/class)
+	SourceText        string   // ECMAScript [[SourceText]] for Function.prototype.toString()
 
 	// Unexported Phase-1 metadata used by resolve.go and cleared after resolution.
-	constStrMap   map[string]uint16
-	constFloatMap  map[uint64]uint16
-	constBigIntMap map[string]uint16
-	scopes        []*lexScope
-	nameRefs      []nameRef
-	hoistedFuncs  []hoistedFunc
-	reboxSites    []reboxSite
-	parent        *FuncProto
-	parentScopeID int
-	rootScope     lexScope
-	inlineScopes  [8]*lexScope
-	inlineCode    [96]byte
+	constStrMap      map[string]uint16
+	constFloatMap    map[uint64]uint16
+	constBigIntMap   map[string]uint16
+	scopes           []*lexScope
+	nameRefs         []nameRef
+	hoistedFuncs     []hoistedFunc
+	reboxSites       []reboxSite
+	parent           *FuncProto
+	parentScopeID    int
+	rootScope        lexScope
+	inlineScopes     [8]*lexScope
+	inlineCode       [96]byte
 	inlineLines      [16]LineEntry
 	inlineConsts     [4]ConstValue
 	inlineCaptured   [8]bool
@@ -575,9 +588,9 @@ type FuncProto struct {
 type ImportKind uint8
 
 const (
-	ImportNamed     ImportKind = iota // import { imported as local } from "spec" (or default)
-	ImportNamespace                   // import * as local from "spec"
-	ImportSideEffect                  // import "spec"
+	ImportNamed      ImportKind = iota // import { imported as local } from "spec" (or default)
+	ImportNamespace                    // import * as local from "spec"
+	ImportSideEffect                   // import "spec"
 )
 
 // ImportEntry describes a single static ES import binding or side-effect dependency.
@@ -600,10 +613,10 @@ type ModuleRequest struct {
 type ExportKind uint8
 
 const (
-	ExportLocal     ExportKind = iota // export const/let/var/function/class/default/{ local as export }
-	ExportReexport                    // export { importName as exportName } from "spec"
-	ExportStar                        // export * from "spec"
-	ExportStarAs                      // export * as exportName from "spec"
+	ExportLocal    ExportKind = iota // export const/let/var/function/class/default/{ local as export }
+	ExportReexport                   // export { importName as exportName } from "spec"
+	ExportStar                       // export * from "spec"
+	ExportStarAs                     // export * as exportName from "spec"
 )
 
 // ExportEntry describes a single static ES export or re-export entry.
@@ -917,6 +930,10 @@ func HashFuncProto(h hash.Hash, fn *FuncProto) {
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.Name)))
 	h.Write(buf[:4])
 	h.Write([]byte(fn.Name))
+
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.SourceText)))
+	h.Write(buf[:4])
+	h.Write([]byte(fn.SourceText))
 
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(fn.Code)))
 	h.Write(buf[:4])

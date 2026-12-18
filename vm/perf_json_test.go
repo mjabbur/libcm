@@ -13,7 +13,9 @@ func TestJSONWave1C_ParseValidationAndFastPaths(t *testing.T) {
 	src := `(() => {
 		// 1. Escapes, surrogate pairs, lone surrogates, unescaped UTF-8
 		const s = JSON.parse('"hello \\"world\\" \\\\ \\/ \\b\\f\\n\\r\\t \\u0041 \\uD83D\\uDE00 \\uD800 café 😀"');
-		if (s !== 'hello "world" \\ / \b\f\n\r\t A 😀 \uFFFD café 😀') {
+		if (s !== 'hello "world" \\ / \b\f\n\r\t A 😀 \uD800 café 😀' ||
+			s.charCodeAt(29) !== 0xD800 ||
+			!JSON.stringify(s).includes('\\ud800')) {
 			throw new Error("string mismatch: " + JSON.stringify(s));
 		}
 

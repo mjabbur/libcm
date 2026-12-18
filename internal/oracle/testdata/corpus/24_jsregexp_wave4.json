@@ -1,0 +1,27 @@
+{
+  "id": "24_jsregexp_wave4",
+  "category": "stdlib",
+  "description": "Wave 4 jsregexp VM: backreferences, lookaheads, empty-match guards, /s+/u surrogates, modifiers, and RegExp.escape",
+  "mode": "js",
+  "source": "(() => {\n  const backrefSimple = /(a)\\1/.exec(\"aa\")?.[0] ?? null;\n  const backrefReset = /^(?:(a)|(b))\\1$/.exec(\"ba\") !== null;\n  const backrefResetMatch = /^(?:(a)|b)+\\1$/.exec(\"aba\")?.[0] ?? null;\n  const backrefCase = /(a)\\1/i.exec(\"aA\")?.[0] ?? null;\n  const backrefNamed = /(?<ch>\\w)\\k<ch>/.exec(\"bb\")?.[1] ?? null;\n\n  const lookaheadPos = /\\w+(?=:)/.exec(\"foo:bar\")?.[0] ?? null;\n  const lookaheadNeg = /foo(?!bar)/.exec(\"foobar foobaz\")?.[0] ?? null;\n  const emptyGuard = /(?:a*)+/.exec(\"b\")?.[0] ?? null;\n  const emptyGlobal = \"ab\".match(/(?:)/g);\n\n  const wsVerticalTab = /\\s/.test(\"\\u000b\");\n  const wbIU = /\\b/iu.test(\"\\u017f!\") && /\\B/iu.test(\"Z\\u017f\");\n\n  const dotAllSurrogateU = /^.$/su.test(\"\\uD83D\\uDE00\");\n  const dotAllSurrogateNoU = /^..$/s.test(\"\\uD83D\\uDE00\") && !/^.$/s.test(\"\\uD83D\\uDE00\");\n\n  const inlineMod = /(?i:abc)def/.test(\"ABCdef\") && !/(?i:abc)def/.test(\"ABCDEF\");\n  const escSurrogate = RegExp.escape(\"\\uD800\");\n\n  return {\n    backrefSimple,\n    backrefReset,\n    backrefResetMatch,\n    backrefCase,\n    backrefNamed,\n    lookaheadPos,\n    lookaheadNeg,\n    emptyGuard,\n    emptyGlobal,\n    wsVerticalTab,\n    wbIU,\n    dotAllSurrogateU,\n    dotAllSurrogateNoU,\n    inlineMod,\n    escSurrogate\n  };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "backrefSimple": "aa",
+      "backrefReset": false,
+      "backrefResetMatch": null,
+      "backrefCase": "aA",
+      "backrefNamed": "b",
+      "lookaheadPos": "foo",
+      "lookaheadNeg": "foo",
+      "emptyGuard": "",
+      "emptyGlobal": ["", "", ""],
+      "wsVerticalTab": true,
+      "wbIU": true,
+      "dotAllSurrogateU": true,
+      "dotAllSurrogateNoU": true,
+      "inlineMod": true,
+      "escSurrogate": "\\ud800"
+    }
+  }
+}

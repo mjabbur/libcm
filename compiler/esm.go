@@ -592,7 +592,7 @@ func (p *parser) parseExportDecl() error {
 			return err
 		}
 	case TokFunction:
-		if err := p.parseFuncDecl(false); err != nil {
+		if err := p.parseFuncDecl(false, p.cur.Pos); err != nil {
 			return err
 		}
 	case TokClass:
@@ -601,12 +601,13 @@ func (p *parser) parseExportDecl() error {
 		}
 	case TokIdent:
 		if p.isContextual("async") {
+			asyncStart := p.cur.Pos
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return err
 			}
 			if p.cur.Kind == TokFunction && !p.cur.LineTerminatorBefore {
-				if err := p.parseFuncDecl(true); err != nil {
+				if err := p.parseFuncDecl(true, asyncStart); err != nil {
 					return err
 				}
 				break
@@ -653,6 +654,7 @@ func (p *parser) parseExportDefault() error {
 
 	// `export default function [name](...) { ... }` or `export default function* [name](...)`
 	if p.cur.Kind == TokFunction {
+		fnStart := p.cur.Pos
 		cp := p.checkpoint()
 		if err := p.advance(); err != nil {
 			return err
@@ -666,7 +668,7 @@ func (p *parser) parseExportDefault() error {
 		fnName := p.cur.Lit
 		p.restore(cp)
 		if isNamed {
-			if err := p.parseFuncDecl(false); err != nil {
+			if err := p.parseFuncDecl(false, fnStart); err != nil {
 				return err
 			}
 			m.Exports = append(m.Exports, ExportEntry{
@@ -676,7 +678,7 @@ func (p *parser) parseExportDefault() error {
 			})
 			return nil
 		}
-		if err := p.parseAnonDefaultFuncDecl(false, line); err != nil {
+		if err := p.parseAnonDefaultFuncDecl(false, fnStart, line); err != nil {
 			return err
 		}
 		m.Exports = append(m.Exports, ExportEntry{
@@ -689,6 +691,7 @@ func (p *parser) parseExportDefault() error {
 
 	// `export default async function [name](...) { ... }`
 	if p.cur.Kind == TokIdent && p.cur.Lit == "async" {
+		asyncStart := p.cur.Pos
 		cp := p.checkpoint()
 		if err := p.advance(); err != nil {
 			return err
@@ -709,7 +712,7 @@ func (p *parser) parseExportDefault() error {
 				return err
 			}
 			if isNamed {
-				if err := p.parseFuncDecl(true); err != nil {
+				if err := p.parseFuncDecl(true, asyncStart); err != nil {
 					return err
 				}
 				m.Exports = append(m.Exports, ExportEntry{
@@ -719,7 +722,7 @@ func (p *parser) parseExportDefault() error {
 				})
 				return nil
 			}
-			if err := p.parseAnonDefaultFuncDecl(true, line); err != nil {
+			if err := p.parseAnonDefaultFuncDecl(true, asyncStart, line); err != nil {
 				return err
 			}
 			m.Exports = append(m.Exports, ExportEntry{
@@ -800,7 +803,10 @@ func (p *parser) parseExportDefault() error {
 
 // parseAnonDefaultFuncDecl compiles hoisted anonymous `export default [async] function[*] (...) { ... }`
 // with function name "default" and hoisted module binding "*default*".
-func (p *parser) parseAnonDefaultFuncDecl(isAsync bool, line uint32) error {
+func (p *parser) parseAnonDefaultFuncDecl(isAsync bool, startPos int, line uint32) error {
+	if startPos < 0 {
+		startPos = p.cur.Pos
+	}
 	if err := p.advance(); err != nil { // consume 'function'
 		return err
 	}
@@ -818,6 +824,7 @@ func (p *parser) parseAnonDefaultFuncDecl(isAsync bool, line uint32) error {
 	if err != nil {
 		return err
 	}
+	p.fn.ChildFuncs[childIdx].SourceText = p.sourceSlice(startPos, p.prevEnd)
 	sc := p.fn.scopes[0]
 	sc.hasHoisted = true
 	p.fn.hoistedFuncs = append(p.fn.hoistedFuncs, hoistedFunc{

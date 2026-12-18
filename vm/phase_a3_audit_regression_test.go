@@ -287,16 +287,22 @@ func TestPhaseA3Audit_ProxySpreadAssignIterIsArrayAndNewTarget(t *testing.T) {
 			nativeCtorErr = e.name + ":" + e.message;
 		}
 
-		// 5. setElem on Proxy wrapping frozen object dispatches to Proxy trap
+		// 5. setElem on Proxy wrapping frozen object dispatches to Proxy trap & enforces ES262 §10.5.9 invariant
 		const frozen = Object.freeze({ x: 1 });
-		let setTrapCalled = false;
+		let setTrapCount = 0;
 		const frozenP = new Proxy(frozen, {
 			set(t, k, val) {
-				setTrapCalled = true;
+				setTrapCount++;
 				return true;
 			}
 		});
-		frozenP["x"] = 2;
+		let setDiffThrew = false;
+		try {
+			frozenP["x"] = 2;
+		} catch (e) {
+			setDiffThrew = e instanceof TypeError;
+		}
+		frozenP["x"] = 1;
 
 		return {
 			spreadA,
@@ -312,7 +318,8 @@ func TestPhaseA3Audit_ProxySpreadAssignIterIsArrayAndNewTarget(t *testing.T) {
 			isArrRevokedThrew,
 			ctorErr,
 			nativeCtorErr,
-			setTrapCalled
+			setTrapCount,
+			setDiffThrew
 		};
 	})()`, compiler.CompileOptions{Mode: compiler.ModeScript})
 	if err != nil {
@@ -337,8 +344,8 @@ func TestPhaseA3Audit_ProxySpreadAssignIterIsArrayAndNewTarget(t *testing.T) {
 	if m["ctorErr"] != "RangeError:proto-boom" || m["nativeCtorErr"] != "RangeError:proto-boom" {
 		t.Fatalf("unexpected newTarget.prototype propagation: ctor=%v native=%v", m["ctorErr"], m["nativeCtorErr"])
 	}
-	if m["setTrapCalled"] != true {
-		t.Fatalf("expected setElem on Proxy(frozen) to invoke set trap")
+	if m["setTrapCount"] != float64(2) || m["setDiffThrew"] != true {
+		t.Fatalf("unexpected Proxy(frozen) set invariant behavior: count=%v diffThrew=%v", m["setTrapCount"], m["setDiffThrew"])
 	}
 }
 
