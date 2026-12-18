@@ -512,8 +512,12 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 		initPC = 0
 	}
 	d := sc.allocDecl(name, kind, targetScopeID, initPC)
-	if p.opts.Mode == ModeScript && p.fn.parent == nil && targetScopeID == 0 && (kind == varVar || kind == varFunc) {
-		d.isGlobalVar = true
+	if p.opts.Mode == ModeScript && p.fn.parent == nil && targetScopeID == 0 {
+		if kind == varVar || kind == varFunc {
+			d.isGlobalVar = true
+		} else if (kind == varLet || kind == varConst) && !strings.HasPrefix(name, "$") && !strings.HasPrefix(name, "\x00") {
+			d.isGlobalLex = true
+		}
 	}
 	sc.insertDecl(d)
 	return d, nil
@@ -1939,16 +1943,18 @@ func (p *parser) parseForStmt(labels []string) error {
 		if err := p.advance(); err != nil {
 			return err
 		}
+		childFuncsBefore := len(p.fn.ChildFuncs)
 		if err := p.parseVarDeclList(declKind, false); err != nil {
 			return err
 		}
 		if isForAwait {
-		return p.syntaxErr("expected 'of' in 'for await' loop")
-	}
-	if err := p.expect(TokSemi); err != nil {
+			return p.syntaxErr("expected 'of' in 'for await' loop")
+		}
+		if err := p.expect(TokSemi); err != nil {
 			return err
 		}
-		return p.parseClassicForTail(labels, line, declKind == varLet)
+		reboxInit := declKind == varLet && len(p.fn.ChildFuncs) > childFuncsBefore
+		return p.parseClassicForTail(labels, line, declKind == varLet, reboxInit)
 	}
 
 	// Non-declaration `for` init: check for `for (lhs of/in expr)` vs `for (expr; cond; post)`
@@ -2049,7 +2055,7 @@ func (p *parser) parseForStmt(labels []string) error {
 	if err := p.expect(TokSemi); err != nil {
 		return err
 	}
-	return p.parseClassicForTail(labels, line, false)
+	return p.parseClassicForTail(labels, line, false, false)
 }
 
 func (p *parser) declarePatternTDZ(kind varKind) error {
@@ -2494,7 +2500,13 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	return nil
 }
 
-func (p *parser) parseClassicForTail(labels []string, line uint32, reboxLet bool) error {
+func (p *parser) parseClassicForTail(labels []string, line uint32, reboxLet, reboxInit bool) error {
+	if reboxInit {
+		if p.fn.reboxSites == nil {
+			p.fn.reboxSites = p.fn.inlineReboxes[:0]
+		}
+		p.fn.reboxSites = append(p.fn.reboxSites, reboxSite{pc: len(p.fn.Code), scopeID: p.curScopeID})
+	}
 	condPC := len(p.fn.Code)
 	exitJump := -1
 	if p.cur.Kind != TokSemi {
@@ -2546,6 +2558,9 @@ func (p *parser) parseClassicForTail(labels []string, line uint32, reboxLet bool
 		p.fn.patchJump(j)
 	}
 	if reboxLet {
+		if p.fn.reboxSites == nil {
+			p.fn.reboxSites = p.fn.inlineReboxes[:0]
+		}
 		p.fn.reboxSites = append(p.fn.reboxSites, reboxSite{pc: len(p.fn.Code), scopeID: p.curScopeID})
 	}
 	if hasPost {
@@ -2784,6 +2799,9 @@ func (p *parser) parseReturnStmt() error {
 	if err := p.parseExpr(); err != nil {
 		return err
 	}
+	if p.fn.IsAsync && p.fn.IsGenerator {
+		p.fn.emitOp(OpAwait, line)
+	}
 	p.fn.emitOp(OpReturn, line)
 	return p.requireSemi()
 }
@@ -2855,18 +2873,33 @@ func (p *parser) parseTryStmt() error {
 			// ES2019 optional catch binding: discard thrown error on stack
 			p.fn.emitOp(OpPop, catchLine)
 		}
+		paramScope := p.fn.scopes[p.curScopeID]
 		if err := p.expect(TokLBrace); err != nil {
 			p.popScope()
 			p.popCF()
 			return err
 		}
+		p.pushScope(false)
+		blockScope := p.fn.scopes[p.curScopeID]
 		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
 			if err := p.parseStmt(false); err != nil {
+				p.popScope()
 				p.popScope()
 				p.popCF()
 				return err
 			}
 		}
+		for _, d := range blockScope.declOrder {
+			if d.kind == varLet || d.kind == varConst || d.kind == varFunc {
+				if _, dup := paramScope.lookupDecl(d.name); dup {
+					p.popScope()
+					p.popScope()
+					p.popCF()
+					return p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", d.name))
+				}
+			}
+		}
+		p.popScope()
 		if err := p.expect(TokRBrace); err != nil {
 			p.popScope()
 			p.popCF()

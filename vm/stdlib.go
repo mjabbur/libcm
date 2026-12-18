@@ -346,6 +346,37 @@ func (vm *VM) initStdlib() error {
 	if err := vm.initSymbolStdlib(); err != nil {
 		return err
 	}
+	// Install [Symbol.toStringTag] on GeneratorFunction.prototype, AsyncGeneratorFunction.prototype, AsyncFunction.prototype.
+	if symTag := vm.getWellKnown(wkSymToStringTag); symTag != arena.NullOffset {
+		uTag := vm.pinOff(&symTag)
+		for _, pair := range []struct {
+			wk  uint32
+			tag string
+		}{
+			{wkGeneratorFunctionProto, "GeneratorFunction"},
+			{wkAsyncGeneratorFunctionProto, "AsyncGeneratorFunction"},
+			{wkAsyncFunctionProto, "AsyncFunction"},
+		} {
+			protoOff := vm.getWellKnown(pair.wk)
+			if protoOff == arena.NullOffset {
+				continue
+			}
+			uP := vm.pinOff(&protoOff)
+			tagStr, err := vm.internString(pair.tag)
+			if err != nil {
+				uP()
+				uTag()
+				return err
+			}
+			err = vm.objectDefineProp(protoOff, symTag, value.StringRef(tagStr), arena.PropFlagConfigurable)
+			uP()
+			if err != nil {
+				uTag()
+				return err
+			}
+		}
+		uTag()
+	}
 	// Populate Function.prototype[Symbol.hasInstance] (ES262 20.2.3.6).
 	if symHasInst := vm.getWellKnown(wkSymHasInstance); symHasInst != arena.NullOffset {
 		uSym := vm.pinOff(&symHasInst)
@@ -461,7 +492,7 @@ func (vm *VM) initStdlib() error {
 	vm.resolveNativeID = vm.registerInternalNativeIDLen("", 1)
 	vm.rejectNativeID = vm.registerInternalNativeIDLen("", 1)
 	vm.finallyPassNativeID = vm.registerInternalNativeIDLen("", 1)
-	vm.revokeProxyNativeID = vm.registerInternalNativeID("revokeProxy")
+	vm.revokeProxyNativeID = vm.registerInternalNativeIDLen("", 0)
 	vm.capExecNativeID = vm.registerInternalNativeIDLen("", 2)
 	vm.combElemNativeID = vm.registerInternalNativeIDLen("", 1)
 	vm.stdlibNativeCount = uint32(vm.nativeCount())
@@ -495,6 +526,18 @@ func (vm *VM) initFunctionProto() error {
 	vm.setWellKnown(wkThrowTypeErrorFn, throwTypeErrFn)
 	uTTE := vm.pinOff(&throwTypeErrFn)
 	defer uTTE()
+	if err := vm.objectDefineProp(throwTypeErrFn, vm.atoms.length, value.Int32(0), 0); err != nil {
+		return err
+	}
+	if err := vm.objectDefineProp(throwTypeErrFn, vm.atoms.name, value.StringRef(vm.atoms.empty), 0); err != nil {
+		return err
+	}
+	if err := vm.objectSetName(throwTypeErrFn, slotFuncName, value.Bool(true)); err != nil {
+		return err
+	}
+	if err := vm.setIntegrityLevel(value.ObjectRef(throwTypeErrFn), true); err != nil {
+		return err
+	}
 	for _, pname := range []string{"caller", "arguments"} {
 		accOff, err := vm.allocAccessor(throwTypeErrFn, throwTypeErrFn)
 		if err != nil {

@@ -3,6 +3,7 @@ package vm
 import (
 	"math"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -69,6 +70,11 @@ func (vm *VM) initStringStdlib() error {
 	sp := vm.arena.GetRoot(arena.RootStringProto)
 	uSP := vm.pinOff(&sp)
 	defer uSP()
+	if emptyAtom, err := vm.internString(""); err != nil {
+		return err
+	} else if err := vm.objectSetName(sp, slotPrimitiveVal, value.StringRef(emptyAtom)); err != nil {
+		return err
+	}
 
 	if err := vm.setMethod(sp, "toString", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		if thisVal.IsString() {
@@ -275,6 +281,13 @@ func (vm *VM) initStringStdlib() error {
 				limit = int(vm.toUint32(value.Number(lf)))
 			}
 		}
+		var sep string
+		if !sepArg.IsUndefined() {
+			sep, err = vm.toStringVal(sepArg)
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
 		if limit == 0 {
 			arrOff, err := vm.allocArray(0)
 			if err != nil {
@@ -302,10 +315,6 @@ func (vm *VM) initStringStdlib() error {
 		}
 
 		var parts []string
-		sep, err := vm.toStringVal(sepArg)
-		if err != nil {
-			return value.Undefined(), err
-		}
 		if sep == "" {
 			for _, r := range s {
 				if limit >= 0 && len(parts) >= limit {
@@ -387,7 +396,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		off, err := vm.allocString(strings.ToLower(s))
+		off, err := vm.allocString(jsToLowerCase(s))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -401,7 +410,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		off, err := vm.allocString(strings.ToUpper(s))
+		off, err := vm.allocString(jsToUpperCase(s))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1122,7 +1131,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		off, err := vm.allocString(strings.ToLower(s))
+		off, err := vm.allocString(jsToLowerCase(s))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1138,7 +1147,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		off, err := vm.allocString(strings.ToUpper(s))
+		off, err := vm.allocString(jsToUpperCase(s))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1339,6 +1348,166 @@ func (vm *VM) initStringStdlib() error {
 	return vm.defineGlobal("String", value.ObjectRef(ctorOff))
 }
 
+func isCaseIgnorable(r rune) bool {
+	if r == 0x180E || r == 0x00AD || r == 0x0345 || r == '.' || r == ':' || r == '\'' || r == 0x2019 {
+		return true
+	}
+	return unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.Lm, unicode.Sk)
+}
+
+func isCasedRune(r rune) bool {
+	if r == 0x0345 {
+		return false
+	}
+	return unicode.IsUpper(r) || unicode.IsLower(r) || unicode.IsTitle(r) ||
+		unicode.In(r, unicode.Other_Uppercase, unicode.Other_Lowercase)
+}
+
+func isFinalSigma(runes []rune, idx int) bool {
+	before := false
+	for j := idx - 1; j >= 0; j-- {
+		if isCasedRune(runes[j]) {
+			before = true
+			break
+		}
+		if !isCaseIgnorable(runes[j]) {
+			break
+		}
+	}
+	if !before {
+		return false
+	}
+	for j := idx + 1; j < len(runes); j++ {
+		if isCasedRune(runes[j]) {
+			return false
+		}
+		if !isCaseIgnorable(runes[j]) {
+			break
+		}
+	}
+	return true
+}
+
+func jsToLowerCase(s string) string {
+	isASCII := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			isASCII = false
+			break
+		}
+	}
+	if isASCII {
+		return strings.ToLower(s)
+	}
+	runes := []rune(s)
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i, r := range runes {
+		switch r {
+		case 0x0130: // İ
+			sb.WriteString("\u0069\u0307")
+		case 0x03A3: // Σ
+			if isFinalSigma(runes, i) {
+				sb.WriteRune(0x03C2)
+			} else {
+				sb.WriteRune(0x03C3)
+			}
+		default:
+			sb.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return sb.String()
+}
+
+var specialUpperMap = map[rune]string{
+	0x00DF: "SS",
+	0x0149: "\u02BCN",
+	0x01F0: "J\u030C",
+	0x0390: "\u0399\u0308\u0301",
+	0x03B0: "\u03A5\u0308\u0301",
+	0x0587: "\u0535\u0552",
+	0x1E96: "H\u0331",
+	0x1E97: "T\u0308",
+	0x1E98: "W\u030A",
+	0x1E99: "Y\u030A",
+	0x1E9A: "A\u02BE",
+	0x1F50: "\u03A5\u0313",
+	0x1F52: "\u03A5\u0313\u0300",
+	0x1F54: "\u03A5\u0313\u0301",
+	0x1F56: "\u03A5\u0313\u0342",
+	0x1FB2: "\u1FBA\u0399",
+	0x1FB3: "\u0391\u0399",
+	0x1FB4: "\u0386\u0399",
+	0x1FB6: "\u0391\u0342",
+	0x1FB7: "\u0391\u0342\u0399",
+	0x1FBC: "\u0391\u0399",
+	0x1FC2: "\u1FCA\u0399",
+	0x1FC3: "\u0397\u0399",
+	0x1FC4: "\u0389\u0399",
+	0x1FC6: "\u0397\u0342",
+	0x1FC7: "\u0397\u0342\u0399",
+	0x1FCC: "\u0397\u0399",
+	0x1FD2: "\u0399\u0308\u0300",
+	0x1FD3: "\u0399\u0308\u0301",
+	0x1FD6: "\u0399\u0342",
+	0x1FD7: "\u0399\u0308\u0342",
+	0x1FE2: "\u03A5\u0308\u0300",
+	0x1FE3: "\u03A5\u0308\u0301",
+	0x1FE4: "\u03A1\u0313",
+	0x1FE6: "\u03A5\u0342",
+	0x1FE7: "\u03A5\u0308\u0342",
+	0x1FF2: "\u1FFA\u0399",
+	0x1FF3: "\u03A9\u0399",
+	0x1FF4: "\u038F\u0399",
+	0x1FF6: "\u03A9\u0342",
+	0x1FF7: "\u03A9\u0342\u0399",
+	0x1FFC: "\u03A9\u0399",
+	0xFB00: "FF",
+	0xFB01: "FI",
+	0xFB02: "FL",
+	0xFB03: "FFI",
+	0xFB04: "FFL",
+	0xFB05: "ST",
+	0xFB06: "ST",
+	0xFB13: "\u0544\u0546",
+	0xFB14: "\u0544\u0535",
+	0xFB15: "\u0544\u053B",
+	0xFB16: "\u054E\u0546",
+	0xFB17: "\u0544\u053D",
+}
+
+func jsToUpperCase(s string) string {
+	isASCII := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			isASCII = false
+			break
+		}
+	}
+	if isASCII {
+		return strings.ToUpper(s)
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if m, ok := specialUpperMap[r]; ok {
+			sb.WriteString(m)
+		} else if r >= 0x1F80 && r <= 0x1F8F {
+			sb.WriteRune(0x1F08 + (r-0x1F80)%8)
+			sb.WriteRune(0x0399)
+		} else if r >= 0x1F90 && r <= 0x1F9F {
+			sb.WriteRune(0x1F28 + (r-0x1F90)%8)
+			sb.WriteRune(0x0399)
+		} else if r >= 0x1FA0 && r <= 0x1FAF {
+			sb.WriteRune(0x1F68 + (r-0x1FA0)%8)
+			sb.WriteRune(0x0399)
+		} else {
+			sb.WriteRune(unicode.ToUpper(r))
+		}
+	}
+	return sb.String()
+}
+
 func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (value.Value, error) {
 	name := "padEnd"
 	if start {
@@ -1348,12 +1517,15 @@ func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (va
 	if err != nil {
 		return value.Undefined(), err
 	}
-	targetLen := 0
+	var maxLen int64
 	if len(args) > 0 && !args[0].IsUndefined() {
-		targetLen = int(vm.toInt32(args[0]))
+		maxLen, err = vm.toLengthVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
 	}
-	curLen := utf8.RuneCountInString(s)
-	if targetLen <= curLen {
+	curLen := int64(utf16Len(s))
+	if maxLen <= curLen {
 		off, err := vm.allocString(s)
 		if err != nil {
 			return value.Undefined(), err
@@ -1362,33 +1534,34 @@ func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (va
 	}
 	padStr := " "
 	if len(args) > 1 && !args[1].IsUndefined() {
-		var err error
 		padStr, err = vm.toStringVal(args[1])
 		if err != nil {
 			return value.Undefined(), err
 		}
 	}
-	padRunes := []rune(padStr)
-	if len(padRunes) == 0 {
+	padU16 := utf16.Encode([]rune(padStr))
+	if len(padU16) == 0 {
 		off, err := vm.allocString(s)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		return value.StringRef(off), nil
 	}
-	needed := targetLen - curLen
-	if needed > maxRepeatBytes {
+	needed64 := maxLen - curLen
+	if needed64 > maxRepeatBytes {
 		return value.Undefined(), vm.throwNewError("RangeError", "String padding exceeds cap")
 	}
-	pad := make([]rune, needed)
+	needed := int(needed64)
+	pad := make([]uint16, needed)
 	for i := 0; i < needed; i++ {
-		pad[i] = padRunes[i%len(padRunes)]
+		pad[i] = padU16[i%len(padU16)]
 	}
+	padOut := string(utf16.Decode(pad))
 	var out string
 	if start {
-		out = string(pad) + s
+		out = padOut + s
 	} else {
-		out = s + string(pad)
+		out = s + padOut
 	}
 	off, err := vm.allocString(out)
 	if err != nil {

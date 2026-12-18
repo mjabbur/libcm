@@ -229,6 +229,9 @@ const (
 	OpGetElemMethod         // (obj, key) -> (fn, obj) fuses Dup2+GetElem+Rot3+Pop (4 fuel)
 	OpIncLocalInt32Jump     // [u16 slot, rel32] fuses IncLocalInt32+Jump (8 fuel)
 
+	// Wave 3 (Onda 3): import.defer()
+	OpImportDefer // (specifier) -> promise
+
 	opMax
 )
 
@@ -406,6 +409,7 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpSetLocalPop:           {"SET_LOCAL_POP", FmtU16},
 	OpGetElemMethod:         {"GET_ELEM_METHOD", FmtNone},
 	OpIncLocalInt32Jump:     {"INC_LOCAL_I32_JMP", FmtU16Rel32},
+	OpImportDefer:           {"IMPORT_DEFER", FmtNone},
 }
 
 var opSizeTable [256]uint8
@@ -544,6 +548,7 @@ type FuncProto struct {
 	LineTable         []LineEntry
 	ChildFuncs        []*FuncProto
 	ParamToBodyCopies []ParamVarCopy
+	GlobalLex         []string // top-level ModeScript lexical declaration names (let/const/class)
 
 	// Unexported Phase-1 metadata used by resolve.go and cleared after resolution.
 	constStrMap   map[string]uint16
@@ -562,6 +567,7 @@ type FuncProto struct {
 	inlineConsts     [4]ConstValue
 	inlineCaptured   [8]bool
 	inlineTDZ        [8]bool
+	inlineReboxes    [2]reboxSite
 	inlineChildFuncs [4]*FuncProto
 }
 
@@ -581,6 +587,13 @@ type ImportEntry struct {
 	ImportName string     // exported name in target ("default" for default import; "" for namespace/side-effect)
 	LocalName  string     // local binding name in this module ("" for side-effect)
 	LocalSlot  uint16     // resolved local slot in Main FuncProto (populated by resolve.go)
+	IsDeferred bool       // true for `import defer * as local from "spec"`
+}
+
+// ModuleRequest records a static import or re-export dependency request in source order.
+type ModuleRequest struct {
+	Specifier  string
+	IsDeferred bool
 }
 
 // ExportKind classifies a static ES export entry.
@@ -614,6 +627,7 @@ type HoistedFuncExport struct {
 // ModuleMeta holds static ES module dependency and binding metadata for a CompiledUnit.
 type ModuleMeta struct {
 	Dependencies []string            // unique static module specifiers in source order
+	Requests     []ModuleRequest     // static module requests in source order (with deferred flag)
 	Imports      []ImportEntry       // static import bindings
 	Exports      []ExportEntry       // static export & re-export entries
 	HoistedFuncs []HoistedFuncExport // top-level function declarations for instantiation-time hoisting

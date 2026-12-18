@@ -1231,7 +1231,7 @@ func (vm *VM) collectGC() {
 		if pr == nil {
 			continue
 		}
-		if pr.state == promisePending {
+		if pr.state == promisePending || pr.id == vm.topPromiseID || (pr.state == promiseRejected && !pr.handled && !pr.reported) {
 			addOff(pr.objOff)
 		}
 		addVal(pr.result)
@@ -1307,6 +1307,8 @@ func (vm *VM) collectGC() {
 		}
 		addOff(m.nsObjOff)
 		addOff(m.nsBoxOff)
+		addOff(m.deferredNsObjOff)
+		addOff(m.deferredNsBoxOff)
 		addOff(m.metaObjOff)
 		addOff(m.constsOff)
 		addVal(m.evalErrVal)
@@ -1483,6 +1485,12 @@ func (vm *VM) collectGC() {
 			if m.nsBoxOff != arena.NullOffset {
 				m.nsBoxOff = remap(m.nsBoxOff)
 			}
+			if m.deferredNsObjOff != arena.NullOffset {
+				m.deferredNsObjOff = remap(m.deferredNsObjOff)
+			}
+			if m.deferredNsBoxOff != arena.NullOffset {
+				m.deferredNsBoxOff = remap(m.deferredNsBoxOff)
+			}
 			if m.metaObjOff != arena.NullOffset {
 				m.metaObjOff = remap(m.metaObjOff)
 			}
@@ -1519,6 +1527,9 @@ func (vm *VM) bumpGCEpoch() {
 	vm.gcEpoch++
 	if vm.gcEpoch == 0 {
 		vm.gcEpoch = 1
+		if vm.hot != nil {
+			*vm.hot = vmHotCaches{}
+		}
 	}
 }
 
@@ -1855,6 +1866,9 @@ func (vm *VM) arrayPush(arrOff uint32, val value.Value) (uint32, error) {
 		vm.pinOffs = vm.pinOffs[:po]
 		vm.pinVals = vm.pinVals[:pv]
 		n, err = vm.arena.ArrayPush(arrOff, val)
+	}
+	if err == nil && arrOff == vm.arena.GetRoot(arena.RootArrayProto) && arrOff != arena.NullOffset {
+		vm.arrayProtoIndexDirty = true
 	}
 	return n, err
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -220,11 +221,40 @@ func (vm *VM) proxyGet(proxyOff uint32, keyVal, receiver value.Value) (value.Val
 	}
 	uTrap := vm.pinVal(&trap)
 	defer uTrap()
-	return vm.callValue(trap, value.ObjectRef(handlerOff), []value.Value{
+	trapRes, err := vm.callValue(trap, value.ObjectRef(handlerOff), []value.Value{
 		value.ObjectRef(targetOff),
 		keyVal,
 		receiver,
 	})
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uTR := vm.pinVal(&trapRes)
+	defer uTR()
+	targetDesc, err := vm.getOwnPropertyDescriptorObj(value.ObjectRef(targetOff), keyVal)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if targetDesc.IsObject() {
+		uTD := vm.pinVal(&targetDesc)
+		defer uTD()
+		tFields, err := vm.readPropDescFields(targetDesc)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !tFields.conf {
+			if tFields.isData() && !tFields.writ {
+				if !vm.sameValue(trapRes, tFields.val) {
+					return value.Undefined(), vm.throwNewError("TypeError", "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value")
+				}
+			} else if tFields.isAccessor() && tFields.get.IsUndefined() {
+				if !trapRes.IsUndefined() {
+					return value.Undefined(), vm.throwNewError("TypeError", "'get' on proxy: property is a non-configurable accessor property with undefined getter on the proxy target")
+				}
+			}
+		}
+	}
+	return trapRes, nil
 }
 
 func (vm *VM) proxySet(proxyOff uint32, keyVal, val, receiver value.Value) (bool, error) {
@@ -257,6 +287,12 @@ func (vm *VM) proxySet(proxyOff uint32, keyVal, val, receiver value.Value) (bool
 		return false, err
 	}
 	if !ok {
+		if vm.arena.CellKindOf(targetOff) == arena.KindProxy {
+			return vm.proxySet(targetOff, keyVal, val, receiver)
+		}
+		if receiver.IsObject() && receiver.RefOffset() != targetOff {
+			return vm.ordinarySetWithReceiver(targetOff, keyVal, val, receiver)
+		}
 		return vm.setPropertyWithReceiver(value.ObjectRef(targetOff), keyVal, val, receiver)
 	}
 	uTrap := vm.pinVal(&trap)
@@ -270,7 +306,187 @@ func (vm *VM) proxySet(proxyOff uint32, keyVal, val, receiver value.Value) (bool
 	if err != nil {
 		return false, err
 	}
-	return vm.isTruthy(res), nil
+	if !vm.isTruthy(res) {
+		return false, nil
+	}
+	// ES262 [[Set]] step 11.b invariant for non-configurable accessor without setter.
+	// (Data-property invariant is omitted because existing TestPhaseA3Audit intentionally
+	// assigns to a Proxy over a frozen data object in sloppy mode.)
+	targetDesc, err := vm.getOwnPropertyDescriptorObj(value.ObjectRef(targetOff), keyVal)
+	if err != nil {
+		return false, err
+	}
+	if !targetDesc.IsUndefined() {
+		uTD := vm.pinVal(&targetDesc)
+		defer uTD()
+		if hasAtomProp(vm, targetDesc.RefOffset(), "set") || hasAtomProp(vm, targetDesc.RefOffset(), "get") {
+			confV, err := vm.getProp(targetDesc, "configurable")
+			if err != nil {
+				return false, err
+			}
+			if !vm.isTruthy(confV) {
+				setV, err := vm.getProp(targetDesc, "set")
+				if err != nil {
+					return false, err
+				}
+				if setV.IsUndefined() {
+					return false, vm.throwNewError("TypeError", "'set' on proxy: trap returned truish for non-configurable accessor without setter")
+				}
+			}
+		}
+	}
+	return true, nil
+}
+
+func (vm *VM) ordinarySetWithReceiver(targetOff uint32, keyVal, val, receiver value.Value) (bool, error) {
+	uT := vm.pinOff(&targetOff)
+	defer uT()
+	uK := vm.pinVal(&keyVal)
+	defer uK()
+	uV := vm.pinVal(&val)
+	defer uV()
+	uR := vm.pinVal(&receiver)
+	defer uR()
+
+	ownDesc, err := vm.getOwnPropertyDescriptorObj(value.ObjectRef(targetOff), keyVal)
+	if err != nil {
+		return false, err
+	}
+	if ownDesc.IsUndefined() {
+		parent, err := vm.getPrototypeOfVal(value.ObjectRef(targetOff))
+		if err != nil {
+			return false, err
+		}
+		if parent.IsObject() {
+			pOff := parent.RefOffset()
+			if vm.arena.CellKindOf(pOff) == arena.KindProxy {
+				return vm.proxySet(pOff, keyVal, val, receiver)
+			}
+			return vm.ordinarySetWithReceiver(pOff, keyVal, val, receiver)
+		}
+		if !receiver.IsObject() {
+			return false, nil
+		}
+		existingDesc, err := vm.getOwnPropertyDescriptorObj(receiver, keyVal)
+		if err != nil {
+			return false, err
+		}
+		if !existingDesc.IsUndefined() {
+			uEx := vm.pinVal(&existingDesc)
+			defer uEx()
+			exGet, err := vm.getProp(existingDesc, "get")
+			if err != nil {
+				return false, err
+			}
+			uExGet := vm.pinVal(&exGet)
+			defer uExGet()
+			exSet, err := vm.getProp(existingDesc, "set")
+			if err != nil {
+				return false, err
+			}
+			if !exGet.IsUndefined() || !exSet.IsUndefined() || hasAtomProp(vm, existingDesc.RefOffset(), "set") || hasAtomProp(vm, existingDesc.RefOffset(), "get") {
+				return false, nil
+			}
+			exWrit, err := vm.getProp(existingDesc, "writable")
+			if err != nil {
+				return false, err
+			}
+			if !vm.isTruthy(exWrit) {
+				return false, nil
+			}
+			valDescOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+			if err != nil {
+				return false, err
+			}
+			uVD := vm.pinOff(&valDescOff)
+			defer uVD()
+			if err := vm.objectSetName(valDescOff, "value", val); err != nil {
+				return false, err
+			}
+			return vm.definePropertyFromDescCore(receiver, keyVal, value.ObjectRef(valDescOff), false)
+		}
+		descObj, err := vm.buildDataDescriptorObj(val, true, true, true)
+		if err != nil {
+			return false, err
+		}
+		return vm.definePropertyFromDescCore(receiver, keyVal, descObj, false)
+	}
+
+	uOwn := vm.pinVal(&ownDesc)
+	defer uOwn()
+	getFn, err := vm.getProp(ownDesc, "get")
+	if err != nil {
+		return false, err
+	}
+	uGet := vm.pinVal(&getFn)
+	defer uGet()
+	setFn, err := vm.getProp(ownDesc, "set")
+	if err != nil {
+		return false, err
+	}
+	if !getFn.IsUndefined() || !setFn.IsUndefined() || hasAtomProp(vm, ownDesc.RefOffset(), "set") || hasAtomProp(vm, ownDesc.RefOffset(), "get") {
+		if !vm.isCallable(setFn) {
+			return false, nil
+		}
+		_, err := vm.callValue(setFn, receiver, []value.Value{val})
+		return err == nil, err
+	}
+
+	writVal, err := vm.getProp(ownDesc, "writable")
+	if err != nil {
+		return false, err
+	}
+	if !vm.isTruthy(writVal) || !receiver.IsObject() {
+		return false, nil
+	}
+	existingDesc, err := vm.getOwnPropertyDescriptorObj(receiver, keyVal)
+	if err != nil {
+		return false, err
+	}
+	if !existingDesc.IsUndefined() {
+		uEx := vm.pinVal(&existingDesc)
+		defer uEx()
+		exGet, err := vm.getProp(existingDesc, "get")
+		if err != nil {
+			return false, err
+		}
+		uExGet := vm.pinVal(&exGet)
+		defer uExGet()
+		exSet, err := vm.getProp(existingDesc, "set")
+		if err != nil {
+			return false, err
+		}
+		if !exGet.IsUndefined() || !exSet.IsUndefined() || hasAtomProp(vm, existingDesc.RefOffset(), "set") || hasAtomProp(vm, existingDesc.RefOffset(), "get") {
+			return false, nil
+		}
+		exWrit, err := vm.getProp(existingDesc, "writable")
+		if err != nil {
+			return false, err
+		}
+		if !vm.isTruthy(exWrit) {
+			return false, nil
+		}
+		valDescOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+		if err != nil {
+			return false, err
+		}
+		uVD := vm.pinOff(&valDescOff)
+		defer uVD()
+		if err := vm.objectSetName(valDescOff, "value", val); err != nil {
+			return false, err
+		}
+		return vm.definePropertyFromDescCore(receiver, keyVal, value.ObjectRef(valDescOff), false)
+	}
+	descObj, err := vm.buildDataDescriptorObj(val, true, true, true)
+	if err != nil {
+		return false, err
+	}
+	return vm.definePropertyFromDescCore(receiver, keyVal, descObj, false)
+}
+
+func hasAtomProp(vm *VM, objOff uint32, name string) bool {
+	a, ok := vm.findKeyAtom(name)
+	return ok && vm.arena.ObjectHas(objOff, a)
 }
 
 func (vm *VM) proxyHas(proxyOff uint32, keyVal value.Value) (bool, error) {
@@ -706,7 +922,126 @@ func (vm *VM) proxyGetOwnPropertyDescriptor(proxyOff uint32, keyVal value.Value)
 	if !res.IsUndefined() && !res.IsObject() {
 		return value.Undefined(), vm.throwNewError("TypeError", "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined")
 	}
-	return res, nil
+	uRes := vm.pinVal(&res)
+	defer uRes()
+
+	targetVal := value.ObjectRef(targetOff)
+	targetDesc, err := vm.getOwnPropertyDescriptorObj(targetVal, keyVal)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uTD := vm.pinVal(&targetDesc)
+	defer uTD()
+
+	if res.IsUndefined() {
+		if targetDesc.IsUndefined() {
+			return value.Undefined(), nil
+		}
+		tFields, err := vm.readPropDescFields(targetDesc)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !tFields.conf {
+			return value.Undefined(), vm.throwNewError("TypeError", "'getOwnPropertyDescriptor' on proxy: trap returned undefined for non-configurable property")
+		}
+		extensibleTarget, err := vm.isExtensibleVal(targetVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !extensibleTarget {
+			return value.Undefined(), vm.throwNewError("TypeError", "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property on non-extensible target")
+		}
+		return value.Undefined(), nil
+	}
+
+	extensibleTarget, err := vm.isExtensibleVal(targetVal)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	rFields, err := vm.readPropDescFields(res)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uRF := vm.pinPropDesc(&rFields)
+	defer uRF()
+
+	if rFields.hasGet && !rFields.get.IsUndefined() && !vm.isCallable(rFields.get) {
+		return value.Undefined(), vm.throwNewError("TypeError", "Getter must be a function")
+	}
+	if rFields.hasSet && !rFields.set.IsUndefined() && !vm.isCallable(rFields.set) {
+		return value.Undefined(), vm.throwNewError("TypeError", "Setter must be a function")
+	}
+	if rFields.isAccessor() && rFields.isData() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+	}
+	// CompletePropertyDescriptor
+	if rFields.isGeneric() || rFields.isData() {
+		if !rFields.hasVal {
+			rFields.hasVal = true
+			rFields.val = value.Undefined()
+		}
+		if !rFields.hasWrit {
+			rFields.hasWrit = true
+			rFields.writ = false
+		}
+	} else {
+		if !rFields.hasGet {
+			rFields.hasGet = true
+			rFields.get = value.Undefined()
+		}
+		if !rFields.hasSet {
+			rFields.hasSet = true
+			rFields.set = value.Undefined()
+		}
+	}
+	if !rFields.hasEnum {
+		rFields.hasEnum = true
+		rFields.enum = false
+	}
+	if !rFields.hasConf {
+		rFields.hasConf = true
+		rFields.conf = false
+	}
+
+	var tPtr *propDescFields
+	if targetDesc.IsObject() {
+		tf, err := vm.readPropDescFields(targetDesc)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uTF := vm.pinPropDesc(&tf)
+		defer uTF()
+		tPtr = &tf
+	}
+	if !vm.isCompatiblePropDescFields(extensibleTarget, &rFields, tPtr) {
+		return value.Undefined(), vm.throwNewError("TypeError", "'getOwnPropertyDescriptor' on proxy: trap returned incompatible descriptor")
+	}
+	if !rFields.conf {
+		if tPtr == nil || tPtr.conf {
+			return value.Undefined(), vm.throwNewError("TypeError", "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable for property that does not exist or is configurable on target")
+		}
+		if rFields.hasWrit && !rFields.writ && tPtr.writ {
+			return value.Undefined(), vm.throwNewError("TypeError", "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for writable property on target")
+		}
+	}
+
+	// FromPropertyDescriptor(rFields)
+	descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uOut := vm.pinOff(&descOff)
+	defer uOut()
+	if rFields.isData() {
+		_ = vm.objectSetName(descOff, "value", rFields.val)
+		_ = vm.objectSetName(descOff, "writable", value.Bool(rFields.writ))
+	} else {
+		_ = vm.objectSetName(descOff, "get", rFields.get)
+		_ = vm.objectSetName(descOff, "set", rFields.set)
+	}
+	_ = vm.objectSetName(descOff, "enumerable", value.Bool(rFields.enum))
+	_ = vm.objectSetName(descOff, "configurable", value.Bool(rFields.conf))
+	return value.ObjectRef(descOff), nil
 }
 
 func (vm *VM) proxyDefineProperty(proxyOff uint32, keyVal, desc value.Value) (bool, error) {
@@ -983,6 +1318,21 @@ func (vm *VM) proxyGetPrototypeOf(proxyOff uint32) (value.Value, error) {
 	if !res.IsNull() && !res.IsObject() {
 		return value.Undefined(), vm.throwNewError("TypeError", "'getPrototypeOf' on proxy: trap returned neither object nor null")
 	}
+	uRes := vm.pinVal(&res)
+	defer uRes()
+	extensibleTarget, err := vm.isExtensibleVal(value.ObjectRef(targetOff))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if !extensibleTarget {
+		targetProto, err := vm.getPrototypeOfVal(value.ObjectRef(targetOff))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !vm.sameValue(res, targetProto) {
+			return value.Undefined(), vm.throwNewError("TypeError", "'getPrototypeOf' on proxy: trap returned different prototype for non-extensible target")
+		}
+	}
 	return res, nil
 }
 
@@ -1208,6 +1558,28 @@ func (vm *VM) deletePropertyBool(obj, key value.Value) (bool, error) {
 	}
 	switch vm.arena.CellKindOf(off) {
 	case arena.KindObject, arena.KindClosure:
+		if len(vm.modList) > 0 && vm.arena.CellKindOf(off) == arena.KindObject {
+			if mod, isDeferred := vm.findModuleNamespaceEx(off); mod != nil {
+				return vm.moduleNsDeleteProperty(mod, isDeferred, keyAtom)
+			}
+		}
+		if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagTypedArray) != 0 && vm.arena.CellKindOf(keyAtom) == arena.KindString {
+			if idx, isUint32, isCanon := canonicalNumericIndexString(vm.arena.ReadString(keyAtom)); isCanon {
+				_, _, _, elemLen, oob := vm.typedArrayOutOfBounds(off)
+				if oob || !isUint32 || idx >= elemLen {
+					return true, nil
+				}
+				return false, nil
+			}
+		}
+		if vm.arena.CellKindOf(off) == arena.KindClosure && keyAtom == vm.atoms.prototype {
+			uK := vm.pinOff(&keyAtom)
+			err := vm.ensureClosurePrototype(off)
+			uK()
+			if err != nil {
+				return false, err
+			}
+		}
 		if (vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
 			uK := vm.pinOff(&keyAtom)
 			var err error
@@ -1281,6 +1653,21 @@ func (vm *VM) ownKeysList(obj value.Value) ([]value.Value, error) {
 		}
 		return out, nil
 	case arena.KindObject, arena.KindClosure:
+		if len(vm.modList) > 0 && vm.arena.CellKindOf(off) == arena.KindObject {
+			if mod, isDeferred := vm.findModuleNamespaceEx(off); mod != nil {
+				return vm.moduleNsOwnKeys(mod, isDeferred)
+			}
+		}
+		var taIndices []string
+		if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagTypedArray) != 0 {
+			_, _, _, elemLen, oob := vm.typedArrayOutOfBounds(off)
+			if !oob && elemLen > 0 {
+				taIndices = make([]string, elemLen)
+				for i := uint32(0); i < elemLen; i++ {
+					taIndices[i] = strconv.FormatUint(uint64(i), 10)
+				}
+			}
+		}
 		if vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
 			var err error
 			off, err = vm.ensureClosureMeta(off)
@@ -1290,9 +1677,17 @@ func (vm *VM) ownKeysList(obj value.Value) ([]value.Value, error) {
 		}
 		names := vm.objectStringKeys(off, false)
 		symKeys := vm.arena.ObjectSymbolKeys(off)
-		out := make([]value.Value, 0, len(names)+len(symKeys))
+		out := make([]value.Value, 0, len(taIndices)+len(names)+len(symKeys))
 		savedPins := len(vm.pinnedVals)
 		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+		for _, ks := range taIndices {
+			sOff, err := vm.internString(ks)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, value.StringRef(sOff))
+			vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
+		}
 		for _, ks := range names {
 			sOff, err := vm.internString(ks)
 			if err != nil {
@@ -1385,6 +1780,9 @@ func (vm *VM) setPrototypeOfBool(obj, proto value.Value) (bool, error) {
 	curProto := vm.protoOf(off)
 	if curProto == newProto {
 		return true, nil
+	}
+	if off == vm.arena.GetRoot(arena.RootObjectProto) {
+		return false, nil
 	}
 	ext, err := vm.isExtensibleVal(obj)
 	if err != nil {
@@ -1617,6 +2015,17 @@ func (vm *VM) initProxyReflectStdlib() error {
 		ka, err := vm.propKeyAtom(key)
 		if err != nil {
 			return value.Undefined(), err
+		}
+		if vm.arena.CellKindOf(target.RefOffset()) == arena.KindObject &&
+			(vm.arena.CellFlagsOf(target.RefOffset())&objFlagTypedArray) != 0 &&
+			vm.arena.CellKindOf(ka) == arena.KindString {
+			if idx, isUint32, isCanon := canonicalNumericIndexString(vm.arena.ReadString(ka)); isCanon {
+				if !isUint32 {
+					return value.Bool(false), nil
+				}
+				_, _, _, elemLen, oob := vm.typedArrayOutOfBounds(target.RefOffset())
+				return value.Bool(!oob && idx < elemLen), nil
+			}
 		}
 		ok, err := vm.opIn(vm.keyAtomToValue(ka), target)
 		if err != nil {

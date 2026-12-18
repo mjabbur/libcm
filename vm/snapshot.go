@@ -1114,7 +1114,30 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.pinnedOffs = vm.pinnedOffs[:0]
 	vm.pinVals = vm.pinVals[:0]
 	vm.pinOffs = vm.pinOffs[:0]
+	vm.nativeArgTop = 0
+	vm.pendingFinalizers = vm.pendingFinalizers[:0]
 	vm.nestingDepth = 0
+
+	arrayProtoDirty := false
+	checkIndexKeys := func(objOff uint32) {
+		if objOff == arena.NullOffset || arrayProtoDirty {
+			return
+		}
+		if newArena.CellKindOf(objOff) == arena.KindArray && newArena.ArrayDenseLen(objOff) > 0 {
+			arrayProtoDirty = true
+			return
+		}
+		newArena.ObjectForEachStringKey(objOff, func(keyAtom uint32) {
+			if !arrayProtoDirty {
+				if _, ok := newArena.StringParseArrayIndex(keyAtom); ok {
+					arrayProtoDirty = true
+				}
+			}
+		})
+	}
+	checkIndexKeys(newArena.GetRoot(arena.RootArrayProto))
+	checkIndexKeys(newArena.GetRoot(arena.RootObjectProto))
+	vm.arrayProtoIndexDirty = arrayProtoDirty
 
 	vm.promises = promises
 	vm.promiseSlab = nil

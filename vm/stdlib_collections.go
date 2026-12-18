@@ -2,6 +2,7 @@ package vm
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"strings"
@@ -3337,6 +3338,149 @@ func (vm *VM) initRegExpStdlib() error {
 
 // ---- Date (Host-Seeded Deterministic Clock) ----
 
+func parseJSISODate(s string, timeClip func(float64) float64) (float64, bool) {
+	pos := 0
+	parseDigits := func(n int) (int, bool) {
+		if pos+n > len(s) {
+			return 0, false
+		}
+		v := 0
+		for i := 0; i < n; i++ {
+			c := s[pos+i]
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+			v = v*10 + int(c-'0')
+		}
+		pos += n
+		return v, true
+	}
+
+	var year int
+	if pos < len(s) && (s[pos] == '+' || s[pos] == '-') {
+		neg := s[pos] == '-'
+		pos++
+		y, ok := parseDigits(6)
+		if !ok {
+			return 0, false
+		}
+		if neg && y == 0 {
+			return math.NaN(), true
+		}
+		if neg {
+			year = -y
+		} else {
+			year = y
+		}
+	} else {
+		y, ok := parseDigits(4)
+		if !ok {
+			return 0, false
+		}
+		year = y
+	}
+
+	month, day := 1, 1
+	if pos < len(s) && s[pos] == '-' {
+		pos++
+		m, ok := parseDigits(2)
+		if !ok || m < 1 || m > 12 {
+			return math.NaN(), true
+		}
+		month = m
+		if pos < len(s) && s[pos] == '-' {
+			pos++
+			d, ok := parseDigits(2)
+			if !ok || d < 1 || d > 31 {
+				return math.NaN(), true
+			}
+			day = d
+		}
+	}
+
+	hasTime := false
+	hour, min, sec, ms := 0, 0, 0, 0
+	if pos < len(s) && s[pos] == 'T' {
+		hasTime = true
+		pos++
+		h, ok := parseDigits(2)
+		if !ok || pos >= len(s) || s[pos] != ':' {
+			return math.NaN(), true
+		}
+		pos++
+		m, ok := parseDigits(2)
+		if !ok {
+			return math.NaN(), true
+		}
+		hour, min = h, m
+		if pos < len(s) && s[pos] == ':' {
+			pos++
+			sc, ok := parseDigits(2)
+			if !ok {
+				return math.NaN(), true
+			}
+			sec = sc
+			if pos < len(s) && s[pos] == '.' {
+				pos++
+				fDigits := 0
+				mul := 100
+				for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+					if mul > 0 {
+						ms += int(s[pos]-'0') * mul
+						mul /= 10
+					}
+					pos++
+					fDigits++
+				}
+				if fDigits == 0 {
+					return math.NaN(), true
+				}
+			}
+		}
+		if hour > 24 || min > 59 || sec > 59 || (hour == 24 && (min != 0 || sec != 0 || ms != 0)) {
+			return math.NaN(), true
+		}
+	}
+
+	loc := time.UTC
+	if pos < len(s) {
+		switch s[pos] {
+		case 'Z':
+			pos++
+			loc = time.UTC
+		case '+', '-':
+			if !hasTime {
+				return math.NaN(), true
+			}
+			sign := 1
+			if s[pos] == '-' {
+				sign = -1
+			}
+			pos++
+			tzH, ok := parseDigits(2)
+			if !ok || pos >= len(s) || s[pos] != ':' {
+				return math.NaN(), true
+			}
+			pos++
+			tzM, ok := parseDigits(2)
+			if !ok || tzH > 23 || tzM > 59 {
+				return math.NaN(), true
+			}
+			loc = time.FixedZone("", sign*(tzH*3600+tzM*60))
+		default:
+			return 0, false
+		}
+	} else if hasTime {
+		loc = time.Local
+	}
+	if pos != len(s) {
+		return 0, false
+	}
+
+	t := time.Date(year, time.Month(month), day, hour, min, sec, ms*1e6, loc)
+	return timeClip(float64(t.UnixMilli())), true
+}
+
 func (vm *VM) dateToISOString(dateOff uint32) (string, error) {
 	msVal, ok := vm.objectGetName(dateOff, slotDateMs)
 	if !ok {
@@ -3441,6 +3585,24 @@ func (vm *VM) initDateStdlib() error {
 		min = math.Trunc(min)
 		sec = math.Trunc(sec)
 		ms = math.Trunc(ms)
+		if loc == time.UTC {
+			ym := y + math.Floor(m/12)
+			mn := int(m - math.Floor(m/12)*12)
+			if mn < 0 {
+				mn += 12
+			}
+			dayFromYear := func(yr float64) float64 {
+				return 365*(yr-1970) + math.Floor((yr-1969)/4) - math.Floor((yr-1901)/100) + math.Floor((yr-1601)/400)
+			}
+			var monthDays = [12]float64{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334}
+			day := dayFromYear(ym) + monthDays[mn]
+			if mn >= 2 && dayFromYear(ym+1)-dayFromYear(ym) == 366 {
+				day++
+			}
+			day += d - 1
+			makeTime := ((h*3600000 + min*60000) + sec*1000) + ms
+			return timeClip(day*86400000 + makeTime)
+		}
 		if math.Abs(y) > 1e8 || math.Abs(m) > 1e9 || math.Abs(d) > 1e10 ||
 			math.Abs(h) > 1e12 || math.Abs(min) > 1e14 || math.Abs(sec) > 1e15 || math.Abs(ms) > 1e17 {
 			return math.NaN()
@@ -3496,7 +3658,7 @@ func (vm *VM) initDateStdlib() error {
 			return value.Number(math.NaN()), nil
 		}
 		_, offSec := time.UnixMilli(int64(ms)).Zone()
-		return value.Int32(int32(-offSec / 60)), nil
+		return value.NumberOrInt32(float64(-offSec) / 60.0), nil
 	})
 	_ = vm.setMethodLen(dp, "setTime", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := getDateMs(vm, thisVal, "setTime"); err != nil {
@@ -3685,9 +3847,20 @@ func (vm *VM) initDateStdlib() error {
 			return value.StringRef(off), nil
 		})
 	}
-	dateFormatMethod("toDateString", func(t time.Time) string { return t.Format("Mon Jan 02 2006") })
+	formatJSYear := func(y int) string {
+		if y < 0 {
+			return fmt.Sprintf("-%04d", -y)
+		}
+		return fmt.Sprintf("%04d", y)
+	}
+	dateFormatMethod("toDateString", func(t time.Time) string {
+		return fmt.Sprintf("%s %s %02d %s", t.Format("Mon"), t.Format("Jan"), t.Day(), formatJSYear(t.Year()))
+	})
 	dateFormatMethod("toTimeString", func(t time.Time) string { return t.Format("15:04:05 GMT-0700 (MST)") })
-	dateFormatMethod("toUTCString", func(t time.Time) string { return t.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT") })
+	dateFormatMethod("toUTCString", func(t time.Time) string {
+		u := t.UTC()
+		return fmt.Sprintf("%s, %02d %s %s %02d:%02d:%02d GMT", u.Format("Mon"), u.Day(), u.Format("Jan"), formatJSYear(u.Year()), u.Hour(), u.Minute(), u.Second())
+	})
 	dateFormatMethod("toLocaleString", func(t time.Time) string { return t.Format(time.RFC3339) })
 	dateFormatMethod("toLocaleDateString", func(t time.Time) string { return t.Format("2006-01-02") })
 	dateFormatMethod("toLocaleTimeString", func(t time.Time) string { return t.Format("15:04:05") })
@@ -3759,11 +3932,34 @@ func (vm *VM) initDateStdlib() error {
 	}
 
 	parseDateString := func(s string) float64 {
-		t, err := time.Parse(time.RFC3339Nano, s)
-		if err != nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
 			return math.NaN()
 		}
-		return timeClip(float64(t.UnixMilli()))
+		if ms, ok := parseJSISODate(s, timeClip); ok {
+			return ms
+		}
+		// Strip optional parenthesized timezone description from toString() format.
+		trimmed := s
+		if idx := strings.LastIndexByte(trimmed, '('); idx > 0 && strings.HasSuffix(trimmed, ")") {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			time.RFC1123,
+			time.RFC1123Z,
+			"Mon Jan 02 2006 15:04:05 GMT-0700",
+			"Mon Jan _2 2006 15:04:05 GMT-0700",
+			"Mon Jan 02 2006 15:04:05 GMT",
+			"Mon, 02 Jan 2006 15:04:05 GMT-0700",
+			"Mon Jan 02 2006",
+			"2006-01-02 15:04:05",
+		} {
+			if t, err := time.Parse(layout, trimmed); err == nil {
+				return timeClip(float64(t.UnixMilli()))
+			}
+		}
+		return math.NaN()
 	}
 	ctorOff, err := vm.registerNativeCtor("Date", 7, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
@@ -4065,7 +4261,7 @@ func decodeURIString(s string, keepReserved bool) (string, bool) {
 			octets[j] = b
 		}
 		r, width := utf8.DecodeRune(octets[:n])
-		if r == utf8.RuneError || width != n || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
+		if width != n || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
 			return "", false
 		}
 		sb.Write(octets[:n])

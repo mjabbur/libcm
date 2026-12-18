@@ -1298,7 +1298,7 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 	// Quick lookahead to see if any argument uses spread `...`
 	hasSpread := p.callArgsHaveSpread()
 
-	if !hasSpread && calleeLHS.kind == lhsProp {
+	if !hasSpread && calleeLHS.kind == lhsProp && p.callArgsSafeForMethodOpt() {
 		// Method call optimization: rewind OpGetProp so receiver stays on stack,
 		// push arguments, and emit OpCallMethod(propIdx, argc).
 		p.rewindLHS(calleeLHS)
@@ -1323,7 +1323,7 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 		return nil
 	}
 
-	if hasSpread || calleeLHS.kind == lhsElem || calleeLHS.kind == lhsPrivate || calleeLHS.kind == lhsSuperProp || calleeLHS.kind == lhsSuperElem {
+	if hasSpread || calleeLHS.kind == lhsProp || calleeLHS.kind == lhsElem || calleeLHS.kind == lhsPrivate || calleeLHS.kind == lhsSuperProp || calleeLHS.kind == lhsSuperElem {
 		// Stack layout for OpCallSpread: [callee, thisVal, argsArr]
 		switch calleeLHS.kind {
 		case lhsProp:
@@ -1399,6 +1399,79 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 	}
 	p.fn.emitU16(OpCall, argc, line)
 	return nil
+}
+
+func (p *parser) callArgsSafeForMethodOpt() bool {
+	if p.cur.Kind == TokRParen {
+		return true
+	}
+	cp := p.checkpoint()
+	defer p.restore(cp)
+	for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+		if isArrow, _ := p.tryDetectArrow(); isArrow {
+			depth := 0
+			for p.cur.Kind != TokEOF {
+				switch p.cur.Kind {
+				case TokLParen, TokLBracket, TokLBrace:
+					depth++
+				case TokRParen:
+					if depth == 0 {
+						goto nextArg
+					}
+					depth--
+				case TokRBracket, TokRBrace:
+					if depth > 0 {
+						depth--
+					}
+				case TokComma:
+					if depth == 0 {
+						goto nextArg
+					}
+				}
+				if err := p.advance(); err != nil {
+					return false
+				}
+			}
+			return false
+		}
+		switch p.cur.Kind {
+		case TokNumber, TokString, TokTrue, TokFalse, TokNull:
+			if err := p.advance(); err != nil {
+				return false
+			}
+		case TokIdent:
+			name := p.cur.Lit
+			var decl *varDecl
+			for sid := p.curScopeID; sid >= 0; {
+				sc := p.fn.scopes[sid]
+				if d, ok := sc.lookupDecl(name); ok {
+					decl = d
+					break
+				}
+				if sid == 0 {
+					break
+				}
+				sid = sc.parentID
+			}
+			if decl == nil || decl.isGlobalVar || decl.initPC < 0 {
+				return false
+			}
+			if err := p.advance(); err != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	nextArg:
+		if p.cur.Kind == TokComma {
+			if err := p.advance(); err != nil {
+				return false
+			}
+			continue
+		}
+		return p.cur.Kind == TokRParen
+	}
+	return p.cur.Kind == TokRParen
 }
 
 func (p *parser) callArgsHaveSpread() bool {
@@ -2243,10 +2316,16 @@ func (p *parser) parseNewExpr() error {
 		if err := p.advance(); err != nil {
 			return err
 		}
-		isDot := p.cur.Kind == TokDot
+		isMeta := false
+		if p.cur.Kind == TokDot {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			isMeta = p.cur.Kind == TokIdent && !p.cur.Escaped && p.cur.Lit == "meta"
+		}
 		p.restore(cp)
-		if !isDot {
-			return p.syntaxErr("cannot use 'new' with import()")
+		if !isMeta {
+			return p.syntaxErr("cannot use 'new' with import() or import.defer()")
 		}
 	}
 	calleeLHS, err := p.parseMemberAndCallExpr(false)

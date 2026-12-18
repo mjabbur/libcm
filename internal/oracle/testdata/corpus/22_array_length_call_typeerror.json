@@ -1,0 +1,14 @@
+{
+  "id": "22_array_length_call_typeerror",
+  "category": "arrays",
+  "description": "Calling arr.length() must read own numeric length and throw TypeError even when prototype defines callable length",
+  "mode": "js",
+  "source": "(() => {\n  const arr = [1, 2, 3];\n  Object.setPrototypeOf(arr, { length: () => 42 });\n  try {\n    arr.length();\n    return \"no-throw\";\n  } catch (e) {\n    return { isTypeError: e instanceof TypeError, len: arr.length };\n  }\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "isTypeError": true,
+      "len": 3
+    }
+  }
+}

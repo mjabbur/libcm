@@ -38,6 +38,121 @@ func (vm *VM) thisBoolValue(v value.Value, method string) (bool, error) {
 	return false, vm.throwNewError("TypeError", "Boolean.prototype."+method+" requires that 'this' be a Boolean")
 }
 
+func roundFloatToDecimalDigits(absX float64, scale10 int) string {
+	bits := math.Float64bits(absX)
+	expBits := int((bits >> 52) & 0x7FF)
+	frac := bits & ((1 << 52) - 1)
+	var mant uint64
+	var exp2 int
+	if expBits == 0 {
+		mant = frac
+		exp2 = 1 - 1023 - 52
+	} else {
+		mant = (1 << 52) | frac
+		exp2 = expBits - 1023 - 52
+	}
+	num := new(big.Int).SetUint64(mant)
+	den := big.NewInt(1)
+	if exp2 > 0 {
+		num.Lsh(num, uint(exp2))
+	} else if exp2 < 0 {
+		den.Lsh(den, uint(-exp2))
+	}
+	if scale10 > 0 {
+		p10 := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale10)), nil)
+		num.Mul(num, p10)
+	} else if scale10 < 0 {
+		p10 := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(-scale10)), nil)
+		den.Mul(den, p10)
+	}
+	var rem big.Int
+	q, _ := new(big.Int).QuoRem(num, den, &rem)
+	rem.Lsh(&rem, 1)
+	if rem.Cmp(den) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	return q.String()
+}
+
+func exactDecimalExpAndRound(absX float64, sigDigits int) (string, int) {
+	bits := math.Float64bits(absX)
+	expBits := int((bits >> 52) & 0x7FF)
+	frac := bits & ((1 << 52) - 1)
+	var mant uint64
+	var exp2 int
+	if expBits == 0 {
+		mant = frac
+		exp2 = 1 - 1023 - 52
+	} else {
+		mant = (1 << 52) | frac
+		exp2 = expBits - 1023 - 52
+	}
+	num := new(big.Int).SetUint64(mant)
+	den := big.NewInt(1)
+	if exp2 > 0 {
+		num.Lsh(num, uint(exp2))
+	} else if exp2 < 0 {
+		den.Lsh(den, uint(-exp2))
+	}
+	e := int(math.Floor(math.Log10(absX)))
+	ten := big.NewInt(10)
+	cmpPow10 := func(p int) int {
+		lhs := new(big.Int).Set(num)
+		rhs := new(big.Int).Set(den)
+		if p > 0 {
+			rhs.Mul(rhs, new(big.Int).Exp(ten, big.NewInt(int64(p)), nil))
+		} else if p < 0 {
+			lhs.Mul(lhs, new(big.Int).Exp(ten, big.NewInt(int64(-p)), nil))
+		}
+		return lhs.Cmp(rhs)
+	}
+	for cmpPow10(e) < 0 {
+		e--
+	}
+	for cmpPow10(e+1) >= 0 {
+		e++
+	}
+	scale := sigDigits - 1 - e
+	sNum := new(big.Int).Set(num)
+	sDen := new(big.Int).Set(den)
+	if scale > 0 {
+		sNum.Mul(sNum, new(big.Int).Exp(ten, big.NewInt(int64(scale)), nil))
+	} else if scale < 0 {
+		sDen.Mul(sDen, new(big.Int).Exp(ten, big.NewInt(int64(-scale)), nil))
+	}
+	var rem big.Int
+	q, _ := new(big.Int).QuoRem(sNum, sDen, &rem)
+	rem.Lsh(&rem, 1)
+	if rem.Cmp(sDen) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	m := q.String()
+	if len(m) > sigDigits {
+		m = m[:sigDigits]
+		e++
+	}
+	return m, e
+}
+
+func formatExpString(sign, m string, e int) string {
+	var sb strings.Builder
+	sb.WriteString(sign)
+	sb.WriteByte(m[0])
+	if len(m) > 1 {
+		sb.WriteByte('.')
+		sb.WriteString(m[1:])
+	}
+	sb.WriteByte('e')
+	if e >= 0 {
+		sb.WriteByte('+')
+		sb.WriteString(strconv.Itoa(e))
+	} else {
+		sb.WriteByte('-')
+		sb.WriteString(strconv.Itoa(-e))
+	}
+	return sb.String()
+}
+
 func (vm *VM) initMathNumStdlib() error {
 	// ---- Number.prototype ----
 	np := vm.getWellKnown(wkNumberProto)
@@ -46,23 +161,48 @@ func (vm *VM) initMathNumStdlib() error {
 	if err := vm.objectSetName(np, slotPrimitiveVal, value.Int32(0)); err != nil {
 		return err
 	}
-	if err := vm.setMethod(np, "toFixed", func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		f, err := vm.thisNumberValue(thisVal, "toFixed")
+	if err := vm.setMethodLen(np, "toFixed", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		x, err := vm.thisNumberValue(thisVal, "toFixed")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		digits := 0
+		var fd float64
 		if len(args) > 0 && !args[0].IsUndefined() {
-			digits = int(vm.toInt32(args[0]))
+			fd, err = vm.toIntegerOrInfinity(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		if digits < 0 || digits > 100 {
+		if fd < 0 || fd > 100 || math.IsInf(fd, 0) {
 			return value.Undefined(), vm.throwNewError("RangeError", "toFixed() digits argument must be between 0 and 100")
 		}
+		f := int(fd)
 		var s string
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			s = formatJSNumber(f)
+		if math.IsNaN(x) {
+			s = "NaN"
+		} else if math.Abs(x) >= 1e21 {
+			s = formatJSNumber(x)
 		} else {
-			s = strconv.FormatFloat(f, 'f', digits, 64)
+			sign := ""
+			if x < 0 {
+				sign = "-"
+				x = -x
+			}
+			var m string
+			if x == 0 {
+				m = strings.Repeat("0", f+1)
+			} else {
+				m = roundFloatToDecimalDigits(x, f)
+				if len(m) <= f {
+					m = strings.Repeat("0", f+1-len(m)) + m
+				}
+			}
+			if f > 0 {
+				k := len(m)
+				s = sign + m[:k-f] + "." + m[k-f:]
+			} else {
+				s = sign + m
+			}
 		}
 		off, err := vm.allocString(s)
 		if err != nil {
@@ -109,38 +249,48 @@ func (vm *VM) initMathNumStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(np, "toExponential", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		f, err := vm.thisNumberValue(thisVal, "toExponential")
+		x, err := vm.thisNumberValue(thisVal, "toExponential")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		prec := -1
-		if len(args) > 0 && !args[0].IsUndefined() {
-			fd, err := vm.toNumberVal(args[0])
+		hasFD := len(args) > 0 && !args[0].IsUndefined()
+		var fd float64
+		if hasFD {
+			fd, err = vm.toIntegerOrInfinity(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if !math.IsNaN(f) && !math.IsInf(f, 0) {
-				d := math.Trunc(fd)
-				if math.IsNaN(d) {
-					d = 0
-				}
-				if d < 0 || d > 100 {
-					return value.Undefined(), vm.throwNewError("RangeError", "toExponential() argument must be between 0 and 100")
-				}
-				prec = int(d)
-			}
 		}
 		var s string
-		if math.IsNaN(f) {
+		if math.IsNaN(x) {
 			s = "NaN"
-		} else if math.IsInf(f, 1) {
+		} else if math.IsInf(x, 1) {
 			s = "Infinity"
-		} else if math.IsInf(f, -1) {
+		} else if math.IsInf(x, -1) {
 			s = "-Infinity"
 		} else {
-			s = strconv.FormatFloat(f, 'e', prec, 64)
-			if idx := strings.IndexByte(s, 'e'); idx >= 0 && idx+3 < len(s) && s[idx+2] == '0' {
-				s = s[:idx+2] + s[idx+3:]
+			if hasFD && (fd < 0 || fd > 100 || math.IsInf(fd, 0)) {
+				return value.Undefined(), vm.throwNewError("RangeError", "toExponential() argument must be between 0 and 100")
+			}
+			sign := ""
+			if x < 0 {
+				sign = "-"
+				x = -x
+			}
+			if x == 0 {
+				fi := int(fd)
+				m := strings.Repeat("0", fi+1)
+				s = formatExpString("", m, 0)
+			} else if !hasFD {
+				s = strconv.FormatFloat(x, 'e', -1, 64)
+				if idx := strings.IndexByte(s, 'e'); idx >= 0 && idx+3 < len(s) && s[idx+2] == '0' {
+					s = s[:idx+2] + s[idx+3:]
+				}
+				s = sign + s
+			} else {
+				fi := int(fd)
+				m, e := exactDecimalExpAndRound(x, fi+1)
+				s = formatExpString(sign, m, e)
 			}
 		}
 		off, err := vm.allocString(s)
@@ -152,47 +302,57 @@ func (vm *VM) initMathNumStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(np, "toPrecision", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		f, err := vm.thisNumberValue(thisVal, "toPrecision")
+		x, err := vm.thisNumberValue(thisVal, "toPrecision")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		if len(args) == 0 || args[0].IsUndefined() {
-			off, err := vm.allocString(formatJSNumber(f))
+			off, err := vm.allocString(formatJSNumber(x))
 			if err != nil {
 				return value.Undefined(), err
 			}
 			return value.StringRef(off), nil
 		}
-		pd, err := vm.toNumberVal(args[0])
+		pd, err := vm.toIntegerOrInfinity(args[0])
 		if err != nil {
 			return value.Undefined(), err
 		}
-		if math.IsNaN(f) {
-			off, err := vm.allocString("NaN")
-			if err != nil {
-				return value.Undefined(), err
+		var s string
+		if math.IsNaN(x) {
+			s = "NaN"
+		} else if math.IsInf(x, 1) {
+			s = "Infinity"
+		} else if math.IsInf(x, -1) {
+			s = "-Infinity"
+		} else {
+			if pd < 1 || pd > 100 || math.IsInf(pd, 0) {
+				return value.Undefined(), vm.throwNewError("RangeError", "toPrecision() argument must be between 1 and 100")
 			}
-			return value.StringRef(off), nil
-		}
-		if math.IsInf(f, 1) {
-			off, err := vm.allocString("Infinity")
-			if err != nil {
-				return value.Undefined(), err
+			p := int(pd)
+			sign := ""
+			if x < 0 {
+				sign = "-"
+				x = -x
 			}
-			return value.StringRef(off), nil
-		}
-		if math.IsInf(f, -1) {
-			off, err := vm.allocString("-Infinity")
-			if err != nil {
-				return value.Undefined(), err
+			var m string
+			var e int
+			if x == 0 {
+				sign = ""
+				m = strings.Repeat("0", p)
+				e = 0
+			} else {
+				m, e = exactDecimalExpAndRound(x, p)
 			}
-			return value.StringRef(off), nil
+			if e < -6 || e >= p {
+				s = formatExpString(sign, m, e)
+			} else if e == p-1 {
+				s = sign + m
+			} else if e >= 0 {
+				s = sign + m[:e+1] + "." + m[e+1:]
+			} else {
+				s = sign + "0." + strings.Repeat("0", -(e+1)) + m
+			}
 		}
-		p := math.Trunc(pd)
-		if math.IsNaN(p) || p < 1 || p > 100 {
-			return value.Undefined(), vm.throwNewError("RangeError", "toPrecision() argument must be between 1 and 100")
-		}
-		s := strconv.FormatFloat(f, 'g', int(p), 64)
 		off, err := vm.allocString(s)
 		if err != nil {
 			return value.Undefined(), err
@@ -418,6 +578,9 @@ func (vm *VM) initMathNumStdlib() error {
 	bp := vm.getWellKnown(wkBooleanProto)
 	uBP := vm.pinOff(&bp)
 	defer uBP()
+	if err := vm.objectSetName(bp, slotPrimitiveVal, value.Bool(false)); err != nil {
+		return err
+	}
 	if err := vm.setMethodLen(bp, "toString", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		b, err := vm.thisBoolValue(thisVal, "toString")
 		if err != nil {

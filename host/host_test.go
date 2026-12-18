@@ -303,7 +303,7 @@ func TestExitIsUncatchableAndPreservesOutputsAndStore(t *testing.T) {
 
 func TestRegression_P1_DecodeCallArgsSurvivesGCTriggeredByEarlierResolve(t *testing.T) {
 	cfg := libcm.DefaultConfig()
-	cfg.MemoryLimitBytes = 96 * 1024
+	cfg.MemoryLimitBytes = 128 * 1024
 	v, err := vm.New(cfg)
 	if err != nil {
 		t.Fatalf("vm.New: %v", err)

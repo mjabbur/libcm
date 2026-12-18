@@ -289,7 +289,11 @@ func (vm *VM) newImmutableArrayBuffer(byteLen uint32) (uint32, error) {
 	}
 	uObj := vm.pinOff(&objOff)
 	defer uObj()
-	if err := vm.objectSetName(objOff, slotBufImmutable, value.Bool(true)); err != nil {
+	immAtom, err := vm.ensureAtom(slotBufImmutable)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	if err := vm.setSlotNoFuel(objOff, immAtom, value.Bool(true)); err != nil {
 		return arena.NullOffset, err
 	}
 	return objOff, nil
@@ -370,6 +374,30 @@ func (vm *VM) getPrototypeFromNewTarget(newTarget value.Value, defaultWK uint32)
 	return vm.getWellKnown(defaultWK), nil
 }
 
+func (vm *VM) setSlotNoFuel(objOff, keyAtom uint32, val value.Value) error {
+	err := vm.arena.ObjectSet(objOff, keyAtom, val)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, objOff, keyAtom)
+		vm.pinVals = append(vm.pinVals, val)
+		vm.collectGC()
+		objOff = vm.pinOffs[po]
+		keyAtom = vm.pinOffs[po+1]
+		val = vm.pinVals[pv]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
+		err = vm.arena.ObjectSet(objOff, keyAtom, val)
+	}
+	if err != nil {
+		if errors.Is(err, libcm.ErrOutOfMemory) {
+			return err
+		}
+		return vm.throwNewError("TypeError", err.Error())
+	}
+	return nil
+}
+
 func (vm *VM) newArrayBuffer(byteLen uint32) (uint32, error) {
 	baOff, err := vm.allocZeroByteArray(byteLen)
 	if err != nil {
@@ -385,8 +413,7 @@ func (vm *VM) newArrayBuffer(byteLen uint32) (uint32, error) {
 	vm.arena.SetCellFlags(objOff, objFlagArrayBuffer)
 	uObj := vm.pinOff(&objOff)
 	defer uObj()
-
-	if err := vm.objectSetName(objOff, slotBufData, value.InternalRef(baOff)); err != nil {
+	if err := vm.setSlotNoFuel(objOff, vm.atoms.slotBufData, value.InternalRef(baOff)); err != nil {
 		return arena.NullOffset, err
 	}
 	return objOff, nil
@@ -407,15 +434,14 @@ func (vm *VM) newArrayBufferFromBytes(b []byte) (uint32, error) {
 	vm.arena.SetCellFlags(objOff, objFlagArrayBuffer)
 	uObj := vm.pinOff(&objOff)
 	defer uObj()
-
-	if err := vm.objectSetName(objOff, slotBufData, value.InternalRef(baOff)); err != nil {
+	if err := vm.setSlotNoFuel(objOff, vm.atoms.slotBufData, value.InternalRef(baOff)); err != nil {
 		return arena.NullOffset, err
 	}
 	return objOff, nil
 }
 
 func (vm *VM) arrayBufferDataOff(bufOff uint32) uint32 {
-	v, ok := vm.objectGetName(bufOff, slotBufData)
+	v, ok := vm.arena.ObjectGet(bufOff, vm.atoms.slotBufData)
 	if !ok || !v.IsInternal() {
 		return arena.NullOffset
 	}
@@ -445,6 +471,9 @@ func (vm *VM) newTypedArrayView(kind int32, bufOff uint32, byteOffset, elemLen u
 }
 
 func (vm *VM) newTypedArrayViewRaw(kind int32, bufOff uint32, byteOffset uint32, rawElemLen int32) (uint32, error) {
+	if err := vm.chargeFuel(1); err != nil {
+		return arena.NullOffset, err
+	}
 	uBuf := vm.pinOff(&bufOff)
 	defer uBuf()
 
@@ -457,32 +486,32 @@ func (vm *VM) newTypedArrayViewRaw(kind int32, bufOff uint32, byteOffset uint32,
 	uObj := vm.pinOff(&objOff)
 	defer uObj()
 
-	if err := vm.objectSetName(objOff, slotViewBuf, value.ObjectRef(bufOff)); err != nil {
+	if err := vm.setSlotNoFuel(objOff, vm.atoms.slotViewBuf, value.ObjectRef(bufOff)); err != nil {
 		return arena.NullOffset, err
 	}
-	if err := vm.objectSetName(objOff, slotViewOff, value.Int32(int32(byteOffset))); err != nil {
+	if err := vm.setSlotNoFuel(objOff, vm.atoms.slotViewOff, value.Int32(int32(byteOffset))); err != nil {
 		return arena.NullOffset, err
 	}
-	if err := vm.objectSetName(objOff, slotViewLen, value.Int32(rawElemLen)); err != nil {
+	if err := vm.setSlotNoFuel(objOff, vm.atoms.slotViewLen, value.Int32(rawElemLen)); err != nil {
 		return arena.NullOffset, err
 	}
-	if err := vm.objectSetName(objOff, slotViewKind, value.Int32(kind)); err != nil {
+	if err := vm.setSlotNoFuel(objOff, vm.atoms.slotViewKind, value.Int32(kind)); err != nil {
 		return arena.NullOffset, err
 	}
 	return objOff, nil
 }
 
 func (vm *VM) typedArrayRawInfo(taOff uint32) (kind int32, bufOff uint32, byteOff uint32, rawLen int32) {
-	if v, ok := vm.objectGetName(taOff, slotViewKind); ok {
+	if v, ok := vm.arena.ObjectGet(taOff, vm.atoms.slotViewKind); ok {
 		kind = v.AsInt32()
 	}
-	if v, ok := vm.objectGetName(taOff, slotViewBuf); ok && v.IsObject() {
+	if v, ok := vm.arena.ObjectGet(taOff, vm.atoms.slotViewBuf); ok && v.IsObject() {
 		bufOff = v.RefOffset()
 	}
-	if v, ok := vm.objectGetName(taOff, slotViewOff); ok {
+	if v, ok := vm.arena.ObjectGet(taOff, vm.atoms.slotViewOff); ok {
 		byteOff = uint32(v.AsInt32())
 	}
-	if v, ok := vm.objectGetName(taOff, slotViewLen); ok {
+	if v, ok := vm.arena.ObjectGet(taOff, vm.atoms.slotViewLen); ok {
 		rawLen = v.AsInt32()
 	}
 	return
@@ -550,18 +579,12 @@ func (vm *VM) typedArrayLen(taOff uint32) int32 {
 	return int32(elemLen)
 }
 
-func (vm *VM) typedArrayGetElem(taOff uint32, idx uint32) (value.Value, error) {
-	kind, bufOff, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(taOff)
-	if oob || idx >= elemLen || bufOff == arena.NullOffset {
+func (vm *VM) typedArrayGetElemRaw(kind int32, raw []byte, byteOff, elemSize, idx uint32) (value.Value, error) {
+	pos := uint64(byteOff) + uint64(idx)*uint64(elemSize)
+	if pos+uint64(elemSize) > uint64(len(raw)) {
 		return value.Undefined(), nil
 	}
-	spec := taSpecByKind(kind)
-	raw := vm.arrayBufferSlice(bufOff)
-	pos := uint64(byteOff) + uint64(idx)*uint64(spec.elemSize)
-	if pos+uint64(spec.elemSize) > uint64(len(raw)) {
-		return value.Undefined(), nil
-	}
-	b := raw[pos : pos+uint64(spec.elemSize)]
+	b := raw[pos : pos+uint64(elemSize)]
 	switch kind {
 	case taBigInt64:
 		u := binary.LittleEndian.Uint64(b)
@@ -572,6 +595,16 @@ func (vm *VM) typedArrayGetElem(taOff uint32, idx uint32) (value.Value, error) {
 	default:
 		return readTypedElem(b, kind), nil
 	}
+}
+
+func (vm *VM) typedArrayGetElem(taOff uint32, idx uint32) (value.Value, error) {
+	kind, bufOff, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(taOff)
+	if oob || idx >= elemLen || bufOff == arena.NullOffset {
+		return value.Undefined(), nil
+	}
+	spec := taSpecByKind(kind)
+	raw := vm.arrayBufferSlice(bufOff)
+	return vm.typedArrayGetElemRaw(kind, raw, byteOff, spec.elemSize, idx)
 }
 
 func (vm *VM) typedArraySetElem(taOff uint32, idx uint32, val value.Value) error {
@@ -1156,9 +1189,9 @@ func (vm *VM) initArrayBufferStdlib() error {
 		uNew := vm.pinOff(&newBuf)
 		defer uNew()
 
-		src := vm.arrayBufferSlice(thisVal.RefOffset())
-		dst := vm.arrayBufferSlice(newBuf)
 		if newLen > 0 {
+			src := vm.arrayBufferSlice(thisVal.RefOffset())
+			dst := vm.arrayBufferSlice(newBuf)
 			copy(dst[:newLen], src[start:start+newLen])
 		}
 		return value.ObjectRef(newBuf), nil
@@ -1272,7 +1305,7 @@ func (vm *VM) initArrayBufferStdlib() error {
 	tagSym := vm.getWellKnown(wkSymToStringTag)
 	if tagSym != arena.NullOffset {
 		uTag := vm.pinOff(&tagSym)
-		sOff, err := vm.allocString("ArrayBuffer")
+		sOff, err := vm.internString("ArrayBuffer")
 		if err != nil {
 			uTag()
 			return err
@@ -1708,19 +1741,29 @@ func (vm *VM) initTypedArrayStdlib() error {
 			return value.Undefined(), nil
 		}
 		// Array / array-like source.
-		lenVal, err := vm.getPropertyAtom(srcVal, vm.atoms.length)
+		srcObj, err := vm.toObject(srcVal)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		srcLen := vm.toUint32(lenVal)
-		if uint64(targetOffset)+uint64(srcLen) > uint64(dstLen) {
+		uSrcObj := vm.pinVal(&srcObj)
+		defer uSrcObj()
+		lenVal, err := vm.getPropertyAtom(srcObj, vm.atoms.length)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		srcLen64, err := vm.toLengthVal(lenVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if uint64(targetOffset)+uint64(srcLen64) > uint64(dstLen) {
 			return value.Undefined(), vm.throwNewError("RangeError", "offset is out of bounds")
 		}
+		srcLen := uint32(srcLen64)
 		for i := uint32(0); i < srcLen; i++ {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			el, err := vm.getElem(srcVal, value.NumberOrInt32(float64(i)))
+			el, err := vm.getElem(srcObj, value.NumberOrInt32(float64(i)))
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -2160,26 +2203,14 @@ func (vm *VM) initTypedArrayStdlib() error {
 		return err
 	}
 
-	if err := vm.setMethod(tap, "toString", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		if !vm.isTypedArray(thisVal) {
-			return value.Undefined(), vm.throwNewError("TypeError", "%TypedArray%.prototype.toString called on incompatible receiver")
-		}
-		n := uint32(vm.typedArrayLen(thisVal.RefOffset()))
-		parts := make([]string, n)
-		for i := uint32(0); i < n; i++ {
-			el, err := vm.typedArrayGetElem(thisVal.RefOffset(), i)
-			if err != nil {
-				return value.Undefined(), err
-			}
-			parts[i] = vm.toStringNoAlloc(el)
-		}
-		off, err := vm.allocString(strings.Join(parts, ","))
+	if arrToStr, ok := vm.objectGetName(vm.arena.GetRoot(arena.RootArrayProto), "toString"); ok {
+		toStrAtom, err := vm.internString("toString")
 		if err != nil {
-			return value.Undefined(), err
+			return err
 		}
-		return value.StringRef(off), nil
-	}); err != nil {
-		return err
+		if err := vm.objectDefineProp(tap, toStrAtom, arrToStr, arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
 	}
 
 	if err := vm.setMethodLen(tap, "toLocaleString", 0, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
@@ -3045,74 +3076,123 @@ func (vm *VM) initTypedArrayStdlib() error {
 		uArg := vm.pinVal(&thisArg)
 		defer uArg()
 
-		var elems []value.Value
-		if it, err := vm.createIterator(src); err == nil {
-			uIt := vm.pinVal(&it)
+		var elemsArr uint32
+		var nElems uint32
+		var isIter bool
+		var srcObj value.Value
+		var err error
+
+		var iterMethod value.Value = value.Undefined()
+		if symIter := vm.getWellKnown(wkSymIterator); symIter != arena.NullOffset {
+			iterMethod, err = vm.getPropertyAtom(src, symIter)
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		if !iterMethod.IsUndefined() && !iterMethod.IsNull() {
+			isIter = true
+			if !vm.isCallable(iterMethod) {
+				return value.Undefined(), vm.throwNewError("TypeError", "Symbol.iterator is not a function")
+			}
+			elemsArr, err = vm.allocArray(4)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uEA := vm.pinOff(&elemsArr)
+			defer uEA()
+			iterObj, err := vm.callValue(iterMethod, src, nil)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !iterObj.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
+			}
+			uIt := vm.pinVal(&iterObj)
+			nextFn, err := vm.getIteratorDirect(iterObj)
+			if err != nil {
+				uIt()
+				return value.Undefined(), err
+			}
+			uNF := vm.pinVal(&nextFn)
 			for {
-				v, done, err := vm.iterNext(it)
+				if err := vm.chargeFuel(1); err != nil {
+					uNF()
+					uIt()
+					return value.Undefined(), err
+				}
+				v, done, err := vm.iterStepWithNext(iterObj, nextFn)
 				if err != nil {
+					uNF()
 					uIt()
 					return value.Undefined(), err
 				}
 				if done {
 					break
 				}
-				elems = append(elems, v)
-			}
-			uIt()
-		} else {
-			if isFatalVMError(err) {
-				return value.Undefined(), err
-			}
-			lenVal, err := vm.getPropertyAtom(src, vm.atoms.length)
-			if err != nil {
-				return value.Undefined(), err
-			}
-			lf, err := vm.toNumberVal(lenVal)
-			if err != nil {
-				return value.Undefined(), err
-			}
-			var n uint32
-			if !math.IsNaN(lf) && lf > 0 {
-				if math.IsInf(lf, 1) || lf > float64(math.MaxInt32) {
-					return value.Undefined(), vm.throwNewError("RangeError", "Invalid typed array length")
-				}
-				n = uint32(math.Trunc(lf))
-			}
-			elems = make([]value.Value, n)
-			for i := uint32(0); i < n; i++ {
-				el, err := vm.getElem(src, value.Int32(int32(i)))
-				if err != nil {
+				if _, err := vm.arrayPush(elemsArr, v); err != nil {
+					uNF()
+					uIt()
 					return value.Undefined(), err
 				}
-				elems[i] = el
 			}
+			uNF()
+			uIt()
+			nElems = vm.arena.ArrayLen(elemsArr)
+		} else {
+			srcObj, err = vm.toObject(src)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uSrcObj := vm.pinVal(&srcObj)
+			defer uSrcObj()
+			lenVal, err := vm.getPropertyAtom(srcObj, vm.atoms.length)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			lf, err := vm.toLengthVal(lenVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if lf > int64(math.MaxInt32) {
+				return value.Undefined(), vm.throwNewError("RangeError", "Invalid typed array length")
+			}
+			nElems = uint32(lf)
 		}
 
-		savedPins := len(vm.pinnedVals)
-		for i := range elems {
-			vm.pinnedVals = append(vm.pinnedVals, &elems[i])
-		}
-		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-
-		outObj, err := vm.constructValue(thisVal, thisVal, []value.Value{value.NumberOrInt32(float64(len(elems)))})
+		outObj, err := vm.constructValue(thisVal, thisVal, []value.Value{value.NumberOrInt32(float64(nElems))})
 		if err != nil {
 			return value.Undefined(), err
 		}
-		if _, err := vm.validateTypedArrayForWrite(outObj, "%TypedArray%.from"); err != nil {
+		outOff, err := vm.validateTypedArrayForWrite(outObj, "%TypedArray%.from")
+		if err != nil {
 			return value.Undefined(), err
+		}
+		_, _, _, outLen, _ := vm.typedArrayOutOfBounds(outOff)
+		if outLen < nElems {
+			return value.Undefined(), vm.throwNewError("TypeError", "%TypedArray%.from constructor returned too small TypedArray")
 		}
 		uOut := vm.pinVal(&outObj)
 		defer uOut()
-		for i, el := range elems {
-			val := el
-			if hasMap {
-				val, err = vm.callValue(mapFn, thisArg, []value.Value{el, value.Int32(int32(i))})
+		for i := uint32(0); i < nElems; i++ {
+			var val value.Value
+			if isIter {
+				val = vm.arena.ArrayGet(elemsArr, i)
+			} else {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+				val, err = vm.getElem(srcObj, value.NumberOrInt32(float64(i)))
 				if err != nil {
 					return value.Undefined(), err
 				}
 			}
-			if err := vm.typedArraySetElem(outObj.RefOffset(), uint32(i), val); err != nil {
+			if hasMap {
+				val, err = vm.callValue(mapFn, thisArg, []value.Value{val, value.Int32(int32(i))})
+				if err != nil {
+					return value.Undefined(), err
+				}
+			}
+			if err := vm.typedArraySetElem(outObj.RefOffset(), i, val); err != nil {
 				return value.Undefined(), err
 			}
 		}
@@ -3194,8 +3274,561 @@ func (vm *VM) initTypedArrayStdlib() error {
 			uCtor()
 			return err
 		}
+		if spec.kind == taUint8 {
+			if err := vm.initUint8ArrayBase64Hex(ctorOff, vm.getWellKnown(spec.wkProto)); err != nil {
+				uCtor()
+				return err
+			}
+		}
 		uCtor()
 	}
+	return nil
+}
+
+const (
+	b64StdAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	b64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	hexDigits      = "0123456789abcdef"
+)
+
+func isBase64ASCIIWS(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+func decodeBase64Char(c byte, url bool) int {
+	switch {
+	case c >= 'A' && c <= 'Z':
+		return int(c - 'A')
+	case c >= 'a' && c <= 'z':
+		return int(c-'a') + 26
+	case c >= '0' && c <= '9':
+		return int(c-'0') + 52
+	case !url && c == '+':
+		return 62
+	case !url && c == '/':
+		return 63
+	case url && c == '-':
+		return 62
+	case url && c == '_':
+		return 63
+	default:
+		return -1
+	}
+}
+
+func decodeHexChar(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	default:
+		return -1
+	}
+}
+
+// decodeBase64JS implements TC39 FromBase64(string, alphabet, lastChunkHandling [, maxLength]).
+// When maxLen < 0, there is no output cap.
+func decodeBase64JS(s string, url bool, lastChunkMode string, maxLen int) (int, []byte, string) {
+	if maxLen == 0 {
+		return 0, nil, ""
+	}
+	n := len(s)
+	capHint := (n * 3) / 4
+	if maxLen >= 0 && capHint > maxLen {
+		capHint = maxLen
+	}
+	out := make([]byte, 0, capHint)
+	var chunk [4]byte
+	chunkLen := 0
+	read := 0
+	i := 0
+	for i < n {
+		for i < n && isBase64ASCIIWS(s[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		c := s[i]
+		i++
+		if c == '=' {
+			if chunkLen < 2 {
+				return read, out, "Invalid base64 padding"
+			}
+			for i < n && isBase64ASCIIWS(s[i]) {
+				i++
+			}
+			if chunkLen == 2 {
+				if i >= n {
+					if lastChunkMode == "stop-before-partial" {
+						return read, out, ""
+					}
+					return read, out, "Incomplete base64 padding"
+				}
+				if s[i] != '=' {
+					return read, out, "Invalid base64 padding"
+				}
+				i++
+				for i < n && isBase64ASCIIWS(s[i]) {
+					i++
+				}
+			}
+			if i < n {
+				return read, out, "Extra characters after base64 padding"
+			}
+			needed := 1
+			if chunkLen == 3 {
+				needed = 2
+			}
+			if lastChunkMode == "strict" {
+				if chunkLen == 2 && (chunk[1]&0x0F) != 0 {
+					return read, out, "Non-zero base64 padding bits"
+				}
+				if chunkLen == 3 && (chunk[2]&0x03) != 0 {
+					return read, out, "Non-zero base64 padding bits"
+				}
+			}
+			if maxLen >= 0 && len(out)+needed > maxLen {
+				return read, out, ""
+			}
+			out = append(out, (chunk[0]<<2)|(chunk[1]>>4))
+			if chunkLen == 3 {
+				out = append(out, (chunk[1]<<4)|(chunk[2]>>2))
+			}
+			return n, out, ""
+		}
+		v := decodeBase64Char(c, url)
+		if v < 0 {
+			return read, out, "Invalid character in base64 string"
+		}
+		chunk[chunkLen] = byte(v)
+		chunkLen++
+		if chunkLen == 4 {
+			if maxLen >= 0 && len(out)+3 > maxLen {
+				return read, out, ""
+			}
+			out = append(out,
+				(chunk[0]<<2)|(chunk[1]>>4),
+				(chunk[1]<<4)|(chunk[2]>>2),
+				(chunk[2]<<6)|chunk[3],
+			)
+			chunkLen = 0
+			read = i
+			if maxLen >= 0 && len(out) == maxLen {
+				return read, out, ""
+			}
+		}
+	}
+	if chunkLen == 0 {
+		return n, out, ""
+	}
+	if lastChunkMode == "stop-before-partial" {
+		return read, out, ""
+	}
+	if chunkLen == 1 {
+		return read, out, "Incomplete base64 chunk"
+	}
+	if lastChunkMode == "strict" {
+		return read, out, "Missing base64 padding"
+	}
+	needed := 1
+	if chunkLen == 3 {
+		needed = 2
+	}
+	if maxLen >= 0 && len(out)+needed > maxLen {
+		return read, out, ""
+	}
+	out = append(out, (chunk[0]<<2)|(chunk[1]>>4))
+	if chunkLen == 3 {
+		out = append(out, (chunk[1]<<4)|(chunk[2]>>2))
+	}
+	return n, out, ""
+}
+
+func decodeHexJS(s string, maxLen int) (int, []byte, string) {
+	n := len(s)
+	if n%2 != 0 {
+		return 0, nil, "Hex string must have even length"
+	}
+	if maxLen == 0 {
+		return 0, nil, ""
+	}
+	capHint := n / 2
+	if maxLen >= 0 && capHint > maxLen {
+		capHint = maxLen
+	}
+	out := make([]byte, 0, capHint)
+	read := 0
+	for i := 0; i < n; i += 2 {
+		if maxLen >= 0 && len(out) >= maxLen {
+			return read, out, ""
+		}
+		hi := decodeHexChar(s[i])
+		lo := decodeHexChar(s[i+1])
+		if hi < 0 || lo < 0 {
+			return read, out, "Invalid character in hex string"
+		}
+		out = append(out, byte((hi<<4)|lo))
+		read = i + 2
+	}
+	return read, out, ""
+}
+
+func encodeBase64JS(b []byte, url bool, omitPadding bool) string {
+	alpha := b64StdAlphabet
+	if url {
+		alpha = b64URLAlphabet
+	}
+	n := len(b)
+	if n == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(((n + 2) / 3) * 4)
+	i := 0
+	for i+2 < n {
+		v := (uint32(b[i]) << 16) | (uint32(b[i+1]) << 8) | uint32(b[i+2])
+		sb.WriteByte(alpha[(v>>18)&0x3F])
+		sb.WriteByte(alpha[(v>>12)&0x3F])
+		sb.WriteByte(alpha[(v>>6)&0x3F])
+		sb.WriteByte(alpha[v&0x3F])
+		i += 3
+	}
+	rem := n - i
+	if rem == 1 {
+		v := uint32(b[i])
+		sb.WriteByte(alpha[(v>>2)&0x3F])
+		sb.WriteByte(alpha[(v<<4)&0x3F])
+		if !omitPadding {
+			sb.WriteString("==")
+		}
+	} else if rem == 2 {
+		v := (uint32(b[i]) << 8) | uint32(b[i+1])
+		sb.WriteByte(alpha[(v>>10)&0x3F])
+		sb.WriteByte(alpha[(v>>4)&0x3F])
+		sb.WriteByte(alpha[(v<<2)&0x3F])
+		if !omitPadding {
+			sb.WriteByte('=')
+		}
+	}
+	return sb.String()
+}
+
+func encodeHexJS(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	buf := make([]byte, len(b)*2)
+	for i, c := range b {
+		buf[i*2] = hexDigits[c>>4]
+		buf[i*2+1] = hexDigits[c&0x0F]
+	}
+	return string(buf)
+}
+
+func (vm *VM) parseBase64Options(args []value.Value, argIdx int, withOmitPadding bool) (url bool, lastChunkMode string, omitPadding bool, err error) {
+	lastChunkMode = "loose"
+	if len(args) <= argIdx || args[argIdx].IsUndefined() {
+		return false, lastChunkMode, false, nil
+	}
+	opts := args[argIdx]
+	if !opts.IsObject() {
+		return false, lastChunkMode, false, vm.throwNewError("TypeError", "Options must be an object")
+	}
+	uOpts := vm.pinVal(&opts)
+	defer uOpts()
+
+	alphaVal, err := vm.getProp(opts, "alphabet")
+	if err != nil {
+		return false, lastChunkMode, false, err
+	}
+	if !alphaVal.IsUndefined() {
+		if !alphaVal.IsString() {
+			return false, lastChunkMode, false, vm.throwNewError("TypeError", "Invalid base64 alphabet")
+		}
+		switch vm.arena.ReadString(alphaVal.RefOffset()) {
+		case "base64":
+			url = false
+		case "base64url":
+			url = true
+		default:
+			return false, lastChunkMode, false, vm.throwNewError("TypeError", "Invalid base64 alphabet")
+		}
+	}
+
+	if withOmitPadding {
+		omitVal, err := vm.getProp(opts, "omitPadding")
+		if err != nil {
+			return false, lastChunkMode, false, err
+		}
+		omitPadding = vm.isTruthy(omitVal)
+		return url, lastChunkMode, omitPadding, nil
+	}
+
+	lchVal, err := vm.getProp(opts, "lastChunkHandling")
+	if err != nil {
+		return false, lastChunkMode, false, err
+	}
+	if !lchVal.IsUndefined() {
+		if !lchVal.IsString() {
+			return false, lastChunkMode, false, vm.throwNewError("TypeError", "Invalid lastChunkHandling")
+		}
+		switch vm.arena.ReadString(lchVal.RefOffset()) {
+		case "loose":
+			lastChunkMode = "loose"
+		case "strict":
+			lastChunkMode = "strict"
+		case "stop-before-partial":
+			lastChunkMode = "stop-before-partial"
+		default:
+			return false, lastChunkMode, false, vm.throwNewError("TypeError", "Invalid lastChunkHandling")
+		}
+	}
+	return url, lastChunkMode, false, nil
+}
+
+func (vm *VM) validateUint8ArrayOnly(thisVal value.Value, method string) (uint32, uint32, error) {
+	if !vm.isTypedArray(thisVal) {
+		return arena.NullOffset, arena.NullOffset, vm.throwNewError("TypeError", method+" called on incompatible receiver")
+	}
+	taOff := thisVal.RefOffset()
+	kind, bufOff, _, _ := vm.typedArrayRawInfo(taOff)
+	if kind != taUint8 {
+		return arena.NullOffset, arena.NullOffset, vm.throwNewError("TypeError", method+" called on incompatible receiver")
+	}
+	return taOff, bufOff, nil
+}
+
+func (vm *VM) makeReadWrittenObj(read, written int) (value.Value, error) {
+	objOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+	readAtom, err := vm.internString("read")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectDefineProp(objOff, readAtom, value.NumberOrInt32(float64(read)), arena.PropFlagDefault); err != nil {
+		return value.Undefined(), err
+	}
+	writtenAtom, err := vm.internString("written")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectDefineProp(objOff, writtenAtom, value.NumberOrInt32(float64(written)), arena.PropFlagDefault); err != nil {
+		return value.Undefined(), err
+	}
+	return value.ObjectRef(objOff), nil
+}
+
+func (vm *VM) initUint8ArrayBase64Hex(ctorOff, protoOff uint32) error {
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, ctorOff, protoOff)
+	defer func() { vm.pinOffs = vm.pinOffs[:po] }()
+
+	// Uint8Array.fromBase64(string [, options])
+	if err := vm.setMethodLen(vm.pinOffs[po], "fromBase64", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) == 0 || !args[0].IsString() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.fromBase64 requires a string argument")
+		}
+		str := vm.arena.ReadString(args[0].RefOffset())
+		url, lch, _, err := vm.parseBase64Options(args, 1, false)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.chargeFuel(1 + uint64(len(str))/64); err != nil {
+			return value.Undefined(), err
+		}
+		_, decoded, errMsg := decodeBase64JS(str, url, lch, -1)
+		if errMsg != "" {
+			return value.Undefined(), vm.throwNewError("SyntaxError", errMsg)
+		}
+		bufOff, err := vm.newArrayBufferFromBytes(decoded)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		taOff, err := vm.newTypedArrayView(taUint8, bufOff, 0, uint32(len(decoded)))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.ObjectRef(taOff), nil
+	}); err != nil {
+		return err
+	}
+
+	// Uint8Array.fromHex(string)
+	if err := vm.setMethodLen(vm.pinOffs[po], "fromHex", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) == 0 || !args[0].IsString() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.fromHex requires a string argument")
+		}
+		str := vm.arena.ReadString(args[0].RefOffset())
+		if err := vm.chargeFuel(1 + uint64(len(str))/64); err != nil {
+			return value.Undefined(), err
+		}
+		_, decoded, errMsg := decodeHexJS(str, -1)
+		if errMsg != "" {
+			return value.Undefined(), vm.throwNewError("SyntaxError", errMsg)
+		}
+		bufOff, err := vm.newArrayBufferFromBytes(decoded)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		taOff, err := vm.newTypedArrayView(taUint8, bufOff, 0, uint32(len(decoded)))
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.ObjectRef(taOff), nil
+	}); err != nil {
+		return err
+	}
+
+	// Uint8Array.prototype.toBase64([options])
+	if err := vm.setMethodLen(vm.pinOffs[po+1], "toBase64", 0, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		taOff, _, err := vm.validateUint8ArrayOnly(thisVal, "Uint8Array.prototype.toBase64")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uTA := vm.pinOff(&taOff)
+		defer uTA()
+		url, _, omitPadding, err := vm.parseBase64Options(args, 0, true)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		_, bufOff, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(taOff)
+		if oob {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.toBase64 called on detached or out-of-bounds Uint8Array")
+		}
+		if err := vm.chargeFuel(1 + uint64(elemLen)/64); err != nil {
+			return value.Undefined(), err
+		}
+		src := vm.arrayBufferSlice(bufOff)
+		if uint64(byteOff)+uint64(elemLen) > uint64(len(src)) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.toBase64 called on detached or out-of-bounds Uint8Array")
+		}
+		encoded := encodeBase64JS(src[byteOff:byteOff+elemLen], url, omitPadding)
+		sOff, err := vm.allocString(encoded)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(sOff), nil
+	}); err != nil {
+		return err
+	}
+
+	// Uint8Array.prototype.toHex()
+	if err := vm.setMethodLen(vm.pinOffs[po+1], "toHex", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		taOff, _, err := vm.validateUint8ArrayOnly(thisVal, "Uint8Array.prototype.toHex")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		_, bufOff, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(taOff)
+		if oob {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.toHex called on detached or out-of-bounds Uint8Array")
+		}
+		if err := vm.chargeFuel(1 + uint64(elemLen)/64); err != nil {
+			return value.Undefined(), err
+		}
+		src := vm.arrayBufferSlice(bufOff)
+		if uint64(byteOff)+uint64(elemLen) > uint64(len(src)) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.toHex called on detached or out-of-bounds Uint8Array")
+		}
+		encoded := encodeHexJS(src[byteOff : byteOff+elemLen])
+		sOff, err := vm.allocString(encoded)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(sOff), nil
+	}); err != nil {
+		return err
+	}
+
+	// Uint8Array.prototype.setFromBase64(string [, options])
+	if err := vm.setMethodLen(vm.pinOffs[po+1], "setFromBase64", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		taOff, initBuf, err := vm.validateUint8ArrayOnly(thisVal, "Uint8Array.prototype.setFromBase64")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if initBuf != arena.NullOffset && vm.isArrayBufferImmutable(initBuf) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.setFromBase64 called on immutable ArrayBuffer")
+		}
+		if len(args) == 0 || !args[0].IsString() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.setFromBase64 requires a string argument")
+		}
+		uTA := vm.pinOff(&taOff)
+		defer uTA()
+		strVal := args[0]
+		uStr := vm.pinVal(&strVal)
+		defer uStr()
+		url, lch, _, err := vm.parseBase64Options(args, 1, false)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		_, bufOff, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(taOff)
+		if bufOff != arena.NullOffset && vm.isArrayBufferImmutable(bufOff) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.setFromBase64 called on immutable ArrayBuffer")
+		}
+		if oob {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.setFromBase64 called on detached or out-of-bounds Uint8Array")
+		}
+		str := vm.arena.ReadString(strVal.RefOffset())
+		if err := vm.chargeFuel(1 + uint64(len(str))/64); err != nil {
+			return value.Undefined(), err
+		}
+		read, decoded, errMsg := decodeBase64JS(str, url, lch, int(elemLen))
+		if len(decoded) > 0 {
+			dst := vm.arrayBufferSlice(bufOff)
+			if uint64(byteOff)+uint64(len(decoded)) <= uint64(len(dst)) {
+				copy(dst[byteOff:byteOff+uint32(len(decoded))], decoded)
+			}
+		}
+		if errMsg != "" {
+			return value.Undefined(), vm.throwNewError("SyntaxError", errMsg)
+		}
+		return vm.makeReadWrittenObj(read, len(decoded))
+	}); err != nil {
+		return err
+	}
+
+	// Uint8Array.prototype.setFromHex(string)
+	if err := vm.setMethodLen(vm.pinOffs[po+1], "setFromHex", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		taOff, initBuf, err := vm.validateUint8ArrayOnly(thisVal, "Uint8Array.prototype.setFromHex")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if initBuf != arena.NullOffset && vm.isArrayBufferImmutable(initBuf) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.setFromHex called on immutable ArrayBuffer")
+		}
+		if len(args) == 0 || !args[0].IsString() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.setFromHex requires a string argument")
+		}
+		_, bufOff, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(taOff)
+		if oob {
+			return value.Undefined(), vm.throwNewError("TypeError", "Uint8Array.prototype.setFromHex called on detached or out-of-bounds Uint8Array")
+		}
+		str := vm.arena.ReadString(args[0].RefOffset())
+		if err := vm.chargeFuel(1 + uint64(len(str))/64); err != nil {
+			return value.Undefined(), err
+		}
+		read, decoded, errMsg := decodeHexJS(str, int(elemLen))
+		if len(decoded) > 0 {
+			dst := vm.arrayBufferSlice(bufOff)
+			if uint64(byteOff)+uint64(len(decoded)) <= uint64(len(dst)) {
+				copy(dst[byteOff:byteOff+uint32(len(decoded))], decoded)
+			}
+		}
+		if errMsg != "" {
+			return value.Undefined(), vm.throwNewError("SyntaxError", errMsg)
+		}
+		return vm.makeReadWrittenObj(read, len(decoded))
+	}); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -3275,9 +3908,12 @@ func (vm *VM) typedArraySpeciesCreate(exemplar value.Value, defaultKind int32, a
 	if !vm.isTypedArray(outVal) {
 		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species constructor did not return a TypedArray")
 	}
-	_, _, _, outLen, outOOB := vm.typedArrayOutOfBounds(outVal.RefOffset())
+	_, outBufOff, _, outLen, outOOB := vm.typedArrayOutOfBounds(outVal.RefOffset())
 	if outOOB {
 		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is detached or out of bounds")
+	}
+	if len(args) == 1 && outBufOff != arena.NullOffset && vm.isArrayBufferImmutable(outBufOff) {
+		return arena.NullOffset, false, vm.throwNewError("TypeError", "TypedArray species result is backed by an immutable ArrayBuffer")
 	}
 	if len(args) == 1 && args[0].IsNumber() {
 		reqLen := uint64(vm.toNumber(args[0]))
@@ -3419,14 +4055,41 @@ func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (valu
 	// Case 3: Object / Array / Iterable / Array-like
 	if first.IsObject() {
 		var elems []value.Value
-		if vm.arena.CellKindOf(first.RefOffset()) == arena.KindArray {
-			n := vm.arena.ArrayLen(first.RefOffset())
-			elems = make([]value.Value, n)
-			for i := uint32(0); i < n; i++ {
-				elems[i] = vm.arena.ArrayGet(first.RefOffset(), i)
+		symIter := vm.getWellKnown(wkSymIterator)
+		useArrayFast := false
+		if vm.arena.CellKindOf(first.RefOffset()) == arena.KindArray && symIter != arena.NullOffset {
+			arrOff := first.RefOffset()
+			if vm.arena.ArrayProto(arrOff) == vm.arena.GetRoot(arena.RootArrayProto) &&
+				(vm.arena.ArrayPropTable(arrOff) == arena.NullOffset || !vm.arena.ObjectHas(arrOff, symIter)) {
+				arrIterFn, ok1 := vm.arena.ObjectGet(vm.arena.GetRoot(arena.RootArrayProto), symIter)
+				aiProto := vm.getWellKnown(wkArrayIteratorProto)
+				nextAtom, hasNextAtom := vm.arena.FindInternedString("next")
+				var aiNext value.Value
+				var ok2 bool
+				if hasNextAtom {
+					aiNext, ok2 = vm.arena.ObjectGet(aiProto, nextAtom)
+				}
+				if ok1 && arrIterFn.IsObject() && arrIterFn.RefOffset() == vm.getWellKnown(wkArrayValuesFn) &&
+					ok2 && aiNext.IsObject() && aiNext.RefOffset() == vm.getWellKnown(wkArrayIterNextFn) {
+					n := vm.arena.ArrayLen(arrOff)
+					dense := true
+					for i := uint32(0); i < n; i++ {
+						if _, has := vm.arena.ArrayHasDenseElem(arrOff, i); !has {
+							dense = false
+							break
+						}
+					}
+					if dense {
+						useArrayFast = true
+						elems = make([]value.Value, n)
+						for i := uint32(0); i < n; i++ {
+							elems[i] = vm.arena.ArrayGet(arrOff, i)
+						}
+					}
+				}
 			}
-		} else {
-			symIter := vm.getWellKnown(wkSymIterator)
+		}
+		if !useArrayFast {
 			var iterMethod value.Value = value.Undefined()
 			if symIter != arena.NullOffset {
 				var err error
@@ -3436,14 +4099,27 @@ func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (valu
 				}
 			}
 			if !iterMethod.IsUndefined() && !iterMethod.IsNull() {
-				itVal, err := vm.createIterator(first)
+				if !vm.isCallable(iterMethod) {
+					return value.Undefined(), vm.throwNewError("TypeError", "Symbol.iterator is not a function")
+				}
+				itObj, err := vm.callValue(iterMethod, first, nil)
 				if err != nil {
 					return value.Undefined(), err
 				}
-				uIt := vm.pinVal(&itVal)
+				if !itObj.IsObject() {
+					return value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
+				}
+				uIt := vm.pinVal(&itObj)
+				nextFn, err := vm.getIteratorDirect(itObj)
+				if err != nil {
+					uIt()
+					return value.Undefined(), err
+				}
+				uNF := vm.pinVal(&nextFn)
 				for {
-					v, done, err := vm.iterNext(itVal)
+					v, done, err := vm.iterStepWithNext(itObj, nextFn)
 					if err != nil {
+						uNF()
 						uIt()
 						return value.Undefined(), err
 					}
@@ -3452,6 +4128,7 @@ func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (valu
 					}
 					elems = append(elems, v)
 				}
+				uNF()
 				uIt()
 			} else {
 				lenVal, err := vm.getPropertyAtom(first, vm.atoms.length)
@@ -3513,26 +4190,44 @@ func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (valu
 		}
 		uTA := vm.pinOff(&taOff)
 		defer uTA()
-		for i, v := range converted {
-			if err := vm.typedArraySetElem(taOff, uint32(i), v); err != nil {
-				return value.Undefined(), err
+		if err := vm.chargeFuel(1 + uint64(n)/64); err != nil {
+			return value.Undefined(), err
+		}
+		_, curBuf, _, _ := vm.typedArrayRawInfo(taOff)
+		raw := vm.arrayBufferSlice(curBuf)
+		if isBigIntTypedArray(spec.kind) {
+			for i, v := range converted {
+				pos := uint32(i) * spec.elemSize
+				if uint64(pos)+8 <= uint64(len(raw)) {
+					binary.LittleEndian.PutUint64(raw[pos:pos+8], bigIntToUint64Mod(vm.valueToBigInt(v)))
+				}
+			}
+		} else {
+			for i, v := range converted {
+				pos := uint32(i) * spec.elemSize
+				if uint64(pos)+uint64(spec.elemSize) <= uint64(len(raw)) {
+					var f float64
+					if v.IsInt32() {
+						f = float64(v.AsInt32())
+					} else {
+						f = v.AsFloat64()
+					}
+					writeTypedElem(raw[pos:pos+spec.elemSize], spec.kind, f)
+				}
 			}
 		}
 		return value.ObjectRef(taOff), nil
 	}
 
 	// Case 4: Numeric length
-	f, err := vm.toNumberVal(first)
+	elemLen64, err := vm.toIndex(first)
 	if err != nil {
 		return value.Undefined(), err
 	}
-	if math.IsNaN(f) {
-		f = 0
-	}
-	if math.IsInf(f, 0) || f < 0 || math.Trunc(f)*float64(spec.elemSize) > float64(math.MaxUint32-32) {
+	if elemLen64 > maxAllocByteLen/uint64(spec.elemSize) {
 		return value.Undefined(), vm.throwNewError("RangeError", "Invalid typed array length")
 	}
-	elemLen := uint32(math.Trunc(f))
+	elemLen := uint32(elemLen64)
 	bufOff, err := vm.newArrayBuffer(elemLen * spec.elemSize)
 	if err != nil {
 		return value.Undefined(), err
@@ -3877,7 +4572,7 @@ func (vm *VM) initDataViewStdlib() error {
 	tagSym := vm.getWellKnown(wkSymToStringTag)
 	if tagSym != arena.NullOffset {
 		uTag := vm.pinOff(&tagSym)
-		sOff, err := vm.allocString("DataView")
+		sOff, err := vm.internString("DataView")
 		if err != nil {
 			uTag()
 			return err
@@ -3991,7 +4686,7 @@ func (vm *VM) initTextCodecStdlib() error {
 	// TextEncoder
 	tep := vm.getWellKnown(wkTextEncoderProto)
 	uTEP := vm.pinOff(&tep)
-	utf8Str, err := vm.allocString("utf-8")
+	utf8Str, err := vm.internString("utf-8")
 	if err != nil {
 		uTEP()
 		return err
@@ -4099,7 +4794,7 @@ func (vm *VM) initTextCodecStdlib() error {
 	// TextDecoder
 	tdp := vm.getWellKnown(wkTextDecoderProto)
 	uTDP := vm.pinOff(&tdp)
-	utf8Str2, err := vm.allocString("utf-8")
+	utf8Str2, err := vm.internString("utf-8")
 	if err != nil {
 		uTDP()
 		return err

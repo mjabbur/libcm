@@ -26,6 +26,7 @@ type varDecl struct {
 	captured    bool
 	paramTDZ    bool // parameter binding in non-simple param list (starts in TDZ, slot assigned after arg slots)
 	isGlobalVar bool // top-level ModeScript var/function bound on global object
+	isGlobalLex bool // top-level ModeScript lexical declaration (let/const/class)
 	initPC      int  // Phase-1 bytecode PC of OpInitName; -1 if not yet initialized or param/hoisted
 }
 
@@ -465,6 +466,8 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 		for _, d := range fn.scopes[0].declOrder {
 			if d.isGlobalVar && d.kind == varVar {
 				globalVars = append(globalVars, d.name)
+			} else if d.isGlobalLex {
+				fn.GlobalLex = append(fn.GlobalLex, d.name)
 			}
 		}
 	}

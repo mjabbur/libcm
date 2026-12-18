@@ -428,6 +428,13 @@ func (vm *VM) arrayLikeSet(thisVal *value.Value, isArr bool, idx int64, val valu
 }
 
 func (vm *VM) arrayLikeDelete(thisVal *value.Value, idx int64) error {
+	if vm.isTypedArray(*thisVal) && idx >= 0 {
+		_, _, _, elemLen, oob := vm.typedArrayOutOfBounds(thisVal.RefOffset())
+		if !oob && uint64(idx) < uint64(elemLen) {
+			return vm.throwNewError("TypeError", "Cannot delete property on TypedArray")
+		}
+		return nil
+	}
 	ok, err := vm.deleteElem(*thisVal, value.NumberOrInt32(float64(idx)))
 	if err != nil {
 		return err
@@ -3169,7 +3176,7 @@ func (vm *VM) initArrayStdlib() error {
 				}
 				defaultIter, _ := vm.arena.ObjectGet(vm.getWellKnown(wkTypedArrayProto), symIter)
 				if iterMethod.IsObject() && defaultIter.IsObject() && iterMethod.RefOffset() == defaultIter.RefOffset() {
-					_, _, _, elemLen, oob := vm.typedArrayOutOfBounds(src.RefOffset())
+					kind, bufOff, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(src.RefOffset())
 					if oob {
 						return value.Undefined(), vm.throwNewError("TypeError", "Cannot iterate over a detached or out-of-bounds TypedArray")
 					}
@@ -3182,16 +3189,84 @@ func (vm *VM) initArrayStdlib() error {
 					}
 					uArr := vm.pinOff(&arrOff)
 					defer uArr()
-					for i := uint32(0); i < elemLen; i++ {
-						el, err := vm.typedArrayGetElem(src.RefOffset(), i)
-						if err != nil {
-							return value.Undefined(), err
+					spec := taSpecByKind(kind)
+					if isBigIntTypedArray(kind) {
+						for i := uint32(0); i < elemLen; i++ {
+							_, curBuf, _, _ := vm.typedArrayRawInfo(src.RefOffset())
+							raw := vm.arrayBufferSlice(curBuf)
+							el, err := vm.typedArrayGetElemRaw(kind, raw, byteOff, spec.elemSize, i)
+							if err != nil {
+								return value.Undefined(), err
+							}
+							if err := vm.arraySetNoFuel(arrOff, i, el); err != nil {
+								return value.Undefined(), err
+							}
 						}
-						if err := vm.arraySetNoFuel(arrOff, i, el); err != nil {
-							return value.Undefined(), err
+					} else {
+						raw := vm.arrayBufferSlice(bufOff)
+						for i := uint32(0); i < elemLen; i++ {
+							el, _ := vm.typedArrayGetElemRaw(kind, raw, byteOff, spec.elemSize, i)
+							gcBefore := vm.arena.GCCount()
+							if err := vm.arraySetNoFuel(arrOff, i, el); err != nil {
+								return value.Undefined(), err
+							}
+							if vm.arena.GCCount() != gcBefore {
+								_, curBuf, _, _ := vm.typedArrayRawInfo(src.RefOffset())
+								raw = vm.arrayBufferSlice(curBuf)
+							}
 						}
 					}
 					return value.ObjectRef(arrOff), nil
+				}
+			}
+		}
+
+		// Fast path: Array.from(plainArray) without mapFn and default iterator into a plain Array.
+		if !hasMap && src.IsObject() && vm.arena.CellKindOf(src.RefOffset()) == arena.KindArray &&
+			(!vm.isConstructor(thisVal) || (thisVal.IsObject() && thisVal.RefOffset() == vm.getWellKnown(wkArrayCtor))) {
+			srcOff := src.RefOffset()
+			arrLen := vm.arena.ArrayLen(srcOff)
+			if uint64(arrLen) <= uint64(sparseDenseIndexLimit) &&
+				vm.arena.ArrayProto(srcOff) == vm.arena.GetRoot(arena.RootArrayProto) {
+				symIter := vm.getWellKnown(wkSymIterator)
+				if symIter != arena.NullOffset &&
+					(vm.arena.ArrayPropTable(srcOff) == arena.NullOffset || !vm.arena.ObjectHas(srcOff, symIter)) {
+					arrIterFn, ok1 := vm.arena.ObjectGet(vm.arena.GetRoot(arena.RootArrayProto), symIter)
+					aiProto := vm.getWellKnown(wkArrayIteratorProto)
+					nextAtom, hasNextAtom := vm.arena.FindInternedString("next")
+					var aiNext value.Value
+					var ok2 bool
+					if hasNextAtom {
+						aiNext, ok2 = vm.arena.ObjectGet(aiProto, nextAtom)
+					}
+					if ok1 && arrIterFn.IsObject() && arrIterFn.RefOffset() == vm.getWellKnown(wkArrayValuesFn) &&
+						ok2 && aiNext.IsObject() && aiNext.RefOffset() == vm.getWellKnown(wkArrayIterNextFn) &&
+						!vm.arrayProtoChainHasIndexProp(srcOff) {
+						if err := vm.chargeFuel(1 + uint64(arrLen)/64); err != nil {
+							return value.Undefined(), err
+						}
+						arrOff, err := vm.arrayCreateWithLen(int64(arrLen))
+						if err != nil {
+							return value.Undefined(), err
+						}
+						uArr := vm.pinOff(&arrOff)
+						defer uArr()
+						srcOff = src.RefOffset()
+						for i := uint32(0); i < arrLen; i++ {
+							el, has := vm.arena.ArrayHasDenseElem(srcOff, i)
+							if !has {
+								el = value.Undefined()
+							}
+							gcBefore := vm.arena.GCCount()
+							if err := vm.arraySetNoFuel(arrOff, i, el); err != nil {
+								return value.Undefined(), err
+							}
+							if vm.arena.GCCount() != gcBefore {
+								srcOff = src.RefOffset()
+							}
+						}
+						return value.ObjectRef(arrOff), nil
+					}
 				}
 			}
 		}

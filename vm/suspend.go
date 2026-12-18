@@ -846,9 +846,7 @@ func (vm *VM) stepDelegatedIter(
 					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
 				}
 				var callArgs []value.Value
-				if !arg.IsUndefined() {
-					callArgs = []value.Value{arg}
-				}
+				callArgs = []value.Value{arg}
 				resObj, err := vm.callValue(nextFn, target, callArgs)
 				if err != nil {
 					return value.Undefined(), value.Undefined(), true, false, genResumeNext, value.Undefined(), err
@@ -1128,16 +1126,23 @@ func (vm *VM) enqueueOrRunAsyncGen(genObj value.Value, sfID int32, mode genResum
 	defer uP()
 
 	sf := vm.suspended[sfID]
-	if sf.State == SuspendCompleted {
-		if err := vm.settleCompletedAsyncGen(reqPID, mode, arg); err != nil {
+	// If another request is already active (running, awaiting, or awaiting-return), enqueue FIFO in the arena.
+	if sf.PromiseID >= 0 || sf.State == SuspendRunning {
+		if err := vm.pushAsyncGenQueue(genObj.RefOffset(), mode, arg, reqPID); err != nil {
 			return value.Undefined(), err
 		}
 		return reqPVal, nil
 	}
 
-	// If another request is already active (running or awaiting), enqueue FIFO in the arena.
-	if sf.PromiseID >= 0 || sf.State == SuspendRunning {
-		if err := vm.pushAsyncGenQueue(genObj.RefOffset(), mode, arg, reqPID); err != nil {
+	if sf.State == SuspendCompleted {
+		if mode == genResumeReturn {
+			sf.PromiseID = reqPID
+			if err := vm.startAsyncGenAwaitReturn(genObj, sf, arg); err != nil {
+				return value.Undefined(), err
+			}
+			return reqPVal, nil
+		}
+		if err := vm.settleCompletedAsyncGen(reqPID, mode, arg); err != nil {
 			return value.Undefined(), err
 		}
 		return reqPVal, nil
@@ -1246,6 +1251,10 @@ func (vm *VM) drainAsyncGenQueueObj(genObj value.Value, sf *SuspendedFrame) erro
 			return nil
 		}
 		if sf.State == SuspendCompleted {
+			if mode == genResumeReturn {
+				sf.PromiseID = reqPID
+				return vm.startAsyncGenAwaitReturn(genObj, sf, arg)
+			}
 			if err := vm.settleCompletedAsyncGen(reqPID, mode, arg); err != nil {
 				return err
 			}
@@ -1262,7 +1271,10 @@ func (vm *VM) runAsyncGenStep(sfID int32, mode genResumeMode, arg value.Value) e
 	defer uArg()
 
 	if sf.State == SuspendStart {
-		if mode == genResumeReturn || mode == genResumeThrow {
+		if mode == genResumeReturn {
+			return vm.startAsyncGenAwaitReturn(sf.DelegatedIter, sf, arg)
+		}
+		if mode == genResumeThrow {
 			reqPID := sf.PromiseID
 			genObj := sf.DelegatedIter
 			sf.PromiseID = -1
@@ -1281,10 +1293,20 @@ func (vm *VM) runAsyncGenStep(sfID int32, mode genResumeMode, arg value.Value) e
 		return vm.finishAsyncGenRunLoop(sf, stopDepth)
 	}
 
-	// SuspendSuspended (resuming after a yield)
+	// SuspendSuspended (resuming after a yield / yield*)
+	if mode == genResumeReturn {
+		return vm.unwrapAsyncGenReturn(sf, arg)
+	}
 	if sf.DelegatedAsyncIter.IsObject() {
 		return vm.startAsyncGenDelegateStep(sf, mode, arg)
 	}
+	return vm.resumeAsyncGenFrame(sf, mode, arg)
+}
+
+func (vm *VM) resumeAsyncGenFrame(sf *SuspendedFrame, mode genResumeMode, arg value.Value) error {
+	uArg := vm.pinVal(&arg)
+	defer uArg()
+
 	stopDepth := len(vm.frames)
 	vm.restoreFrame(sf)
 	switch mode {
@@ -1305,6 +1327,149 @@ func (vm *VM) runAsyncGenStep(sfID int32, mode genResumeMode, arg value.Value) e
 		}
 	}
 	return vm.finishAsyncGenRunLoop(sf, stopDepth)
+}
+
+func (vm *VM) startAsyncGenAwaitReturn(genObj value.Value, sf *SuspendedFrame, arg value.Value) error {
+	uGen := vm.pinVal(&genObj)
+	defer uGen()
+	uArg := vm.pinVal(&arg)
+	defer uArg()
+
+	sfID := sf.ID
+	reqPID := sf.PromiseID
+	sf.DelegatedIter = genObj
+	sf.State = SuspendRunning
+
+	valPID, _, err := vm.promiseResolveBuiltin(arg)
+	if err != nil {
+		if isFatalVMError(err) {
+			return err
+		}
+		errVal, err2 := vm.errorToJSValue(err)
+		if err2 != nil {
+			return err2
+		}
+		sf.PromiseID = -1
+		sf.clearState()
+		vm.rejectPromise(reqPID, errVal)
+		return vm.drainAsyncGenQueueObj(genObj, sf)
+	}
+
+	onFulOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		s := vm.suspended[sfID]
+		g := s.DelegatedIter
+		s.PromiseID = -1
+		s.clearState()
+		uG := vm.pinVal(&g)
+		v := value.Undefined()
+		if len(args) > 0 {
+			v = args[0]
+		}
+		resObj, err := vm.makeIterResult(v, true)
+		if err != nil {
+			uG()
+			return value.Undefined(), err
+		}
+		vm.fulfillPromise(reqPID, resObj)
+		err = vm.drainAsyncGenQueueObj(g, s)
+		uG()
+		return value.Undefined(), err
+	})
+	if err != nil {
+		return err
+	}
+	uFul := vm.pinOff(&onFulOff)
+	defer uFul()
+	onRejOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		s := vm.suspended[sfID]
+		g := s.DelegatedIter
+		s.PromiseID = -1
+		s.clearState()
+		uG := vm.pinVal(&g)
+		reason := value.Undefined()
+		if len(args) > 0 {
+			reason = args[0]
+		}
+		vm.rejectPromise(reqPID, reason)
+		err := vm.drainAsyncGenQueueObj(g, s)
+		uG()
+		return value.Undefined(), err
+	})
+	if err != nil {
+		return err
+	}
+	uRej := vm.pinOff(&onRejOff)
+	defer uRej()
+
+	vm.attachReaction(valPID, promiseReaction{
+		kind:        reactThen,
+		childPID:    -1,
+		onFulfilled: value.ObjectRef(onFulOff),
+		onRejected:  value.ObjectRef(onRejOff),
+	})
+	return nil
+}
+
+func (vm *VM) unwrapAsyncGenReturn(sf *SuspendedFrame, arg value.Value) error {
+	uArg := vm.pinVal(&arg)
+	defer uArg()
+
+	sfID := sf.ID
+	valPID, _, err := vm.promiseResolveBuiltin(arg)
+	if err != nil {
+		if isFatalVMError(err) {
+			return err
+		}
+		errVal, err2 := vm.errorToJSValue(err)
+		if err2 != nil {
+			return err2
+		}
+		if sf.DelegatedAsyncIter.IsObject() {
+			return vm.startAsyncGenDelegateStep(sf, genResumeThrow, errVal)
+		}
+		return vm.resumeAsyncGenFrame(sf, genResumeThrow, errVal)
+	}
+
+	onFulOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		s := vm.suspended[sfID]
+		v := value.Undefined()
+		if len(args) > 0 {
+			v = args[0]
+		}
+		if s.DelegatedAsyncIter.IsObject() {
+			return value.Undefined(), vm.startAsyncGenDelegateStep(s, genResumeReturn, v)
+		}
+		return value.Undefined(), vm.resumeAsyncGenFrame(s, genResumeReturn, v)
+	})
+	if err != nil {
+		return err
+	}
+	uFul := vm.pinOff(&onFulOff)
+	defer uFul()
+	onRejOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		s := vm.suspended[sfID]
+		reason := value.Undefined()
+		if len(args) > 0 {
+			reason = args[0]
+		}
+		if s.DelegatedAsyncIter.IsObject() {
+			return value.Undefined(), vm.startAsyncGenDelegateStep(s, genResumeThrow, reason)
+		}
+		return value.Undefined(), vm.resumeAsyncGenFrame(s, genResumeThrow, reason)
+	})
+	if err != nil {
+		return err
+	}
+	uRej := vm.pinOff(&onRejOff)
+	defer uRej()
+
+	vm.attachReaction(valPID, promiseReaction{
+		kind:        reactThen,
+		childPID:    -1,
+		onFulfilled: value.ObjectRef(onFulOff),
+		onRejected:  value.ObjectRef(onRejOff),
+	})
+	return nil
 }
 
 func (vm *VM) finishAsyncGenRunLoop(sf *SuspendedFrame, stopDepth int) error {
@@ -1487,12 +1652,48 @@ func (vm *VM) asyncDelegateStep(sf *SuspendedFrame, mode genResumeMode, arg valu
 		return vm.callValue(method, iter, []value.Value{arg})
 	}
 	if mode == genResumeReturn {
-		resObj, err := vm.makeIterResult(arg, true)
+		// Per ES262 YieldExpression : yield* step 7.c.iii:
+		// If return is undefined, await received.[[Value]] then return Completion(received).
+		sfID := sf.ID
+		valPID, _, err := vm.promiseResolveBuiltin(arg)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		_, pVal, err := vm.promiseResolveValue(resObj)
-		return pVal, err
+		onFulOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+			s := vm.suspended[sfID]
+			v := value.Undefined()
+			if len(args) > 0 {
+				v = args[0]
+			}
+			s.DelegatedAsyncIter = value.Undefined()
+			s.DelegateReqMode = genResumeNext
+			return value.Undefined(), vm.resumeAsyncGenFrame(s, genResumeReturn, v)
+		})
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uFul := vm.pinOff(&onFulOff)
+		defer uFul()
+		onRejOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+			s := vm.suspended[sfID]
+			reason := value.Undefined()
+			if len(args) > 0 {
+				reason = args[0]
+			}
+			return value.Undefined(), vm.throwIntoAsyncGen(s, reason)
+		})
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRej := vm.pinOff(&onRejOff)
+		defer uRej()
+		vm.attachReaction(valPID, promiseReaction{
+			kind:        reactThen,
+			childPID:    -1,
+			onFulfilled: value.ObjectRef(onFulOff),
+			onRejected:  value.ObjectRef(onRejOff),
+		})
+		return value.Undefined(), errAsyncDelegatePendingClose
 	}
 	// Missing .throw(): per ES262 15.5.5, perform AsyncIteratorClose before throwing TypeError.
 	retAtom, err := vm.internString("return")
@@ -1586,17 +1787,27 @@ func (vm *VM) finishAsyncGenDelegate(sfID int32, state promiseState, val value.V
 		}
 		sf.DelegatedAsyncIter = value.Undefined()
 		sf.DelegateReqMode = genResumeNext
-		return vm.runAsyncGenStep(sf.ID, mode, resVal)
+		return vm.resumeAsyncGenFrame(sf, mode, resVal)
 	}
-	// Hand the inner value to the consumer; the next request resumes delegation.
-	return vm.handleAsyncGenYield(sf, resVal)
+	// Hand the inner value directly to the consumer without extra Await unwrapping;
+	// the next request resumes delegation.
+	resObj, err := vm.makeIterResult(resVal, false)
+	if err != nil {
+		return err
+	}
+	reqPID := sf.PromiseID
+	if reqPID >= 0 {
+		vm.fulfillPromise(reqPID, resObj)
+	}
+	sf.PromiseID = -1
+	return vm.drainAsyncGenQueueObj(sf.DelegatedIter, sf)
 }
 
 // throwIntoAsyncGen ends yield* delegation and throws val inside the suspended frame.
 func (vm *VM) throwIntoAsyncGen(sf *SuspendedFrame, val value.Value) error {
 	sf.DelegatedAsyncIter = value.Undefined()
 	sf.DelegateReqMode = genResumeNext
-	return vm.runAsyncGenStep(sf.ID, genResumeThrow, val)
+	return vm.resumeAsyncGenFrame(sf, genResumeThrow, val)
 }
 
 // rethrowIntoAsyncGen routes an error raised while reading the inner iterator

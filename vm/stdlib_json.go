@@ -122,7 +122,7 @@ func (vm *VM) initJSONStdlib() error {
 
 		toJSONPin := -1
 		primValPin := -1
-		if val.IsObject() || val.IsBigInt() {
+		if val.IsObject() || val.IsBigInt() || hasReplFn {
 			toJSONAtom, err := vm.internString("toJSON")
 			if err != nil {
 				return value.Undefined(), err
@@ -133,8 +133,6 @@ func (vm *VM) initJSONStdlib() error {
 			if pAtom, ok := vm.arena.FindInternedString(slotPrimitiveVal); ok {
 				primValPin = len(vm.pinOffs)
 				vm.pinOffs = append(vm.pinOffs, pAtom)
-			} else {
-				primValPin = -2
 			}
 		}
 
@@ -508,17 +506,20 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 	}
 
 	if val.IsObject() || val.IsBigInt() {
-		if st.toJSONPin < 0 {
-			toJSONAtom, err := vm.internString("toJSON")
+		var toJSONAtom uint32
+		if st.toJSONPin >= 0 {
+			toJSONAtom = vm.pinOffs[st.toJSONPin]
+		} else {
+			var err error
+			toJSONAtom, err = vm.internString("toJSON")
 			if err != nil {
 				vm.pinVals = vm.pinVals[:pv]
 				vm.pinOffs = vm.pinOffs[:po]
 				return value.Undefined(), false, err
 			}
-			st.toJSONPin = len(vm.pinOffs)
 			vm.pinOffs = append(vm.pinOffs, toJSONAtom)
+			val = vm.pinVals[valPin]
 		}
-		toJSONAtom := vm.pinOffs[st.toJSONPin]
 		toJSONFn, err := vm.getPropertyAtom(val, toJSONAtom)
 		if err != nil {
 			vm.pinVals = vm.pinVals[:pv]
@@ -567,47 +568,44 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 	}
 
 	if val.IsObject() && vm.arena.CellKindOf(val.RefOffset()) == arena.KindObject {
-		if st.primValPin == -1 {
-			if pAtom, ok := vm.arena.FindInternedString(slotPrimitiveVal); ok {
-				st.primValPin = len(vm.pinOffs)
-				vm.pinOffs = append(vm.pinOffs, pAtom)
-			} else {
-				st.primValPin = -2
-			}
+		primAtom := arena.NullOffset
+		if st.primValPin >= 0 {
+			primAtom = vm.pinOffs[st.primValPin]
+		} else {
+			primAtom, _ = vm.arena.FindInternedString(slotPrimitiveVal)
 		}
-	}
-	if val.IsObject() && vm.arena.CellKindOf(val.RefOffset()) == arena.KindObject && st.primValPin >= 0 {
-		primAtom := vm.pinOffs[st.primValPin]
-		if prim, ok := vm.arena.ObjectGet(val.RefOffset(), primAtom); ok {
-			switch {
-			case prim.IsNumber():
-				nf, err := vm.toNumberVal(val)
-				if err != nil {
+		if primAtom != arena.NullOffset {
+			if prim, ok := vm.arena.ObjectGet(val.RefOffset(), primAtom); ok {
+				switch {
+				case prim.IsNumber():
+					nf, err := vm.toNumberVal(val)
+					if err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), false, err
+					}
+					val = value.Number(nf)
+				case prim.IsString():
+					s, err := vm.toStringVal(val)
+					if err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), false, err
+					}
+					sOff, err := vm.allocString(s)
+					if err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), false, err
+					}
+					val = value.StringRef(sOff)
+				case prim.IsBool():
+					val = prim
+				case prim.IsBigInt():
 					vm.pinVals = vm.pinVals[:pv]
 					vm.pinOffs = vm.pinOffs[:po]
-					return value.Undefined(), false, err
+					return value.Undefined(), false, vm.throwNewError("TypeError", "Do not know how to serialize a BigInt")
 				}
-				val = value.Number(nf)
-			case prim.IsString():
-				s, err := vm.toStringVal(val)
-				if err != nil {
-					vm.pinVals = vm.pinVals[:pv]
-					vm.pinOffs = vm.pinOffs[:po]
-					return value.Undefined(), false, err
-				}
-				sOff, err := vm.allocString(s)
-				if err != nil {
-					vm.pinVals = vm.pinVals[:pv]
-					vm.pinOffs = vm.pinOffs[:po]
-					return value.Undefined(), false, err
-				}
-				val = value.StringRef(sOff)
-			case prim.IsBool():
-				val = prim
-			case prim.IsBigInt():
-				vm.pinVals = vm.pinVals[:pv]
-				vm.pinOffs = vm.pinOffs[:po]
-				return value.Undefined(), false, vm.throwNewError("TypeError", "Do not know how to serialize a BigInt")
 			}
 		}
 	}
@@ -696,7 +694,7 @@ func (st *stringifyState) writeArray(arrPin int, depth int) error {
 		var el value.Value
 		if v, hasDense := vm.arena.ArrayHasDenseElem(off, i); hasDense {
 			el = v
-		} else if vm.arena.ArrayPropTable(off) != arena.NullOffset || vm.arrayProtoIndexDirty {
+		} else if vm.arena.ArrayPropTable(off) != arena.NullOffset || vm.arrayProtoChainHasIndexProp(off) {
 			var err error
 			el, err = vm.getElem(value.ObjectRef(off), value.Int32(int32(i)))
 			if err != nil {
@@ -2411,11 +2409,15 @@ func (vm *VM) internalizeJSONProperty(holder value.Value, nameAtom uint32, reviv
 		if err != nil {
 			return value.Undefined(), err
 		}
+		uSrc := vm.pinOff(&srcStrOff)
 		srcAtom, err := vm.internString("source")
 		if err != nil {
+			uSrc()
 			return value.Undefined(), err
 		}
-		if err := vm.objectDefineProp(ctxOff, srcAtom, value.StringRef(srcStrOff), arena.PropFlagDefault); err != nil {
+		err = vm.objectDefineProp(ctxOff, srcAtom, value.StringRef(srcStrOff), arena.PropFlagDefault)
+		uSrc()
+		if err != nil {
 			return value.Undefined(), err
 		}
 	}

@@ -671,6 +671,16 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 		return protoID, true, nil
 	}
 
+	if unit.Mode == compiler.ModeScript && len(unit.Main.GlobalLex) > 0 {
+		if err := vm.checkGlobalLexDecls(unit.Main.GlobalLex); err != nil {
+			var sig jsThrowSignal
+			if errors.As(err, &sig) {
+				return protoID, true, vm.makeRuntimeError(sig.val)
+			}
+			return protoID, true, err
+		}
+	}
+
 	topThis := value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject))
 
 	if unit.Main.IsAsync {

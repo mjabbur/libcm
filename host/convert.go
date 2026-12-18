@@ -882,6 +882,10 @@ func valueToGoRec(v *vm.VM, val value.Value, depth int, st *convState, ordered b
 			return nil, err
 		}
 		elems, denseLen, n := a.ArrayValuesInfo(off)
+		if n > 0 && depth+1 > st.limits.MaxDepth {
+			st.popOff(off)
+			return nil, fmt.Errorf("%w: MaxDepth (%d) exceeded", ErrLimitExceeded, st.limits.MaxDepth)
+		}
 		remainNodes := st.limits.MaxNodes - st.nodes
 		if remainNodes < 0 || uint64(n) > uint64(remainNodes) {
 			st.popOff(off)

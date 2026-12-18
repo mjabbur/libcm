@@ -1,0 +1,11 @@
+{
+  "id": "23_closures_gc_survival",
+  "category": "control-flow",
+  "description": "Closures, captured loops, WeakMap, and Proxy survive dense allocation churn",
+  "mode": "js",
+  "source": "(() => {\n  const fns = [];\n  const wm = new WeakMap();\n  for (let i = 0; i < 8; i++) {\n    const key = { id: i };\n    let acc = i * 10;\n    wm.set(key, () => { acc += 1; return acc; });\n    fns.push(new Proxy(() => wm.get(key)(), {\n      apply(target, thisArg, args) { return Reflect.apply(target, thisArg, args); }\n    }));\n  }\n  for (let j = 0; j < 200; j++) {\n    ({ junk: \"item-\" + j, arr: [j, j + 1] });\n  }\n  return fns.map(fn => fn());\n})()",
+  "expect": {
+    "kind": "value",
+    "value": [1, 11, 21, 31, 41, 51, 61, 71]
+  }
+}

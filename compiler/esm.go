@@ -13,7 +13,15 @@ func (p *parser) ensureModule() *ModuleMeta {
 }
 
 func (p *parser) addModuleDep(spec string) {
+	p.addModuleRequest(spec, false)
+}
+
+func (p *parser) addModuleRequest(spec string, isDeferred bool) {
 	m := p.ensureModule()
+	m.Requests = append(m.Requests, ModuleRequest{
+		Specifier:  spec,
+		IsDeferred: isDeferred,
+	})
 	for _, existing := range m.Dependencies {
 		if existing == spec {
 			return
@@ -34,28 +42,37 @@ func (p *parser) isModuleExportNameToken() bool {
 	return p.isModuleNameToken() || p.cur.Kind == TokString
 }
 
-// parseDynamicImportExpr parses `import(specifierExpr)` (emitting OpImportDynamic)
+// parseDynamicImportExpr parses `import(specifierExpr)` (emitting OpImportDynamic),
+// `import.defer(specifierExpr)` (emitting OpImportDefer),
 // or `import.meta` (emitting OpImportMeta in module mode).
 func (p *parser) parseDynamicImportExpr() error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'import'
 		return err
 	}
+	isDeferred := false
 	if p.cur.Kind == TokDot {
 		if err := p.advance(); err != nil { // consume '.'
 			return err
 		}
-		if p.cur.Kind != TokIdent || p.cur.Escaped || p.cur.Lit != "meta" {
-			return p.syntaxErr("expected 'meta' after 'import.'")
+		if p.cur.Kind == TokIdent && !p.cur.Escaped && p.cur.Lit == "meta" {
+			if p.opts.Mode != ModeModule {
+				return p.syntaxErr("'import.meta' may only be used in a module")
+			}
+			if err := p.advance(); err != nil { // consume 'meta'
+				return err
+			}
+			p.fn.emitOp(OpImportMeta, line)
+			return nil
 		}
-		if p.opts.Mode != ModeModule {
-			return p.syntaxErr("'import.meta' may only be used in a module")
+		if p.cur.Kind == TokIdent && !p.cur.Escaped && p.cur.Lit == "defer" {
+			isDeferred = true
+			if err := p.advance(); err != nil { // consume 'defer'
+				return err
+			}
+		} else {
+			return p.syntaxErr("expected 'meta' or 'defer' after 'import.'")
 		}
-		if err := p.advance(); err != nil { // consume 'meta'
-			return err
-		}
-		p.fn.emitOp(OpImportMeta, line)
-		return nil
 	}
 	if err := p.expect(TokLParen); err != nil {
 		return err
@@ -83,7 +100,11 @@ func (p *parser) parseDynamicImportExpr() error {
 	if err := p.expect(TokRParen); err != nil {
 		return err
 	}
-	p.fn.emitOp(OpImportDynamic, line)
+	if isDeferred {
+		p.fn.emitOp(OpImportDefer, line)
+	} else {
+		p.fn.emitOp(OpImportDynamic, line)
+	}
 	return nil
 }
 
@@ -140,13 +161,31 @@ func (p *parser) parseImportDecl() error {
 		return p.syntaxErr("'import' declarations may only appear in modules")
 	}
 
+	// `import defer * as ns from "spec";`
+	// Distinguish `import defer from "m"` / `import defer, ...` (default import named `defer`)
+	// from `import defer * as ns from "m"` and reject `import defer x` / `import defer { a }`.
+	isDeferred := false
+	if p.isContextual("defer") {
+		cp := p.checkpoint()
+		if err := p.advance(); err != nil {
+			return err
+		}
+		if p.cur.Kind == TokStar {
+			isDeferred = true
+		} else if p.isContextual("from") || p.cur.Kind == TokComma {
+			p.restore(cp)
+		} else {
+			return p.syntaxErr("expected '* as <ident>' after 'import defer'")
+		}
+	}
+
 	// Side-effect import: `import "spec";`
-	if p.cur.Kind == TokString {
+	if !isDeferred && p.cur.Kind == TokString {
 		spec := p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
 		}
-		p.addModuleDep(spec)
+		p.addModuleRequest(spec, false)
 		m := p.ensureModule()
 		m.Imports = append(m.Imports, ImportEntry{
 			Specifier: spec,
@@ -158,7 +197,7 @@ func (p *parser) parseImportDecl() error {
 	var entries []ImportEntry
 
 	// Optional default import: `import defaultName ...`
-	if p.cur.Kind == TokIdent {
+	if !isDeferred && p.cur.Kind == TokIdent {
 		localName := p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
@@ -194,10 +233,11 @@ func (p *parser) parseImportDecl() error {
 			return err
 		}
 		entries = append(entries, ImportEntry{
-			Kind:      ImportNamespace,
-			LocalName: localName,
+			Kind:       ImportNamespace,
+			LocalName:  localName,
+			IsDeferred: isDeferred,
 		})
-	} else if p.cur.Kind == TokLBrace {
+	} else if !isDeferred && p.cur.Kind == TokLBrace {
 		// Named imports: `{ a, b as c, type T }`
 		if err := p.advance(); err != nil {
 			return err
@@ -295,7 +335,7 @@ func (p *parser) parseImportDecl() error {
 		return err
 	}
 
-	p.addModuleDep(spec)
+	p.addModuleRequest(spec, isDeferred)
 	m := p.ensureModule()
 	for i := range entries {
 		entries[i].Specifier = spec

@@ -37,6 +37,8 @@ type moduleRecord struct {
 	exportBoxList     []uint32
 	nsObjOff          uint32
 	nsBoxOff          uint32
+	deferredNsObjOff  uint32
+	deferredNsBoxOff  uint32
 	metaObjOff        uint32
 	evalErr           error
 	evalErrVal        value.Value
@@ -93,6 +95,79 @@ func (vm *VM) findModuleNamespace(off uint32) *moduleRecord {
 		}
 	}
 	return nil
+}
+
+func (vm *VM) findModuleNamespaceEx(off uint32) (*moduleRecord, bool) {
+	if len(vm.modList) == 0 || off == arena.NullOffset {
+		return nil, false
+	}
+	for _, m := range vm.modList {
+		if m == nil {
+			continue
+		}
+		if m.nsObjOff == off {
+			return m, false
+		}
+		if m.deferredNsObjOff == off {
+			return m, true
+		}
+	}
+	return nil, false
+}
+
+func (vm *VM) ensureDeferredNamespaceObj(m *moduleRecord) (uint32, error) {
+	if m == nil {
+		return arena.NullOffset, nil
+	}
+	if m.deferredNsObjOff != arena.NullOffset {
+		return m.deferredNsObjOff, nil
+	}
+	dnsOff, err := vm.allocObject(arena.NullOffset)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	m.deferredNsObjOff = dnsOff
+	// Define non-writable, non-enumerable, non-configurable [Symbol.toStringTag] = "Deferred Module".
+	tagSym := vm.getWellKnown(wkSymToStringTag)
+	if tagSym != arena.NullOffset {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, tagSym, arena.NullOffset)
+		modTagAtom, err := vm.internString("Deferred Module")
+		if err != nil {
+			vm.pinOffs = vm.pinOffs[:po]
+			return arena.NullOffset, err
+		}
+		vm.pinOffs[po+1] = modTagAtom
+		tagSym = vm.pinOffs[po]
+		err = vm.objectDefineProp(m.deferredNsObjOff, tagSym, value.StringRef(vm.pinOffs[po+1]), arena.PropFlagLive)
+		vm.pinOffs = vm.pinOffs[:po]
+		if err != nil {
+			return arena.NullOffset, err
+		}
+	}
+	if err := vm.objectSetName(m.deferredNsObjOff, slotNonExtensible, value.Bool(true)); err != nil {
+		return arena.NullOffset, err
+	}
+	return m.deferredNsObjOff, nil
+}
+
+func (vm *VM) ensureDeferredNamespaceBox(m *moduleRecord) (uint32, error) {
+	if m == nil {
+		return arena.NullOffset, nil
+	}
+	if m.deferredNsBoxOff != arena.NullOffset {
+		return m.deferredNsBoxOff, nil
+	}
+	dnsOff, err := vm.ensureDeferredNamespaceObj(m)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	dnsBoxOff, err := vm.allocBoxCell(value.ObjectRef(dnsOff))
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	m.deferredNsBoxOff = dnsBoxOff
+	return dnsBoxOff, nil
 }
 
 func (vm *VM) setProtoBaseModuleID(protoBaseID uint32, id string) {
@@ -164,6 +239,8 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 		exportBoxIdx:      make(map[string]int),
 		nsObjOff:          arena.NullOffset,
 		nsBoxOff:          arena.NullOffset,
+		deferredNsObjOff:  arena.NullOffset,
+		deferredNsBoxOff:  arena.NullOffset,
 		metaObjOff:        arena.NullOffset,
 		evalErrVal:        value.Undefined(),
 		evalResult:        value.Undefined(),
@@ -397,7 +474,15 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 					continue
 				case compiler.ImportNamespace:
 					target := m.deps[imp.Specifier]
-					m.locals[imp.LocalSlot] = value.InternalRef(target.nsBoxOff)
+					if imp.IsDeferred {
+						dnsBoxOff, err := vm.ensureDeferredNamespaceBox(target)
+						if err != nil {
+							return err
+						}
+						m.locals[imp.LocalSlot] = value.InternalRef(dnsBoxOff)
+					} else {
+						m.locals[imp.LocalSlot] = value.InternalRef(target.nsBoxOff)
+					}
 				case compiler.ImportNamed:
 					target := m.deps[imp.Specifier]
 					boxOff, ok, err := vm.resolveExportBox(target, imp.ImportName, make(map[resolveKey]bool))
@@ -511,6 +596,14 @@ func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[r
 					}
 					if imp.Kind == compiler.ImportNamespace {
 						target := m.deps[imp.Specifier]
+						if imp.IsDeferred {
+							dnsBoxOff, err := vm.ensureDeferredNamespaceBox(target)
+							if err != nil {
+								return arena.NullOffset, false, err
+							}
+							m.addExportBox(exportName, dnsBoxOff)
+							return dnsBoxOff, true, nil
+						}
 						m.addExportBox(exportName, target.nsBoxOff)
 						return target.nsBoxOff, true, nil
 					}
@@ -951,7 +1044,26 @@ func (vm *VM) innerModuleEvaluation(m *moduleRecord, stack *[]*moduleRecord, ind
 	m.pendingAsyncDeps = 0
 	*stack = append(*stack, m)
 
-	for _, dep := range m.depOrder {
+	var evaluationList []*moduleRecord
+	if m.unit != nil && m.unit.Module != nil && len(m.unit.Module.Requests) > 0 {
+		seenEval := make(map[*moduleRecord]bool)
+		for _, req := range m.unit.Module.Requests {
+			dep := m.deps[req.Specifier]
+			if dep == nil {
+				continue
+			}
+			if req.IsDeferred {
+				vm.gatherAsynchronousTransitiveDependencies(dep, make(map[*moduleRecord]bool), &evaluationList, seenEval)
+			} else if !seenEval[dep] {
+				seenEval[dep] = true
+				evaluationList = append(evaluationList, dep)
+			}
+		}
+	} else {
+		evaluationList = m.depOrder
+	}
+
+	for _, dep := range evaluationList {
 		var err error
 		index, err = vm.innerModuleEvaluation(dep, stack, index)
 		if err != nil {
@@ -1037,6 +1149,8 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoID uint16, pr
 		exportBoxIdx:      make(map[string]int),
 		nsObjOff:          arena.NullOffset,
 		nsBoxOff:          arena.NullOffset,
+		deferredNsObjOff:  arena.NullOffset,
+		deferredNsBoxOff:  arena.NullOffset,
 		metaObjOff:        arena.NullOffset,
 		evalErrVal:        value.Undefined(),
 		evalResult:        value.Undefined(),
@@ -1157,5 +1271,617 @@ func (vm *VM) finishImportDynamic(pid int32, specStr, referrer string) error {
 		childPID:  pid,
 		moduleRef: mod,
 	})
+	return nil
+}
+
+func isModuleSCCEvaluated(m *moduleRecord) bool {
+	if m == nil {
+		return false
+	}
+	if m.cycleRoot != nil {
+		return m.cycleRoot.state == modStateEvaluated
+	}
+	return m.state == modStateEvaluated
+}
+
+func (vm *VM) gatherAsynchronousTransitiveDependencies(m *moduleRecord, seen map[*moduleRecord]bool, out *[]*moduleRecord, inOut map[*moduleRecord]bool) {
+	if m == nil || seen[m] {
+		return
+	}
+	seen[m] = true
+	if m.state == modStateEvaluating || isModuleSCCEvaluated(m) {
+		return
+	}
+	if m.hasTLA {
+		if !inOut[m] {
+			inOut[m] = true
+			*out = append(*out, m)
+		}
+		return
+	}
+	for _, dep := range m.depOrder {
+		vm.gatherAsynchronousTransitiveDependencies(dep, seen, out, inOut)
+	}
+}
+
+func readyForSyncExecution(m *moduleRecord, seen map[*moduleRecord]bool) bool {
+	if m == nil || seen[m] {
+		return true
+	}
+	seen[m] = true
+	if isModuleSCCEvaluated(m) {
+		return true
+	}
+	if m.state == modStateError || (m.cycleRoot != nil && m.cycleRoot.state == modStateError) {
+		return true
+	}
+	if m.state == modStateEvaluating || m.state == modStateEvaluatingAsync {
+		return false
+	}
+	if m.cycleRoot != nil && (m.cycleRoot.state == modStateEvaluating || m.cycleRoot.state == modStateEvaluatingAsync) {
+		return false
+	}
+	if m.hasTLA {
+		return false
+	}
+	for _, dep := range m.depOrder {
+		if !readyForSyncExecution(dep, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func (vm *VM) ensureDeferredNamespaceEvaluation(m *moduleRecord) error {
+	if m == nil {
+		return nil
+	}
+	if isModuleSCCEvaluated(m) {
+		return nil
+	}
+	if m.state == modStateError {
+		return m.savedEvalError()
+	}
+	if m.cycleRoot != nil && m.cycleRoot.state == modStateError {
+		return m.cycleRoot.savedEvalError()
+	}
+	if !readyForSyncExecution(m, make(map[*moduleRecord]bool)) {
+		return vm.throwNewError("TypeError", fmt.Sprintf("Cannot synchronously evaluate module %q", m.id))
+	}
+	var stack []*moduleRecord
+	_, evalErr := vm.innerModuleEvaluation(m, &stack, 0)
+	if evalErr != nil {
+		for _, rec := range stack {
+			vm.recordModuleEvalError(rec, evalErr)
+			rec.cycleRoot = m
+			rec.locals = nil
+		}
+		if m.state != modStateError {
+			vm.recordModuleEvalError(m, evalErr)
+		}
+		return evalErr
+	}
+	if m.topLevelPromiseID >= 0 && !m.asyncEval {
+		vm.fulfillPromise(m.topLevelPromiseID, m.evalResult)
+	}
+	return nil
+}
+
+// opImportDefer executes `import.defer(specifier)` and returns a Promise resolving
+// to the target module's deferred namespace object after evaluating any transitive
+// top-level-await dependencies.
+func (vm *VM) opImportDefer(specVal value.Value, referrer string) (value.Value, error) {
+	uSpec := vm.pinVal(&specVal)
+	defer uSpec()
+
+	pid, pVal, err := vm.newPromise()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uP := vm.pinVal(&pVal)
+	defer uP()
+
+	rejectErr := func(e error) (value.Value, error) {
+		reason, err2 := vm.errorToJSValue(e)
+		if err2 != nil {
+			return value.Undefined(), err2
+		}
+		vm.rejectPromise(pid, reason)
+		return pVal, nil
+	}
+
+	specStr, err := vm.toStringVal(specVal)
+	if err != nil {
+		return rejectErr(err)
+	}
+	if vm.moduleResolver == nil {
+		errVal, err2 := vm.newErrorObject("TypeError", "ES dynamic import.defer() requires a host-injected ModuleResolver")
+		if err2 != nil {
+			return value.Undefined(), err2
+		}
+		vm.rejectPromise(pid, errVal)
+		return pVal, nil
+	}
+
+	cbOff, err := vm.registerNative("", func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		return value.Undefined(), vm.finishImportDefer(pid, specStr, referrer)
+	})
+	if err != nil {
+		return value.Undefined(), err
+	}
+	vm.enqueueMicrotask(microtask{
+		kind:  mtReaction,
+		state: promiseFulfilled,
+		reaction: promiseReaction{
+			kind:        reactThen,
+			childPID:    -1,
+			onFulfilled: value.ObjectRef(cbOff),
+		},
+	})
+	return pVal, nil
+}
+
+func (vm *VM) finishImportDefer(pid int32, specStr, referrer string) error {
+	rejectErr := func(e error) error {
+		if isFatalVMError(e) {
+			return e
+		}
+		reason, err2 := vm.errorToJSValue(e)
+		if err2 != nil {
+			return err2
+		}
+		vm.rejectPromise(pid, reason)
+		return nil
+	}
+
+	mod, err := vm.loadModuleGraph(specStr, referrer)
+	if err != nil {
+		return rejectErr(err)
+	}
+	if err := vm.instantiateModuleGraph(mod); err != nil {
+		return rejectErr(err)
+	}
+	dnsOff, err := vm.ensureDeferredNamespaceObj(mod)
+	if err != nil {
+		return err
+	}
+
+	var asyncDeps []*moduleRecord
+	vm.gatherAsynchronousTransitiveDependencies(mod, make(map[*moduleRecord]bool), &asyncDeps, make(map[*moduleRecord]bool))
+	if len(asyncDeps) == 0 {
+		vm.fulfillPromise(pid, value.ObjectRef(dnsOff))
+		return nil
+	}
+
+	allPID, _, err := vm.newPromise()
+	if err != nil {
+		return err
+	}
+	arrOff, err := vm.allocArray(uint32(len(asyncDeps)))
+	if err != nil {
+		return err
+	}
+	uArr := vm.pinOff(&arrOff)
+	defer uArr()
+
+	comb := &promiseCombinator{
+		targetPID:     allPID,
+		resultsArrOff: arrOff,
+		remaining:     len(asyncDeps),
+	}
+	for i, dep := range asyncDeps {
+		depEvalPID, err := vm.evaluateModuleAsync(dep)
+		if err != nil {
+			return rejectErr(err)
+		}
+		vm.attachReaction(depEvalPID, promiseReaction{
+			kind:          reactAll,
+			combinator:    comb,
+			combinatorIdx: uint32(i),
+		})
+	}
+
+	onFulOff, err := vm.registerNative("", func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		dOff, err := vm.ensureDeferredNamespaceObj(mod)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		vm.fulfillPromise(pid, value.ObjectRef(dOff))
+		return value.Undefined(), nil
+	})
+	if err != nil {
+		return err
+	}
+	uFul := vm.pinOff(&onFulOff)
+	defer uFul()
+	onRejOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		reason := value.Undefined()
+		if len(args) > 0 {
+			reason = args[0]
+		}
+		vm.rejectPromise(pid, reason)
+		return value.Undefined(), nil
+	})
+	if err != nil {
+		return err
+	}
+	uRej := vm.pinOff(&onRejOff)
+	defer uRej()
+
+	vm.attachReaction(allPID, promiseReaction{
+		kind:        reactThen,
+		childPID:    -1,
+		onFulfilled: value.ObjectRef(onFulOff),
+		onRejected:  value.ObjectRef(onRejOff),
+	})
+	return nil
+}
+
+// ---- Module Namespace Exotic Object & Global Lex Helpers ----
+
+func (m *moduleRecord) sortedExportNames() []string {
+	if len(m.exportBoxes) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(m.exportBoxes))
+	for k := range m.exportBoxes {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (vm *VM) isSymbolLikeNamespaceKey(isDeferred bool, keyAtom uint32) bool {
+	ck := vm.arena.CellKindOf(keyAtom)
+	if ck == arena.KindSymbol {
+		return true
+	}
+	return isDeferred && ck == arena.KindString && vm.arena.ReadString(keyAtom) == "then"
+}
+
+func (vm *VM) moduleNsObjOff(m *moduleRecord, isDeferred bool) uint32 {
+	if isDeferred {
+		return m.deferredNsObjOff
+	}
+	return m.nsObjOff
+}
+
+func (vm *VM) moduleNsTagString(isDeferred bool) string {
+	if isDeferred {
+		return "Deferred Module"
+	}
+	return "Module"
+}
+
+func (vm *VM) moduleNsGet(m *moduleRecord, isDeferred bool, keyAtom uint32, receiver value.Value) (value.Value, error) {
+	if vm.isSymbolLikeNamespaceKey(isDeferred, keyAtom) {
+		nsOff := vm.moduleNsObjOff(m, isDeferred)
+		if nsOff != arena.NullOffset {
+			if v, fl, ok := vm.arena.ObjectGetEntry(nsOff, keyAtom); ok {
+				return vm.resolvePropEntry(receiver, v, fl)
+			}
+		}
+		return value.Undefined(), nil
+	}
+	if isDeferred {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, keyAtom)
+		err := vm.ensureDeferredNamespaceEvaluation(m)
+		keyAtom = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
+		if err != nil {
+			return value.Undefined(), err
+		}
+	}
+	name := vm.toStringNoAlloc(value.StringRef(keyAtom))
+	boxOff, ok := m.exportBoxes[name]
+	if !ok {
+		return value.Undefined(), nil
+	}
+	v := vm.arena.BoxGet(boxOff)
+	if v.IsTDZ() {
+		return value.Undefined(), vm.throwNewError("ReferenceError", fmt.Sprintf("Cannot access '%s' before initialization", name))
+	}
+	return v, nil
+}
+
+func (vm *VM) moduleNsHasProperty(m *moduleRecord, isDeferred bool, keyAtom uint32) (bool, error) {
+	if vm.isSymbolLikeNamespaceKey(isDeferred, keyAtom) {
+		nsOff := vm.moduleNsObjOff(m, isDeferred)
+		if nsOff == arena.NullOffset {
+			return false, nil
+		}
+		return vm.arena.ObjectHas(nsOff, keyAtom), nil
+	}
+	if isDeferred {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, keyAtom)
+		err := vm.ensureDeferredNamespaceEvaluation(m)
+		keyAtom = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
+		if err != nil {
+			return false, err
+		}
+	}
+	name := vm.toStringNoAlloc(value.StringRef(keyAtom))
+	_, ok := m.exportBoxes[name]
+	return ok, nil
+}
+
+func (vm *VM) moduleNsGetOwnPropertyDescriptor(m *moduleRecord, isDeferred bool, keyAtom uint32) (value.Value, error) {
+	if vm.isSymbolLikeNamespaceKey(isDeferred, keyAtom) {
+		tagSym := vm.getWellKnown(wkSymToStringTag)
+		if tagSym != arena.NullOffset && keyAtom == tagSym {
+			tagAtom, err := vm.internString(vm.moduleNsTagString(isDeferred))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uTag := vm.pinOff(&tagAtom)
+			defer uTag()
+			descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uD := vm.pinOff(&descOff)
+			defer uD()
+			if err := vm.objectSetName(descOff, "value", value.StringRef(tagAtom)); err != nil {
+				return value.Undefined(), err
+			}
+			if err := vm.objectSetName(descOff, "writable", value.Bool(false)); err != nil {
+				return value.Undefined(), err
+			}
+			if err := vm.objectSetName(descOff, "enumerable", value.Bool(false)); err != nil {
+				return value.Undefined(), err
+			}
+			if err := vm.objectSetName(descOff, "configurable", value.Bool(false)); err != nil {
+				return value.Undefined(), err
+			}
+			return value.ObjectRef(descOff), nil
+		}
+		return value.Undefined(), nil
+	}
+	if isDeferred {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, keyAtom)
+		err := vm.ensureDeferredNamespaceEvaluation(m)
+		keyAtom = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
+		if err != nil {
+			return value.Undefined(), err
+		}
+	}
+	name := vm.toStringNoAlloc(value.StringRef(keyAtom))
+	boxOff, ok := m.exportBoxes[name]
+	if !ok {
+		return value.Undefined(), nil
+	}
+	val := vm.arena.BoxGet(boxOff)
+	if val.IsTDZ() {
+		return value.Undefined(), vm.throwNewError("ReferenceError", "Cannot access '"+name+"' before initialization")
+	}
+	uV := vm.pinVal(&val)
+	defer uV()
+	descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uD := vm.pinOff(&descOff)
+	defer uD()
+	if err := vm.objectSetName(descOff, "value", val); err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(descOff, "writable", value.Bool(true)); err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(descOff, "enumerable", value.Bool(true)); err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(descOff, "configurable", value.Bool(false)); err != nil {
+		return value.Undefined(), err
+	}
+	return value.ObjectRef(descOff), nil
+}
+
+func (vm *VM) moduleNsOwnKeys(m *moduleRecord, isDeferred bool) ([]value.Value, error) {
+	if isDeferred {
+		if err := vm.ensureDeferredNamespaceEvaluation(m); err != nil {
+			return nil, err
+		}
+	}
+	names := m.sortedExportNames()
+	tagSym := vm.getWellKnown(wkSymToStringTag)
+	extra := 0
+	if tagSym != arena.NullOffset {
+		extra = 1
+	}
+	out := make([]value.Value, 0, len(names)+extra)
+	savedPins := len(vm.pinnedVals)
+	defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+	for _, name := range names {
+		sOff, err := vm.internString(name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, value.StringRef(sOff))
+		vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
+	}
+	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
+		out = append(out, value.SymbolRef(tagSym))
+	}
+	return out, nil
+}
+
+func (vm *VM) moduleNsOwnPropNames(m *moduleRecord, isDeferred bool) ([]string, error) {
+	if isDeferred {
+		if err := vm.ensureDeferredNamespaceEvaluation(m); err != nil {
+			return nil, err
+		}
+	}
+	return m.sortedExportNames(), nil
+}
+
+func (vm *VM) moduleNsOwnStringKeysChecked(m *moduleRecord, isDeferred bool) ([]string, error) {
+	if isDeferred {
+		if err := vm.ensureDeferredNamespaceEvaluation(m); err != nil {
+			return nil, err
+		}
+	}
+	names := m.sortedExportNames()
+	for _, name := range names {
+		if boxOff, ok := m.exportBoxes[name]; ok && vm.arena.BoxGet(boxOff).IsTDZ() {
+			return nil, vm.throwNewError("ReferenceError", fmt.Sprintf("Cannot access '%s' before initialization", name))
+		}
+	}
+	return names, nil
+}
+
+func (vm *VM) moduleNsSetProperty(_ *moduleRecord, _ bool, _ uint32, _ value.Value) (bool, error) {
+	return false, nil
+}
+
+func (vm *VM) moduleNsDeleteProperty(m *moduleRecord, isDeferred bool, keyAtom uint32) (bool, error) {
+	if vm.isSymbolLikeNamespaceKey(isDeferred, keyAtom) {
+		nsOff := vm.moduleNsObjOff(m, isDeferred)
+		if nsOff != arena.NullOffset && vm.arena.ObjectHas(nsOff, keyAtom) {
+			return false, nil
+		}
+		return true, nil
+	}
+	if isDeferred {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, keyAtom)
+		err := vm.ensureDeferredNamespaceEvaluation(m)
+		keyAtom = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
+		if err != nil {
+			return false, err
+		}
+	}
+	name := vm.toStringNoAlloc(value.StringRef(keyAtom))
+	if _, ok := m.exportBoxes[name]; ok {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (vm *VM) moduleNsDefineOwnProperty(
+	m *moduleRecord,
+	isDeferred bool,
+	keyAtom uint32,
+	hasGet, hasSet, hasVal, hasWrit, hasEnum, hasConf bool,
+	valField value.Value,
+	writBool, enumBool, confBool bool,
+) (bool, error) {
+	isAccessorDesc := hasGet || hasSet
+	if vm.isSymbolLikeNamespaceKey(isDeferred, keyAtom) {
+		tagSym := vm.getWellKnown(wkSymToStringTag)
+		if tagSym == arena.NullOffset || keyAtom != tagSym {
+			return false, nil
+		}
+		if isAccessorDesc || (hasConf && confBool) || (hasEnum && enumBool) || (hasWrit && writBool) {
+			return false, nil
+		}
+		if hasVal {
+			pv := len(vm.pinVals)
+			vm.pinVals = append(vm.pinVals, valField)
+			tagAtom, err := vm.internString(vm.moduleNsTagString(isDeferred))
+			valField = vm.pinVals[pv]
+			vm.pinVals = vm.pinVals[:pv]
+			if err != nil {
+				return false, err
+			}
+			if !vm.sameValue(valField, value.StringRef(tagAtom)) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if isDeferred {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, keyAtom)
+		vm.pinVals = append(vm.pinVals, valField)
+		err := vm.ensureDeferredNamespaceEvaluation(m)
+		keyAtom = vm.pinOffs[po]
+		valField = vm.pinVals[pv]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
+		if err != nil {
+			return false, err
+		}
+	}
+	name := vm.toStringNoAlloc(value.StringRef(keyAtom))
+	boxOff, ok := m.exportBoxes[name]
+	if !ok {
+		return false, nil
+	}
+	curVal := vm.arena.BoxGet(boxOff)
+	if curVal.IsTDZ() {
+		return false, vm.throwNewError("ReferenceError", "Cannot access '"+name+"' before initialization")
+	}
+	if isAccessorDesc || (hasConf && confBool) || (hasEnum && !enumBool) || (hasWrit && !writBool) {
+		return false, nil
+	}
+	if hasVal && !vm.sameValue(valField, curVal) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (vm *VM) moduleNsSetIntegrityLevel(m *moduleRecord, isDeferred bool, freeze bool) error {
+	if isDeferred {
+		if err := vm.ensureDeferredNamespaceEvaluation(m); err != nil {
+			return err
+		}
+	}
+	if !freeze {
+		return nil
+	}
+	names := m.sortedExportNames()
+	if len(names) == 0 {
+		return nil
+	}
+	first := names[0]
+	if vm.arena.BoxGet(m.exportBoxes[first]).IsTDZ() {
+		return vm.throwNewError("ReferenceError", fmt.Sprintf("Cannot access '%s' before initialization", first))
+	}
+	return vm.throwNewError("TypeError", "Cannot freeze module namespace object")
+}
+
+func (vm *VM) moduleNsTestIntegrityLevel(m *moduleRecord, isDeferred bool, freeze bool) (bool, error) {
+	if isDeferred {
+		if err := vm.ensureDeferredNamespaceEvaluation(m); err != nil {
+			return false, err
+		}
+	}
+	names := m.sortedExportNames()
+	for _, name := range names {
+		if vm.arena.BoxGet(m.exportBoxes[name]).IsTDZ() {
+			return false, vm.throwNewError("ReferenceError", fmt.Sprintf("Cannot access '%s' before initialization", name))
+		}
+		if freeze {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (vm *VM) checkGlobalLexDecls(names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
+	if globalOff == arena.NullOffset {
+		return nil
+	}
+	for _, name := range names {
+		nameOff, ok := vm.findKeyAtom(name)
+		if !ok {
+			continue
+		}
+		if _, fl, hasOwn := vm.arena.ObjectGetEntry(globalOff, nameOff); hasOwn && (fl&arena.PropFlagConfigurable) == 0 {
+			return vm.throwNewError("SyntaxError", fmt.Sprintf("Identifier '%s' has already been declared", name))
+		}
+	}
 	return nil
 }

@@ -21,6 +21,22 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 	}
 	uKey := vm.pinOff(&keyAtom)
 	defer uKey()
+	if len(vm.modList) > 0 && vm.arena.CellKindOf(obj.RefOffset()) == arena.KindObject {
+		if mod, isDeferred := vm.findModuleNamespaceEx(obj.RefOffset()); mod != nil {
+			ok, err := vm.moduleNsDefineOwnProperty(
+				mod, isDeferred, keyAtom,
+				false, false, true, true, true, true,
+				val, (flBits&2) != 0, (flBits&1) != 0, (flBits&4) != 0,
+			)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s on module namespace object", vm.keyAtomLabel(keyAtom)))
+			}
+			return nil
+		}
+	}
 	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
 		_ = curVal
 		if (curFl & arena.PropFlagConfigurable) == 0 {
@@ -410,6 +426,23 @@ func (vm *VM) execSuperSetFromProto(superProto uint32, recv value.Value, keyAtom
 			if (pFl & arena.PropFlagWritable) == 0 {
 				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot assign to read only property '%s'", vm.keyAtomLabel(keyAtom)))
 			}
+	}
+	if recv.IsObject() {
+		if mod, isDeferred := vm.findModuleNamespaceEx(recv.RefOffset()); mod != nil {
+			desc, err := vm.moduleNsGetOwnPropertyDescriptor(mod, isDeferred, keyAtom)
+			if err != nil {
+				return err
+			}
+			_ = desc
+			ok, err := vm.moduleNsDefineOwnProperty(mod, isDeferred, keyAtom, false, false, true, false, false, false, val, false, false, false)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot assign to read only property '%s' of module namespace", vm.keyAtomLabel(keyAtom)))
+			}
+			return nil
+		}
 	}
 	return vm.setPropertyAtom(recv, keyAtom, val)
 }

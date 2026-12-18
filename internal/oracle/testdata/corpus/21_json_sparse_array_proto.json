@@ -1,0 +1,14 @@
+{
+  "id": "21_json_sparse_array_proto",
+  "category": "objects",
+  "description": "JSON.stringify on sparse arrays respects custom prototype indexed properties and Array.prototype mutations",
+  "mode": "js",
+  "source": "(() => {\n  const a = [, 2, , 4];\n  Object.setPrototypeOf(a, { 0: \"p0\", 2: \"p2\" });\n  const s1 = JSON.stringify(a);\n  const b = [, 10];\n  Array.prototype.push(\"arrP0\");\n  const s2 = JSON.stringify(b);\n  Array.prototype.pop();\n  return { s1, s2 };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "s1": "[\"p0\",2,\"p2\",4]",
+      "s2": "[\"arrP0\",10]"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "id": "20_json_stringify_reentrant_replacer",
+  "category": "stdlib",
+  "description": "JSON.stringify with primitive root, replacer returning toJSON/boxed primitives, and re-entrant JSON.stringify",
+  "mode": "js",
+  "source": "(() => {\n  const r1 = JSON.stringify(42, (k, v) => {\n    if (k === \"\") {\n      return [\n        { toJSON() { return { ok: 1 }; } },\n        { toJSON() { return JSON.stringify(9, (ik, iv) => ik === \"\" ? new Number(7) : iv); } },\n        new String(\"abc\"),\n        new Boolean(false)\n      ];\n    }\n    return v;\n  });\n  const r2 = JSON.stringify({ x: 1 }, (k, v) => {\n    if (k === \"x\") return new Number(99);\n    return v;\n  });\n  return { r1, r2 };\n})()",
+  "expect": {
+    "kind": "value",
+    "value": {
+      "r1": "[{\"ok\":1},\"7\",\"abc\",false]",
+      "r2": "{\"x\":99}"
+    }
+  }
+}
