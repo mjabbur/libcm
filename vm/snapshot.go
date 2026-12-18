@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"regexp"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -134,10 +133,45 @@ type SnapshotState struct {
 // ABI: bytecode ISA/opcode table + compiler version tag, compile mode, stdlib
 // native identities/count, and pre-bound prelude proto bytecode layouts.
 func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProtoCount uint32) [32]byte {
+	isa := compiler.BytecodeABIDigest()
+
+	limit := int(vm.stdlibNativeCount)
+	if limit > len(vm.natives) {
+		limit = len(vm.natives)
+	}
+	pCount := int(preludeProtoCount)
+	if pCount > len(vm.protos) {
+		pCount = len(vm.protos)
+	}
+
+	if pCount == 0 {
+		total := len(isa) + 1 + 4 + 4
+		for i := 0; i < limit; i++ {
+			total += 5 + len(vm.natives[i].name)
+		}
+		if total <= 1024 {
+			var buf [1024]byte
+			pos := copy(buf[:], isa[:])
+			buf[pos] = byte(scriptMode)
+			pos++
+			binary.LittleEndian.PutUint32(buf[pos:pos+4], vm.stdlibNativeCount)
+			pos += 4
+			for i := 0; i < limit; i++ {
+				ne := vm.natives[i]
+				buf[pos] = byte(ne.kind)
+				binary.LittleEndian.PutUint32(buf[pos+1:pos+5], uint32(len(ne.name)))
+				pos += 5
+				pos += copy(buf[pos:], ne.name)
+			}
+			binary.LittleEndian.PutUint32(buf[pos:pos+4], 0)
+			pos += 4
+			return sha256.Sum256(buf[:pos])
+		}
+	}
+
 	h := sha256.New()
 	var buf [8]byte
 
-	isa := compiler.BytecodeABIDigest()
 	h.Write(isa[:])
 
 	buf[0] = byte(scriptMode)
@@ -145,10 +179,6 @@ func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProt
 
 	binary.LittleEndian.PutUint32(buf[0:4], vm.stdlibNativeCount)
 	h.Write(buf[:4])
-	limit := int(vm.stdlibNativeCount)
-	if limit > len(vm.natives) {
-		limit = len(vm.natives)
-	}
 	for i := 0; i < limit; i++ {
 		ne := vm.natives[i]
 		buf[0] = byte(ne.kind)
@@ -157,10 +187,6 @@ func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProt
 		h.Write([]byte(ne.name))
 	}
 
-	pCount := int(preludeProtoCount)
-	if pCount > len(vm.protos) {
-		pCount = len(vm.protos)
-	}
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(pCount))
 	h.Write(buf[:4])
 	for i := 0; i < pCount; i++ {
@@ -198,17 +224,17 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 
 	// Capture registered host functions (everything after stdlib natives).
 	hostCount := len(vm.natives) - int(vm.stdlibNativeCount)
-	if hostCount < 0 {
-		hostCount = 0
-	}
-	hostFuncs := make([]HostFuncSnapshot, 0, hostCount)
-	for i := int(vm.stdlibNativeCount); i < len(vm.natives); i++ {
-		ne := vm.natives[i]
-		hostFuncs = append(hostFuncs, HostFuncSnapshot{
-			NativeID: int32(i),
-			Kind:     ne.kind,
-			Name:     ne.name,
-		})
+	var hostFuncs []HostFuncSnapshot
+	if hostCount > 0 {
+		hostFuncs = make([]HostFuncSnapshot, 0, hostCount)
+		for i := int(vm.stdlibNativeCount); i < len(vm.natives); i++ {
+			ne := vm.natives[i]
+			hostFuncs = append(hostFuncs, HostFuncSnapshot{
+				NativeID: int32(i),
+				Kind:     ne.kind,
+				Name:     ne.name,
+			})
+		}
 	}
 
 	// Capture hot atom offsets in fixed order.
@@ -219,8 +245,11 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 
 	// Capture promises and deduplicate shared *promiseCombinator pointers deterministically.
 	var combinators []CombinatorSnapshot
-	combIndex := make(map[*promiseCombinator]int32)
-	promises := make([]PromiseSnapshot, len(vm.promises))
+	var combIndex map[*promiseCombinator]int32
+	var promises []PromiseSnapshot
+	if len(vm.promises) > 0 {
+		promises = make([]PromiseSnapshot, len(vm.promises))
+	}
 	for i, pr := range vm.promises {
 		if pr == nil {
 			continue
@@ -243,6 +272,9 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 			appendReaction := func(r promiseReaction) {
 				combRef := int32(-1)
 				if r.combinator != nil {
+					if combIndex == nil {
+						combIndex = make(map[*promiseCombinator]int32, 4)
+					}
 					idx, exists := combIndex[r.combinator]
 					if !exists {
 						idx = int32(len(combinators))
@@ -278,7 +310,10 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 	}
 
 	// Capture suspended frames.
-	suspended := make([]SuspendedFrameSnapshot, len(vm.suspended))
+	var suspended []SuspendedFrameSnapshot
+	if len(vm.suspended) > 0 {
+		suspended = make([]SuspendedFrameSnapshot, len(vm.suspended))
+	}
 	for i, sf := range vm.suspended {
 		if sf == nil {
 			continue
@@ -337,7 +372,10 @@ func (vm *VM) ExportIdleState() (*SnapshotState, error) {
 	}
 
 	// Capture pending async host calls.
-	pendingCalls := make([]PendingHostCallSnapshot, len(vm.pendingHostCalls))
+	var pendingCalls []PendingHostCallSnapshot
+	if len(vm.pendingHostCalls) > 0 {
+		pendingCalls = make([]PendingHostCallSnapshot, len(vm.pendingHostCalls))
+	}
 	for i, c := range vm.pendingHostCalls {
 		var argsCopy []value.Value
 		if len(c.Args) > 0 {
@@ -438,39 +476,80 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		return fmt.Errorf("%w: total proto count %d != snapshot proto count %d",
 			libcm.ErrSnapshotMismatch, len(vm.protos)+len(rebuiltProtos), state.ProtoCount)
 	}
-	allProtos := make([]*compiler.FuncProto, 0, len(vm.protos)+len(rebuiltProtos))
-	allProtos = append(allProtos, vm.protos...)
-	allProtos = append(allProtos, rebuiltProtos...)
+	var allProtos []*compiler.FuncProto
+	if len(vm.protos) == 0 {
+		allProtos = rebuiltProtos
+	} else {
+		allProtos = make([]*compiler.FuncProto, 0, len(vm.protos)+len(rebuiltProtos))
+		allProtos = append(allProtos, vm.protos...)
+		allProtos = append(allProtos, rebuiltProtos...)
+	}
 
 	// 4. Match & remap host functions by (name, kind) into their exact snapshot NativeID slots.
-	type hostKey struct {
-		name string
-		kind NativeKind
-	}
-	available := make(map[hostKey][]nativeEntry)
-	for i := int(vm.stdlibNativeCount); i < len(vm.natives); i++ {
-		ne := vm.natives[i]
-		k := hostKey{name: ne.name, kind: ne.kind}
-		available[k] = append(available[k], ne)
-	}
-	newNatives := make([]nativeEntry, int(vm.stdlibNativeCount), int(vm.stdlibNativeCount)+len(state.HostFuncs))
-	copy(newNatives, vm.natives[:vm.stdlibNativeCount])
-	for _, hf := range state.HostFuncs {
-		if hf.Kind != NativeHostSync && hf.Kind != NativeHostAsync {
-			return fmt.Errorf("%w: invalid host function kind %d for %q", libcm.ErrSnapshotCorrupt, hf.Kind, hf.Name)
+	var newNatives []nativeEntry
+	availHost := len(vm.natives) - int(vm.stdlibNativeCount)
+	if len(state.HostFuncs) == 0 && availHost == 0 {
+		newNatives = vm.natives
+	} else if len(state.HostFuncs) <= 16 && availHost <= 16 {
+		newNatives = make([]nativeEntry, int(vm.stdlibNativeCount), int(vm.stdlibNativeCount)+len(state.HostFuncs))
+		copy(newNatives, vm.natives[:vm.stdlibNativeCount])
+		var consumed [16]bool
+		base := int(vm.stdlibNativeCount)
+		for _, hf := range state.HostFuncs {
+			if hf.Kind != NativeHostSync && hf.Kind != NativeHostAsync {
+				return fmt.Errorf("%w: invalid host function kind %d for %q", libcm.ErrSnapshotCorrupt, hf.Kind, hf.Name)
+			}
+			if hf.NativeID != int32(len(newNatives)) {
+				return fmt.Errorf("%w: non-contiguous host native ID %d (expected %d)",
+					libcm.ErrSnapshotCorrupt, hf.NativeID, len(newNatives))
+			}
+			matchedIdx := -1
+			for i := 0; i < availHost; i++ {
+				if consumed[i] {
+					continue
+				}
+				ne := vm.natives[base+i]
+				if ne.kind == hf.Kind && ne.name == hf.Name {
+					matchedIdx = i
+					break
+				}
+			}
+			if matchedIdx < 0 {
+				return fmt.Errorf("%w: missing host function %q (kind=%d)", libcm.ErrSnapshotMismatch, hf.Name, hf.Kind)
+			}
+			consumed[matchedIdx] = true
+			newNatives = append(newNatives, vm.natives[base+matchedIdx])
 		}
-		if hf.NativeID != int32(len(newNatives)) {
-			return fmt.Errorf("%w: non-contiguous host native ID %d (expected %d)",
-				libcm.ErrSnapshotCorrupt, hf.NativeID, len(newNatives))
+	} else {
+		type hostKey struct {
+			name string
+			kind NativeKind
 		}
-		k := hostKey{name: hf.Name, kind: hf.Kind}
-		queue := available[k]
-		if len(queue) == 0 {
-			return fmt.Errorf("%w: missing host function %q (kind=%d)", libcm.ErrSnapshotMismatch, hf.Name, hf.Kind)
+		available := make(map[hostKey][]nativeEntry)
+		for i := int(vm.stdlibNativeCount); i < len(vm.natives); i++ {
+			ne := vm.natives[i]
+			k := hostKey{name: ne.name, kind: ne.kind}
+			available[k] = append(available[k], ne)
 		}
-		matched := queue[0]
-		available[k] = queue[1:]
-		newNatives = append(newNatives, matched)
+		newNatives = make([]nativeEntry, int(vm.stdlibNativeCount), int(vm.stdlibNativeCount)+len(state.HostFuncs))
+		copy(newNatives, vm.natives[:vm.stdlibNativeCount])
+		for _, hf := range state.HostFuncs {
+			if hf.Kind != NativeHostSync && hf.Kind != NativeHostAsync {
+				return fmt.Errorf("%w: invalid host function kind %d for %q", libcm.ErrSnapshotCorrupt, hf.Kind, hf.Name)
+			}
+			if hf.NativeID != int32(len(newNatives)) {
+				return fmt.Errorf("%w: non-contiguous host native ID %d (expected %d)",
+					libcm.ErrSnapshotCorrupt, hf.NativeID, len(newNatives))
+			}
+			k := hostKey{name: hf.Name, kind: hf.Kind}
+			queue := available[k]
+			if len(queue) == 0 {
+				return fmt.Errorf("%w: missing host function %q (kind=%d)", libcm.ErrSnapshotMismatch, hf.Name, hf.Kind)
+			}
+			matched := queue[0]
+			available[k] = queue[1:]
+			newNatives = append(newNatives, matched)
+		}
 	}
 
 	// 5. Restore & structurally validate arena, then apply caller memory limit if configured.
@@ -491,9 +570,50 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		}
 	}
 
-	cellStarts := newArena.ValidCellStarts()
+	usedBytes := newArena.UsedBytes()
+	validBits := make([]uint64, (int(usedBytes>>3)+63)>>6)
+	bufMaxLenAtom := arena.NullOffset
+	bufImmutableAtom := arena.NullOffset
+	for off := uint32(0); off < usedBytes; {
+		sz := newArena.CellSizeOf(off)
+		if sz < arena.CellHeaderSize || (sz&7) != 0 || sz > usedBytes-off {
+			return fmt.Errorf("%w: invalid arena cell size %d at %d", libcm.ErrSnapshotCorrupt, sz, off)
+		}
+		validBits[off>>9] |= uint64(1) << ((off >> 3) & 63)
+		if newArena.CellKindOf(off) == arena.KindString {
+			sl := newArena.StringLen(off)
+			if sl == uint32(len(slotBufMaxLen)) || sl == uint32(len(slotBufImmutable)) {
+				if b, ok := newArena.StringFirstByte(off); ok && b == 0 {
+					s := newArena.ReadString(off)
+					if s == slotBufMaxLen {
+						bufMaxLenAtom = off
+					} else if s == slotBufImmutable {
+						bufImmutableAtom = off
+					}
+				}
+			}
+		}
+		off += sz
+	}
+
 	validCell := func(off uint32, expectedKind arena.CellKind) bool {
-		return newArena.IsValidCellStart(cellStarts, off, expectedKind)
+		if expectedKind != arena.KindRoots && off == arena.NullOffset {
+			return false
+		}
+		if (off&7) != 0 || usedBytes < arena.CellHeaderSize || off > usedBytes-arena.CellHeaderSize {
+			return false
+		}
+		if (validBits[off>>9] & (uint64(1) << ((off >> 3) & 63))) == 0 {
+			return false
+		}
+		k := newArena.CellKindOf(off)
+		if k == arena.KindInvalid || k > arena.KindProxy {
+			return false
+		}
+		if expectedKind != arena.KindInvalid && k != expectedKind {
+			return false
+		}
+		return true
 	}
 	validValRef := func(v value.Value) bool {
 		if !v.IsRef() {
@@ -535,33 +655,13 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		return false
 	}
 
-	// 5b. Validate every KindFuncTemplate cell in the arena references a valid proto and handles.
-	for off := uint32(0); off < newArena.UsedBytes(); {
-		sz := newArena.CellSizeOf(off)
-		if newArena.CellKindOf(off) == arena.KindFuncTemplate {
-			pid := newArena.CellFlagsOf(off)
-			if int(pid) >= len(allProtos) {
-				return fmt.Errorf("%w: FuncTemplate at %d protoID %d out of range (%d)",
-					libcm.ErrSnapshotCorrupt, off, pid, len(allProtos))
-			}
-			nameAtom, bytecode, constsOff, linesOff := newArena.FuncTemplateHandles(off)
-			if (nameAtom != arena.NullOffset && !validCell(nameAtom, arena.KindString)) ||
-				(bytecode != arena.NullOffset && !validCell(bytecode, arena.KindByteArray)) ||
-				(constsOff != arena.NullOffset && !validCell(constsOff, arena.KindValueArray)) ||
-				(linesOff != arena.NullOffset && !validCell(linesOff, arena.KindValueArray) && !validCell(linesOff, arena.KindByteArray)) {
-				return fmt.Errorf("%w: FuncTemplate at %d has invalid handle", libcm.ErrSnapshotCorrupt, off)
-			}
-		}
-		off += sz
-	}
-
 	// 6. Validate hot atom offsets point to expected KindString cells and LastResult is a valid ref.
 	for i, off := range state.HotAtoms {
 		if !validCell(off, arena.KindString) || newArena.ReadString(off) != hotAtomNames[i] {
 			return fmt.Errorf("%w: invalid hotAtom[%d] offset %d", libcm.ErrSnapshotCorrupt, i, off)
 		}
 	}
-	if err := validateRestoredObjects(newArena, state.HotAtoms, validCell); err != nil {
+	if err := validateRestoredObjects(newArena, usedBytes, state.HotAtoms, bufMaxLenAtom, bufImmutableAtom, allProtos, validCell); err != nil {
 		return err
 	}
 	if !validValRef(state.LastResult) {
@@ -613,7 +713,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				pr.reactions = make([]promiseReaction, len(ps.Reactions)-1)
 			}
 			for j, rs := range ps.Reactions {
-				if rs.Kind > uint8(reactAsyncGenYield) {
+				if rs.Kind > uint8(reactFromAsync) {
 					return fmt.Errorf("%w: promise[%d].reaction[%d] invalid kind %d", libcm.ErrSnapshotCorrupt, i, j, rs.Kind)
 				}
 				if !validValRef(rs.OnFulfilled) || !validValRef(rs.OnRejected) || !validValRef(rs.OnFinally) {
@@ -651,6 +751,11 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 					if rs.ChildPID >= 0 && (int(rs.ChildPID) >= len(state.Promises) || !state.Promises[rs.ChildPID].Present) {
 						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid childPID %d",
 							libcm.ErrSnapshotCorrupt, i, j, rs.ChildPID)
+					}
+				case reactAsyncGenDelegate, reactAsyncGenThrowClose:
+					if rs.AsyncFrameID < 0 || int(rs.AsyncFrameID) >= len(state.Suspended) || !state.Suspended[rs.AsyncFrameID].Present {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid asyncFrameID %d",
+							libcm.ErrSnapshotCorrupt, i, j, rs.AsyncFrameID)
 					}
 				default:
 					if rs.CombinatorRef >= 0 {
@@ -907,40 +1012,33 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 	vm.stepCount = state.StepCount
 
-	vm.unitCache = make(map[unitCacheKey]cachedUnit)
-	vm.regexCache = make(map[string]*regexp.Regexp)
-	vm.regexOrder = nil
+	if len(vm.unitCache) > 0 {
+		clear(vm.unitCache)
+	}
+	if len(vm.regexCache) > 0 {
+		clear(vm.regexCache)
+	}
+	vm.regexOrder = vm.regexOrder[:0]
 
 	vm.status = StatusIdle
 	return vm.assertIdleInvariant()
 }
 
-func validateRestoredObjects(newArena *arena.Arena, hotAtoms [40]uint32, validCell func(uint32, arena.CellKind) bool) error {
+func validateRestoredObjects(
+	newArena *arena.Arena,
+	usedBytes uint32,
+	hotAtoms [40]uint32,
+	bufMaxLenAtom uint32,
+	bufImmutableAtom uint32,
+	allProtos []*compiler.FuncProto,
+	validCell func(uint32, arena.CellKind) bool,
+) error {
 	asyncGenQueueAtom := hotAtoms[30]
 	bufDataAtom := hotAtoms[31]
 	viewBufAtom := hotAtoms[32]
 	viewOffAtom := hotAtoms[33]
 	viewLenAtom := hotAtoms[34]
 	viewKindAtom := hotAtoms[35]
-
-	// Locate optional slotBufMaxLen and slotBufImmutable string atoms without allocating into newArena.
-	bufMaxLenAtom := arena.NullOffset
-	bufImmutableAtom := arena.NullOffset
-	for off := uint32(0); off < newArena.UsedBytes(); {
-		sz := newArena.CellSizeOf(off)
-		if newArena.CellKindOf(off) == arena.KindString {
-			s := newArena.ReadString(off)
-			if s == slotBufMaxLen {
-				bufMaxLenAtom = off
-			} else if s == slotBufImmutable {
-				bufImmutableAtom = off
-			}
-			if bufMaxLenAtom != arena.NullOffset && bufImmutableAtom != arena.NullOffset {
-				break
-			}
-		}
-		off += sz
-	}
 
 	readBufMaxLen := func(bufOff uint32) (maxLen uint64, resizable bool, ok bool) {
 		if bufMaxLenAtom == arena.NullOffset {
@@ -967,9 +1065,23 @@ func validateRestoredObjects(newArena *arena.Arena, hotAtoms [40]uint32, validCe
 		return 0, true, false
 	}
 
-	for off := uint32(0); off < newArena.UsedBytes(); {
+	for off := uint32(0); off < usedBytes; {
 		sz := newArena.CellSizeOf(off)
-		if newArena.CellKindOf(off) == arena.KindObject {
+		kind := newArena.CellKindOf(off)
+		if kind == arena.KindFuncTemplate {
+			pid := newArena.CellFlagsOf(off)
+			if int(pid) >= len(allProtos) {
+				return fmt.Errorf("%w: FuncTemplate at %d protoID %d out of range (%d)",
+					libcm.ErrSnapshotCorrupt, off, pid, len(allProtos))
+			}
+			nameAtom, bytecode, constsOff, linesOff := newArena.FuncTemplateHandles(off)
+			if (nameAtom != arena.NullOffset && !validCell(nameAtom, arena.KindString)) ||
+				(bytecode != arena.NullOffset && !validCell(bytecode, arena.KindByteArray)) ||
+				(constsOff != arena.NullOffset && !validCell(constsOff, arena.KindValueArray)) ||
+				(linesOff != arena.NullOffset && !validCell(linesOff, arena.KindValueArray) && !validCell(linesOff, arena.KindByteArray)) {
+				return fmt.Errorf("%w: FuncTemplate at %d has invalid handle", libcm.ErrSnapshotCorrupt, off)
+			}
+		} else if kind == arena.KindObject {
 			flags := newArena.CellFlagsOf(off)
 
 			bufDataVal, hasBufData := newArena.ObjectGet(off, bufDataAtom)

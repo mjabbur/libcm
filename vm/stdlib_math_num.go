@@ -323,7 +323,11 @@ func (vm *VM) initMathNumStdlib() error {
 		}
 		radix := 0
 		if len(args) > 1 && !args[1].IsUndefined() {
-			radix = int(vm.toInt32(args[1]))
+			rf, err := vm.toNumberVal(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			radix = int(vm.toInt32(value.Number(rf)))
 		}
 		if radix == 0 {
 			if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
@@ -387,8 +391,28 @@ func (vm *VM) initMathNumStdlib() error {
 		return value.NumberOrInt32(f), nil
 	}
 
-	_ = vm.setMethodLen(numCtor, "parseInt", 2, parseIntFn)
-	_ = vm.setMethodLen(numCtor, "parseFloat", 1, parseFloatFn)
+	parseIntObj, err := vm.registerNativeLen("parseInt", 2, parseIntFn)
+	if err != nil {
+		return err
+	}
+	uParseInt := vm.pinOff(&parseIntObj)
+	defer uParseInt()
+	parseFloatObj, err := vm.registerNativeLen("parseFloat", 1, parseFloatFn)
+	if err != nil {
+		return err
+	}
+	uParseFloat := vm.pinOff(&parseFloatObj)
+	defer uParseFloat()
+	if parseIntAtom, err := vm.internString("parseInt"); err != nil {
+		return err
+	} else if err := vm.objectDefineProp(numCtor, parseIntAtom, value.ObjectRef(parseIntObj), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	if parseFloatAtom, err := vm.internString("parseFloat"); err != nil {
+		return err
+	} else if err := vm.objectDefineProp(numCtor, parseFloatAtom, value.ObjectRef(parseFloatObj), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
 
 	// ---- Boolean ----
 	bp := vm.getWellKnown(wkBooleanProto)
@@ -471,7 +495,11 @@ func (vm *VM) initMathNumStdlib() error {
 			if len(args) == 0 {
 				return value.Number(math.NaN()), nil
 			}
-			return value.NumberOrInt32(fn(vm.toNumber(args[0]))), nil
+			f, err := vm.toNumberVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.NumberOrInt32(fn(f)), nil
 		})
 	}
 	_ = unaryMath("abs", math.Abs)
@@ -571,8 +599,24 @@ func (vm *VM) initMathNumStdlib() error {
 		if math.IsNaN(f) || math.IsInf(f, 0) || f == 0 {
 			return f
 		}
-		// JS Math.round rounds halves toward +Infinity.
-		return math.Floor(f + 0.5)
+		if f >= -0.5 && f < 0 {
+			return math.Copysign(0, -1)
+		}
+		if f > 0 && f < 0.5 {
+			return 0
+		}
+		if math.Abs(f) >= 4503599627370496 {
+			return f
+		}
+		t := math.Trunc(f)
+		frac := f - t
+		if frac >= 0.5 {
+			return t + 1
+		}
+		if frac < -0.5 {
+			return t - 1
+		}
+		return t
 	})
 	_ = unaryMath("sign", func(f float64) float64 {
 		if math.IsNaN(f) || f == 0 {
@@ -590,31 +634,63 @@ func (vm *VM) initMathNumStdlib() error {
 		if len(args) < 2 {
 			return value.Number(math.NaN()), nil
 		}
-		return value.NumberOrInt32(jsPow(vm.toNumber(args[0]), vm.toNumber(args[1]))), nil
+		u1 := vm.pinVal(&args[1])
+		defer u1()
+		base, err := vm.toNumberVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		exp, err := vm.toNumberVal(args[1])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.NumberOrInt32(jsPow(base, exp)), nil
 	})
 	_ = vm.setMethodLen(mathOff, "min", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		res := math.Inf(1)
-		for _, a := range args {
-			f := vm.toNumber(a)
-			if math.IsNaN(f) {
-				return value.Number(math.NaN()), nil
+		hasNaN := false
+		for i := range args {
+			f, err := vm.toNumberVal(args[i])
+			if err != nil {
+				return value.Undefined(), err
 			}
-			if f < res || (f == 0 && res == 0 && math.Signbit(f)) {
+			if math.IsNaN(f) {
+				hasNaN = true
+			} else if !hasNaN && (f < res || (f == 0 && res == 0 && math.Signbit(f))) {
 				res = f
 			}
+		}
+		if hasNaN {
+			return value.Number(math.NaN()), nil
 		}
 		return value.NumberOrInt32(res), nil
 	})
 	_ = vm.setMethodLen(mathOff, "max", 2, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		res := math.Inf(-1)
-		for _, a := range args {
-			f := vm.toNumber(a)
-			if math.IsNaN(f) {
-				return value.Number(math.NaN()), nil
+		hasNaN := false
+		for i := range args {
+			f, err := vm.toNumberVal(args[i])
+			if err != nil {
+				return value.Undefined(), err
 			}
-			if f > res || (f == 0 && res == 0 && !math.Signbit(f)) {
+			if math.IsNaN(f) {
+				hasNaN = true
+			} else if !hasNaN && (f > res || (f == 0 && res == 0 && !math.Signbit(f))) {
 				res = f
 			}
+		}
+		if hasNaN {
+			return value.Number(math.NaN()), nil
 		}
 		return value.NumberOrInt32(res), nil
 	})
@@ -742,19 +818,26 @@ func (vm *VM) initMathNumStdlib() error {
 	_ = vm.defineGlobal("Number", value.ObjectRef(numCtor))
 	_ = vm.defineGlobal("Boolean", value.ObjectRef(boolCtor))
 	_ = vm.defineGlobal("Math", value.ObjectRef(mathOff))
-	_ = vm.setMethodLen(g, "parseInt", 2, parseIntFn)
-	_ = vm.setMethodLen(g, "parseFloat", 1, parseFloatFn)
+	_ = vm.defineGlobal("parseInt", value.ObjectRef(parseIntObj))
+	_ = vm.defineGlobal("parseFloat", value.ObjectRef(parseFloatObj))
 	_ = vm.setMethodLen(g, "isNaN", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Bool(true), nil
 		}
-		return value.Bool(math.IsNaN(vm.toNumber(args[0]))), nil
+		f, err := vm.toNumberVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.Bool(math.IsNaN(f)), nil
 	})
 	_ = vm.setMethodLen(g, "isFinite", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {
 			return value.Bool(false), nil
 		}
-		f := vm.toNumber(args[0])
+		f, err := vm.toNumberVal(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
 		return value.Bool(!math.IsNaN(f) && !math.IsInf(f, 0)), nil
 	})
 	return nil

@@ -368,29 +368,31 @@ func TestWave7D_StringMatchersOnPrimitivesAndRevokedProxyConstruct(t *testing.T)
 		t.Fatalf("vm.New: %v", err)
 	}
 	got := runWave7DScript(t, v, `(() => {
-		// 1. Custom symbol matchers on boolean primitives
-		let recvMatch, argMatch;
-		Boolean.prototype[Symbol.match] = function(s) { recvMatch = this; argMatch = s; return ["m:" + s]; };
-		Boolean.prototype[Symbol.matchAll] = function(s) { return "ma:" + this + ":" + s; };
-		Boolean.prototype[Symbol.replace] = function(s, r) { return "rep:" + this + ":" + s + ":" + r; };
-		Boolean.prototype[Symbol.search] = function(s) { return s.length + (this ? 1 : 0); };
-		Boolean.prototype[Symbol.split] = function(s, lim) { return [this, s, lim]; };
+		// 1. Custom symbol matchers are ignored on primitive arguments (ES2025 Type(regexp) is Object)
+		let called = false;
+		Boolean.prototype[Symbol.match] = function() { called = true; return ["bad"]; };
+		Boolean.prototype[Symbol.matchAll] = function() { called = true; return "bad"; };
+		Boolean.prototype[Symbol.replace] = function() { called = true; return "bad"; };
+		Boolean.prototype[Symbol.search] = function() { called = true; return -1; };
+		Boolean.prototype[Symbol.split] = function() { called = true; return ["bad"]; };
 		try {
-			const m = String.prototype.match.call(123, true);
-			if (recvMatch !== true || argMatch !== 123 || m[0] !== "m:123") {
-				throw new Error("match on boolean primitive failed");
+			if (String.prototype.match.call(123, true) !== null) {
+				throw new Error("match on non-matching boolean primitive failed");
 			}
-			if ("abc".matchAll(false) !== "ma:false:abc") throw new Error("matchAll on boolean primitive failed");
-			if ("abc".replace(true, "z") !== "rep:true:abc:z") throw new Error("replace on boolean primitive failed");
-			if ("abc".replaceAll(true, "z") !== "rep:true:abc:z") throw new Error("replaceAll on boolean primitive failed");
-			if ("abc".search(true) !== 4) throw new Error("search on boolean primitive failed");
-			const sp = "abc".split(false, 2);
-			if (sp[0] !== false || sp[1] !== "abc" || sp[2] !== 2) throw new Error("split on boolean primitive failed");
+			const m = "true".match(true);
+			if (!m || m[0] !== "true") throw new Error("match on boolean primitive failed");
+			const ma = [..."afalsebc".matchAll(false)];
+			if (ma.length !== 1 || ma[0][0] !== "false") throw new Error("matchAll on boolean primitive failed");
+			if ("atruebc".replace(true, "z") !== "azbc") throw new Error("replace on boolean primitive failed");
+			if ("atruebctrue".replaceAll(true, "z") !== "azbcz") throw new Error("replaceAll on boolean primitive failed");
+			if ("atruebc".search(true) !== 1) throw new Error("search on boolean primitive failed");
+			const sp = "afalsebc".split(false, 2);
+			if (sp.length !== 2 || sp[0] !== "a" || sp[1] !== "bc") throw new Error("split on boolean primitive failed");
+			if (called !== false) throw new Error("Symbol matcher must not be called for boolean primitives");
 
 			Boolean.prototype[Symbol.match] = 42;
-			let badMatcherThrew = false;
-			try { "abc".match(true); } catch (e) { badMatcherThrew = e instanceof TypeError; }
-			if (!badMatcherThrew) throw new Error("non-callable matcher must throw TypeError");
+			const m2 = "true".match(true);
+			if (!m2 || m2[0] !== "true") throw new Error("non-callable Symbol.match on prototype must be ignored for primitives");
 		} finally {
 			delete Boolean.prototype[Symbol.match];
 			delete Boolean.prototype[Symbol.matchAll];

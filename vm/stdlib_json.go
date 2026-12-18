@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -14,6 +15,8 @@ import (
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/value"
 )
+
+const slotRawJSON = "\x00rawjson"
 
 func (vm *VM) initJSONStdlib() error {
 	jsonOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
@@ -45,35 +48,41 @@ func (vm *VM) initJSONStdlib() error {
 		}
 		pv = len(vm.pinVals)
 		vm.pinVals = append(vm.pinVals, reviver)
-		unfiltered, err := vm.parseJSONString(raw)
+		var unfiltered value.Value
+		var srcTree *jsonSourceNode
+		hasReviver := vm.isCallable(reviver)
+		if hasReviver {
+			unfiltered, srcTree, err = vm.parseJSONStringWithSource(raw)
+		} else {
+			unfiltered, err = vm.parseJSONString(raw)
+		}
 		reviver = vm.pinVals[pv]
-		vm.pinVals = vm.pinVals[:pv]
 		if err != nil {
+			vm.pinVals = vm.pinVals[:pv]
 			return value.Undefined(), err
 		}
-		if !vm.isCallable(reviver) {
+		if !hasReviver {
+			vm.pinVals = vm.pinVals[:pv]
 			return unfiltered, nil
 		}
-		pv = len(vm.pinVals)
-		vm.pinVals = append(vm.pinVals, reviver, unfiltered)
+		defer func() {
+			vm.pinVals = vm.pinVals[:pv]
+		}()
+		uUnf := vm.pinVal(&unfiltered)
+		defer uUnf()
+		uRev := vm.pinVal(&reviver)
+		defer uRev()
 		rootOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
-		reviver = vm.pinVals[pv]
-		unfiltered = vm.pinVals[pv+1]
-		vm.pinVals = vm.pinVals[:pv]
 		if err != nil {
 			return value.Undefined(), err
 		}
 		rootVal := value.ObjectRef(rootOff)
 		uRoot := vm.pinVal(&rootVal)
 		defer uRoot()
-		uUnf := vm.pinVal(&unfiltered)
-		defer uUnf()
-		uRev := vm.pinVal(&reviver)
-		defer uRev()
 		if _, err := vm.createDataProperty(rootVal, vm.atoms.empty, unfiltered, true); err != nil {
 			return value.Undefined(), err
 		}
-		return vm.internalizeJSONProperty(rootVal, vm.atoms.empty, reviver, 0)
+		return vm.internalizeJSONProperty(rootVal, vm.atoms.empty, reviver, srcTree, 0)
 	}); err != nil {
 		return err
 	}
@@ -210,6 +219,75 @@ func (vm *VM) initJSONStdlib() error {
 			return value.Undefined(), err
 		}
 		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(jsonOff, "rawJSON", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		var textArg value.Value = value.Undefined()
+		if len(args) > 0 {
+			textArg = args[0]
+		}
+		jsonStr, err := vm.toStringVal(textArg)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(jsonStr) == 0 {
+			return value.Undefined(), vm.throwNewError("SyntaxError", "JSON.rawJSON cannot parse empty string")
+		}
+		isJSONWS := func(b byte) bool {
+			return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+		}
+		if isJSONWS(jsonStr[0]) || isJSONWS(jsonStr[len(jsonStr)-1]) {
+			return value.Undefined(), vm.throwNewError("SyntaxError", "JSON.rawJSON text must not have leading or trailing whitespace")
+		}
+		if jsonStr[0] == '{' || jsonStr[0] == '[' {
+			return value.Undefined(), vm.throwNewError("SyntaxError", "JSON.rawJSON text must be a primitive JSON value")
+		}
+		if _, err := vm.parseJSONString(jsonStr); err != nil {
+			return value.Undefined(), err
+		}
+		rawAtom, err := vm.allocString(jsonStr)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uRaw := vm.pinOff(&rawAtom)
+		defer uRaw()
+		objOff, err := vm.allocObject(arena.NullOffset)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uObj := vm.pinOff(&objOff)
+		defer uObj()
+		if err := vm.objectSetName(objOff, slotRawJSON, value.StringRef(rawAtom)); err != nil {
+			return value.Undefined(), err
+		}
+		propAtom, err := vm.internString("rawJSON")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.objectDefineProp(objOff, propAtom, value.StringRef(rawAtom), arena.PropFlagEnumerable); err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.objectSetName(objOff, slotNonExtensible, value.Bool(true)); err != nil {
+			return value.Undefined(), err
+		}
+		vm.arena.SetCellFlags(objOff, vm.arena.CellFlagsOf(objOff)|objFlagFrozen)
+		return value.ObjectRef(objOff), nil
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(jsonOff, "isRawJSON", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) == 0 || !args[0].IsObject() {
+			return value.Bool(false), nil
+		}
+		off := args[0].RefOffset()
+		if vm.arena.CellKindOf(off) != arena.KindObject {
+			return value.Bool(false), nil
+		}
+		_, ok := vm.objectGetName(off, slotRawJSON)
+		return value.Bool(ok), nil
 	}); err != nil {
 		return err
 	}
@@ -523,6 +601,12 @@ func (st *stringifyState) writePrepared(val value.Value, depth int) error {
 	}()
 
 	k := vm.arena.CellKindOf(off)
+	if k == arena.KindObject {
+		if rawVal, ok := vm.objectGetName(off, slotRawJSON); ok && rawVal.IsString() {
+			st.sb.WriteString(vm.arena.ReadString(rawVal.RefOffset()))
+			return st.checkMaxOut()
+		}
+	}
 	if k == arena.KindArray {
 		return st.writeArray(objPin, depth)
 	}
@@ -557,14 +641,18 @@ func (st *stringifyState) writeArray(arrPin int, depth int) error {
 			writeIndent(&st.sb, st.indent, depth+1)
 		}
 		off = vm.pinOffs[arrPin]
-		el := vm.arena.ArrayGet(off, i)
-		if el.IsHole() && (vm.arena.ArrayPropTable(off) != arena.NullOffset || vm.arrayProtoIndexDirty) {
+		var el value.Value
+		if v, hasDense := vm.arena.ArrayHasDenseElem(off, i); hasDense {
+			el = v
+		} else if vm.arena.ArrayPropTable(off) != arena.NullOffset || vm.arrayProtoIndexDirty {
 			var err error
 			el, err = vm.getElem(value.ObjectRef(off), value.Int32(int32(i)))
 			if err != nil {
 				return err
 			}
 			off = vm.pinOffs[arrPin]
+		} else {
+			el = value.Undefined()
 		}
 		ok, err := st.stringifyNode(el, int64(i), arena.NullOffset, value.ObjectRef(off), depth+1)
 		if err != nil {
@@ -649,9 +737,35 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 			st.sb.WriteString("{}")
 			return st.checkMaxOut()
 		}
+		type idxKey struct {
+			idx  uint32
+			atom uint32
+		}
+		var idxKeys []idxKey
+		var strKeys []uint32
+		for _, ka := range rawKeys {
+			if vm.isInternalKeyAtom(ka) {
+				continue
+			}
+			if idx, ok := vm.arena.StringParseArrayIndex(ka); ok {
+				idxKeys = append(idxKeys, idxKey{idx: idx, atom: ka})
+			} else {
+				strKeys = append(strKeys, ka)
+			}
+		}
+		if len(idxKeys) > 1 {
+			sort.Slice(idxKeys, func(i, j int) bool { return idxKeys[i].idx < idxKeys[j].idx })
+		}
 		keysBase = len(vm.pinOffs)
-		vm.pinOffs = append(vm.pinOffs, rawKeys...)
-		keyCount = len(rawKeys)
+		for _, ik := range idxKeys {
+			vm.pinOffs = append(vm.pinOffs, ik.atom)
+		}
+		vm.pinOffs = append(vm.pinOffs, strKeys...)
+		keyCount = len(idxKeys) + len(strKeys)
+		if keyCount == 0 {
+			st.sb.WriteString("{}")
+			return st.checkMaxOut()
+		}
 	}
 	popKeys := func() {
 		if !st.hasAllow {
@@ -1005,12 +1119,41 @@ func (vm *VM) parseJSONString(raw string) (value.Value, error) {
 	return val, nil
 }
 
+type jsonSourceNode struct {
+	isPrim   bool
+	source   string
+	valPin   int
+	elems    []*jsonSourceNode
+	children map[string]*jsonSourceNode
+}
+
+func (vm *VM) parseJSONStringWithSource(raw string) (value.Value, *jsonSourceNode, error) {
+	scanBudget := len(raw) * 4
+	if len(raw) > math.MaxInt/4 {
+		scanBudget = math.MaxInt
+	} else if scanBudget < 4096 {
+		scanBudget = 4096
+	}
+	p := jsonParser{vm: vm, s: raw, scanBudget: scanBudget, trackSrc: true}
+	val, err := p.parseValue(0)
+	if err != nil {
+		return value.Undefined(), nil, err
+	}
+	p.skipWS()
+	if p.pos < len(p.s) {
+		return value.Undefined(), nil, p.syntaxError("Unexpected non-whitespace character after JSON data")
+	}
+	return val, p.lastNode, nil
+}
+
 type jsonParser struct {
 	vm         *VM
 	s          string
 	pos        int
 	scanBudget int
 	buf        []byte
+	trackSrc   bool
+	lastNode   *jsonSourceNode
 }
 
 // countContainerEntries performs a zero-allocation byte scan over p.s[p.pos:]
@@ -1100,6 +1243,9 @@ func (p *jsonParser) parseValue(depth int) (value.Value, error) {
 	if p.pos >= len(p.s) {
 		return value.Undefined(), p.syntaxError("Unexpected end of JSON input")
 	}
+	startPos := p.pos
+	var val value.Value
+	var err error
 	switch p.s[p.pos] {
 	case '{':
 		return p.parseObject(depth)
@@ -1114,30 +1260,46 @@ func (p *jsonParser) parseValue(depth int) (value.Value, error) {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		return value.StringRef(off), nil
+		val = value.StringRef(off)
 	case 't':
 		if p.pos+4 <= len(p.s) && p.s[p.pos:p.pos+4] == "true" {
 			p.pos += 4
-			return value.Bool(true), nil
+			val = value.Bool(true)
+		} else {
+			return value.Undefined(), p.syntaxError("Unexpected token in JSON")
 		}
-		return value.Undefined(), p.syntaxError("Unexpected token in JSON")
 	case 'f':
 		if p.pos+5 <= len(p.s) && p.s[p.pos:p.pos+5] == "false" {
 			p.pos += 5
-			return value.Bool(false), nil
+			val = value.Bool(false)
+		} else {
+			return value.Undefined(), p.syntaxError("Unexpected token in JSON")
 		}
-		return value.Undefined(), p.syntaxError("Unexpected token in JSON")
 	case 'n':
 		if p.pos+4 <= len(p.s) && p.s[p.pos:p.pos+4] == "null" {
 			p.pos += 4
-			return value.Null(), nil
+			val = value.Null()
+		} else {
+			return value.Undefined(), p.syntaxError("Unexpected token in JSON")
 		}
-		return value.Undefined(), p.syntaxError("Unexpected token in JSON")
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		return p.parseNumber()
+		val, err = p.parseNumber()
+		if err != nil {
+			return value.Undefined(), err
+		}
 	default:
 		return value.Undefined(), p.syntaxError("Unexpected token in JSON")
 	}
+	if p.trackSrc {
+		valPin := len(p.vm.pinVals)
+		p.vm.pinVals = append(p.vm.pinVals, val)
+		p.lastNode = &jsonSourceNode{
+			isPrim: true,
+			source: p.s[startPos:p.pos],
+			valPin: valPin,
+		}
+	}
+	return val, nil
 }
 
 func (p *jsonParser) parseArray(depth int) (value.Value, error) {
@@ -1152,6 +1314,9 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 		if err != nil {
 			return value.Undefined(), err
 		}
+		if p.trackSrc {
+			p.lastNode = &jsonSourceNode{}
+		}
 		return value.ObjectRef(arrOff), nil
 	}
 	initCap := p.countContainerEntries(']')
@@ -1165,6 +1330,10 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), err
 	}
+	var node *jsonSourceNode
+	if p.trackSrc {
+		node = &jsonSourceNode{}
+	}
 	po := len(p.vm.pinOffs)
 	p.vm.pinOffs = append(p.vm.pinOffs, arrOff)
 	for {
@@ -1173,6 +1342,9 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 		if err != nil {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), err
+		}
+		if p.trackSrc {
+			node.elems = append(node.elems, p.lastNode)
 		}
 		if _, err := p.vm.arrayPush(arrOff, ev); err != nil {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
@@ -1188,6 +1360,9 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 		if ch == ']' {
 			p.pos++
 			p.vm.pinOffs = p.vm.pinOffs[:po]
+			if p.trackSrc {
+				p.lastNode = node
+			}
 			return value.ObjectRef(arrOff), nil
 		}
 		if ch != ',' {
@@ -1210,6 +1385,9 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 		if err != nil {
 			return value.Undefined(), err
 		}
+		if p.trackSrc {
+			p.lastNode = &jsonSourceNode{}
+		}
 		return value.ObjectRef(objOff), nil
 	}
 	protoOff := p.vm.arena.GetRoot(arena.RootObjectProto)
@@ -1228,6 +1406,10 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 	}
 	if err != nil {
 		return value.Undefined(), err
+	}
+	var node *jsonSourceNode
+	if p.trackSrc {
+		node = &jsonSourceNode{children: make(map[string]*jsonSourceNode)}
 	}
 	po := len(p.vm.pinOffs)
 	p.vm.pinOffs = append(p.vm.pinOffs, objOff)
@@ -1264,6 +1446,9 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), err
 		}
+		if p.trackSrc {
+			node.children[key] = p.lastNode
+		}
 		if err := p.vm.objectSet(objOff, keyAtom, ev); err != nil {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), err
@@ -1278,6 +1463,9 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 		if ch == '}' {
 			p.pos++
 			p.vm.pinOffs = p.vm.pinOffs[:po]
+			if p.trackSrc {
+				p.lastNode = node
+			}
 			return value.ObjectRef(objOff), nil
 		}
 		if ch != ',' {
@@ -1691,8 +1879,53 @@ func (vm *VM) valueToGoRec(v value.Value, depth int, budget *int, visiting map[u
 	return nil, nil
 }
 
+func (vm *VM) deletePropertyNoThrow(obj value.Value, keyAtom uint32) error {
+	if !obj.IsObject() {
+		return nil
+	}
+	off := obj.RefOffset()
+	if vm.arena.CellKindOf(off) == arena.KindProxy {
+		_, err := vm.proxyDeleteProperty(off, vm.keyAtomToValue(keyAtom))
+		return err
+	}
+	if (vm.arena.CellFlagsOf(off) & objFlagFrozen) != 0 {
+		return nil
+	}
+	if vm.isInternalKeyAtom(keyAtom) {
+		return nil
+	}
+	switch vm.arena.CellKindOf(off) {
+	case arena.KindObject, arena.KindClosure:
+		if _, fl, ok := vm.arena.ObjectGetEntry(off, keyAtom); ok {
+			if (fl & arena.PropFlagConfigurable) == 0 {
+				return nil
+			}
+			vm.arena.ObjectDelete(off, keyAtom)
+		}
+	case arena.KindArray:
+		if keyAtom == vm.atoms.length {
+			return nil
+		}
+		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
+			if _, fl, ok := vm.arena.ObjectGetEntry(off, keyAtom); ok {
+				if (fl & arena.PropFlagConfigurable) == 0 {
+					return nil
+				}
+				vm.arena.ObjectDelete(off, keyAtom)
+				return nil
+			}
+		}
+		if vm.arena.CellKindOf(keyAtom) == arena.KindString {
+			if idx, ok := vm.arena.StringParseArrayIndex(keyAtom); ok {
+				vm.arena.ArrayClearDenseElem(off, idx)
+			}
+		}
+	}
+	return nil
+}
+
 // internalizeJSONProperty implements ES262 InternalizeJSONProperty(holder, name, reviver).
-func (vm *VM) internalizeJSONProperty(holder value.Value, nameAtom uint32, reviver value.Value, depth int) (value.Value, error) {
+func (vm *VM) internalizeJSONProperty(holder value.Value, nameAtom uint32, reviver value.Value, srcNode *jsonSourceNode, depth int) (value.Value, error) {
 	if depth > vm.cfg.MaxJSONDepth {
 		return value.Undefined(), vm.throwNewError("RangeError", "JSON maximum nesting depth exceeded")
 	}
@@ -1736,14 +1969,18 @@ func (vm *VM) internalizeJSONProperty(holder value.Value, nameAtom uint32, reviv
 					return value.Undefined(), err
 				}
 				uProp := vm.pinOff(&propAtom)
-				newElem, err := vm.internalizeJSONProperty(val, propAtom, reviver, depth+1)
+				var elemNode *jsonSourceNode
+				if srcNode != nil && i < int64(len(srcNode.elems)) {
+					elemNode = srcNode.elems[i]
+				}
+				newElem, err := vm.internalizeJSONProperty(val, propAtom, reviver, elemNode, depth+1)
 				if err != nil {
 					uProp()
 					return value.Undefined(), err
 				}
 				uNew := vm.pinVal(&newElem)
 				if newElem.IsUndefined() {
-					_, err = vm.deletePropertyAtom(val, propAtom)
+					err = vm.deletePropertyNoThrow(val, propAtom)
 				} else {
 					_, err = vm.createDataProperty(val, propAtom, newElem, false)
 				}
@@ -1766,19 +2003,26 @@ func (vm *VM) internalizeJSONProperty(holder value.Value, nameAtom uint32, reviv
 					return value.Undefined(), err
 				}
 				kVal := vm.arena.ArrayGet(keysArrVal.RefOffset(), i)
+				if kVal.IsSymbol() {
+					continue
+				}
 				propAtom, err := vm.propKeyAtom(kVal)
 				if err != nil {
 					return value.Undefined(), err
 				}
 				uProp := vm.pinOff(&propAtom)
-				newElem, err := vm.internalizeJSONProperty(val, propAtom, reviver, depth+1)
+				var childNode *jsonSourceNode
+				if srcNode != nil && srcNode.children != nil {
+					childNode = srcNode.children[vm.arena.ReadString(propAtom)]
+				}
+				newElem, err := vm.internalizeJSONProperty(val, propAtom, reviver, childNode, depth+1)
 				if err != nil {
 					uProp()
 					return value.Undefined(), err
 				}
 				uNew := vm.pinVal(&newElem)
 				if newElem.IsUndefined() {
-					_, err = vm.deletePropertyAtom(val, propAtom)
+					err = vm.deletePropertyNoThrow(val, propAtom)
 				} else {
 					_, err = vm.createDataProperty(val, propAtom, newElem, false)
 				}
@@ -1791,5 +2035,24 @@ func (vm *VM) internalizeJSONProperty(holder value.Value, nameAtom uint32, reviv
 		}
 	}
 
-	return vm.callValue(reviver, holder, []value.Value{value.StringRef(nameAtom), val})
+	ctxOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uCtx := vm.pinOff(&ctxOff)
+	defer uCtx()
+	if srcNode != nil && srcNode.isPrim && vm.sameValue(val, vm.pinVals[srcNode.valPin]) {
+		srcStrOff, err := vm.allocString(srcNode.source)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		srcAtom, err := vm.internString("source")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.objectDefineProp(ctxOff, srcAtom, value.StringRef(srcStrOff), arena.PropFlagDefault); err != nil {
+			return value.Undefined(), err
+		}
+	}
+	return vm.callValue(reviver, holder, []value.Value{value.StringRef(nameAtom), val, value.ObjectRef(ctxOff)})
 }

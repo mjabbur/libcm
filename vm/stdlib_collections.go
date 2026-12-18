@@ -583,11 +583,68 @@ func (vm *VM) initMapStdlib() error {
 		}
 		return vm.newIteratorObject(iterKindMapEntries, thisVal, 0, value.Undefined())
 	})
+	_ = vm.setMethodLen(mp, "getOrInsert", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		off, err := vm.requireMap(thisVal, "getOrInsert")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		var key, val value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			key = args[0]
+		}
+		if len(args) > 1 {
+			val = args[1]
+		}
+		key = vm.normalizeSetKey(key)
+		if existing, ok := vm.mapGetEntry(off, key); ok {
+			return existing, nil
+		}
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		uK := vm.pinVal(&key)
+		defer uK()
+		uV := vm.pinVal(&val)
+		defer uV()
+		if err := vm.mapSetEntry(&thisVal, key, val); err != nil {
+			return value.Undefined(), err
+		}
+		return val, nil
+	})
+	_ = vm.setMethodLen(mp, "getOrInsertComputed", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		off, err := vm.requireMap(thisVal, "getOrInsertComputed")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) < 2 || !vm.isCallable(args[1]) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Map.prototype.getOrInsertComputed requires a callable callbackfn")
+		}
+		key := vm.normalizeSetKey(args[0])
+		if existing, ok := vm.mapGetEntry(off, key); ok {
+			return existing, nil
+		}
+		cb := args[1]
+		uT := vm.pinVal(&thisVal)
+		defer uT()
+		uK := vm.pinVal(&key)
+		defer uK()
+		uCb := vm.pinVal(&cb)
+		defer uCb()
+		val, err := vm.callValue(cb, value.Undefined(), []value.Value{key})
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uV := vm.pinVal(&val)
+		defer uV()
+		if err := vm.mapSetEntry(&thisVal, key, val); err != nil {
+			return value.Undefined(), err
+		}
+		return val, nil
+	})
 	_ = vm.setMethodLen(mp, "forEach", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireMap(thisVal, "forEach"); err != nil {
 			return value.Undefined(), err
 		}
-		if len(args) == 0 {
+		if len(args) == 0 || !vm.isCallable(args[0]) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Map.prototype.forEach requires a callback")
 		}
 		cb := args[0]
@@ -652,6 +709,9 @@ func (vm *VM) initMapStdlib() error {
 			uIt := vm.pinVal(&it)
 			defer uIt()
 			closeOnErr := func(origErr error) (value.Value, error) {
+				if isFatalVMError(origErr) {
+					return value.Undefined(), origErr
+				}
 				var sig jsThrowSignal
 				if errors.As(origErr, &sig) {
 					v := sig.val
@@ -1183,7 +1243,7 @@ func (vm *VM) initSetStdlib() error {
 		if _, err := vm.requireSet(thisVal, "forEach"); err != nil {
 			return value.Undefined(), err
 		}
-		if len(args) == 0 {
+		if len(args) == 0 || !vm.isCallable(args[0]) {
 			return value.Undefined(), vm.throwNewError("TypeError", "Set.prototype.forEach requires a callback")
 		}
 		cb := args[0]
@@ -1624,6 +1684,9 @@ func (vm *VM) initSetStdlib() error {
 			uIt := vm.pinVal(&it)
 			defer uIt()
 			closeOnErr := func(origErr error) (value.Value, error) {
+				if isFatalVMError(origErr) {
+					return value.Undefined(), origErr
+				}
 				var sig jsThrowSignal
 				if errors.As(origErr, &sig) {
 					v := sig.val

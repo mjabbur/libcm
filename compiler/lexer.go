@@ -887,6 +887,17 @@ func (l *Lexer) scanTemplate(pos int, line, col uint32, lineTerm bool, continuat
 				rawSB.WriteByte('\n')
 				continue
 			}
+			if next == 0xE2 && l.state.pos+2 < len(l.src) && l.src[l.state.pos+1] == 0x80 && (l.src[l.state.pos+2] == 0xA8 || l.src[l.state.pos+2] == 0xA9) {
+				b1 := l.src[l.state.pos+1]
+				b2 := l.src[l.state.pos+2]
+				l.state.pos += 3
+				l.state.line++
+				l.state.col = 1
+				rawSB.WriteByte(0xE2)
+				rawSB.WriteByte(b1)
+				rawSB.WriteByte(b2)
+				continue
+			}
 			saved := l.Checkpoint()
 			if err := l.scanEscape(&sb, line, col); err != nil {
 				if escErr == nil {
@@ -952,6 +963,14 @@ func (l *Lexer) scanEscape(sb *strings.Builder, line, col uint32) error {
 		}
 		l.state.line++
 		l.state.col = 1
+	case 0xE2:
+		if l.state.pos+1 < len(l.src) && l.src[l.state.pos] == 0x80 && (l.src[l.state.pos+1] == 0xA8 || l.src[l.state.pos+1] == 0xA9) {
+			l.state.pos += 2
+			l.state.line++
+			l.state.col = 1
+			return nil
+		}
+		sb.WriteByte(ch)
 	case 'x':
 		if l.state.pos+2 > len(l.src) {
 			return fmt.Errorf("%w: invalid hex escape at line %d:%d", libcm.ErrSyntax, line, col)
@@ -965,39 +984,67 @@ func (l *Lexer) scanEscape(sb *strings.Builder, line, col uint32) error {
 		l.state.col += 2
 		sb.WriteRune(rune(v))
 	case 'u':
-		if l.peek() == '{' {
-			l.advance()
-			start := l.state.pos
-			for l.state.pos < len(l.src) && l.peek() != '}' {
-				l.advance()
-			}
-			if l.peek() != '}' {
-				return fmt.Errorf("%w: unterminated unicode escape at line %d:%d", libcm.ErrSyntax, line, col)
-			}
-			hexStr := l.src[start:l.state.pos]
-			l.advance() // consume '}'
-			v, err := strconv.ParseUint(hexStr, 16, 32)
-			if err != nil || v > 0x10FFFF {
-				return fmt.Errorf("%w: invalid unicode escape \\u{%s} at line %d:%d", libcm.ErrSyntax, hexStr, line, col)
-			}
-			sb.WriteRune(rune(v))
-		} else {
-			if l.state.pos+4 > len(l.src) {
-				return fmt.Errorf("%w: invalid unicode escape at line %d:%d", libcm.ErrSyntax, line, col)
-			}
-			hexStr := l.src[l.state.pos : l.state.pos+4]
-			v, err := strconv.ParseUint(hexStr, 16, 16)
-			if err != nil {
-				return fmt.Errorf("%w: invalid unicode escape \\u%s at line %d:%d", libcm.ErrSyntax, hexStr, line, col)
-			}
-			l.state.pos += 4
-			l.state.col += 4
-			sb.WriteRune(rune(v))
+		v, err := l.scanUnicodeCodePoint(line, col)
+		if err != nil {
+			return err
 		}
+		if v >= 0xD800 && v <= 0xDBFF && l.state.pos+1 < len(l.src) && l.src[l.state.pos] == '\\' && l.src[l.state.pos+1] == 'u' {
+			cp := l.Checkpoint()
+			l.advance() // consume '\'
+			l.advance() // consume 'u'
+			if v2, err2 := l.scanUnicodeCodePoint(line, col); err2 == nil && v2 >= 0xDC00 && v2 <= 0xDFFF {
+				combined := 0x10000 + ((v - 0xD800) << 10) + (v2 - 0xDC00)
+				sb.WriteRune(rune(combined))
+				return nil
+			}
+			l.Restore(cp)
+		}
+		appendWTF8(sb, v)
 	default:
 		sb.WriteByte(ch)
 	}
 	return nil
+}
+
+func (l *Lexer) scanUnicodeCodePoint(line, col uint32) (uint32, error) {
+	if l.peek() == '{' {
+		l.advance()
+		start := l.state.pos
+		for l.state.pos < len(l.src) && l.peek() != '}' {
+			l.advance()
+		}
+		if l.peek() != '}' {
+			return 0, fmt.Errorf("%w: unterminated unicode escape at line %d:%d", libcm.ErrSyntax, line, col)
+		}
+		hexStr := l.src[start:l.state.pos]
+		l.advance() // consume '}'
+		v, err := strconv.ParseUint(hexStr, 16, 32)
+		if err != nil || v > 0x10FFFF {
+			return 0, fmt.Errorf("%w: invalid unicode escape \\u{%s} at line %d:%d", libcm.ErrSyntax, hexStr, line, col)
+		}
+		return uint32(v), nil
+	}
+	if l.state.pos+4 > len(l.src) {
+		return 0, fmt.Errorf("%w: invalid unicode escape at line %d:%d", libcm.ErrSyntax, line, col)
+	}
+	hexStr := l.src[l.state.pos : l.state.pos+4]
+	v, err := strconv.ParseUint(hexStr, 16, 16)
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid unicode escape \\u%s at line %d:%d", libcm.ErrSyntax, hexStr, line, col)
+	}
+	l.state.pos += 4
+	l.state.col += 4
+	return uint32(v), nil
+}
+
+func appendWTF8(sb *strings.Builder, cp uint32) {
+	if cp >= 0xD800 && cp <= 0xDFFF {
+		sb.WriteByte(0xE0 | byte(cp>>12))
+		sb.WriteByte(0x80 | byte((cp>>6)&0x3F))
+		sb.WriteByte(0x80 | byte(cp&0x3F))
+		return
+	}
+	sb.WriteRune(rune(cp))
 }
 
 // ScanRegExp rescans from the leading '/' of a TokSlash or TokSlashAssign token

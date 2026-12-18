@@ -2122,13 +2122,24 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.join"); err != nil {
 			return value.Undefined(), err
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		n := uint32(vm.typedArrayLen(thisVal.RefOffset()))
 		sep := ","
 		if len(args) > 0 && !args[0].IsUndefined() {
-			sep = vm.toStringNoAlloc(args[0])
+			var err error
+			sep, err = vm.toStringVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		n := uint32(vm.typedArrayLen(thisVal.RefOffset()))
 		parts := make([]string, n)
+		_, _, _, curLen, oob := vm.typedArrayOutOfBounds(thisVal.RefOffset())
 		for i := uint32(0); i < n; i++ {
+			if oob || i >= curLen {
+				parts[i] = ""
+				continue
+			}
 			el, err := vm.typedArrayGetElem(thisVal.RefOffset(), i)
 			if err != nil {
 				return value.Undefined(), err

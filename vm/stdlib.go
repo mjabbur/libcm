@@ -75,6 +75,22 @@ func (vm *VM) newNativeObjectLen(name string, id int32, length int32) (uint32, e
 	if err := vm.objectDefineProp(off, vm.atoms.slotNativeID, value.Int32(id), arena.PropFlagDefault); err != nil {
 		return arena.NullOffset, err
 	}
+	if id >= 0 && int(id) < len(vm.natives) {
+		if name != vm.natives[id].name {
+			sOff, err := vm.internString(name)
+			if err != nil {
+				return arena.NullOffset, err
+			}
+			if err := vm.objectDefineProp(off, vm.atoms.name, value.StringRef(sOff), arena.PropFlagConfigurable); err != nil {
+				return arena.NullOffset, err
+			}
+		}
+		if length != vm.natives[id].length {
+			if err := vm.objectDefineProp(off, vm.atoms.length, value.Int32(length), arena.PropFlagConfigurable); err != nil {
+				return arena.NullOffset, err
+			}
+		}
+	}
 	return off, nil
 }
 
@@ -436,9 +452,9 @@ func (vm *VM) initStdlib() error {
 	// (bound functions, Promise resolve/reject, Promise.finally continuation)
 	// so runtime execution never mutates vm.natives and snapshots remain 100% portable.
 	vm.boundNativeID = vm.registerInternalNativeID("bound")
-	vm.resolveNativeID = vm.registerInternalNativeID("resolve")
-	vm.rejectNativeID = vm.registerInternalNativeID("reject")
-	vm.finallyPassNativeID = vm.registerInternalNativeID("finallyPass")
+	vm.resolveNativeID = vm.registerInternalNativeIDLen("", 1)
+	vm.rejectNativeID = vm.registerInternalNativeIDLen("", 1)
+	vm.finallyPassNativeID = vm.registerInternalNativeIDLen("", 1)
 	vm.revokeProxyNativeID = vm.registerInternalNativeID("revokeProxy")
 	vm.capExecNativeID = vm.registerInternalNativeIDLen("", 2)
 	vm.combElemNativeID = vm.registerInternalNativeIDLen("", 1)

@@ -19,13 +19,14 @@ const (
 )
 
 type varDecl struct {
-	name     string
-	kind     varKind
-	scopeID  int
-	slot     uint16
-	captured bool
-	paramTDZ bool // parameter binding in non-simple param list (starts in TDZ, slot assigned after arg slots)
-	initPC   int  // Phase-1 bytecode PC of OpInitName; -1 if not yet initialized or param/hoisted
+	name        string
+	kind        varKind
+	scopeID     int
+	slot        uint16
+	captured    bool
+	paramTDZ    bool // parameter binding in non-simple param list (starts in TDZ, slot assigned after arg slots)
+	isGlobalVar bool // top-level ModeScript var/function bound on global object
+	initPC      int  // Phase-1 bytecode PC of OpInitName; -1 if not yet initialized or param/hoisted
 }
 
 type lexScope struct {
@@ -215,7 +216,7 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 	// Remaining locals across all lexical scopes in deterministic order.
 	for _, sc := range fn.scopes {
 		for _, d := range sc.declOrder {
-			if d.kind == varParam && !d.paramTDZ {
+			if (d.kind == varParam && !d.paramTDZ) || d.isGlobalVar {
 				continue
 			}
 			if slot >= math.MaxUint16 {
@@ -254,6 +255,9 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 		}
 		for _, sc := range fn.scopes {
 			for _, d := range sc.declOrder {
+				if d.isGlobalVar {
+					continue
+				}
 				if d.kind == varLet || d.kind == varConst || d.paramTDZ {
 					fn.LocalTDZ[d.slot] = true
 				}
@@ -294,6 +298,9 @@ func lookupInFuncScopes(fn *FuncProto, scopeID int, name string) *varDecl {
 // functions and recording upvalue capture chains as needed.
 func resolveName(fn *FuncProto, scopeID int, name string) (resolveKind, uint16, *varDecl, error) {
 	if d := lookupInFuncScopes(fn, scopeID, name); d != nil {
+		if d.isGlobalVar {
+			return resGlobal, 0, nil, nil
+		}
 		return resLocal, d.slot, d, nil
 	}
 	// Lazily materialize `arguments` binding on the nearest enclosing non-arrow function.
@@ -398,7 +405,15 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			}
 		}
 	}
-	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(fn.nameRefs) == 0 && len(resetByPC) == 0 {
+	var globalVars []string
+	if fn.parent == nil && len(fn.scopes) > 0 {
+		for _, d := range fn.scopes[0].declOrder {
+			if d.isGlobalVar && d.kind == varVar {
+				globalVars = append(globalVars, d.name)
+			}
+		}
+	}
+	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(fn.nameRefs) == 0 && len(resetByPC) == 0 && len(globalVars) == 0 {
 		clearPhase1State(fn)
 		peepholeOptimize(fn)
 		return nil
@@ -406,7 +421,7 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 
 	// Fast in-place rewrite when no instructions are inserted (only 3-byte name ops
 	// are replaced by 3-byte resolved ops, preserving all PCs, jumps, and line entries).
-	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(resetByPC) == 0 {
+	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(resetByPC) == 0 && len(globalVars) == 0 {
 		for pc := 0; pc < len(oldCode); {
 			op := Opcode(oldCode[pc])
 			size := op.InstSize()
@@ -481,7 +496,7 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 				decl := lookupInFuncScopes(fn, ref.scopeID, ref.name)
 				var newOp Opcode
 				var idx uint16
-				if decl != nil {
+				if decl != nil && !decl.isGlobalVar {
 					newOp = OpInitLocal
 					idx = decl.slot
 				} else {
@@ -546,7 +561,7 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			for _, hf := range hlist {
 				appendU16(OpNewClosure, hf.childIdx)
 				decl := lookupInFuncScopes(fn, hf.scopeID, hf.name)
-				if decl != nil {
+				if decl != nil && !decl.isGlobalVar {
 					appendU16(OpInitLocal, decl.slot)
 				} else {
 					cidx, err := fn.addStringConst(hf.name)
@@ -555,6 +570,26 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 					}
 					appendU16(OpDeclareGlobal, cidx)
 				}
+			}
+		}
+		if oldPC == 0 && len(globalVars) > 0 {
+			var hoistedTop map[string]struct{}
+			if hlist := hoistedByPC[0]; len(hlist) > 0 {
+				hoistedTop = make(map[string]struct{}, len(hlist))
+				for _, hf := range hlist {
+					hoistedTop[hf.name] = struct{}{}
+				}
+			}
+			for _, gname := range globalVars {
+				if _, already := hoistedTop[gname]; already {
+					continue
+				}
+				cidx, err := fn.addStringConst(gname)
+				if err != nil {
+					return err
+				}
+				newCode = append(newCode, byte(OpPushUndef))
+				appendU16(OpDeclareGlobal, cidx)
 			}
 		}
 		if rlist := reboxByPC[oldPC]; len(rlist) > 0 {
@@ -634,7 +669,7 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			refIdx := readU16(oldCode, oldPC+1)
 			ref := fn.nameRefs[refIdx]
 			decl := lookupInFuncScopes(fn, ref.scopeID, ref.name)
-			if decl != nil {
+			if decl != nil && !decl.isGlobalVar {
 				appendU16(OpInitLocal, decl.slot)
 			} else {
 				cidx, err := fn.addStringConst(ref.name)

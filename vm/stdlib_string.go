@@ -37,7 +37,7 @@ func (vm *VM) isRegExpVal(arg value.Value) (bool, error) {
 }
 
 func (vm *VM) callSymbolMethodIfPresent(target value.Value, symWK uint32, symName string, callArgs ...value.Value) (value.Value, bool, error) {
-	if target.IsUndefined() || target.IsNull() {
+	if !target.IsObject() {
 		return value.Undefined(), false, nil
 	}
 	symOff := vm.getWellKnown(symWK)
@@ -93,24 +93,78 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
+	if err := vm.setMethodLen(sp, "concat", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+		s, err := vm.requireString(thisVal, "concat")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) == 0 {
+			off, err := vm.allocString(s)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		var sb strings.Builder
+		sb.WriteString(s)
+		for i := range args {
+			part, err := vm.toStringVal(args[i])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			sb.WriteString(part)
+		}
+		off, err := vm.allocString(sb.String())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.StringRef(off), nil
+	}); err != nil {
+		return err
+	}
+
 	if err := vm.setMethodLen(sp, "slice", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "slice")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		runes := []rune(s)
-		n := len(runes)
-		start := 0
+		n := int64(utf16Len(s))
+		start := int64(0)
 		end := n
 		if len(args) > 0 && !args[0].IsUndefined() {
-			start = clampIndex(int(vm.toInt32(args[0])), n)
+			f, err := vm.toIntegerOrInfinity(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			start = clampRelativeIndex(f, n)
 		}
 		if len(args) > 1 && !args[1].IsUndefined() {
-			end = clampIndex(int(vm.toInt32(args[1])), n)
+			f, err := vm.toIntegerOrInfinity(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			end = clampRelativeIndex(f, n)
 		}
 		var out string
 		if end > start {
-			out = string(runes[start:end])
+			startB, ok1 := utf16ToByteOffset(s, int(start))
+			endB, ok2 := utf16ToByteOffset(s, int(end))
+			if ok1 && ok2 && endB > startB {
+				out = s[startB:endB]
+			} else {
+				u16 := utf16.Encode([]rune(s))
+				out = string(utf16.Decode(u16[int(start):int(end)]))
+			}
 		}
 		off, err := vm.allocString(out)
 		if err != nil {
@@ -122,37 +176,61 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethodLen(sp, "substring", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "substring")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		runes := []rune(s)
-		n := len(runes)
-		clampSub := func(v value.Value, def int) int {
+		n := utf16Len(s)
+		clampSub := func(v value.Value, def int) (int, error) {
 			if v.IsUndefined() {
-				return def
+				return def, nil
 			}
-			f := vm.toNumber(v)
-			if math.IsNaN(f) || f < 0 {
-				return 0
+			f, err := vm.toIntegerOrInfinity(v)
+			if err != nil {
+				return 0, err
 			}
-			if f > float64(n) {
-				return n
+			if math.IsInf(f, -1) || f < 0 {
+				return 0, nil
 			}
-			return int(f)
+			if math.IsInf(f, 1) || f > float64(n) {
+				return n, nil
+			}
+			return int(f), nil
 		}
 		start := 0
 		end := n
 		if len(args) > 0 {
-			start = clampSub(args[0], 0)
+			start, err = clampSub(args[0], 0)
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		if len(args) > 1 {
-			end = clampSub(args[1], n)
+			end, err = clampSub(args[1], n)
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		if start > end {
 			start, end = end, start
 		}
-		off, err := vm.allocString(string(runes[start:end]))
+		var out string
+		if end > start {
+			startB, ok1 := utf16ToByteOffset(s, start)
+			endB, ok2 := utf16ToByteOffset(s, end)
+			if ok1 && ok2 && endB > startB {
+				out = s[startB:endB]
+			} else {
+				u16 := utf16.Encode([]rune(s))
+				out = string(utf16.Decode(u16[start:end]))
+			}
+		}
+		off, err := vm.allocString(out)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -194,7 +272,7 @@ func (vm *VM) initStringStdlib() error {
 			if math.IsNaN(lf) || math.IsInf(lf, 0) || lf == 0 {
 				limit = 0
 			} else {
-				limit = int(uint32(int64(math.Trunc(lf))))
+				limit = int(vm.toUint32(value.Number(lf)))
 			}
 		}
 		if limit == 0 {
@@ -267,7 +345,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		off, err := vm.allocString(strings.TrimSpace(s))
+		off, err := vm.allocString(strings.TrimFunc(s, isJSWhitespace))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -281,7 +359,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		off, err := vm.allocString(strings.TrimLeft(s, " \t\n\r\v\f\u00a0\ufeff"))
+		off, err := vm.allocString(strings.TrimLeftFunc(s, isJSWhitespace))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -295,7 +373,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		off, err := vm.allocString(strings.TrimRight(s, " \t\n\r\v\f\u00a0\ufeff"))
+		off, err := vm.allocString(strings.TrimRightFunc(s, isJSWhitespace))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -344,23 +422,40 @@ func (vm *VM) initStringStdlib() error {
 		}
 		search := "undefined"
 		if len(args) > 0 {
+			isRE, err := vm.isRegExpVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if isRE {
+				return value.Undefined(), vm.throwNewError("TypeError", "First argument to String.prototype.startsWith must not be a regular expression")
+			}
 			search, err = vm.toStringVal(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
 		}
+		sLen := utf16Len(s)
 		pos := 0
 		if len(args) > 1 && !args[1].IsUndefined() {
-			pos = int(vm.toInt32(args[1]))
-			if pos < 0 {
-				pos = 0
+			pf, err := vm.toIntegerOrInfinity(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if math.IsInf(pf, 1) || pf > float64(sLen) {
+				pos = sLen
+			} else if !math.IsInf(pf, -1) && pf > 0 {
+				pos = int(pf)
 			}
 		}
-		runes := []rune(s)
-		if pos > len(runes) {
-			return value.Bool(search == ""), nil
+		searchLen := utf16Len(search)
+		if searchLen+pos > sLen {
+			return value.Bool(false), nil
 		}
-		return value.Bool(strings.HasPrefix(string(runes[pos:]), search)), nil
+		byteOff, ok := utf16ToByteOffset(s, pos)
+		if !ok {
+			return value.Bool(false), nil
+		}
+		return value.Bool(strings.HasPrefix(s[byteOff:], search)), nil
 	}); err != nil {
 		return err
 	}
@@ -377,23 +472,41 @@ func (vm *VM) initStringStdlib() error {
 		}
 		search := "undefined"
 		if len(args) > 0 {
+			isRE, err := vm.isRegExpVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if isRE {
+				return value.Undefined(), vm.throwNewError("TypeError", "First argument to String.prototype.endsWith must not be a regular expression")
+			}
 			search, err = vm.toStringVal(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
 		}
-		runes := []rune(s)
-		end := len(runes)
+		sLen := utf16Len(s)
+		end := sLen
 		if len(args) > 1 && !args[1].IsUndefined() {
-			e := int(vm.toInt32(args[1]))
-			if e < 0 {
-				e = 0
+			ef, err := vm.toIntegerOrInfinity(args[1])
+			if err != nil {
+				return value.Undefined(), err
 			}
-			if e < end {
-				end = e
+			if math.IsInf(ef, -1) || ef <= 0 {
+				end = 0
+			} else if !math.IsInf(ef, 1) && ef < float64(sLen) {
+				end = int(ef)
 			}
 		}
-		return value.Bool(strings.HasSuffix(string(runes[:end]), search)), nil
+		searchLen := utf16Len(search)
+		start := end - searchLen
+		if start < 0 {
+			return value.Bool(false), nil
+		}
+		endB, ok := utf16ToByteOffset(s, end)
+		if !ok {
+			return value.Bool(false), nil
+		}
+		return value.Bool(strings.HasSuffix(s[:endB], search)), nil
 	}); err != nil {
 		return err
 	}
@@ -410,23 +523,36 @@ func (vm *VM) initStringStdlib() error {
 		}
 		search := "undefined"
 		if len(args) > 0 {
+			isRE, err := vm.isRegExpVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if isRE {
+				return value.Undefined(), vm.throwNewError("TypeError", "First argument to String.prototype.includes must not be a regular expression")
+			}
 			search, err = vm.toStringVal(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
 		}
+		sLen := utf16Len(s)
 		pos := 0
 		if len(args) > 1 && !args[1].IsUndefined() {
-			pos = int(vm.toInt32(args[1]))
-			if pos < 0 {
-				pos = 0
+			pf, err := vm.toIntegerOrInfinity(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if math.IsInf(pf, 1) || pf > float64(sLen) {
+				pos = sLen
+			} else if !math.IsInf(pf, -1) && pf > 0 {
+				pos = int(pf)
 			}
 		}
-		runes := []rune(s)
-		if pos > len(runes) {
+		byteOff, ok := utf16ToByteOffset(s, pos)
+		if !ok {
 			return value.Bool(search == ""), nil
 		}
-		return value.Bool(strings.Contains(string(runes[pos:]), search)), nil
+		return value.Bool(strings.Contains(s[byteOff:], search)), nil
 	}); err != nil {
 		return err
 	}
@@ -500,31 +626,37 @@ func (vm *VM) initStringStdlib() error {
 				return value.Undefined(), err
 			}
 		}
-		runes := []rune(s)
-		pos := len(runes)
+		sLen := utf16Len(s)
+		pos := sLen
 		if len(args) > 1 && !args[1].IsUndefined() {
-			f := vm.toNumber(args[1])
+			f, err := vm.toNumberVal(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
 			if !math.IsNaN(f) {
-				p := int(f)
-				if p < 0 {
-					p = 0
-				}
-				if p < pos {
-					pos = p
+				if math.IsInf(f, -1) || f <= 0 {
+					pos = 0
+				} else if !math.IsInf(f, 1) && math.Trunc(f) < float64(pos) {
+					pos = int(math.Trunc(f))
 				}
 			}
 		}
-		searchRunes := []rune(search)
-		maxStart := pos
-		if maxStart > len(runes)-len(searchRunes) {
-			maxStart = len(runes) - len(searchRunes)
+		if search == "" {
+			return value.Int32(int32(pos)), nil
 		}
-		for i := maxStart; i >= 0; i-- {
-			if string(runes[i:i+len(searchRunes)]) == search {
-				return value.Int32(int32(i)), nil
-			}
+		endPos := pos + utf16Len(search)
+		if endPos > sLen {
+			endPos = sLen
 		}
-		return value.Int32(-1), nil
+		endByte, ok := utf16ToByteOffset(s, endPos)
+		if !ok {
+			endByte = len(s)
+		}
+		bIdx := strings.LastIndex(s[:endByte], search)
+		if bIdx < 0 {
+			return value.Int32(-1), nil
+		}
+		return value.Int32(int32(byteOffsetToUTF16(s, bIdx))), nil
 	}); err != nil {
 		return err
 	}
@@ -734,17 +866,28 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethodLen(sp, "repeat", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "repeat")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		count := 0
 		if len(args) > 0 && !args[0].IsUndefined() {
-			f := vm.toNumber(args[0])
+			f, err := vm.toIntegerOrInfinity(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 			if math.IsInf(f, 0) || f < 0 {
 				return value.Undefined(), vm.throwNewError("RangeError", "Invalid repeat count")
 			}
-			if !math.IsNaN(f) {
+			if f > 0 {
+				if f > float64(maxRepeatBytes) {
+					return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.repeat exceeds 64 KiB cap")
+				}
 				count = int(f)
 			}
 		}
@@ -801,72 +944,69 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethodLen(sp, "charCodeAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "charCodeAt")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		idx := 0
-		if len(args) > 0 {
-			idx = int(vm.toInt32(args[0]))
+		var posF float64
+		if len(args) > 0 && !args[0].IsUndefined() {
+			posF, err = vm.toIntegerOrInfinity(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
 		u16 := utf16.Encode([]rune(s))
-		if idx < 0 || idx >= len(u16) {
+		if posF < 0 || posF >= float64(len(u16)) || math.IsInf(posF, 0) {
 			return value.Number(math.NaN()), nil
 		}
-		return value.Int32(int32(u16[idx])), nil
-	}); err != nil {
-		return err
-	}
-
-	if err := vm.setMethodLen(sp, "codePointAt", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		s, err := vm.requireString(thisVal, "codePointAt")
-		if err != nil {
-			return value.Undefined(), err
-		}
-		idx := 0
-		if len(args) > 0 {
-			idx = int(vm.toInt32(args[0]))
-		}
-		if idx < 0 {
-			return value.Undefined(), nil
-		}
-		pos := 0
-		for _, r := range s {
-			if pos == idx {
-				return value.Int32(int32(r)), nil
-			}
-			if r > 0xFFFF {
-				pos += 2
-			} else {
-				pos++
-			}
-			if pos > idx {
-				return value.Undefined(), nil
-			}
-		}
-		return value.Undefined(), nil
+		return value.Int32(int32(u16[int(posF)])), nil
 	}); err != nil {
 		return err
 	}
 
 	if err := vm.setMethodLen(sp, "at", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		s, err := vm.requireString(thisVal, "at")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		runes := []rune(s)
-		n := len(runes)
-		idx := 0
-		if len(args) > 0 {
-			idx = int(vm.toInt32(args[0]))
+		u16 := utf16.Encode([]rune(s))
+		n := len(u16)
+		var posF float64
+		if len(args) > 0 && !args[0].IsUndefined() {
+			posF, err = vm.toIntegerOrInfinity(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		if idx < 0 {
-			idx += n
-		}
-		if idx < 0 || idx >= n {
+		if math.IsInf(posF, 0) {
 			return value.Undefined(), nil
 		}
-		off, err := vm.allocString(string(runes[idx]))
+		var k int64
+		if posF >= 0 {
+			if posF >= float64(n) {
+				return value.Undefined(), nil
+			}
+			k = int64(posF)
+		} else {
+			if float64(n)+posF < 0 {
+				return value.Undefined(), nil
+			}
+			k = int64(n) + int64(posF)
+		}
+		if k < 0 || k >= int64(n) {
+			return value.Undefined(), nil
+		}
+		off, err := vm.allocString(string(utf16.Decode(u16[k : k+1])))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1078,9 +1218,18 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 	if err := vm.setMethodLen(ctorOff, "fromCharCode", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+		savedPins := len(vm.pinnedVals)
+		for i := range args {
+			vm.pinnedVals = append(vm.pinnedVals, &args[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 		u16 := make([]uint16, len(args))
-		for i, a := range args {
-			u16[i] = uint16(vm.toUint32(a))
+		for i := range args {
+			f, err := vm.toNumberVal(args[i])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			u16[i] = uint16(vm.toUint32(value.Number(f)))
 		}
 		off, err := vm.allocString(string(utf16.Decode(u16)))
 		if err != nil {
@@ -1441,4 +1590,14 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 		return value.Undefined(), err
 	}
 	return value.StringRef(off), nil
+}
+
+func isJSWhitespace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', 0x00A0, 0x1680,
+		0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+		0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+		return true
+	}
+	return false
 }

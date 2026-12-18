@@ -311,16 +311,12 @@ func (vm *VM) arrayLikeLen(thisVal *value.Value, method string) (int64, bool, er
 	if thisVal.IsObject() && vm.arena.CellKindOf(thisVal.RefOffset()) == arena.KindArray {
 		return int64(vm.arena.ArrayLen(thisVal.RefOffset())), true, nil
 	}
-	if !thisVal.IsObject() && !thisVal.IsString() {
-		proto := vm.primitiveProtoOff(*thisVal)
-		if proto == arena.NullOffset {
-			proto = vm.arena.GetRoot(arena.RootObjectProto)
-		}
-		boxOff, err := vm.allocObject(proto)
+	if !thisVal.IsObject() {
+		obj, err := vm.toObject(*thisVal)
 		if err != nil {
 			return 0, false, err
 		}
-		*thisVal = value.ObjectRef(boxOff)
+		*thisVal = obj
 	}
 	lenVal, err := vm.getPropertyAtom(*thisVal, vm.atoms.length)
 	if err != nil {
@@ -1687,7 +1683,7 @@ func (vm *VM) initArrayStdlib() error {
 				uEl()
 				return value.Undefined(), vm.throwNewError("TypeError", "toLocaleString is not a function")
 			}
-			res, err := vm.callValue(m, el, args)
+			res, err := vm.callValue(m, el, nil)
 			uEl()
 			if err != nil {
 				return value.Undefined(), err
@@ -3156,33 +3152,48 @@ func (vm *VM) initArrayStdlib() error {
 		}
 
 		// Check [Symbol.iterator] per ES262 §23.1.2.1.
-		hasIter := false
+		var iterMethod value.Value = value.Undefined()
 		if symIter := vm.getWellKnown(wkSymIterator); symIter != arena.NullOffset {
-			iterMethod, err := vm.getPropertyAtom(src, symIter)
+			m, err := vm.getPropertyAtom(src, symIter)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if !iterMethod.IsUndefined() && !iterMethod.IsNull() {
-				hasIter = true
+			if !m.IsUndefined() && !m.IsNull() {
+				if !vm.isCallable(m) {
+					return value.Undefined(), vm.throwNewError("TypeError", "Symbol.iterator is not a function")
+				}
+				iterMethod = m
 			}
 		}
 
-		if hasIter {
+		if !iterMethod.IsUndefined() {
+			uIM := vm.pinVal(&iterMethod)
 			resVal, isPlainArr, err := allocTarget(false, 0)
 			if err != nil {
+				uIM()
 				return value.Undefined(), err
 			}
 			uR := vm.pinVal(&resVal)
 			defer uR()
-			it, err := vm.createIterator(src)
+			it, err := vm.callValue(iterMethod, src, nil)
+			uIM()
 			if err != nil {
 				return value.Undefined(), err
 			}
+			if !it.IsObject() {
+				return value.Undefined(), vm.throwNewError("TypeError", "Iterator must be an object")
+			}
 			uIt := vm.pinVal(&it)
 			defer uIt()
+			nextFn, err := vm.getProp(it, "next")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uNext := vm.pinVal(&nextFn)
+			defer uNext()
 			idx := int64(0)
 			for {
-				v, done, err := vm.iterNext(it)
+				v, done, err := vm.iterStepWithNext(it, nextFn)
 				if err != nil {
 					return value.Undefined(), err
 				}
@@ -3192,10 +3203,16 @@ func (vm *VM) initArrayStdlib() error {
 				if hasMap {
 					v, err = vm.callValue(mapFn, thisArg, []value.Value{v, value.NumberOrInt32(float64(idx))})
 					if err != nil {
+						if !isFatalVMError(err) {
+							vm.iterCloseBestEffort(it)
+						}
 						return value.Undefined(), err
 					}
 				}
 				if err := vm.createDataPropOrThrow(resVal, isPlainArr, idx, v); err != nil {
+					if !isFatalVMError(err) {
+						vm.iterCloseBestEffort(it)
+					}
 					return value.Undefined(), err
 				}
 				idx++

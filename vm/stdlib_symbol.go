@@ -590,25 +590,19 @@ func (vm *VM) initIteratorStdlib() error {
 				return err
 			}
 		}
-		nextAtom, err := vm.internString("next")
-		if err != nil {
+		if err := vm.setMethodLen(ihp, "next", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			return vm.iterHelperProtoNext(thisVal)
+		}); err != nil {
 			uIHP()
 			return err
 		}
-		if err := vm.objectDefineProp(ihp, nextAtom, value.ObjectRef(vm.getWellKnown(wkIterNextFn)), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		if err := vm.setMethodLen(ihp, "return", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			return vm.iterHelperProtoReturn(thisVal)
+		}); err != nil {
 			uIHP()
 			return err
 		}
-		retAtom, err := vm.internString("return")
-		if err != nil {
-			uIHP()
-			return err
-		}
-		err = vm.objectDefineProp(ihp, retAtom, value.ObjectRef(vm.getWellKnown(wkIterReturnFn)), arena.PropFlagWritable|arena.PropFlagConfigurable)
 		uIHP()
-		if err != nil {
-			return err
-		}
 	}
 
 	// %WrapForValidIteratorPrototype%
@@ -691,21 +685,42 @@ func (vm *VM) initIteratorStdlib() error {
 		return nil
 	}
 
-	toIterLimit := func(vm *VM, args []value.Value, method string) (float64, error) {
-		if len(args) == 0 {
-			return 0, vm.throwNewError("RangeError", "Iterator.prototype."+method+" limit must not be NaN or negative")
+	toIterLimit := func(vm *VM, thisVal value.Value, args []value.Value, method string) (float64, error) {
+		var arg value.Value = value.Undefined()
+		if len(args) > 0 {
+			arg = args[0]
 		}
-		f, err := vm.toNumberVal(args[0])
+		f, err := vm.toNumberVal(arg)
 		if err != nil {
+			if !isFatalVMError(err) {
+				vm.iterCloseBestEffort(thisVal)
+			}
 			return 0, err
 		}
-		if math.IsNaN(f) || f < 0 {
-			return 0, vm.throwNewError("RangeError", "Iterator.prototype."+method+" limit must not be NaN or negative")
+		if math.IsNaN(f) {
+			vm.iterCloseBestEffort(thisVal)
+			return 0, vm.throwNewError("RangeError", "Iterator.prototype."+method+" limit must not be NaN")
+		}
+		if !math.IsInf(f, 0) && f > 9007199254740991 {
+			vm.iterCloseBestEffort(thisVal)
+			return 0, vm.throwNewError("RangeError", "Iterator.prototype."+method+" limit exceeds MAX_SAFE_INTEGER")
 		}
 		if math.IsInf(f, 1) {
 			return f, nil
 		}
-		return math.Trunc(f), nil
+		if math.IsInf(f, -1) {
+			vm.iterCloseBestEffort(thisVal)
+			return 0, vm.throwNewError("RangeError", "Iterator.prototype."+method+" limit must not be negative")
+		}
+		intLim := math.Trunc(f)
+		if intLim < 0 {
+			vm.iterCloseBestEffort(thisVal)
+			return 0, vm.throwNewError("RangeError", "Iterator.prototype."+method+" limit must not be negative")
+		}
+		if intLim == 0 {
+			return 0, nil
+		}
+		return intLim, nil
 	}
 
 	if err := vm.setMethodLen(ip, "map", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
@@ -727,16 +742,7 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 		uNext := vm.pinVal(&nextFn)
 		defer uNext()
-		itObj, err := vm.newIteratorObject(iterKindIterMap, thisVal, 0, mapper)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uObj := vm.pinVal(&itObj)
-		defer uObj()
-		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
-			return value.Undefined(), err
-		}
-		return itObj, nil
+		return vm.newIteratorHelperObject(iterKindIterMap, thisVal, 0, mapper, nextFn)
 	}); err != nil {
 		return err
 	}
@@ -760,16 +766,7 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 		uNext := vm.pinVal(&nextFn)
 		defer uNext()
-		itObj, err := vm.newIteratorObject(iterKindIterFilter, thisVal, 0, pred)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uObj := vm.pinVal(&itObj)
-		defer uObj()
-		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
-			return value.Undefined(), err
-		}
-		return itObj, nil
+		return vm.newIteratorHelperObject(iterKindIterFilter, thisVal, 0, pred, nextFn)
 	}); err != nil {
 		return err
 	}
@@ -780,9 +777,8 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
-		lim, err := toIterLimit(vm, args, "take")
+		lim, err := toIterLimit(vm, thisVal, args, "take")
 		if err != nil {
-			vm.iterCloseBestEffort(thisVal)
 			return value.Undefined(), err
 		}
 		nextFn, err := vm.getIteratorDirect(thisVal)
@@ -791,16 +787,7 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 		uNext := vm.pinVal(&nextFn)
 		defer uNext()
-		itObj, err := vm.newIteratorObject(iterKindIterTake, thisVal, 0, value.Number(lim))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uObj := vm.pinVal(&itObj)
-		defer uObj()
-		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
-			return value.Undefined(), err
-		}
-		return itObj, nil
+		return vm.newIteratorHelperObject(iterKindIterTake, thisVal, 0, value.Number(lim), nextFn)
 	}); err != nil {
 		return err
 	}
@@ -811,9 +798,8 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
-		lim, err := toIterLimit(vm, args, "drop")
+		lim, err := toIterLimit(vm, thisVal, args, "drop")
 		if err != nil {
-			vm.iterCloseBestEffort(thisVal)
 			return value.Undefined(), err
 		}
 		nextFn, err := vm.getIteratorDirect(thisVal)
@@ -822,16 +808,7 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 		uNext := vm.pinVal(&nextFn)
 		defer uNext()
-		itObj, err := vm.newIteratorObject(iterKindIterDrop, thisVal, 0, value.Number(lim))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uObj := vm.pinVal(&itObj)
-		defer uObj()
-		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
-			return value.Undefined(), err
-		}
-		return itObj, nil
+		return vm.newIteratorHelperObject(iterKindIterDrop, thisVal, 0, value.Number(lim), nextFn)
 	}); err != nil {
 		return err
 	}
@@ -864,16 +841,7 @@ func (vm *VM) initIteratorStdlib() error {
 		_ = vm.arraySet(stateOff, 0, mapper)
 		_ = vm.arraySet(stateOff, 1, value.Undefined())
 		_ = vm.arraySet(stateOff, 2, value.Undefined())
-		itObj, err := vm.newIteratorObject(iterKindIterFlatMap, thisVal, 0, value.ObjectRef(stateOff))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uObj := vm.pinVal(&itObj)
-		defer uObj()
-		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
-			return value.Undefined(), err
-		}
-		return itObj, nil
+		return vm.newIteratorHelperObject(iterKindIterFlatMap, thisVal, 0, value.ObjectRef(stateOff), nextFn)
 	}); err != nil {
 		return err
 	}
@@ -948,7 +916,9 @@ func (vm *VM) initIteratorStdlib() error {
 				break
 			}
 			if _, err := vm.callValue(fn, value.Undefined(), []value.Value{v, value.Int32(cnt)}); err != nil {
-				vm.iterCloseBestEffort(thisVal)
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(thisVal)
+				}
 				return value.Undefined(), err
 			}
 			cnt++
@@ -971,17 +941,21 @@ func (vm *VM) initIteratorStdlib() error {
 		fn := args[0]
 		uFn := vm.pinVal(&fn)
 		defer uFn()
+		var acc value.Value = value.Undefined()
+		hasInit := len(args) >= 2
+		if hasInit {
+			acc = args[1]
+		}
+		uAcc := vm.pinVal(&acc)
+		defer uAcc()
 		nextFn, err := vm.getIteratorDirect(thisVal)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		uNext := vm.pinVal(&nextFn)
 		defer uNext()
-		var acc value.Value
 		var cnt int32
-		if len(args) >= 2 {
-			acc = args[1]
-		} else {
+		if !hasInit {
 			v, done, err := vm.iterStepWithNext(thisVal, nextFn)
 			if err != nil {
 				return value.Undefined(), err
@@ -992,8 +966,6 @@ func (vm *VM) initIteratorStdlib() error {
 			acc = v
 			cnt = 1
 		}
-		uAcc := vm.pinVal(&acc)
-		defer uAcc()
 		for {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
@@ -1007,7 +979,9 @@ func (vm *VM) initIteratorStdlib() error {
 			}
 			acc, err = vm.callValue(fn, value.Undefined(), []value.Value{acc, v, value.Int32(cnt)})
 			if err != nil {
-				vm.iterCloseBestEffort(thisVal)
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(thisVal)
+				}
 				return value.Undefined(), err
 			}
 			cnt++
@@ -1053,7 +1027,9 @@ func (vm *VM) initIteratorStdlib() error {
 			res, err := vm.callValue(pred, value.Undefined(), []value.Value{v, value.Int32(cnt)})
 			if err != nil {
 				uV()
-				vm.iterCloseBestEffort(thisVal)
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(thisVal)
+				}
 				return value.Undefined(), err
 			}
 			ok := vm.isTruthy(res)
@@ -1072,10 +1048,11 @@ func (vm *VM) initIteratorStdlib() error {
 				return value.Bool(false), nil
 			}
 			if mode == 2 && ok {
-				uV()
 				if closeErr := vm.iteratorCloseNormal(thisVal); closeErr != nil {
+					uV()
 					return value.Undefined(), closeErr
 				}
+				uV()
 				return v, nil
 			}
 			uV()
@@ -1102,6 +1079,83 @@ func (vm *VM) initIteratorStdlib() error {
 	}
 	if err := vm.setMethodLen(ip, "find", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return iterPredLoop(vm, thisVal, args, "find", 2)
+	}); err != nil {
+		return err
+	}
+
+	if err := vm.setMethodLen(ip, "includes", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if err := requireIterObj(vm, thisVal, "includes"); err != nil {
+			return value.Undefined(), err
+		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		var searchVal value.Value = value.Undefined()
+		if len(args) > 0 {
+			searchVal = args[0]
+		}
+		uSearch := vm.pinVal(&searchVal)
+		defer uSearch()
+
+		var toSkip float64
+		if len(args) > 1 && !args[1].IsUndefined() {
+			if !args[1].IsNumber() {
+				vm.iterCloseBestEffort(thisVal)
+				return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.includes skippedElements must be a number")
+			}
+			f := args[1].AsFloat64()
+			if math.IsNaN(f) || (!math.IsInf(f, 0) && math.Trunc(f) != f) {
+				vm.iterCloseBestEffort(thisVal)
+				return value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.includes skippedElements must be an integer or Infinity")
+			}
+			if f < 0 || (!math.IsInf(f, 1) && f > 9007199254740991) {
+				vm.iterCloseBestEffort(thisVal)
+				return value.Undefined(), vm.throwNewError("RangeError", "Iterator.prototype.includes skippedElements out of range")
+			}
+			toSkip = f
+		}
+
+		nextFn, err := vm.getIteratorDirect(thisVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uNext := vm.pinVal(&nextFn)
+		defer uNext()
+
+		var skipped float64
+		for skipped < toSkip {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			done, err := vm.iterStepDoneOnly(thisVal, nextFn)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				return value.Bool(false), nil
+			}
+			if !math.IsInf(toSkip, 1) {
+				skipped++
+			}
+		}
+
+		for {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			v, done, err := vm.iterStepWithNext(thisVal, nextFn)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if done {
+				return value.Bool(false), nil
+			}
+			if vm.sameValueZero(v, searchVal) {
+				if closeErr := vm.iteratorCloseNormal(thisVal); closeErr != nil {
+					return value.Undefined(), closeErr
+				}
+				return value.Bool(true), nil
+			}
+		}
 	}); err != nil {
 		return err
 	}
@@ -1143,16 +1197,7 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 		uNext := vm.pinVal(&nextFn)
 		defer uNext()
-		itObj, err := vm.newIteratorObject(iterKindIterChunks, thisVal, 0, value.Number(sz))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uObj := vm.pinVal(&itObj)
-		defer uObj()
-		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
-			return value.Undefined(), err
-		}
-		return itObj, nil
+		return vm.newIteratorHelperObject(iterKindIterChunks, thisVal, 0, value.Number(sz), nextFn)
 	}); err != nil {
 		return err
 	}
@@ -1203,16 +1248,7 @@ func (vm *VM) initIteratorStdlib() error {
 		_ = vm.arraySet(stateOff, 0, value.Number(sz))
 		_ = vm.arraySet(stateOff, 1, value.Bool(allowPartial))
 		_ = vm.arraySet(stateOff, 2, value.ObjectRef(bufOff))
-		itObj, err := vm.newIteratorObject(iterKindIterWindows, thisVal, 0, value.ObjectRef(stateOff))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uObj := vm.pinVal(&itObj)
-		defer uObj()
-		if err := vm.objectSetName(itObj.RefOffset(), slotIterNext, nextFn); err != nil {
-			return value.Undefined(), err
-		}
-		return itObj, nil
+		return vm.newIteratorHelperObject(iterKindIterWindows, thisVal, 0, value.ObjectRef(stateOff), nextFn)
 	}); err != nil {
 		return err
 	}
@@ -1228,7 +1264,9 @@ func (vm *VM) initIteratorStdlib() error {
 			var err error
 			sep, err = vm.toStringVal(args[0])
 			if err != nil {
-				vm.iterCloseBestEffort(thisVal)
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(thisVal)
+				}
 				return value.Undefined(), err
 			}
 		}
@@ -1261,7 +1299,9 @@ func (vm *VM) initIteratorStdlib() error {
 				s, err := vm.toStringVal(v)
 				uV()
 				if err != nil {
-					vm.iterCloseBestEffort(thisVal)
+					if !isFatalVMError(err) {
+						vm.iterCloseBestEffort(thisVal)
+					}
 					return value.Undefined(), err
 				}
 				sb.WriteString(s)
@@ -1296,8 +1336,36 @@ func (vm *VM) initIteratorStdlib() error {
 	if err := vm.objectDefineProp(ctorOff, vm.atoms.prototype, value.ObjectRef(ip), arena.PropFlagLive); err != nil {
 		return err
 	}
-	if err := vm.objectDefineProp(ip, vm.atoms.constructor, value.ObjectRef(ctorOff), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
-		return err
+	{
+		getCtorOff, err := vm.registerNativeLen("get constructor", 0, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
+			return value.ObjectRef(vm.getWellKnown(wkIteratorCtor)), nil
+		})
+		if err != nil {
+			return err
+		}
+		uGet := vm.pinOff(&getCtorOff)
+		setCtorOff, err := vm.registerNativeLen("set constructor", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+			var v value.Value = value.Undefined()
+			if len(args) > 0 {
+				v = args[0]
+			}
+			err := vm.setterThatIgnoresPrototypeProperties(thisVal, vm.getWellKnown(wkIteratorProto), vm.atoms.constructor, v, "constructor")
+			return value.Undefined(), err
+		})
+		if err != nil {
+			uGet()
+			return err
+		}
+		uSet := vm.pinOff(&setCtorOff)
+		accOff, err := vm.allocAccessor(getCtorOff, setCtorOff)
+		uSet()
+		uGet()
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(ip, vm.atoms.constructor, value.InternalRef(accOff), arena.PropFlagAccessor|arena.PropFlagConfigurable); err != nil {
+			return err
+		}
 	}
 
 	// Iterator.from(O)
@@ -1476,4 +1544,570 @@ func (vm *VM) initBuiltinIterators() error {
 	}
 
 	return nil
+}
+
+const slotIterExecuting = "\x00iexec"
+
+func (vm *VM) newIteratorHelperObject(kind int32, target value.Value, idx int32, extra, nextFn value.Value) (value.Value, error) {
+	uT := vm.pinVal(&target)
+	defer uT()
+	uE := vm.pinVal(&extra)
+	defer uE()
+	uN := vm.pinVal(&nextFn)
+	defer uN()
+	proto := vm.getWellKnown(wkIteratorHelperProto)
+	if proto == arena.NullOffset {
+		proto = vm.arena.GetRoot(arena.RootObjectProto)
+	}
+	objOff, err := vm.allocObject(proto)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uO := vm.pinOff(&objOff)
+	defer uO()
+	if err := vm.objectSetName(objOff, slotIterKind, value.Int32(kind)); err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(objOff, slotIterTarget, target); err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(objOff, slotIterIndex, value.Int32(idx)); err != nil {
+		return value.Undefined(), err
+	}
+	if !extra.IsUndefined() {
+		if err := vm.objectSetName(objOff, slotIterExtra, extra); err != nil {
+			return value.Undefined(), err
+		}
+	}
+	if !nextFn.IsUndefined() {
+		if err := vm.objectSetName(objOff, slotIterNext, nextFn); err != nil {
+			return value.Undefined(), err
+		}
+	}
+	if err := vm.objectSetName(objOff, slotIterExecuting, value.Bool(false)); err != nil {
+		return value.Undefined(), err
+	}
+	return value.ObjectRef(objOff), nil
+}
+
+func (vm *VM) iterStepDoneOnly(iterVal, nextFn value.Value) (bool, error) {
+	if !iterVal.IsObject() {
+		return true, vm.throwNewError("TypeError", "Iterator is not an object")
+	}
+	uIt := vm.pinVal(&iterVal)
+	defer uIt()
+	uNext := vm.pinVal(&nextFn)
+	defer uNext()
+	resObj, err := vm.callValue(nextFn, iterVal, nil)
+	if err != nil {
+		return true, err
+	}
+	if !resObj.IsObject() {
+		return true, vm.throwNewError("TypeError", "Iterator result is not an object")
+	}
+	uR := vm.pinVal(&resObj)
+	defer uR()
+	doneVal, err := vm.getProp(resObj, "done")
+	if err != nil {
+		return true, err
+	}
+	return vm.isTruthy(doneVal), nil
+}
+
+func (vm *VM) getIteratorFlattenable(obj value.Value) (value.Value, value.Value, error) {
+	if !obj.IsObject() {
+		return value.Undefined(), value.Undefined(), vm.throwNewError("TypeError", "Iterator.prototype.flatMap mapper must return an object")
+	}
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	iterator := obj
+	if symIter := vm.getWellKnown(wkSymIterator); symIter != arena.NullOffset {
+		method, err := vm.getPropertyAtom(obj, symIter)
+		if err != nil {
+			return value.Undefined(), value.Undefined(), err
+		}
+		if !method.IsUndefined() && !method.IsNull() {
+			if !vm.isCallable(method) {
+				return value.Undefined(), value.Undefined(), vm.throwNewError("TypeError", "Symbol.iterator is not a function")
+			}
+			res, err := vm.callValue(method, obj, nil)
+			if err != nil {
+				return value.Undefined(), value.Undefined(), err
+			}
+			if !res.IsObject() {
+				return value.Undefined(), value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
+			}
+			iterator = res
+		}
+	}
+	uIt := vm.pinVal(&iterator)
+	defer uIt()
+	nextFn, err := vm.getIteratorDirect(iterator)
+	if err != nil {
+		return value.Undefined(), value.Undefined(), err
+	}
+	return iterator, nextFn, nil
+}
+
+func isIterHelperKind(kind int32) bool {
+	switch kind {
+	case iterKindIterMap, iterKindIterFilter, iterKindIterTake, iterKindIterDrop,
+		iterKindIterFlatMap, iterKindIterChunks, iterKindIterWindows, iterKindConcat:
+		return true
+	}
+	return false
+}
+
+func (vm *VM) iterHelperProtoNext(itVal value.Value) (value.Value, error) {
+	if !itVal.IsObject() || vm.arena.CellKindOf(itVal.RefOffset()) != arena.KindObject {
+		return value.Undefined(), vm.throwNewError("TypeError", "Method %IteratorHelperPrototype%.next called on incompatible receiver")
+	}
+	kindVal, ok := vm.objectGetName(itVal.RefOffset(), slotIterKind)
+	if !ok || !isIterHelperKind(kindVal.AsInt32()) {
+		return value.Undefined(), vm.throwNewError("TypeError", "Method %IteratorHelperPrototype%.next called on incompatible receiver")
+	}
+	kind := kindVal.AsInt32()
+	if kind == iterKindConcat {
+		val, done, err := vm.iterNext(itVal)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return vm.makeIterResult(val, done)
+	}
+
+	uIt := vm.pinVal(&itVal)
+	defer uIt()
+	if execVal, ok := vm.objectGetName(itVal.RefOffset(), slotIterExecuting); ok && execVal.AsBool() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Generator is already executing")
+	}
+	idxVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterIndex)
+	idx := idxVal.AsInt32()
+	if idx < 0 {
+		return vm.makeIterResult(value.Undefined(), true)
+	}
+	if err := vm.objectSetName(itVal.RefOffset(), slotIterExecuting, value.Bool(true)); err != nil {
+		return value.Undefined(), err
+	}
+	defer func() {
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterExecuting, value.Bool(false))
+	}()
+
+	target, _ := vm.objectGetName(itVal.RefOffset(), slotIterTarget)
+	if !target.IsObject() {
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+		return vm.makeIterResult(value.Undefined(), true)
+	}
+	uTarget := vm.pinVal(&target)
+	defer uTarget()
+	nextFn, hasNext := vm.objectGetName(itVal.RefOffset(), slotIterNext)
+	uNext := vm.pinVal(&nextFn)
+	defer uNext()
+
+	markDone := func() {
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterNext, value.Undefined())
+	}
+
+	stepNext := func() (value.Value, bool, error) {
+		if hasNext {
+			return vm.iterStepWithNext(target, nextFn)
+		}
+		return vm.iterStepRaw(target)
+	}
+
+	switch kind {
+	case iterKindIterMap:
+		mapper, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		uM := vm.pinVal(&mapper)
+		defer uM()
+		v, done, err := stepNext()
+		if err != nil {
+			markDone()
+			return value.Undefined(), err
+		}
+		if done {
+			markDone()
+			return vm.makeIterResult(value.Undefined(), true)
+		}
+		uV := vm.pinVal(&v)
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1))
+		res, err := vm.callValue(mapper, value.Undefined(), []value.Value{v, value.Int32(idx)})
+		uV()
+		if err != nil {
+			markDone()
+			if !isFatalVMError(err) {
+				vm.iterCloseBestEffort(target)
+			}
+			return value.Undefined(), err
+		}
+		return vm.makeIterResult(res, false)
+
+	case iterKindIterFilter:
+		pred, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		uP := vm.pinVal(&pred)
+		defer uP()
+		cur := idx
+		for {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			v, done, err := stepNext()
+			if err != nil {
+				markDone()
+				return value.Undefined(), err
+			}
+			if done {
+				markDone()
+				return vm.makeIterResult(value.Undefined(), true)
+			}
+			uV := vm.pinVal(&v)
+			okVal, err := vm.callValue(pred, value.Undefined(), []value.Value{v, value.Int32(cur)})
+			cur++
+			if err != nil {
+				uV()
+				markDone()
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(target)
+				}
+				return value.Undefined(), err
+			}
+			if vm.isTruthy(okVal) {
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(cur))
+				resObj, err := vm.makeIterResult(v, false)
+				uV()
+				return resObj, err
+			}
+			uV()
+		}
+
+	case iterKindIterTake:
+		remVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		rem := remVal.AsFloat64()
+		if rem <= 0 {
+			markDone()
+			if err := vm.iteratorCloseNormal(target); err != nil {
+				return value.Undefined(), err
+			}
+			return vm.makeIterResult(value.Undefined(), true)
+		}
+		if !math.IsInf(rem, 1) {
+			if err := vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Number(rem-1)); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		v, done, err := stepNext()
+		if err != nil || done {
+			markDone()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return vm.makeIterResult(value.Undefined(), true)
+		}
+		return vm.makeIterResult(v, false)
+
+	case iterKindIterDrop:
+		remVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		rem := remVal.AsFloat64()
+		for rem > 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			var done bool
+			var err error
+			if hasNext {
+				done, err = vm.iterStepDoneOnly(target, nextFn)
+			} else {
+				_, done, err = vm.iterStepRaw(target)
+			}
+			if err != nil || done {
+				markDone()
+				if err != nil {
+					return value.Undefined(), err
+				}
+				return vm.makeIterResult(value.Undefined(), true)
+			}
+			if !math.IsInf(rem, 1) {
+				rem--
+				_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Number(rem))
+			}
+		}
+		v, done, err := stepNext()
+		if err != nil || done {
+			markDone()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return vm.makeIterResult(value.Undefined(), true)
+		}
+		return vm.makeIterResult(v, false)
+
+	case iterKindIterFlatMap:
+		stateArrVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		if !stateArrVal.IsObject() || vm.arena.CellKindOf(stateArrVal.RefOffset()) != arena.KindArray {
+			markDone()
+			return vm.makeIterResult(value.Undefined(), true)
+		}
+		uState := vm.pinVal(&stateArrVal)
+		defer uState()
+		cur := idx
+		for {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			inner := vm.arena.ArrayGet(stateArrVal.RefOffset(), 1)
+			if !inner.IsUndefined() {
+				innerNext := vm.arena.ArrayGet(stateArrVal.RefOffset(), 2)
+				iv, idone, ierr := vm.iterStepWithNext(inner, innerNext)
+				if ierr != nil {
+					markDone()
+					_ = vm.arraySet(stateArrVal.RefOffset(), 1, value.Undefined())
+					_ = vm.arraySet(stateArrVal.RefOffset(), 2, value.Undefined())
+					if !isFatalVMError(ierr) {
+						vm.iterCloseBestEffort(target)
+					}
+					return value.Undefined(), ierr
+				}
+				if !idone {
+					return vm.makeIterResult(iv, false)
+				}
+				_ = vm.arraySet(stateArrVal.RefOffset(), 1, value.Undefined())
+				_ = vm.arraySet(stateArrVal.RefOffset(), 2, value.Undefined())
+			}
+			v, done, err := stepNext()
+			if err != nil || done {
+				markDone()
+				if err != nil {
+					return value.Undefined(), err
+				}
+				return vm.makeIterResult(value.Undefined(), true)
+			}
+			mapper := vm.arena.ArrayGet(stateArrVal.RefOffset(), 0)
+			uM := vm.pinVal(&mapper)
+			mapped, err := vm.callValue(mapper, value.Undefined(), []value.Value{v, value.Int32(cur)})
+			uM()
+			cur++
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(cur))
+			if err != nil {
+				markDone()
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(target)
+				}
+				return value.Undefined(), err
+			}
+			innerIter, innerNext, err := vm.getIteratorFlattenable(mapped)
+			if err != nil {
+				markDone()
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(target)
+				}
+				return value.Undefined(), err
+			}
+			uII := vm.pinVal(&innerIter)
+			uIN := vm.pinVal(&innerNext)
+			_ = vm.arraySet(stateArrVal.RefOffset(), 1, innerIter)
+			_ = vm.arraySet(stateArrVal.RefOffset(), 2, innerNext)
+			uIN()
+			uII()
+		}
+
+	case iterKindIterChunks:
+		sizeVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		chunkSize := int64(sizeVal.AsFloat64())
+		arrOff, err := vm.allocArray(4)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uArr := vm.pinOff(&arrOff)
+		defer uArr()
+		var count int64
+		for count < chunkSize {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			v, done, stepErr := stepNext()
+			if stepErr != nil {
+				markDone()
+				return value.Undefined(), stepErr
+			}
+			if done {
+				markDone()
+				if count > 0 {
+					return vm.makeIterResult(value.ObjectRef(arrOff), false)
+				}
+				return vm.makeIterResult(value.Undefined(), true)
+			}
+			if _, err := vm.arrayPush(arrOff, v); err != nil {
+				markDone()
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(target)
+				}
+				return value.Undefined(), err
+			}
+			count++
+		}
+		return vm.makeIterResult(value.ObjectRef(arrOff), false)
+
+	case iterKindIterWindows:
+		stateArrVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+		if !stateArrVal.IsObject() || vm.arena.CellKindOf(stateArrVal.RefOffset()) != arena.KindArray {
+			markDone()
+			return vm.makeIterResult(value.Undefined(), true)
+		}
+		uState := vm.pinVal(&stateArrVal)
+		defer uState()
+		winSize := int64(vm.arena.ArrayGet(stateArrVal.RefOffset(), 0).AsFloat64())
+		allowPartial := vm.arena.ArrayGet(stateArrVal.RefOffset(), 1).AsBool()
+		bufVal := vm.arena.ArrayGet(stateArrVal.RefOffset(), 2)
+		if !bufVal.IsObject() || vm.arena.CellKindOf(bufVal.RefOffset()) != arena.KindArray {
+			markDone()
+			return vm.makeIterResult(value.Undefined(), true)
+		}
+		uBuf := vm.pinVal(&bufVal)
+		defer uBuf()
+		copyWindowArray := func() (value.Value, error) {
+			n := vm.arena.ArrayLen(bufVal.RefOffset())
+			outOff, err := vm.allocArray(n)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uOut := vm.pinOff(&outOff)
+			defer uOut()
+			for i := uint32(0); i < n; i++ {
+				if _, err := vm.arrayPush(outOff, vm.arena.ArrayGet(bufVal.RefOffset(), i)); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			return value.ObjectRef(outOff), nil
+		}
+		curLen := int64(vm.arena.ArrayLen(bufVal.RefOffset()))
+		if curLen == 0 {
+			for curLen < winSize {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+				v, done, stepErr := stepNext()
+				if stepErr != nil {
+					markDone()
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+					return value.Undefined(), stepErr
+				}
+				if done {
+					markDone()
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+					if allowPartial && curLen > 0 {
+						outArr, err := copyWindowArray()
+						if err != nil {
+							return value.Undefined(), err
+						}
+						return vm.makeIterResult(outArr, false)
+					}
+					return vm.makeIterResult(value.Undefined(), true)
+				}
+				if _, err := vm.arrayPush(bufVal.RefOffset(), v); err != nil {
+					markDone()
+					_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+					if !isFatalVMError(err) {
+						vm.iterCloseBestEffort(target)
+					}
+					return value.Undefined(), err
+				}
+				curLen++
+			}
+			outArr, err := copyWindowArray()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return vm.makeIterResult(outArr, false)
+		}
+		v, done, stepErr := stepNext()
+		if stepErr != nil || done {
+			markDone()
+			_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+			if stepErr != nil {
+				return value.Undefined(), stepErr
+			}
+			return vm.makeIterResult(value.Undefined(), true)
+		}
+		uV := vm.pinVal(&v)
+		n := vm.arena.ArrayLen(bufVal.RefOffset())
+		for i := uint32(0); i+1 < n; i++ {
+			_ = vm.arraySet(bufVal.RefOffset(), i, vm.arena.ArrayGet(bufVal.RefOffset(), i+1))
+		}
+		if n > 0 {
+			_ = vm.arraySet(bufVal.RefOffset(), n-1, v)
+		}
+		uV()
+		outArr, err := copyWindowArray()
+		if err != nil {
+			if !isFatalVMError(err) {
+				vm.iterCloseBestEffort(target)
+			}
+			return value.Undefined(), err
+		}
+		return vm.makeIterResult(outArr, false)
+	}
+	return vm.makeIterResult(value.Undefined(), true)
+}
+
+func (vm *VM) iterHelperProtoReturn(itVal value.Value) (value.Value, error) {
+	if !itVal.IsObject() || vm.arena.CellKindOf(itVal.RefOffset()) != arena.KindObject {
+		return value.Undefined(), vm.throwNewError("TypeError", "Method %IteratorHelperPrototype%.return called on incompatible receiver")
+	}
+	kindVal, ok := vm.objectGetName(itVal.RefOffset(), slotIterKind)
+	if !ok || !isIterHelperKind(kindVal.AsInt32()) {
+		return value.Undefined(), vm.throwNewError("TypeError", "Method %IteratorHelperPrototype%.return called on incompatible receiver")
+	}
+	kind := kindVal.AsInt32()
+	if kind == iterKindConcat {
+		return vm.iterHelperReturn(itVal)
+	}
+	uIt := vm.pinVal(&itVal)
+	defer uIt()
+	if execVal, ok := vm.objectGetName(itVal.RefOffset(), slotIterExecuting); ok && execVal.AsBool() {
+		return value.Undefined(), vm.throwNewError("TypeError", "Generator is already executing")
+	}
+	idxVal, _ := vm.objectGetName(itVal.RefOffset(), slotIterIndex)
+	if idxVal.AsInt32() < 0 {
+		return vm.makeIterResult(value.Undefined(), true)
+	}
+	if err := vm.objectSetName(itVal.RefOffset(), slotIterExecuting, value.Bool(true)); err != nil {
+		return value.Undefined(), err
+	}
+	defer func() {
+		_ = vm.objectSetName(itVal.RefOffset(), slotIterExecuting, value.Bool(false))
+	}()
+	target, _ := vm.objectGetName(itVal.RefOffset(), slotIterTarget)
+	extra, _ := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
+	uT := vm.pinVal(&target)
+	defer uT()
+	uE := vm.pinVal(&extra)
+	defer uE()
+
+	_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
+	_ = vm.objectSetName(itVal.RefOffset(), slotIterTarget, value.Undefined())
+	_ = vm.objectSetName(itVal.RefOffset(), slotIterNext, value.Undefined())
+	_ = vm.objectSetName(itVal.RefOffset(), slotIterExtra, value.Undefined())
+
+	var innerCloseErr error
+	if kind == iterKindIterFlatMap && extra.IsObject() && vm.arena.CellKindOf(extra.RefOffset()) == arena.KindArray {
+		inner := vm.arena.ArrayGet(extra.RefOffset(), 1)
+		_ = vm.arraySet(extra.RefOffset(), 1, value.Undefined())
+		_ = vm.arraySet(extra.RefOffset(), 2, value.Undefined())
+		if inner.IsObject() {
+			innerCloseErr = vm.iteratorCloseNormal(inner)
+		}
+	}
+	if innerCloseErr != nil {
+		if target.IsObject() && !isFatalVMError(innerCloseErr) {
+			vm.iterCloseBestEffort(target)
+		}
+		return value.Undefined(), innerCloseErr
+	}
+	if target.IsObject() {
+		if err := vm.iteratorCloseNormal(target); err != nil {
+			return value.Undefined(), err
+		}
+	}
+	return vm.makeIterResult(value.Undefined(), true)
 }

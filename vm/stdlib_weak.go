@@ -271,12 +271,82 @@ func (vm *VM) initWeakStdlib() error {
 	}); err != nil {
 		return err
 	}
+	if err := vm.setMethodLen(wmProto, "getOrInsert", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.getOrInsert")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		var k, v value.Value = value.Undefined(), value.Undefined()
+		if len(args) > 0 {
+			k = args[0]
+		}
+		if len(args) > 1 {
+			v = args[1]
+		}
+		if !vm.isValidWeakKey(k) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Invalid value used as weak map key")
+		}
+		if existing, ok := vm.arena.WeakMapGet(cellOff, k); ok {
+			return existing, nil
+		}
+		uK := vm.pinVal(&k)
+		defer uK()
+		uV := vm.pinVal(&v)
+		defer uV()
+		if err := vm.weakMapSetEntry(thisVal.RefOffset(), k, v); err != nil {
+			return value.Undefined(), err
+		}
+		return v, nil
+	}); err != nil {
+		return err
+	}
+	if err := vm.setMethodLen(wmProto, "getOrInsertComputed", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
+		cellOff, err := vm.getWeakCell(thisVal, arena.KindWeakMap, "WeakMap.prototype.getOrInsertComputed")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if len(args) < 2 || !vm.isCallable(args[1]) {
+			return value.Undefined(), vm.throwNewError("TypeError", "WeakMap.prototype.getOrInsertComputed requires a callable callbackfn")
+		}
+		k := args[0]
+		if !vm.isValidWeakKey(k) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Invalid value used as weak map key")
+		}
+		if existing, ok := vm.arena.WeakMapGet(cellOff, k); ok {
+			return existing, nil
+		}
+		cb := args[1]
+		uK := vm.pinVal(&k)
+		defer uK()
+		uCb := vm.pinVal(&cb)
+		defer uCb()
+		v, err := vm.callValue(cb, value.Undefined(), []value.Value{k})
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uV := vm.pinVal(&v)
+		defer uV()
+		if err := vm.weakMapSetEntry(thisVal.RefOffset(), k, v); err != nil {
+			return value.Undefined(), err
+		}
+		return v, nil
+	}); err != nil {
+		return err
+	}
 
-	wmCtor, err := vm.registerNativeCtor("WeakMap", 0, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	wmCtor, err := vm.registerNativeCtorWithNewTarget("WeakMap", 0, func(vm *VM, newTarget value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor WeakMap requires 'new'")
 		}
-		objOff, err := vm.allocObject(vm.getWellKnown(wkWeakMapProto))
+		protoOff, err := vm.getPrototypeFromNewTarget(newTarget, wkWeakMapProto)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		objOff, err := vm.allocObject(protoOff)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -292,12 +362,39 @@ func (vm *VM) initWeakStdlib() error {
 			return value.Undefined(), err
 		}
 		if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
+			mapVal := value.ObjectRef(objOff)
+			uM := vm.pinVal(&mapVal)
+			defer uM()
+			adder, err := vm.getProp(mapVal, "set")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !vm.isCallable(adder) {
+				return value.Undefined(), vm.throwNewError("TypeError", "WeakMap.prototype.set is not a function")
+			}
+			uAdder := vm.pinVal(&adder)
+			defer uAdder()
 			it, err := vm.createIterator(args[0])
 			if err != nil {
 				return value.Undefined(), err
 			}
 			uIt := vm.pinVal(&it)
 			defer uIt()
+			closeOnErr := func(origErr error) (value.Value, error) {
+				if isFatalVMError(origErr) {
+					return value.Undefined(), origErr
+				}
+				var sig jsThrowSignal
+				if errors.As(origErr, &sig) {
+					v := sig.val
+					uSig := vm.pinVal(&v)
+					vm.iterCloseBestEffort(it)
+					uSig()
+					return value.Undefined(), jsThrowSignal{val: v}
+				}
+				vm.iterCloseBestEffort(it)
+				return value.Undefined(), origErr
+			}
 			for {
 				entry, done, err := vm.iterNext(it)
 				if err != nil {
@@ -307,36 +404,31 @@ func (vm *VM) initWeakStdlib() error {
 					break
 				}
 				if !entry.IsObject() {
-					return value.Undefined(), vm.throwNewError("TypeError", "Iterator value is not an entry object")
+					return closeOnErr(vm.throwNewError("TypeError", "Iterator value is not an entry object"))
 				}
 				uE := vm.pinVal(&entry)
 				k, err := vm.getElem(entry, value.Int32(0))
 				if err != nil {
 					uE()
-					return value.Undefined(), err
+					return closeOnErr(err)
 				}
 				uK := vm.pinVal(&k)
 				v, err := vm.getElem(entry, value.Int32(1))
 				if err != nil {
 					uK()
 					uE()
-					return value.Undefined(), err
+					return closeOnErr(err)
 				}
 				uV := vm.pinVal(&v)
-				if !vm.isValidWeakKey(k) {
-					uV()
-					uK()
-					uE()
-					return value.Undefined(), vm.throwNewError("TypeError", "Invalid value used as weak map key")
-				}
-				err = vm.weakMapSetEntry(objOff, k, v)
+				_, err = vm.callValue(adder, mapVal, []value.Value{k, v})
 				uV()
 				uK()
 				uE()
 				if err != nil {
-					return value.Undefined(), err
+					return closeOnErr(err)
 				}
 			}
+			return mapVal, nil
 		}
 		return value.ObjectRef(objOff), nil
 	})
@@ -408,11 +500,15 @@ func (vm *VM) initWeakStdlib() error {
 		return err
 	}
 
-	wsCtor, err := vm.registerNativeCtor("WeakSet", 0, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	wsCtor, err := vm.registerNativeCtorWithNewTarget("WeakSet", 0, func(vm *VM, newTarget value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor WeakSet requires 'new'")
 		}
-		objOff, err := vm.allocObject(vm.getWellKnown(wkWeakSetProto))
+		protoOff, err := vm.getPrototypeFromNewTarget(newTarget, wkWeakSetProto)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		objOff, err := vm.allocObject(protoOff)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -428,6 +524,18 @@ func (vm *VM) initWeakStdlib() error {
 			return value.Undefined(), err
 		}
 		if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
+			setVal := value.ObjectRef(objOff)
+			uS := vm.pinVal(&setVal)
+			defer uS()
+			adder, err := vm.getProp(setVal, "add")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !vm.isCallable(adder) {
+				return value.Undefined(), vm.throwNewError("TypeError", "WeakSet.prototype.add is not a function")
+			}
+			uAdder := vm.pinVal(&adder)
+			defer uAdder()
 			it, err := vm.createIterator(args[0])
 			if err != nil {
 				return value.Undefined(), err
@@ -442,13 +550,26 @@ func (vm *VM) initWeakStdlib() error {
 				if done {
 					break
 				}
-				if !vm.isValidWeakKey(item) {
-					return value.Undefined(), vm.throwNewError("TypeError", "Invalid value used in weak set")
-				}
-				if err := vm.weakSetAddEntry(objOff, item); err != nil {
+				uItem := vm.pinVal(&item)
+				_, err = vm.callValue(adder, setVal, []value.Value{item})
+				uItem()
+				if err != nil {
+					if isFatalVMError(err) {
+						return value.Undefined(), err
+					}
+					var sig jsThrowSignal
+					if errors.As(err, &sig) {
+						v := sig.val
+						uSig := vm.pinVal(&v)
+						vm.iterCloseBestEffort(it)
+						uSig()
+						return value.Undefined(), jsThrowSignal{val: v}
+					}
+					vm.iterCloseBestEffort(it)
 					return value.Undefined(), err
 				}
 			}
+			return setVal, nil
 		}
 		return value.ObjectRef(objOff), nil
 	})

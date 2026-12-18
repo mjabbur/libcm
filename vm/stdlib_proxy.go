@@ -309,7 +309,33 @@ func (vm *VM) proxyHas(proxyOff uint32, keyVal value.Value) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return vm.isTruthy(res), nil
+	if vm.isTruthy(res) {
+		return true, nil
+	}
+	targetDesc, err := vm.getOwnPropertyDescriptorObj(value.ObjectRef(targetOff), keyVal)
+	if err != nil {
+		return false, err
+	}
+	if targetDesc.IsUndefined() {
+		return false, nil
+	}
+	uTD := vm.pinVal(&targetDesc)
+	confVal, err := vm.getProp(targetDesc, "configurable")
+	uTD()
+	if err != nil {
+		return false, err
+	}
+	if !vm.isTruthy(confVal) {
+		return false, vm.throwNewError("TypeError", "'has' on proxy: trap returned falsish for property which exists non-configurable in the proxy target")
+	}
+	extensibleTarget, err := vm.isExtensibleVal(value.ObjectRef(targetOff))
+	if err != nil {
+		return false, err
+	}
+	if !extensibleTarget {
+		return false, vm.throwNewError("TypeError", "'has' on proxy: trap returned falsish for property but the proxy target is not extensible")
+	}
+	return false, nil
 }
 
 func (vm *VM) proxyDeleteProperty(proxyOff uint32, keyVal value.Value) (bool, error) {
@@ -349,7 +375,33 @@ func (vm *VM) proxyDeleteProperty(proxyOff uint32, keyVal value.Value) (bool, er
 	if err != nil {
 		return false, err
 	}
-	return vm.isTruthy(res), nil
+	if !vm.isTruthy(res) {
+		return false, nil
+	}
+	targetDesc, err := vm.getOwnPropertyDescriptorObj(value.ObjectRef(targetOff), keyVal)
+	if err != nil {
+		return false, err
+	}
+	if targetDesc.IsUndefined() {
+		return true, nil
+	}
+	uTD := vm.pinVal(&targetDesc)
+	confVal, err := vm.getProp(targetDesc, "configurable")
+	uTD()
+	if err != nil {
+		return false, err
+	}
+	if !vm.isTruthy(confVal) {
+		return false, vm.throwNewError("TypeError", "'deleteProperty' on proxy: trap returned truish for property which is non-configurable in the proxy target")
+	}
+	extensibleTarget, err := vm.isExtensibleVal(value.ObjectRef(targetOff))
+	if err != nil {
+		return false, err
+	}
+	if !extensibleTarget {
+		return false, vm.throwNewError("TypeError", "'deleteProperty' on proxy: trap returned truish for deleting property on non-extensible target")
+	}
+	return true, nil
 }
 
 func (vm *VM) proxyApply(proxyOff uint32, thisArg value.Value, args []value.Value) (value.Value, error) {
@@ -503,6 +555,12 @@ func (vm *VM) proxyOwnKeys(proxyOff uint32) ([]value.Value, error) {
 	if err != nil {
 		return nil, err
 	}
+	savedListPins := len(vm.pinnedVals)
+	for i := range list {
+		vm.pinnedVals = append(vm.pinnedVals, &list[i])
+	}
+	defer func() { vm.pinnedVals = vm.pinnedVals[:savedListPins] }()
+
 	seenStr := make(map[string]struct{}, len(list))
 	seenSym := make(map[uint32]struct{}, len(list))
 	for _, k := range list {
@@ -521,6 +579,88 @@ func (vm *VM) proxyOwnKeys(proxyOff uint32) ([]value.Value, error) {
 		} else {
 			return nil, vm.throwNewError("TypeError", "CreateListFromArrayLike: element is not a String or Symbol")
 		}
+	}
+
+	extensibleTarget, err := vm.isExtensibleVal(value.ObjectRef(targetOff))
+	if err != nil {
+		return nil, err
+	}
+	targetKeys, err := vm.ownKeysList(value.ObjectRef(targetOff))
+	if err != nil {
+		return nil, err
+	}
+	savedTargetPins := len(vm.pinnedVals)
+	for i := range targetKeys {
+		vm.pinnedVals = append(vm.pinnedVals, &targetKeys[i])
+	}
+	defer func() { vm.pinnedVals = vm.pinnedVals[:savedTargetPins] }()
+
+	var targetConfigurable, targetNonconfigurable []int
+	for i := range targetKeys {
+		tk := targetKeys[i]
+		desc, err := vm.getOwnPropertyDescriptorObj(value.ObjectRef(targetOff), tk)
+		if err != nil {
+			return nil, err
+		}
+		if desc.IsObject() {
+			uD := vm.pinVal(&desc)
+			confVal, err := vm.getProp(desc, "configurable")
+			uD()
+			if err != nil {
+				return nil, err
+			}
+			if !vm.isTruthy(confVal) {
+				targetNonconfigurable = append(targetNonconfigurable, i)
+				continue
+			}
+		}
+		targetConfigurable = append(targetConfigurable, i)
+	}
+	if extensibleTarget && len(targetNonconfigurable) == 0 {
+		return list, nil
+	}
+	remainingStr := make(map[string]struct{}, len(seenStr))
+	for k := range seenStr {
+		remainingStr[k] = struct{}{}
+	}
+	remainingSym := make(map[uint32]struct{}, len(seenSym))
+	for k := range seenSym {
+		remainingSym[k] = struct{}{}
+	}
+	consumeKey := func(k value.Value) bool {
+		if k.IsString() {
+			s := vm.arena.ReadString(k.RefOffset())
+			if _, ok := remainingStr[s]; ok {
+				delete(remainingStr, s)
+				return true
+			}
+			return false
+		}
+		if k.IsSymbol() {
+			symID := vm.arena.SymbolID(k.RefOffset())
+			if _, ok := remainingSym[symID]; ok {
+				delete(remainingSym, symID)
+				return true
+			}
+			return false
+		}
+		return false
+	}
+	for _, idx := range targetNonconfigurable {
+		if !consumeKey(targetKeys[idx]) {
+			return nil, vm.throwNewError("TypeError", "'ownKeys' on proxy: trap result did not include non-configurable key")
+		}
+	}
+	if extensibleTarget {
+		return list, nil
+	}
+	for _, idx := range targetConfigurable {
+		if !consumeKey(targetKeys[idx]) {
+			return nil, vm.throwNewError("TypeError", "'ownKeys' on proxy: trap result did not include key of non-extensible target")
+		}
+	}
+	if len(remainingStr) > 0 || len(remainingSym) > 0 {
+		return nil, vm.throwNewError("TypeError", "'ownKeys' on proxy: trap returned extra keys for non-extensible target")
 	}
 	return list, nil
 }
@@ -608,7 +748,201 @@ func (vm *VM) proxyDefineProperty(proxyOff uint32, keyVal, desc value.Value) (bo
 	if err != nil {
 		return false, err
 	}
-	return vm.isTruthy(res), nil
+	if !vm.isTruthy(res) {
+		return false, nil
+	}
+
+	// ES262 §10.5.6 [[DefineOwnProperty]] invariant checks.
+	targetVal := value.ObjectRef(targetOff)
+	extensibleTarget, err := vm.isExtensibleVal(targetVal)
+	if err != nil {
+		return false, err
+	}
+	targetDesc, err := vm.getOwnPropertyDescriptorObj(targetVal, keyVal)
+	if err != nil {
+		return false, err
+	}
+	uTD := vm.pinVal(&targetDesc)
+	defer uTD()
+
+	dFields, err := vm.readPropDescFields(desc)
+	if err != nil {
+		return false, err
+	}
+	uDF := vm.pinPropDesc(&dFields)
+	defer uDF()
+	settingConfigFalse := dFields.hasConf && !dFields.conf
+
+	if targetDesc.IsUndefined() {
+		if !extensibleTarget {
+			return false, vm.throwNewError("TypeError", "'defineProperty' on proxy: trap returned truish for adding property to non-extensible target")
+		}
+		if settingConfigFalse {
+			return false, vm.throwNewError("TypeError", "'defineProperty' on proxy: trap returned truish for defining non-configurable property on non-existent target property")
+		}
+		return true, nil
+	}
+
+	tFields, err := vm.readPropDescFields(targetDesc)
+	if err != nil {
+		return false, err
+	}
+	uTF := vm.pinPropDesc(&tFields)
+	defer uTF()
+
+	if !vm.isCompatiblePropDescFields(extensibleTarget, &dFields, &tFields) {
+		return false, vm.throwNewError("TypeError", "'defineProperty' on proxy: trap returned truish for defining incompatible property")
+	}
+	if settingConfigFalse && tFields.conf {
+		return false, vm.throwNewError("TypeError", "'defineProperty' on proxy: trap returned truish for defining non-configurable property that is configurable on target")
+	}
+	if tFields.isData() && !tFields.conf && tFields.writ && dFields.hasWrit && !dFields.writ {
+		return false, vm.throwNewError("TypeError", "'defineProperty' on proxy: trap returned truish for defining non-writable property that is configurable=false, writable=true on target")
+	}
+	return true, nil
+}
+
+type propDescFields struct {
+	hasEnum bool
+	enum    bool
+	hasConf bool
+	conf    bool
+	hasVal  bool
+	val     value.Value
+	hasWrit bool
+	writ    bool
+	hasGet  bool
+	get     value.Value
+	hasSet  bool
+	set     value.Value
+}
+
+func (d *propDescFields) isData() bool {
+	return d.hasVal || d.hasWrit
+}
+
+func (d *propDescFields) isAccessor() bool {
+	return d.hasGet || d.hasSet
+}
+
+func (d *propDescFields) isGeneric() bool {
+	return !d.isData() && !d.isAccessor()
+}
+
+func (vm *VM) pinPropDesc(d *propDescFields) func() {
+	uV := vm.pinVal(&d.val)
+	uG := vm.pinVal(&d.get)
+	uS := vm.pinVal(&d.set)
+	return func() {
+		uS()
+		uG()
+		uV()
+	}
+}
+
+func (vm *VM) readPropDescFields(desc value.Value) (propDescFields, error) {
+	var out propDescFields
+	uD := vm.pinVal(&desc)
+	defer uD()
+	hasField := func(name string) (bool, value.Value, error) {
+		na, err := vm.internString(name)
+		if err != nil {
+			return false, value.Undefined(), err
+		}
+		uNa := vm.pinOff(&na)
+		found, err := vm.opIn(value.StringRef(na), desc)
+		if err != nil || !found {
+			uNa()
+			return false, value.Undefined(), err
+		}
+		v, err := vm.getPropertyAtom(desc, na)
+		uNa()
+		return true, v, err
+	}
+	if he, ev, err := hasField("enumerable"); err != nil {
+		return out, err
+	} else if he {
+		out.hasEnum = true
+		out.enum = vm.isTruthy(ev)
+	}
+	if hc, cv, err := hasField("configurable"); err != nil {
+		return out, err
+	} else if hc {
+		out.hasConf = true
+		out.conf = vm.isTruthy(cv)
+	}
+	if hv, vv, err := hasField("value"); err != nil {
+		return out, err
+	} else if hv {
+		out.hasVal = true
+		out.val = vv
+	}
+	if hw, wv, err := hasField("writable"); err != nil {
+		return out, err
+	} else if hw {
+		out.hasWrit = true
+		out.writ = vm.isTruthy(wv)
+	}
+	if hg, gv, err := hasField("get"); err != nil {
+		return out, err
+	} else if hg {
+		out.hasGet = true
+		out.get = gv
+	}
+	if hs, sv, err := hasField("set"); err != nil {
+		return out, err
+	} else if hs {
+		out.hasSet = true
+		out.set = sv
+	}
+	return out, nil
+}
+
+func (vm *VM) isCompatiblePropDescFields(extensible bool, desc, current *propDescFields) bool {
+	if current == nil {
+		return extensible
+	}
+	if !desc.hasEnum && !desc.hasConf && !desc.hasVal && !desc.hasWrit && !desc.hasGet && !desc.hasSet {
+		return true
+	}
+	if !current.conf {
+		if desc.hasConf && desc.conf {
+			return false
+		}
+		if desc.hasEnum && desc.enum != current.enum {
+			return false
+		}
+	}
+	if desc.isGeneric() {
+		return true
+	}
+	if current.isData() != desc.isData() {
+		if !current.conf {
+			return false
+		}
+		return true
+	}
+	if current.isData() && desc.isData() {
+		if !current.conf && !current.writ {
+			if desc.hasWrit && desc.writ {
+				return false
+			}
+			if desc.hasVal && !vm.sameValue(desc.val, current.val) {
+				return false
+			}
+		}
+		return true
+	}
+	// Both accessor descriptors
+	if !current.conf {
+		if desc.hasSet && !vm.sameValue(desc.set, current.set) {
+			return false
+		}
+		if desc.hasGet && !vm.sameValue(desc.get, current.get) {
+			return false
+		}
+	}
+	return true
 }
 
 func (vm *VM) proxyGetPrototypeOf(proxyOff uint32) (value.Value, error) {
@@ -688,7 +1022,24 @@ func (vm *VM) proxySetPrototypeOf(proxyOff uint32, proto value.Value) (bool, err
 	if err != nil {
 		return false, err
 	}
-	return vm.isTruthy(res), nil
+	if !vm.isTruthy(res) {
+		return false, nil
+	}
+	extensibleTarget, err := vm.isExtensibleVal(value.ObjectRef(targetOff))
+	if err != nil {
+		return false, err
+	}
+	if extensibleTarget {
+		return true, nil
+	}
+	targetProto, err := vm.getPrototypeOfVal(value.ObjectRef(targetOff))
+	if err != nil {
+		return false, err
+	}
+	if !vm.sameValue(proto, targetProto) {
+		return false, vm.throwNewError("TypeError", "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on non-extensible target")
+	}
+	return true, nil
 }
 
 func (vm *VM) proxyIsExtensible(proxyOff uint32) (bool, error) {
@@ -964,23 +1315,25 @@ func (vm *VM) definePropertyBool(obj, key, desc value.Value) (bool, error) {
 	if !obj.IsObject() {
 		return false, vm.throwNewError("TypeError", "defineProperty called on non-object")
 	}
+	uO := vm.pinVal(&obj)
+	defer uO()
+	uK := vm.pinVal(&key)
+	defer uK()
+	uD := vm.pinVal(&desc)
+	defer uD()
+	keyAtom, err := vm.propKeyAtom(key)
+	if err != nil {
+		return false, err
+	}
+	uKA := vm.pinOff(&keyAtom)
+	defer uKA()
 	if !desc.IsObject() {
 		return false, vm.throwNewError("TypeError", "Property description must be an object")
 	}
 	if vm.arena.CellKindOf(obj.RefOffset()) == arena.KindProxy {
-		uO := vm.pinVal(&obj)
-		defer uO()
-		uK := vm.pinVal(&key)
-		defer uK()
-		uD := vm.pinVal(&desc)
-		defer uD()
-		keyAtom, err := vm.propKeyAtom(key)
-		if err != nil {
-			return false, err
-		}
 		return vm.proxyDefineProperty(obj.RefOffset(), vm.keyAtomToValue(keyAtom), desc)
 	}
-	return vm.definePropertyFromDescCore(obj, key, desc, false)
+	return vm.definePropertyFromDescCore(obj, vm.keyAtomToValue(keyAtom), desc, false)
 }
 
 func (vm *VM) getPrototypeOfVal(v value.Value) (value.Value, error) {
@@ -1148,7 +1501,7 @@ func (vm *VM) initProxyReflectStdlib() error {
 		uP := vm.pinOff(&pOff)
 		defer uP()
 
-		revokeFnOff, err := vm.newNativeObject("revoke", vm.revokeProxyNativeID)
+		revokeFnOff, err := vm.newNativeObjectLen("", vm.revokeProxyNativeID, 0)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1258,7 +1611,13 @@ func (vm *VM) initProxyReflectStdlib() error {
 		if len(args) > 1 {
 			key = args[1]
 		}
-		ok, err := vm.opIn(key, target)
+		uT := vm.pinVal(&target)
+		defer uT()
+		ka, err := vm.propKeyAtom(key)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		ok, err := vm.opIn(vm.keyAtomToValue(ka), target)
 		if err != nil {
 			return value.Undefined(), err
 		}

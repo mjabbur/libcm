@@ -197,7 +197,7 @@ func (vm *VM) makeResolvingFunctions(pid int32) (value.Value, value.Value, error
 	uGate := vm.pinOff(&gateOff)
 	defer uGate()
 
-	resolveOff, err := vm.newNativeObject("resolve", vm.resolveNativeID)
+	resolveOff, err := vm.newNativeObjectLen("", vm.resolveNativeID, 1)
 	if err != nil {
 		return value.Undefined(), value.Undefined(), err
 	}
@@ -210,7 +210,7 @@ func (vm *VM) makeResolvingFunctions(pid int32) (value.Value, value.Value, error
 		return value.Undefined(), value.Undefined(), err
 	}
 
-	rejectOff, err := vm.newNativeObject("reject", vm.rejectNativeID)
+	rejectOff, err := vm.newNativeObjectLen("", vm.rejectNativeID, 1)
 	if err != nil {
 		return value.Undefined(), value.Undefined(), err
 	}
@@ -269,6 +269,76 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 		}
 		return value.Undefined(), true, vm.invokeResolvingFunc(calleeOff, false, reason)
 	case vm.finallyPassNativeID:
+		if modeVal, ok := vm.objectGetName(calleeOff, "\x00fm"); ok && modeVal.IsInt32() {
+			switch modeVal.AsInt32() {
+			case 1, 2:
+				isCatch := modeVal.AsInt32() == 2
+				arg0 := value.Undefined()
+				if len(args) > 0 {
+					arg0 = args[0]
+				}
+				cVal, _ := vm.objectGetName(calleeOff, "\x00fc")
+				onFin, _ := vm.objectGetName(calleeOff, "\x00ff")
+				pv := len(vm.pinVals)
+				vm.pinVals = append(vm.pinVals, arg0, cVal, onFin)
+				defer vm.popPinVals(pv)
+				res, err := vm.callValue(onFin, value.Undefined(), nil)
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+				cVal = vm.pinVals[pv+1]
+				vm.pinVals = append(vm.pinVals, res)
+				pVal, err := vm.promiseResolveSlow(cVal, res)
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+				vm.pinVals = append(vm.pinVals, pVal)
+				thunkMode := int32(3)
+				if isCatch {
+					thunkMode = 4
+				}
+				thunkOff, err := vm.newNativeObjectLen("", vm.finallyPassNativeID, 0)
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+				po := len(vm.pinOffs)
+				vm.pinOffs = append(vm.pinOffs, thunkOff)
+				if err := vm.objectSetName(vm.pinOffs[po], "\x00fm", value.Int32(thunkMode)); err != nil {
+					vm.pinOffs = vm.pinOffs[:po]
+					return value.Undefined(), true, err
+				}
+				if err := vm.objectSetName(vm.pinOffs[po], "\x00fv", vm.pinVals[pv]); err != nil {
+					vm.pinOffs = vm.pinOffs[:po]
+					return value.Undefined(), true, err
+				}
+				thunkVal := value.ObjectRef(vm.pinOffs[po])
+				vm.pinOffs = vm.pinOffs[:po]
+				vm.pinVals = append(vm.pinVals, thunkVal)
+				thenAtom, err := vm.internString("then")
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+				pVal = vm.pinVals[pv+4]
+				thunkVal = vm.pinVals[pv+5]
+				thenFn, err := vm.getPropertyAtom(pVal, thenAtom)
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+				if !vm.isCallable(thenFn) {
+					return value.Undefined(), true, vm.throwNewError("TypeError", "Promise.prototype.finally: then is not a function")
+				}
+				pVal = vm.pinVals[pv+4]
+				thunkVal = vm.pinVals[pv+5]
+				out, err := vm.callValue(thenFn, pVal, []value.Value{thunkVal})
+				return out, true, err
+			case 3:
+				fv, _ := vm.objectGetName(calleeOff, "\x00fv")
+				return fv, true, nil
+			case 4:
+				fv, _ := vm.objectGetName(calleeOff, "\x00fv")
+				return value.Undefined(), true, jsThrowSignal{val: fv}
+			}
+		}
 		pidVal, ok := vm.arena.ObjectGet(calleeOff, vm.atoms.slotPromiseID)
 		if !ok || !pidVal.IsInt32() {
 			return value.Undefined(), true, nil
@@ -451,26 +521,19 @@ func (vm *VM) resolvePromise(pid int32, val value.Value) error {
 	pv := len(vm.pinVals)
 	vm.pinVals = append(vm.pinVals, val)
 
-	// Check for Promise adoption or self-resolution cycle.
-	if otherPID, ok := vm.getPromiseID(val); ok {
-		if otherPID == pid {
-			errObj, err := vm.newErrorObject("TypeError", "Chaining cycle detected for promise")
-			vm.pinVals = vm.pinVals[:pv]
-			if err != nil {
-				return err
-			}
-			vm.rejectPromise(pid, errObj)
-			return nil
-		}
+	// Check for self-resolution cycle before inspecting .then.
+	otherPID, isProm := vm.getPromiseID(val)
+	if isProm && otherPID == pid {
+		errObj, err := vm.newErrorObject("TypeError", "Chaining cycle detected for promise")
 		vm.pinVals = vm.pinVals[:pv]
-		vm.attachReaction(otherPID, promiseReaction{
-			kind:     reactAdopt,
-			childPID: pid,
-		})
+		if err != nil {
+			return err
+		}
+		vm.rejectPromise(pid, errObj)
 		return nil
 	}
 
-	// Check for non-Promise thenable object (including Array, Function, Proxy) with callable .then.
+	// ES §27.2.1.3.2 step 8: always read Get(resolution, "then") even for Promise instances.
 	thenVal, err := vm.getProp(val, "then")
 	val = vm.pinVals[pv]
 	vm.pinVals = vm.pinVals[:pv]
@@ -481,6 +544,15 @@ func (vm *VM) resolvePromise(pid int32, val value.Value) error {
 			return nil
 		}
 		return err
+	}
+	if isProm && vm.isPromisePristine(val) {
+		if otherPID2, ok := vm.getPromiseID(val); ok && vm.isBuiltinPromiseThen(thenVal) {
+			vm.attachReaction(otherPID2, promiseReaction{
+				kind:     reactAdopt,
+				childPID: pid,
+			})
+			return nil
+		}
 	}
 	if vm.isCallable(thenVal) {
 		vm.enqueueMicrotask(microtask{
@@ -1155,6 +1227,7 @@ func (vm *VM) arrayFromAsync(thisVal value.Value, args []value.Value) (value.Val
 
 	// 1. Check [Symbol.asyncIterator]
 	var usingMethod value.Value = value.Undefined()
+	usingAsync := false
 	if asyncSym := vm.getWellKnown(wkSymAsyncIterator); asyncSym != arena.NullOffset {
 		m, err := vm.getPropertyAtom(src, asyncSym)
 		if err != nil {
@@ -1170,6 +1243,7 @@ func (vm *VM) arrayFromAsync(thisVal value.Value, args []value.Value) (value.Val
 				return outPVal, nil
 			}
 			usingMethod = m
+			usingAsync = true
 		}
 	}
 	// 2. Fallback to [Symbol.iterator]
@@ -1194,9 +1268,33 @@ func (vm *VM) arrayFromAsync(thisVal value.Value, args []value.Value) (value.Val
 	}
 
 	if !usingMethod.IsUndefined() {
-		it, err := vm.createAsyncIterator(src)
+		uUM := vm.pinVal(&usingMethod)
+		it, err := vm.callValue(usingMethod, src, nil)
+		uUM()
 		if err != nil {
 			return rejectErr(err)
+		}
+		if !it.IsObject() {
+			errObj, err := vm.newErrorObject("TypeError", "Iterator must be an object")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			vm.rejectPromise(outPID, errObj)
+			return outPVal, nil
+		}
+		if !usingAsync {
+			uSync := vm.pinVal(&it)
+			nextMethod, nErr := vm.getProp(it, "next")
+			if nErr != nil {
+				uSync()
+				return rejectErr(nErr)
+			}
+			wrapped, wErr := vm.newIteratorObject(iterKindAsyncFromSync, it, 0, nextMethod)
+			uSync()
+			if wErr != nil {
+				return value.Undefined(), wErr
+			}
+			it = wrapped
 		}
 		iterOrSrc = it
 	} else {
@@ -1691,38 +1789,38 @@ func (vm *VM) initPromiseStdlib() error {
 
 	// Promise.prototype.catch(onRejected)
 	if err := vm.setMethodLen(proto, "catch", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		pid, ok := vm.getPromiseID(thisVal)
-		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "Promise.prototype.catch called on non-Promise")
-		}
 		onRej := value.Undefined()
 		if len(args) > 0 {
 			onRej = args[0]
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		uR := vm.pinVal(&onRej)
 		defer uR()
 
-		childPID, childVal, err := vm.newPromise()
+		thenAtom, err := vm.internString("then")
 		if err != nil {
 			return value.Undefined(), err
 		}
-		vm.attachReaction(pid, promiseReaction{
-			kind:        reactThen,
-			childPID:    childPID,
-			onFulfilled: value.Undefined(),
-			onRejected:  onRej,
-		})
-		return childVal, nil
+		thenFn, err := vm.getPropertyAtom(thisVal, thenAtom)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !vm.isCallable(thenFn) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Promise.prototype.catch: then is not a function")
+		}
+		return vm.callValue(thenFn, thisVal, []value.Value{value.Undefined(), onRej})
 	}); err != nil {
 		return err
 	}
 
 	// Promise.prototype.finally(onFinally)
 	if err := vm.setMethodLen(proto, "finally", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		pid, ok := vm.getPromiseID(thisVal)
-		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "Promise.prototype.finally called on non-Promise")
+		if !thisVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Promise.prototype.finally called on non-object")
 		}
+		uThis := vm.pinVal(&thisVal)
+		defer uThis()
 		onFin := value.Undefined()
 		if len(args) > 0 {
 			onFin = args[0]
@@ -1730,16 +1828,68 @@ func (vm *VM) initPromiseStdlib() error {
 		uF := vm.pinVal(&onFin)
 		defer uF()
 
-		childPID, childVal, err := vm.newPromise()
+		cVal, _, err := vm.speciesConstructor(thisVal, value.ObjectRef(vm.getWellKnown(wkPromiseCtor)))
 		if err != nil {
 			return value.Undefined(), err
 		}
-		vm.attachReaction(pid, promiseReaction{
-			kind:      reactFinally,
-			childPID:  childPID,
-			onFinally: onFin,
-		})
-		return childVal, nil
+		uC := vm.pinVal(&cVal)
+		defer uC()
+
+		var thenFinally, catchFinally value.Value
+		if !vm.isCallable(onFin) {
+			thenFinally = onFin
+			catchFinally = onFin
+		} else {
+			makeFinWrap := func(isCatch bool) (value.Value, error) {
+				fnOff, err := vm.newNativeObjectLen("", vm.finallyPassNativeID, 1)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				uFn := vm.pinOff(&fnOff)
+				defer uFn()
+				mode := int32(1)
+				if isCatch {
+					mode = 2
+				}
+				if err := vm.objectSetName(fnOff, "\x00fm", value.Int32(mode)); err != nil {
+					return value.Undefined(), err
+				}
+				if err := vm.objectSetName(fnOff, "\x00fc", cVal); err != nil {
+					return value.Undefined(), err
+				}
+				if err := vm.objectSetName(fnOff, "\x00ff", onFin); err != nil {
+					return value.Undefined(), err
+				}
+				return value.ObjectRef(fnOff), nil
+			}
+			thenFinally, err = makeFinWrap(false)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uTF := vm.pinVal(&thenFinally)
+			defer uTF()
+			catchFinally, err = makeFinWrap(true)
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		uTF2 := vm.pinVal(&thenFinally)
+		defer uTF2()
+		uCF2 := vm.pinVal(&catchFinally)
+		defer uCF2()
+
+		thenAtom, err := vm.internString("then")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thenFn, err := vm.getPropertyAtom(thisVal, thenAtom)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if !vm.isCallable(thenFn) {
+			return value.Undefined(), vm.throwNewError("TypeError", "Promise.prototype.finally: then is not a function")
+		}
+		return vm.callValue(thenFn, thisVal, []value.Value{thenFinally, catchFinally})
 	}); err != nil {
 		return err
 	}
@@ -2018,13 +2168,7 @@ func (vm *VM) initPromiseStdlib() error {
 		if !thisVal.IsObject() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Promise.withResolvers called on non-object")
 		}
-		pid, pVal, err := vm.newPromise()
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uP := vm.pinVal(&pVal)
-		defer uP()
-		resFn, rejFn, err := vm.makeResolvingFunctions(pid)
+		pVal, resFn, rejFn, _, err := vm.newPromiseCapability(thisVal)
 		if err != nil {
 			return value.Undefined(), err
 		}

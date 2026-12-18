@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -46,6 +47,24 @@ type RestoreOptions struct {
 	// can register synchronous and asynchronous host functions (RegisterHostFunc,
 	// RegisterAsyncHostFunc, host.BindAgentEnv, libops.Bind, etc.).
 	BindHost func(v *vm.VM) error
+	// BaseImage optionally provides a pre-built sealed stdlib BaseImage used via
+	// vm.NewFromBase to avoid re-initializing the JS standard library on every Restore.
+	// When nil, a lazily initialized default BaseImage is used automatically when
+	// compatible with the resolved MemoryLimitBytes.
+	BaseImage *vm.BaseImage
+}
+
+var (
+	defaultBaseOnce sync.Once
+	defaultBaseImg  *vm.BaseImage
+	defaultBaseErr  error
+)
+
+func getDefaultBaseImage() (*vm.BaseImage, error) {
+	defaultBaseOnce.Do(func() {
+		defaultBaseImg, defaultBaseErr = vm.BuildBaseImage(libcm.DefaultConfig())
+	})
+	return defaultBaseImg, defaultBaseErr
 }
 
 // Encode exports the idle-point state of v and serializes it into a deterministic,
@@ -61,14 +80,55 @@ func Encode(v *vm.VM) ([]byte, error) {
 	return EncodeState(st)
 }
 
+func encodedPayloadSize(st *vm.SnapshotState) int {
+	// 1. Metadata & scalar VM fields: 32+32+1+4+4+8+8+4+4+4+8+1+4+4 + 40*4 = 278 bytes.
+	n := 278
+	// 2. Host functions: 4 + sum(4+1+4+len(Name)).
+	n += 4
+	for i := range st.HostFuncs {
+		n += 9 + len(st.HostFuncs[i].Name)
+	}
+	// 3. Arena snapshot: 4+4+4+4+1+8 + 4 + len(LiveBytes).
+	n += 29 + len(st.Arena.LiveBytes)
+	// 4. Combinators: 4 + len*13.
+	n += 4 + len(st.Combinators)*13
+	// 5. Promises: 4 + per-promise.
+	n += 4
+	for i := range st.Promises {
+		p := &st.Promises[i]
+		n++
+		if !p.Present {
+			continue
+		}
+		n += 23 + len(p.Reactions)*41
+	}
+	// 6. Suspended frames: 4 + per-frame.
+	n += 4
+	for i := range st.Suspended {
+		sf := &st.Suspended[i]
+		n++
+		if !sf.Present {
+			continue
+		}
+		n += 70 + len(sf.Locals)*8 + len(sf.OperandStack)*8 + len(sf.TryStack)*16 + len(sf.Pending)*29
+	}
+	// 7. Pending calls: 4 + per-call.
+	n += 4
+	for i := range st.PendingCalls {
+		c := &st.PendingCalls[i]
+		n += 16 + len(c.Name) + len(c.Args)*8
+	}
+	return n
+}
+
 // EncodeState serializes an already-exported SnapshotState into the versioned binary format.
 func EncodeState(st *vm.SnapshotState) ([]byte, error) {
 	if st == nil {
 		return nil, fmt.Errorf("%w: nil snapshot state", libcm.ErrSnapshotCorrupt)
 	}
 
-	// Pre-size buffer conservatively: header + live arena bytes + metadata + checksum.
-	est := headerSize + len(st.Arena.LiveBytes) + 1024 + checksumSize
+	// Pre-size buffer to exact final size: header + payload + checksum.
+	est := headerSize + encodedPayloadSize(st) + checksumSize
 	w := binWriter{buf: make([]byte, headerSize, est)}
 
 	// Write header placeholder (magic + version; payloadLen filled after encoding).
@@ -208,6 +268,10 @@ func EncodeState(st *vm.SnapshotState) ([]byte, error) {
 // Decode validates the magic, version, framing, SHA-256 checksum, and strict bounds
 // of data, returning the decoded EncodedSnapshot. Never panics on malformed input.
 func Decode(data []byte) (*EncodedSnapshot, error) {
+	return decode(data, true)
+}
+
+func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 	if len(data) < minSnapSize {
 		return nil, fmt.Errorf("%w: snapshot too short (%d bytes)", libcm.ErrSnapshotCorrupt, len(data))
 	}
@@ -342,8 +406,18 @@ func Decode(data []byte) (*EncodedSnapshot, error) {
 	if aSnap.GCCount, err = r.readU64(); err != nil {
 		return nil, err
 	}
-	if aSnap.LiveBytes, err = r.readBytes(); err != nil {
-		return nil, err
+	if copyArenaBytes {
+		if aSnap.LiveBytes, err = r.readBytes(); err != nil {
+			return nil, err
+		}
+	} else {
+		nBytes, err := r.readCount(1)
+		if err != nil {
+			return nil, err
+		}
+		if aSnap.LiveBytes, err = r.readRaw(nBytes); err != nil {
+			return nil, err
+		}
 	}
 	st.Arena = aSnap
 
@@ -616,7 +690,7 @@ func Decode(data []byte) (*EncodedSnapshot, error) {
 // Restore decodes data, creates a fresh VM, invokes opts.BindHost, verifies scriptSource
 // and host bindings, and restores the VM to StatusIdle ready for ResolveHostCall/Step.
 func Restore(data []byte, scriptSource string, opts RestoreOptions) (*vm.VM, error) {
-	enc, err := Decode(data)
+	enc, err := decode(data, false)
 	if err != nil {
 		return nil, err
 	}
@@ -652,7 +726,14 @@ func Restore(data []byte, scriptSource string, opts RestoreOptions) (*vm.VM, err
 		cfg.MaxOutputBytes = def.MaxOutputBytes
 	}
 
-	v, err := vm.New(cfg, opts.VMOptions...)
+	var v *vm.VM
+	if opts.BaseImage != nil {
+		v, err = vm.NewFromBase(opts.BaseImage, cfg, opts.VMOptions...)
+	} else if baseImg, bErr := getDefaultBaseImage(); bErr == nil && baseImg != nil && (cfg.MemoryLimitBytes&^7) >= baseImg.ArenaBytes() {
+		v, err = vm.NewFromBase(baseImg, cfg, opts.VMOptions...)
+	} else {
+		v, err = vm.New(cfg, opts.VMOptions...)
+	}
 	if err != nil {
 		return nil, err
 	}

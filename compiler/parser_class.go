@@ -111,18 +111,26 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 	if err := p.expect(TokLBrace); err != nil {
 		return nil, false, err
 	}
-	seenPriv := make(map[string]uint8) // bit 0: field/method, bit 1: getter, bit 2: setter
-	addPriv := func(name string, kindBit uint8) error {
+	seenPriv := make(map[string]uint8) // bit 0: field/method, bit 1: getter, bit 2: setter, bit 3: static, bit 4: instance
+	addPriv := func(name string, kindBit uint8, isStatic bool) error {
+		scopeBit := uint8(16)
+		if isStatic {
+			scopeBit = 8
+		}
 		prev := seenPriv[name]
 		if prev == 0 {
 			privList = append(privList, name)
 		} else {
+			// Cannot mix static and instance private members of the same name.
+			if (prev & 24) != scopeBit {
+				return p.syntaxErr(fmt.Sprintf("duplicate private member %q", name))
+			}
 			// Only getter + setter pair is allowed to share a private name.
 			if kindBit == 1 || prev&1 != 0 || prev&kindBit != 0 {
 				return p.syntaxErr(fmt.Sprintf("duplicate private member %q", name))
 			}
 		}
-		seenPriv[name] = prev | kindBit
+		seenPriv[name] = prev | kindBit | scopeBit
 		return nil
 	}
 
@@ -306,7 +314,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 			} else if isSet {
 				kindBit = 4
 			}
-			if err := addPriv(privName, kindBit); err != nil {
+			if err := addPriv(privName, kindBit, isStatic); err != nil {
 				return nil, false, err
 			}
 			if err := p.advance(); err != nil {
@@ -363,8 +371,17 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	// Optional TS generic type parameters `class Box<T>`
 	p.trySkipTypeParams()
 
-	// Push lexical scope for the class body (holds $super, $proto, $cls, $initFields, $priv_*, and class name if expr).
+	// Push lexical scope for the class body (holds $super, $proto, $cls, $initFields, $priv_*, and class name).
 	classScopeID := p.pushScope(false)
+
+	var exprNameDecl *varDecl
+	if name != "" {
+		var err error
+		exprNameDecl, err = p.declareVar(name, varConst, classScopeID)
+		if err != nil {
+			return err
+		}
+	}
 
 	// Optional `extends BaseExpr [<T>]`
 	hasSuper := false
@@ -434,13 +451,6 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			return err
 		}
 	}
-	var exprNameDecl *varDecl
-	if isExpr && name != "" {
-		exprNameDecl, err = p.declareVar(name, varConst, classScopeID)
-		if err != nil {
-			return err
-		}
-	}
 
 	ctx := &classContext{
 		privNames:   make(map[string]string, len(privList)),
@@ -470,6 +480,16 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	defer func() {
 		p.classStack = p.classStack[:len(p.classStack)-1]
 	}()
+
+	type privMethodInitRec struct {
+		privVar string
+		pmVar   string
+		isGet   bool
+		isSet   bool
+		line    uint32
+	}
+	var instPrivMethods []privMethodInitRec
+	var staticPrivMethods []privMethodInitRec
 
 	// Prepare optional instance & static field initializer FuncProtos.
 	var instInitFn *FuncProto
@@ -554,19 +574,26 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			if err := ensureStaticInit(); err != nil {
 				return err
 			}
+			if len(staticInitFn.ChildFuncs) >= math.MaxUint16 {
+				return p.syntaxErr("too many nested functions")
+			}
+			blockFn := newFuncProto("<staticBlock>", staticInitFn)
+			blockFn.parentScopeID = 0
+			blockIdx := uint16(len(staticInitFn.ChildFuncs))
+			staticInitFn.ChildFuncs = append(staticInitFn.ChildFuncs, blockFn)
+
 			savedFn := p.fn
 			savedScope := p.curScopeID
 			savedCF := p.cfStack
 			savedStaticBlock := p.inStaticBlock
 			savedFieldInit := p.inFieldInit
 
-			p.fn = staticInitFn
+			p.fn = blockFn
 			p.curScopeID = 0
 			p.cfStack = nil
 			p.inStaticBlock = true
 			p.inFieldInit = false
 			p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: clsVar})
-			p.pushScope(false)
 
 			err := func() error {
 				if err := p.expect(TokLBrace); err != nil {
@@ -577,16 +604,19 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 						return err
 					}
 				}
-				sc := p.fn.scopes[p.curScopeID]
-				if sc.hasHoisted && len(p.fn.Code) == sc.entryPC {
-					p.fn.emitOp(OpPushUndef, p.cur.Line)
-					p.fn.emitOp(OpPop, p.cur.Line)
-				}
 				return p.expect(TokRBrace)
 			}()
 
-			p.popScope()
+			blockFn.emitOp(OpReturnUndef, mLine)
 			p.popSuperCtx()
+
+			p.fn = staticInitFn
+			p.curScopeID = 0
+			p.fn.emitU16(OpNewClosure, blockIdx, mLine)
+			p.emitGetName("this", 0, mLine)
+			p.fn.emitU16(OpCallWithThis, 0, mLine)
+			p.fn.emitOp(OpPop, mLine)
+
 			p.fn = savedFn
 			p.curScopeID = savedScope
 			p.cfStack = savedCF
@@ -786,15 +816,6 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		if isMethod {
 			if isPrivate {
 				privVar := ctx.privNames[propName]
-				// Private methods & accessors are installed during instance/static initialization,
-				// but the closure itself is created once in the class scope and reused across instances.
-				targetFn := instInitFn
-				if isStatic {
-					if err := ensureStaticInit(); err != nil {
-						return err
-					}
-					targetFn = staticInitFn
-				}
 				methodName := propName
 				if isGet {
 					methodName = "get " + propName
@@ -819,25 +840,18 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 				p.fn.emitU16(OpNewClosure, fnIdx, mLine)
 				p.emitInitName(pmVar, classScopeID, pmDecl, mLine)
 
-				savedFn := p.fn
-				savedScope := p.curScopeID
-				p.fn = targetFn
-				p.curScopeID = 0
-				p.emitGetName("this", 0, mLine)
-				p.emitGetName(privVar, 0, mLine)
-				p.emitGetName(pmVar, 0, mLine)
-				if isGet || isSet {
-					var fl uint16
-					if isSet {
-						fl |= 1
-					}
-					p.fn.emitU16(OpDefineAccessor, fl, mLine)
-					p.fn.emitOp(OpPop, mLine)
-				} else {
-					p.fn.emitU16(OpDefinePrivateField, 0, mLine) // non-writable private method
+				rec := privMethodInitRec{
+					privVar: privVar,
+					pmVar:   pmVar,
+					isGet:   isGet,
+					isSet:   isSet,
+					line:    mLine,
 				}
-				p.fn = savedFn
-				p.curScopeID = savedScope
+				if isStatic {
+					staticPrivMethods = append(staticPrivMethods, rec)
+				} else {
+					instPrivMethods = append(instPrivMethods, rec)
+				}
 				continue
 			}
 
@@ -979,10 +993,59 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	}
 
 	// Finish instance field initializer closure if present.
+	// Private methods/accessors must be defined on the instance before any field initializer runs.
 	if hasInstInit {
 		instInitFn.emitOp(OpReturnUndef, line)
-		p.fn.emitU16(OpNewClosure, instInitIdx, line)
-		p.emitInitName(instInitVar, classScopeID, instInitDecl, line)
+		if len(instPrivMethods) > 0 {
+			if len(p.fn.ChildFuncs) >= math.MaxUint16 {
+				return p.syntaxErr("too many nested functions")
+			}
+			instFieldVar := p.newTempName()
+			instFieldDecl, err := p.declareVar(instFieldVar, varConst, classScopeID)
+			if err != nil {
+				return err
+			}
+			p.fn.emitU16(OpNewClosure, instInitIdx, line)
+			p.emitInitName(instFieldVar, classScopeID, instFieldDecl, line)
+
+			wrapFn := newFuncProto("<initInstance>", p.fn)
+			wrapFn.parentScopeID = classScopeID
+			wrapIdx := uint16(len(p.fn.ChildFuncs))
+			p.fn.ChildFuncs = append(p.fn.ChildFuncs, wrapFn)
+
+			savedFn := p.fn
+			savedScope := p.curScopeID
+			p.fn = wrapFn
+			p.curScopeID = 0
+			for _, pm := range instPrivMethods {
+				p.emitGetName("this", 0, pm.line)
+				p.emitGetName(pm.privVar, 0, pm.line)
+				p.emitGetName(pm.pmVar, 0, pm.line)
+				if pm.isGet || pm.isSet {
+					var fl uint16
+					if pm.isSet {
+						fl |= 1
+					}
+					p.fn.emitU16(OpDefineAccessor, fl, pm.line)
+					p.fn.emitOp(OpPop, pm.line)
+				} else {
+					p.fn.emitU16(OpDefinePrivateField, 0, pm.line)
+				}
+			}
+			p.emitGetName(instFieldVar, 0, line)
+			p.emitGetName("this", 0, line)
+			p.fn.emitU16(OpCallWithThis, 0, line)
+			p.fn.emitOp(OpPop, line)
+			p.fn.emitOp(OpReturnUndef, line)
+			p.fn = savedFn
+			p.curScopeID = savedScope
+
+			p.fn.emitU16(OpNewClosure, wrapIdx, line)
+			p.emitInitName(instInitVar, classScopeID, instInitDecl, line)
+		} else {
+			p.fn.emitU16(OpNewClosure, instInitIdx, line)
+			p.emitInitName(instInitVar, classScopeID, instInitDecl, line)
+		}
 	}
 
 	// Synthesize default constructor if none was provided.
@@ -1003,13 +1066,13 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	}
 	p.fn.emitU16(OpSetupClass, setupFlags, line) // stack: [ctor, protoObj]
 
-	// Bind $proto and $cls (and named class expression binding).
+	// Bind $proto and $cls (and inner class name binding).
 	p.fn.emitOp(OpDup, line)
 	p.emitInitName(protoVar, classScopeID, protoDecl, line)
 	p.fn.emitOp(OpSwap, line) // stack: [protoObj, ctor]
 	p.fn.emitOp(OpDup, line)
 	p.emitInitName(clsVar, classScopeID, clsDecl, line)
-	if isExpr && name != "" {
+	if name != "" {
 		p.fn.emitOp(OpDup, line)
 		p.emitInitName(name, classScopeID, exprNameDecl, line)
 	}
@@ -1050,6 +1113,23 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			return err
 		}
 		p.fn.emitOp(OpPop, line)
+	}
+
+	// Install static private methods & accessors on ctor before static field initializers / static blocks run.
+	for _, pm := range staticPrivMethods {
+		p.emitGetName(clsVar, classScopeID, pm.line)
+		p.emitGetName(pm.privVar, classScopeID, pm.line)
+		p.emitGetName(pm.pmVar, classScopeID, pm.line)
+		if pm.isGet || pm.isSet {
+			var fl uint16
+			if pm.isSet {
+				fl |= 1
+			}
+			p.fn.emitU16(OpDefineAccessor, fl, pm.line)
+			p.fn.emitOp(OpPop, pm.line)
+		} else {
+			p.fn.emitU16(OpDefinePrivateField, 0, pm.line)
+		}
 	}
 
 	// Run static field initializers with `this = ctor`.

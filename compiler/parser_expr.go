@@ -915,6 +915,64 @@ func (p *parser) emitUpdateExpr(target lhsInfo, isInc bool, isPostfix bool, line
 			p.fn.emitOp(unitOp, line)
 			p.fn.emitOp(setOp, line)
 		}
+	case lhsSuperProp:
+		p.fn.emitOp(OpDup2, line)
+		p.fn.emitU16(OpSuperGetProp, target.propIdx, line)
+		p.fn.emitOp(OpToNumeric, line)
+		if isPostfix {
+			tmpOld := p.newTempName()
+			oldDecl, err := p.declareVar(tmpOld, varLet, p.curScopeID)
+			if err != nil {
+				return err
+			}
+			p.fn.emitOp(OpDup, line)
+			p.emitInitName(tmpOld, p.curScopeID, oldDecl, line)
+			p.fn.emitOp(unitOp, line)
+			p.fn.emitU16(OpSuperSetProp, target.propIdx, line)
+			p.fn.emitOp(OpPop, line)
+			p.emitGetName(tmpOld, p.curScopeID, line)
+		} else {
+			p.fn.emitOp(unitOp, line)
+			p.fn.emitU16(OpSuperSetProp, target.propIdx, line)
+		}
+	case lhsSuperElem:
+		tmpKey := p.newTempName()
+		keyDecl, err := p.declareVar(tmpKey, varLet, p.curScopeID)
+		if err != nil {
+			return err
+		}
+		p.fn.emitOp(OpDup, line)
+		p.emitInitName(tmpKey, p.curScopeID, keyDecl, line)
+		p.fn.emitOp(OpPop, line) // [home, this]
+		p.fn.emitOp(OpDup2, line)
+		p.emitGetName(tmpKey, p.curScopeID, line)
+		p.fn.emitOp(OpSuperGetElem, line) // [home, this, oldVal]
+		p.fn.emitOp(OpToNumeric, line)    // [home, this, oldNum]
+		if isPostfix {
+			tmpOld := p.newTempName()
+			oldDecl, err := p.declareVar(tmpOld, varLet, p.curScopeID)
+			if err != nil {
+				return err
+			}
+			p.emitInitName(tmpOld, p.curScopeID, oldDecl, line) // [home, this]
+			p.emitGetName(tmpKey, p.curScopeID, line)           // [home, this, key]
+			p.emitGetName(tmpOld, p.curScopeID, line)           // [home, this, key, oldNum]
+			p.fn.emitOp(unitOp, line)                           // [home, this, key, newNum]
+			p.fn.emitOp(OpSuperSetElem, line)                   // [newNum]
+			p.fn.emitOp(OpPop, line)                            // []
+			p.emitGetName(tmpOld, p.curScopeID, line)           // [oldNum]
+		} else {
+			p.fn.emitOp(unitOp, line) // [home, this, newNum]
+			tmpNew := p.newTempName()
+			newDecl, err := p.declareVar(tmpNew, varLet, p.curScopeID)
+			if err != nil {
+				return err
+			}
+			p.emitInitName(tmpNew, p.curScopeID, newDecl, line) // [home, this]
+			p.emitGetName(tmpKey, p.curScopeID, line)           // [home, this, key]
+			p.emitGetName(tmpNew, p.curScopeID, line)           // [home, this, key, newNum]
+			p.fn.emitOp(OpSuperSetElem, line)                   // [newNum]
+		}
 	}
 	return nil
 }

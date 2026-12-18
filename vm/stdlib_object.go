@@ -201,7 +201,7 @@ func (vm *VM) initObjectStdlib() error {
 		}
 	}
 	if err := vm.setMethod(op, "valueOf", func(vm *VM, thisVal value.Value, args []value.Value, isNew bool) (value.Value, error) {
-		return thisVal, nil
+		return vm.toObject(thisVal)
 	}); err != nil {
 		return err
 	}
@@ -379,12 +379,16 @@ func (vm *VM) initObjectStdlib() error {
 				break
 			}
 			if !entry.IsObject() {
+				vm.iterCloseBestEffort(it)
 				return value.Undefined(), vm.throwNewError("TypeError", "Iterator value is not an entry object")
 			}
 			uE := vm.pinVal(&entry)
 			k, err := vm.getElem(entry, value.Int32(0))
 			if err != nil {
 				uE()
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(it)
+				}
 				return value.Undefined(), err
 			}
 			uK := vm.pinVal(&k)
@@ -392,25 +396,34 @@ func (vm *VM) initObjectStdlib() error {
 			if err != nil {
 				uK()
 				uE()
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(it)
+				}
 				return value.Undefined(), err
 			}
 			uV := vm.pinVal(&v)
-			keyAtom, err := vm.internString(vm.toStringNoAlloc(k))
+			keyAtom, err := vm.propKeyAtom(k)
 			if err != nil {
 				uV()
 				uK()
 				uE()
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(it)
+				}
 				return value.Undefined(), err
 			}
-			if err := vm.objectSet(resOff, keyAtom, v); err != nil {
-				uV()
-				uK()
-				uE()
-				return value.Undefined(), err
-			}
+			uKA := vm.pinOff(&keyAtom)
+			err = vm.objectDefineProp(resOff, keyAtom, v, arena.PropFlagDefault)
+			uKA()
 			uV()
 			uK()
 			uE()
+			if err != nil {
+				if !isFatalVMError(err) {
+					vm.iterCloseBestEffort(it)
+				}
+				return value.Undefined(), err
+			}
 		}
 		return value.ObjectRef(resOff), nil
 	}); err != nil {
@@ -420,18 +433,40 @@ func (vm *VM) initObjectStdlib() error {
 		if len(args) == 0 || args[0].IsNull() || args[0].IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
 		}
-		target := args[0]
-		if !target.IsObject() {
-			return target, nil
+		target, err := vm.toObject(args[0])
+		if err != nil {
+			return value.Undefined(), err
 		}
 		uT := vm.pinVal(&target)
 		defer uT()
-		if (vm.arena.CellFlagsOf(target.RefOffset()) & objFlagFrozen) != 0 {
-			return value.Undefined(), vm.throwNewError("TypeError", "Cannot assign to frozen object")
-		}
 		for i := 1; i < len(args); i++ {
 			src := args[i]
-			if src.IsNull() || src.IsUndefined() || !src.IsObject() {
+			if src.IsNull() || src.IsUndefined() {
+				continue
+			}
+			if src.IsString() {
+				s := vm.arena.ReadString(src.RefOffset())
+				n := utf16Len(s)
+				uS := vm.pinVal(&src)
+				for idx := 0; idx < n; idx++ {
+					ch, ok := utf16CharAt(s, idx)
+					if !ok {
+						continue
+					}
+					chOff, err := vm.allocString(ch)
+					if err != nil {
+						uS()
+						return value.Undefined(), err
+					}
+					if err := vm.setElem(target, value.Int32(int32(idx)), value.StringRef(chOff)); err != nil {
+						uS()
+						return value.Undefined(), err
+					}
+				}
+				uS()
+				continue
+			}
+			if !src.IsObject() {
 				continue
 			}
 			uS := vm.pinVal(&src)
@@ -480,13 +515,82 @@ func (vm *VM) initObjectStdlib() error {
 					}
 				}
 				vm.pinnedVals = vm.pinnedVals[:savedPins]
+			} else if ck == arena.KindArray {
+				names := vm.arrayOwnStringKeys(src.RefOffset(), true, false)
+				for _, ks := range names {
+					ka, err := vm.internString(ks)
+					if err != nil {
+						uS()
+						return value.Undefined(), err
+					}
+					uKa := vm.pinOff(&ka)
+					v, err := vm.getPropertyAtom(src, ka)
+					if err != nil {
+						uKa()
+						uS()
+						return value.Undefined(), err
+					}
+					err = vm.setPropertyAtom(target, ka, v)
+					uKa()
+					if err != nil {
+						uS()
+						return value.Undefined(), err
+					}
+				}
+				if vm.arena.ArrayPropTable(src.RefOffset()) != arena.NullOffset {
+					symKeys := vm.arena.ObjectSymbolKeysEnumerable(src.RefOffset())
+					symVals := make([]value.Value, len(symKeys))
+					for j, sk := range symKeys {
+						symVals[j] = value.SymbolRef(sk)
+					}
+					savedPins := len(vm.pinnedVals)
+					for j := range symVals {
+						vm.pinnedVals = append(vm.pinnedVals, &symVals[j])
+					}
+					for j := range symVals {
+						v, err := vm.getPropertyAtom(src, symVals[j].RefOffset())
+						if err != nil {
+							vm.pinnedVals = vm.pinnedVals[:savedPins]
+							uS()
+							return value.Undefined(), err
+						}
+						if err := vm.setPropertyAtom(target, symVals[j].RefOffset(), v); err != nil {
+							vm.pinnedVals = vm.pinnedVals[:savedPins]
+							uS()
+							return value.Undefined(), err
+						}
+					}
+					vm.pinnedVals = vm.pinnedVals[:savedPins]
+				}
 			} else if ck == arena.KindObject || ck == arena.KindClosure {
+				if prim, ok := vm.unboxPrimitive(src); ok && prim.IsString() {
+					s := vm.arena.ReadString(prim.RefOffset())
+					n := utf16Len(s)
+					for idx := 0; idx < n; idx++ {
+						ch, ok := utf16CharAt(s, idx)
+						if !ok {
+							continue
+						}
+						chOff, err := vm.allocString(ch)
+						if err != nil {
+							uS()
+							return value.Undefined(), err
+						}
+						if err := vm.setElem(target, value.Int32(int32(idx)), value.StringRef(chOff)); err != nil {
+							uS()
+							return value.Undefined(), err
+						}
+					}
+				}
 				names := vm.objectEnumStringKeys(src.RefOffset())
 				for _, ks := range names {
 					ka, err := vm.internString(ks)
 					if err != nil {
 						uS()
 						return value.Undefined(), err
+					}
+					if _, fl, ok := vm.arena.ObjectGetEntry(src.RefOffset(), ka); !ok || (fl&arena.PropFlagEnumerable) == 0 {
+						continue
 					}
 					uKa := vm.pinOff(&ka)
 					v, err := vm.getPropertyAtom(src, ka)
@@ -512,6 +616,9 @@ func (vm *VM) initObjectStdlib() error {
 					vm.pinnedVals = append(vm.pinnedVals, &symVals[j])
 				}
 				for j := range symVals {
+					if _, fl, ok := vm.arena.ObjectGetEntry(src.RefOffset(), symVals[j].RefOffset()); !ok || (fl&arena.PropFlagEnumerable) == 0 {
+						continue
+					}
 					v, err := vm.getPropertyAtom(src, symVals[j].RefOffset())
 					if err != nil {
 						vm.pinnedVals = vm.pinnedVals[:savedPins]
@@ -536,11 +643,27 @@ func (vm *VM) initObjectStdlib() error {
 		if len(args) == 0 || args[0].IsNull() || args[0].IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
 		}
+		obj := args[0]
 		var key value.Value = value.Undefined()
 		if len(args) > 1 {
 			key = args[1]
 		}
-		return vm.objectHasOwn(args[0], key)
+		uO := vm.pinVal(&obj)
+		uK := vm.pinVal(&key)
+		objVal, err := vm.toObject(obj)
+		if err != nil {
+			uK()
+			uO()
+			return value.Undefined(), err
+		}
+		obj = objVal
+		ka, err := vm.propKeyAtom(key)
+		uK()
+		uO()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return vm.objectHasOwn(obj, vm.keyAtomToValue(ka))
 	}); err != nil {
 		return err
 	}
@@ -549,10 +672,7 @@ func (vm *VM) initObjectStdlib() error {
 			return value.Undefined(), nil
 		}
 		if args[0].IsObject() {
-			uA := vm.pinVal(&args[0])
-			err := vm.freezeObject(args[0])
-			uA()
-			if err != nil {
+			if err := vm.setIntegrityLevel(args[0], true); err != nil {
 				return value.Undefined(), err
 			}
 		}
@@ -564,44 +684,11 @@ func (vm *VM) initObjectStdlib() error {
 		if len(args) == 0 || !args[0].IsObject() {
 			return value.Bool(true), nil
 		}
-		obj := args[0]
-		if (vm.arena.CellFlagsOf(obj.RefOffset()) & objFlagFrozen) != 0 {
-			return value.Bool(true), nil
-		}
-		ext, err := vm.isExtensibleVal(obj)
+		res, err := vm.testIntegrityLevel(args[0], true)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		if ext {
-			return value.Bool(false), nil
-		}
-		ck := vm.arena.CellKindOf(obj.RefOffset())
-		if ck == arena.KindObject || ck == arena.KindClosure {
-			off := obj.RefOffset()
-			for _, k := range vm.arena.ObjectKeys(off) {
-				if isInternalKey(vm.arena.ReadString(k)) {
-					continue
-				}
-				_, fl, ok := vm.arena.ObjectGetEntry(off, k)
-				if !ok {
-					continue
-				}
-				if (fl&arena.PropFlagConfigurable) != 0 || ((fl&arena.PropFlagAccessor) == 0 && (fl&arena.PropFlagWritable) != 0) {
-					return value.Bool(false), nil
-				}
-			}
-			for _, sk := range vm.arena.ObjectSymbolKeys(off) {
-				_, fl, ok := vm.arena.ObjectGetEntry(off, sk)
-				if !ok {
-					continue
-				}
-				if (fl&arena.PropFlagConfigurable) != 0 || ((fl&arena.PropFlagAccessor) == 0 && (fl&arena.PropFlagWritable) != 0) {
-					return value.Bool(false), nil
-				}
-			}
-			return value.Bool(true), nil
-		}
-		return value.Bool(false), nil
+		return value.Bool(res), nil
 	}); err != nil {
 		return err
 	}
@@ -612,69 +699,10 @@ func (vm *VM) initObjectStdlib() error {
 		if !args[0].IsObject() {
 			return args[0], nil
 		}
-		obj := args[0]
-		uObj := vm.pinVal(&obj)
-		defer uObj()
-		ok, err := vm.preventExtensionsVal(obj)
-		if err != nil {
+		if err := vm.setIntegrityLevel(args[0], false); err != nil {
 			return value.Undefined(), err
 		}
-		if !ok {
-			return value.Undefined(), vm.throwNewError("TypeError", "Cannot seal object")
-		}
-		ck := vm.arena.CellKindOf(obj.RefOffset())
-		if ck == arena.KindObject || ck == arena.KindClosure {
-			off := obj.RefOffset()
-			if ck == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
-				off, err = vm.ensureClosureMeta(off)
-				if err != nil {
-					return value.Undefined(), err
-				}
-			}
-			uOff := vm.pinOff(&off)
-			defer uOff()
-			keys := vm.arena.ObjectKeys(off)
-			names := make([]string, 0, len(keys))
-			for _, k := range keys {
-				ks := vm.arena.ReadString(k)
-				if !isInternalKey(ks) {
-					names = append(names, ks)
-				}
-			}
-			for _, ks := range names {
-				ka, err := vm.internString(ks)
-				if err != nil {
-					return value.Undefined(), err
-				}
-				val, fl, exists := vm.arena.ObjectGetEntry(off, ka)
-				if exists && (fl&arena.PropFlagConfigurable) != 0 {
-					if err := vm.objectDefineProp(off, ka, val, fl&^arena.PropFlagConfigurable); err != nil {
-						return value.Undefined(), err
-					}
-				}
-			}
-			symKeys := vm.arena.ObjectSymbolKeys(off)
-			symVals := make([]value.Value, len(symKeys))
-			for i, sk := range symKeys {
-				symVals[i] = value.SymbolRef(sk)
-			}
-			savedPins := len(vm.pinnedVals)
-			for i := range symVals {
-				vm.pinnedVals = append(vm.pinnedVals, &symVals[i])
-			}
-			for i := range symVals {
-				sk := symVals[i].RefOffset()
-				val, fl, exists := vm.arena.ObjectGetEntry(off, sk)
-				if exists && (fl&arena.PropFlagConfigurable) != 0 {
-					if err := vm.objectDefineProp(off, sk, val, fl&^arena.PropFlagConfigurable); err != nil {
-						vm.pinnedVals = vm.pinnedVals[:savedPins]
-						return value.Undefined(), err
-					}
-				}
-			}
-			vm.pinnedVals = vm.pinnedVals[:savedPins]
-		}
-		return obj, nil
+		return args[0], nil
 	}); err != nil {
 		return err
 	}
@@ -682,37 +710,11 @@ func (vm *VM) initObjectStdlib() error {
 		if len(args) == 0 || !args[0].IsObject() {
 			return value.Bool(true), nil
 		}
-		obj := args[0]
-		if (vm.arena.CellFlagsOf(obj.RefOffset()) & objFlagFrozen) != 0 {
-			return value.Bool(true), nil
-		}
-		ext, err := vm.isExtensibleVal(obj)
+		res, err := vm.testIntegrityLevel(args[0], false)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		if ext {
-			return value.Bool(false), nil
-		}
-		ck := vm.arena.CellKindOf(obj.RefOffset())
-		if ck == arena.KindObject || ck == arena.KindClosure {
-			off := obj.RefOffset()
-			for _, k := range vm.arena.ObjectKeys(off) {
-				if isInternalKey(vm.arena.ReadString(k)) {
-					continue
-				}
-				_, fl, ok := vm.arena.ObjectGetEntry(off, k)
-				if ok && (fl&arena.PropFlagConfigurable) != 0 {
-					return value.Bool(false), nil
-				}
-			}
-			for _, sk := range vm.arena.ObjectSymbolKeys(off) {
-				_, fl, ok := vm.arena.ObjectGetEntry(off, sk)
-				if ok && (fl&arena.PropFlagConfigurable) != 0 {
-					return value.Bool(false), nil
-				}
-			}
-		}
-		return value.Bool(true), nil
+		return value.Bool(res), nil
 	}); err != nil {
 		return err
 	}
@@ -1233,36 +1235,95 @@ func (vm *VM) objectOwnValuesArray(obj value.Value) (value.Value, error) {
 	}
 	uArr := vm.pinOff(&arrOff)
 	defer uArr()
+	if obj.IsString() {
+		s := vm.arena.ReadString(obj.RefOffset())
+		n := utf16Len(s)
+		for i := 0; i < n; i++ {
+			ch, ok := utf16CharAt(s, i)
+			if !ok {
+				continue
+			}
+			sOff, err := vm.allocString(ch)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if _, err := vm.arrayPush(arrOff, value.StringRef(sOff)); err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return value.ObjectRef(arrOff), nil
+	}
 	if !obj.IsObject() {
 		return value.ObjectRef(arrOff), nil
 	}
 	switch vm.arena.CellKindOf(obj.RefOffset()) {
 	case arena.KindProxy:
-		keysArr, err := vm.objectOwnKeysArray(obj)
+		keys, err := vm.proxyOwnKeys(obj.RefOffset())
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uKA := vm.pinVal(&keysArr)
-		n := vm.arena.ArrayLen(keysArr.RefOffset())
-		for i := uint32(0); i < n; i++ {
-			k := vm.arena.ArrayGet(keysArr.RefOffset(), i)
+		savedPins := len(vm.pinnedVals)
+		for i := range keys {
+			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
+		}
+		for i := range keys {
+			k := keys[i]
+			if !k.IsString() {
+				continue
+			}
+			desc, err := vm.proxyGetOwnPropertyDescriptor(obj.RefOffset(), k)
+			if err != nil {
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
+				return value.Undefined(), err
+			}
+			if !desc.IsObject() {
+				continue
+			}
+			uD := vm.pinVal(&desc)
+			enumVal, err := vm.getProp(desc, "enumerable")
+			uD()
+			if err != nil {
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
+				return value.Undefined(), err
+			}
+			if !vm.isTruthy(enumVal) {
+				continue
+			}
 			v, err := vm.getElem(obj, k)
 			if err != nil {
-				uKA()
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
 				return value.Undefined(), err
 			}
 			if _, err := vm.arrayPush(arrOff, v); err != nil {
-				uKA()
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
 				return value.Undefined(), err
 			}
 		}
-		uKA()
+		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
-		names := vm.arrayOwnStringKeys(obj.RefOffset(), true, false)
+		names := vm.arrayOwnStringKeys(obj.RefOffset(), false, false)
 		for _, ks := range names {
 			ka, err := vm.internString(ks)
 			if err != nil {
 				return value.Undefined(), err
+			}
+			off := obj.RefOffset()
+			if idx, ok := parseArrayIndex(ks); ok {
+				if _, has := vm.arena.ArrayHasDenseElem(off, idx); !has {
+					if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+						continue
+					}
+					if _, fl, ok := vm.arena.ObjectGetEntry(off, ka); !ok || (fl&arena.PropFlagEnumerable) == 0 {
+						continue
+					}
+				}
+			} else {
+				if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+					continue
+				}
+				if _, fl, ok := vm.arena.ObjectGetEntry(off, ka); !ok || (fl&arena.PropFlagEnumerable) == 0 {
+					continue
+				}
 			}
 			v, err := vm.getPropertyAtom(obj, ka)
 			if err != nil {
@@ -1273,11 +1334,31 @@ func (vm *VM) objectOwnValuesArray(obj value.Value) (value.Value, error) {
 			}
 		}
 	case arena.KindObject, arena.KindClosure:
-		names := vm.objectEnumStringKeys(obj.RefOffset())
+		if prim, ok := vm.unboxPrimitive(obj); ok && prim.IsString() {
+			s := vm.arena.ReadString(prim.RefOffset())
+			n := utf16Len(s)
+			for i := 0; i < n; i++ {
+				ch, ok := utf16CharAt(s, i)
+				if !ok {
+					continue
+				}
+				sOff, err := vm.allocString(ch)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if _, err := vm.arrayPush(arrOff, value.StringRef(sOff)); err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+		names := vm.objectStringKeys(obj.RefOffset(), false)
 		for _, ks := range names {
 			ka, err := vm.internString(ks)
 			if err != nil {
 				return value.Undefined(), err
+			}
+			if _, fl, ok := vm.arena.ObjectGetEntry(obj.RefOffset(), ka); !ok || (fl&arena.PropFlagEnumerable) == 0 {
+				continue
 			}
 			v, err := vm.getPropertyAtom(obj, ka)
 			if err != nil {
@@ -1300,32 +1381,90 @@ func (vm *VM) objectOwnEntriesArray(obj value.Value) (value.Value, error) {
 	}
 	uArr := vm.pinOff(&arrOff)
 	defer uArr()
+	if obj.IsString() {
+		s := vm.arena.ReadString(obj.RefOffset())
+		n := utf16Len(s)
+		for i := 0; i < n; i++ {
+			ch, ok := utf16CharAt(s, i)
+			if !ok {
+				continue
+			}
+			kOff, err := vm.internString(strconv.Itoa(i))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uK := vm.pinOff(&kOff)
+			vOff, err := vm.allocString(ch)
+			if err != nil {
+				uK()
+				return value.Undefined(), err
+			}
+			uV := vm.pinOff(&vOff)
+			pairOff, err := vm.allocArray(2)
+			if err != nil {
+				uV()
+				uK()
+				return value.Undefined(), err
+			}
+			uP := vm.pinOff(&pairOff)
+			_ = vm.arraySet(pairOff, 0, value.StringRef(kOff))
+			_ = vm.arraySet(pairOff, 1, value.StringRef(vOff))
+			_, err = vm.arrayPush(arrOff, value.ObjectRef(pairOff))
+			uP()
+			uV()
+			uK()
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		return value.ObjectRef(arrOff), nil
+	}
 	if !obj.IsObject() {
 		return value.ObjectRef(arrOff), nil
 	}
 	switch vm.arena.CellKindOf(obj.RefOffset()) {
 	case arena.KindProxy:
-		keysArr, err := vm.objectOwnKeysArray(obj)
+		keys, err := vm.proxyOwnKeys(obj.RefOffset())
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uKA := vm.pinVal(&keysArr)
-		n := vm.arena.ArrayLen(keysArr.RefOffset())
-		for i := uint32(0); i < n; i++ {
-			k := vm.arena.ArrayGet(keysArr.RefOffset(), i)
-			uK := vm.pinVal(&k)
+		savedPins := len(vm.pinnedVals)
+		for i := range keys {
+			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
+		}
+		for i := range keys {
+			k := keys[i]
+			if !k.IsString() {
+				continue
+			}
+			desc, err := vm.proxyGetOwnPropertyDescriptor(obj.RefOffset(), k)
+			if err != nil {
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
+				return value.Undefined(), err
+			}
+			if !desc.IsObject() {
+				continue
+			}
+			uD := vm.pinVal(&desc)
+			enumVal, err := vm.getProp(desc, "enumerable")
+			uD()
+			if err != nil {
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
+				return value.Undefined(), err
+			}
+			if !vm.isTruthy(enumVal) {
+				continue
+			}
 			v, err := vm.getElem(obj, k)
 			if err != nil {
-				uK()
-				uKA()
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
 				return value.Undefined(), err
 			}
 			uV := vm.pinVal(&v)
 			pairOff, err := vm.allocArray(2)
 			if err != nil {
 				uV()
-				uK()
-				uKA()
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
 				return value.Undefined(), err
 			}
 			uP := vm.pinOff(&pairOff)
@@ -1334,19 +1473,36 @@ func (vm *VM) objectOwnEntriesArray(obj value.Value) (value.Value, error) {
 			_, err = vm.arrayPush(arrOff, value.ObjectRef(pairOff))
 			uP()
 			uV()
-			uK()
 			if err != nil {
-				uKA()
+				vm.pinnedVals = vm.pinnedVals[:savedPins]
 				return value.Undefined(), err
 			}
 		}
-		uKA()
+		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
-		names := vm.arrayOwnStringKeys(obj.RefOffset(), true, false)
+		names := vm.arrayOwnStringKeys(obj.RefOffset(), false, false)
 		for _, ks := range names {
 			kOff, err := vm.internString(ks)
 			if err != nil {
 				return value.Undefined(), err
+			}
+			off := obj.RefOffset()
+			if idx, ok := parseArrayIndex(ks); ok {
+				if _, has := vm.arena.ArrayHasDenseElem(off, idx); !has {
+					if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+						continue
+					}
+					if _, fl, ok := vm.arena.ObjectGetEntry(off, kOff); !ok || (fl&arena.PropFlagEnumerable) == 0 {
+						continue
+					}
+				}
+			} else {
+				if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+					continue
+				}
+				if _, fl, ok := vm.arena.ObjectGetEntry(off, kOff); !ok || (fl&arena.PropFlagEnumerable) == 0 {
+					continue
+				}
 			}
 			uK := vm.pinOff(&kOff)
 			v, err := vm.getPropertyAtom(obj, kOff)
@@ -1373,11 +1529,51 @@ func (vm *VM) objectOwnEntriesArray(obj value.Value) (value.Value, error) {
 			}
 		}
 	case arena.KindObject, arena.KindClosure:
-		names := vm.objectEnumStringKeys(obj.RefOffset())
+		if prim, ok := vm.unboxPrimitive(obj); ok && prim.IsString() {
+			s := vm.arena.ReadString(prim.RefOffset())
+			n := utf16Len(s)
+			for i := 0; i < n; i++ {
+				ch, ok := utf16CharAt(s, i)
+				if !ok {
+					continue
+				}
+				kOff, err := vm.internString(strconv.Itoa(i))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				uK := vm.pinOff(&kOff)
+				vOff, err := vm.allocString(ch)
+				if err != nil {
+					uK()
+					return value.Undefined(), err
+				}
+				uV := vm.pinOff(&vOff)
+				pairOff, err := vm.allocArray(2)
+				if err != nil {
+					uV()
+					uK()
+					return value.Undefined(), err
+				}
+				uP := vm.pinOff(&pairOff)
+				_ = vm.arraySet(pairOff, 0, value.StringRef(kOff))
+				_ = vm.arraySet(pairOff, 1, value.StringRef(vOff))
+				_, err = vm.arrayPush(arrOff, value.ObjectRef(pairOff))
+				uP()
+				uV()
+				uK()
+				if err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+		names := vm.objectStringKeys(obj.RefOffset(), false)
 		for _, ks := range names {
 			ka, err := vm.internString(ks)
 			if err != nil {
 				return value.Undefined(), err
+			}
+			if _, fl, ok := vm.arena.ObjectGetEntry(obj.RefOffset(), ka); !ok || (fl&arena.PropFlagEnumerable) == 0 {
+				continue
 			}
 			uK := vm.pinOff(&ka)
 			v, err := vm.getPropertyAtom(obj, ka)
@@ -1786,15 +1982,23 @@ func (vm *VM) definePropertyFromDesc(obj, key, desc value.Value) error {
 }
 
 func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReject bool) (bool, error) {
-	if !desc.IsObject() {
-		return false, vm.throwNewError("TypeError", "Property description must be an object")
-	}
 	uObj := vm.pinVal(&obj)
 	defer uObj()
 	uKey := vm.pinVal(&key)
 	defer uKey()
 	uDesc := vm.pinVal(&desc)
 	defer uDesc()
+
+	keyAtom, err := vm.propKeyAtom(key)
+	if err != nil {
+		return false, err
+	}
+	uKeyAtom := vm.pinOff(&keyAtom)
+	defer uKeyAtom()
+
+	if !desc.IsObject() {
+		return false, vm.throwNewError("TypeError", "Property description must be an object")
+	}
 
 	reject := func(msg string) (bool, error) {
 		if throwOnReject {
@@ -1805,10 +2009,6 @@ func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReje
 
 	ck := vm.arena.CellKindOf(obj.RefOffset())
 	if ck == arena.KindProxy {
-		keyAtom, err := vm.propKeyAtom(key)
-		if err != nil {
-			return false, err
-		}
 		ok, err := vm.proxyDefineProperty(obj.RefOffset(), vm.keyAtomToValue(keyAtom), desc)
 		if err != nil {
 			return false, err
@@ -1818,13 +2018,6 @@ func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReje
 		}
 		return true, nil
 	}
-
-	keyAtom, err := vm.propKeyAtom(key)
-	if err != nil {
-		return false, err
-	}
-	uKeyAtom := vm.pinOff(&keyAtom)
-	defer uKeyAtom()
 	if (ck == arena.KindClosure || (ck == arena.KindObject && (vm.arena.CellFlagsOf(obj.RefOffset())&objFlagNativeFn) != 0)) && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
 		if _, err := vm.ensureClosureMeta(obj.RefOffset()); err != nil {
 			return false, err
@@ -1837,11 +2030,14 @@ func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReje
 		if err != nil {
 			return false, value.Undefined(), err
 		}
+		uNa := vm.pinOff(&na)
 		found, err := vm.opIn(value.StringRef(na), desc)
 		if err != nil || !found {
+			uNa()
 			return false, value.Undefined(), err
 		}
 		v, err := vm.getPropertyAtom(desc, na)
+		uNa()
 		return true, v, err
 	}
 
@@ -2254,65 +2450,590 @@ func (vm *VM) definePropertyFromDescCore(obj, key, desc value.Value, throwOnReje
 	return true, nil
 }
 
-func (vm *VM) definePropertiesObject(obj, props value.Value) error {
-	if !props.IsObject() {
+func (vm *VM) testIntegrityLevel(obj value.Value, freeze bool) (bool, error) {
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	if (vm.arena.CellFlagsOf(obj.RefOffset()) & objFlagFrozen) != 0 {
+		return true, nil
+	}
+	ext, err := vm.isExtensibleVal(obj)
+	if err != nil {
+		return false, err
+	}
+	if ext {
+		return false, nil
+	}
+	ck := vm.arena.CellKindOf(obj.RefOffset())
+	if ck == arena.KindProxy {
+		keys, err := vm.proxyOwnKeys(obj.RefOffset())
+		if err != nil {
+			return false, err
+		}
+		savedPins := len(vm.pinnedVals)
+		for i := range keys {
+			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+		valAtom, err := vm.internString("value")
+		if err != nil {
+			return false, err
+		}
+		uVal := vm.pinOff(&valAtom)
+		defer uVal()
+		writAtom, err := vm.internString("writable")
+		if err != nil {
+			return false, err
+		}
+		uWrit := vm.pinOff(&writAtom)
+		defer uWrit()
+		for i := range keys {
+			desc, err := vm.proxyGetOwnPropertyDescriptor(obj.RefOffset(), keys[i])
+			if err != nil {
+				return false, err
+			}
+			if !desc.IsObject() {
+				continue
+			}
+			uD := vm.pinVal(&desc)
+			confVal, err := vm.getProp(desc, "configurable")
+			if err != nil {
+				uD()
+				return false, err
+			}
+			if vm.isTruthy(confVal) {
+				uD()
+				return false, nil
+			}
+			if freeze {
+				hasVal, err := vm.opIn(value.StringRef(valAtom), desc)
+				if err != nil {
+					uD()
+					return false, err
+				}
+				hasWrit, err := vm.opIn(value.StringRef(writAtom), desc)
+				if err != nil {
+					uD()
+					return false, err
+				}
+				if hasVal || hasWrit {
+					writProp, err := vm.getProp(desc, "writable")
+					if err != nil {
+						uD()
+						return false, err
+					}
+					if vm.isTruthy(writProp) {
+						uD()
+						return false, nil
+					}
+				}
+			}
+			uD()
+		}
+		return true, nil
+	}
+	if ck == arena.KindObject || ck == arena.KindClosure {
+		off := obj.RefOffset()
+		for _, k := range vm.arena.ObjectKeys(off) {
+			if isInternalKey(vm.arena.ReadString(k)) {
+				continue
+			}
+			_, fl, ok := vm.arena.ObjectGetEntry(off, k)
+			if !ok {
+				continue
+			}
+			if (fl&arena.PropFlagConfigurable) != 0 || (freeze && (fl&arena.PropFlagAccessor) == 0 && (fl&arena.PropFlagWritable) != 0) {
+				return false, nil
+			}
+		}
+		for _, sk := range vm.arena.ObjectSymbolKeys(off) {
+			_, fl, ok := vm.arena.ObjectGetEntry(off, sk)
+			if !ok {
+				continue
+			}
+			if (fl&arena.PropFlagConfigurable) != 0 || (freeze && (fl&arena.PropFlagAccessor) == 0 && (fl&arena.PropFlagWritable) != 0) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if ck == arena.KindArray {
+		off := obj.RefOffset()
+		if freeze && (vm.arena.CellFlagsOf(off)&arrFlagLengthNonWritable) == 0 {
+			return false, nil
+		}
+		hasPropTable := vm.arena.ArrayPropTable(off) != arena.NullOffset
+		denseLen := vm.arena.ArrayDenseLen(off)
+		for i := uint32(0); i < denseLen; i++ {
+			if _, has := vm.arena.ArrayHasDenseElem(off, i); has {
+				if hasPropTable {
+					if ka, ok := vm.arena.FindInternedString(strconv.FormatUint(uint64(i), 10)); ok && vm.arena.ObjectHas(off, ka) {
+						continue
+					}
+				}
+				return false, nil
+			}
+		}
+		if hasPropTable {
+			for _, k := range vm.arena.ObjectKeys(off) {
+				if isInternalKey(vm.arena.ReadString(k)) {
+					continue
+				}
+				_, fl, ok := vm.arena.ObjectGetEntry(off, k)
+				if !ok {
+					continue
+				}
+				if (fl&arena.PropFlagConfigurable) != 0 || (freeze && (fl&arena.PropFlagAccessor) == 0 && (fl&arena.PropFlagWritable) != 0) {
+					return false, nil
+				}
+			}
+			for _, sk := range vm.arena.ObjectSymbolKeys(off) {
+				_, fl, ok := vm.arena.ObjectGetEntry(off, sk)
+				if !ok {
+					continue
+				}
+				if (fl&arena.PropFlagConfigurable) != 0 || (freeze && (fl&arena.PropFlagAccessor) == 0 && (fl&arena.PropFlagWritable) != 0) {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (vm *VM) setIntegrityLevel(obj value.Value, freeze bool) error {
+	if !obj.IsObject() {
 		return nil
 	}
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	ok, err := vm.preventExtensionsVal(obj)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if freeze {
+			return vm.throwNewError("TypeError", "Cannot freeze object")
+		}
+		return vm.throwNewError("TypeError", "Cannot seal object")
+	}
+	ck := vm.arena.CellKindOf(obj.RefOffset())
+	if ck == arena.KindProxy {
+		keys, err := vm.proxyOwnKeys(obj.RefOffset())
+		if err != nil {
+			return err
+		}
+		savedPins := len(vm.pinnedVals)
+		for i := range keys {
+			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
+		}
+		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+		confAtom, err := vm.internString("configurable")
+		if err != nil {
+			return err
+		}
+		uConf := vm.pinOff(&confAtom)
+		defer uConf()
+		writAtom, err := vm.internString("writable")
+		if err != nil {
+			return err
+		}
+		uWrit := vm.pinOff(&writAtom)
+		defer uWrit()
+		getAtom, err := vm.internString("get")
+		if err != nil {
+			return err
+		}
+		uGet := vm.pinOff(&getAtom)
+		defer uGet()
+		setAtom, err := vm.internString("set")
+		if err != nil {
+			return err
+		}
+		uSet := vm.pinOff(&setAtom)
+		defer uSet()
+		for i := range keys {
+			k := keys[i]
+			if !freeze {
+				pDescOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+				if err != nil {
+					return err
+				}
+				uPD := vm.pinOff(&pDescOff)
+				_ = vm.objectSet(pDescOff, confAtom, value.Bool(false))
+				err = vm.definePropertyFromDesc(obj, k, value.ObjectRef(pDescOff))
+				uPD()
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			desc, err := vm.proxyGetOwnPropertyDescriptor(obj.RefOffset(), k)
+			if err != nil {
+				return err
+			}
+			if !desc.IsObject() {
+				continue
+			}
+			uD := vm.pinVal(&desc)
+			hasGet, err := vm.opIn(value.StringRef(getAtom), desc)
+			if err != nil {
+				uD()
+				return err
+			}
+			hasSet, err := vm.opIn(value.StringRef(setAtom), desc)
+			uD()
+			if err != nil {
+				return err
+			}
+			isAccessor := hasGet || hasSet
+			pDescOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+			if err != nil {
+				return err
+			}
+			uPD := vm.pinOff(&pDescOff)
+			_ = vm.objectSet(pDescOff, confAtom, value.Bool(false))
+			if !isAccessor {
+				_ = vm.objectSet(pDescOff, writAtom, value.Bool(false))
+			}
+			err = vm.definePropertyFromDesc(obj, k, value.ObjectRef(pDescOff))
+			uPD()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if ck == arena.KindObject || ck == arena.KindClosure {
+		off := obj.RefOffset()
+		if ck == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
+			off, err = vm.ensureClosureMeta(off)
+			if err != nil {
+				return err
+			}
+		}
+		uOff := vm.pinOff(&off)
+		defer uOff()
+		hasAccessor := false
+		clearFlags := arena.PropFlagConfigurable
+		if freeze {
+			clearFlags |= arena.PropFlagWritable
+		}
+		keys := vm.arena.ObjectKeys(off)
+		names := make([]string, 0, len(keys))
+		for _, k := range keys {
+			ks := vm.arena.ReadString(k)
+			if !isInternalKey(ks) {
+				names = append(names, ks)
+			}
+		}
+		for _, ks := range names {
+			ka, err := vm.internString(ks)
+			if err != nil {
+				return err
+			}
+			val, fl, exists := vm.arena.ObjectGetEntry(off, ka)
+			if exists {
+				if (fl & arena.PropFlagAccessor) != 0 {
+					hasAccessor = true
+					if (fl & arena.PropFlagConfigurable) != 0 {
+						if err := vm.objectDefineProp(off, ka, val, fl&^arena.PropFlagConfigurable); err != nil {
+							return err
+						}
+					}
+				} else if (fl & clearFlags) != 0 {
+					if err := vm.objectDefineProp(off, ka, val, fl&^clearFlags); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		symKeys := vm.arena.ObjectSymbolKeys(off)
+		symVals := make([]value.Value, len(symKeys))
+		for i, sk := range symKeys {
+			symVals[i] = value.SymbolRef(sk)
+		}
+		savedPins := len(vm.pinnedVals)
+		for i := range symVals {
+			vm.pinnedVals = append(vm.pinnedVals, &symVals[i])
+		}
+		for i := range symVals {
+			sk := symVals[i].RefOffset()
+			val, fl, exists := vm.arena.ObjectGetEntry(off, sk)
+			if exists {
+				if (fl & arena.PropFlagAccessor) != 0 {
+					hasAccessor = true
+					if (fl & arena.PropFlagConfigurable) != 0 {
+						if err := vm.objectDefineProp(off, sk, val, fl&^arena.PropFlagConfigurable); err != nil {
+							vm.pinnedVals = vm.pinnedVals[:savedPins]
+							return err
+						}
+					}
+				} else if (fl & clearFlags) != 0 {
+					if err := vm.objectDefineProp(off, sk, val, fl&^clearFlags); err != nil {
+						vm.pinnedVals = vm.pinnedVals[:savedPins]
+						return err
+					}
+				}
+			}
+		}
+		vm.pinnedVals = vm.pinnedVals[:savedPins]
+		if freeze && !hasAccessor {
+			vm.arena.SetCellFlags(off, vm.arena.CellFlagsOf(off)|objFlagFrozen)
+		}
+		return nil
+	}
+	if ck == arena.KindArray {
+		off := obj.RefOffset()
+		uOff := vm.pinOff(&off)
+		defer uOff()
+		if freeze {
+			vm.arena.SetCellFlags(off, vm.arena.CellFlagsOf(off)|arrFlagLengthNonWritable)
+		}
+		clearFlags := arena.PropFlagConfigurable
+		if freeze {
+			clearFlags |= arena.PropFlagWritable
+		}
+		hasAccessor := false
+		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
+			keys := vm.arena.ObjectKeys(off)
+			names := make([]string, 0, len(keys))
+			for _, k := range keys {
+				ks := vm.arena.ReadString(k)
+				if !isInternalKey(ks) {
+					names = append(names, ks)
+				}
+			}
+			for _, ks := range names {
+				ka, err := vm.internString(ks)
+				if err != nil {
+					return err
+				}
+				val, fl, ok := vm.arena.ObjectGetEntry(off, ka)
+				if ok {
+					if (fl & arena.PropFlagAccessor) != 0 {
+						hasAccessor = true
+						if (fl & arena.PropFlagConfigurable) != 0 {
+							if err := vm.objectDefineProp(off, ka, val, fl&^arena.PropFlagConfigurable); err != nil {
+								return err
+							}
+						}
+					} else if (fl & clearFlags) != 0 {
+						if err := vm.objectDefineProp(off, ka, val, fl&^clearFlags); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			symKeys := vm.arena.ObjectSymbolKeys(off)
+			symVals := make([]value.Value, len(symKeys))
+			for i, sk := range symKeys {
+				symVals[i] = value.SymbolRef(sk)
+			}
+			savedPins := len(vm.pinnedVals)
+			for i := range symVals {
+				vm.pinnedVals = append(vm.pinnedVals, &symVals[i])
+			}
+			for i := range symVals {
+				sk := symVals[i].RefOffset()
+				val, fl, ok := vm.arena.ObjectGetEntry(off, sk)
+				if ok {
+					if (fl & arena.PropFlagAccessor) != 0 {
+						hasAccessor = true
+						if (fl & arena.PropFlagConfigurable) != 0 {
+							if err := vm.objectDefineProp(off, sk, val, fl&^arena.PropFlagConfigurable); err != nil {
+								vm.pinnedVals = vm.pinnedVals[:savedPins]
+								return err
+							}
+						}
+					} else if (fl & clearFlags) != 0 {
+						if err := vm.objectDefineProp(off, sk, val, fl&^clearFlags); err != nil {
+							vm.pinnedVals = vm.pinnedVals[:savedPins]
+							return err
+						}
+					}
+				}
+			}
+			vm.pinnedVals = vm.pinnedVals[:savedPins]
+		}
+		if !freeze || hasAccessor {
+			denseLen := vm.arena.ArrayDenseLen(off)
+			elemFlags := arena.PropFlagLive | arena.PropFlagEnumerable
+			if !freeze {
+				elemFlags |= arena.PropFlagWritable
+			}
+			for i := uint32(0); i < denseLen; i++ {
+				if v, has := vm.arena.ArrayHasDenseElem(off, i); has {
+					uV := vm.pinVal(&v)
+					ka, err := vm.internString(strconv.FormatUint(uint64(i), 10))
+					if err != nil {
+						uV()
+						return err
+					}
+					uKA := vm.pinOff(&ka)
+					err = vm.objectDefineProp(off, ka, v, elemFlags)
+					uKA()
+					uV()
+					if err != nil {
+						return err
+					}
+					vm.arena.ArrayClearDenseElem(off, i)
+				}
+			}
+		}
+		if freeze && !hasAccessor {
+			vm.arena.SetCellFlags(off, vm.arena.CellFlagsOf(off)|objFlagFrozen)
+		}
+	}
+	return nil
+}
+
+func (vm *VM) definePropertiesObject(obj, props value.Value) error {
 	uObj := vm.pinVal(&obj)
 	defer uObj()
 	uProps := vm.pinVal(&props)
 	defer uProps()
 
+	propsObj, err := vm.toObject(props)
+	if err != nil {
+		return err
+	}
+	props = propsObj
+
+	savedPins := len(vm.pinnedVals)
+	defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+
 	ck := vm.arena.CellKindOf(props.RefOffset())
-	if ck != arena.KindObject && ck != arena.KindClosure {
+	var keys []value.Value
+	switch ck {
+	case arena.KindProxy:
+		keys, err = vm.proxyOwnKeys(props.RefOffset())
+		if err != nil {
+			return err
+		}
+		for i := range keys {
+			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
+		}
+	case arena.KindArray:
+		names := vm.arrayOwnStringKeys(props.RefOffset(), false, false)
+		symCount := 0
+		if vm.arena.ArrayPropTable(props.RefOffset()) != arena.NullOffset {
+			symCount = len(vm.arena.ObjectSymbolKeys(props.RefOffset()))
+		}
+		keys = make([]value.Value, len(names)+symCount)
+		idx := 0
+		for _, ks := range names {
+			ka, err := vm.internString(ks)
+			if err != nil {
+				return err
+			}
+			keys[idx] = value.StringRef(ka)
+			vm.pinnedVals = append(vm.pinnedVals, &keys[idx])
+			idx++
+		}
+		if symCount > 0 && vm.arena.ArrayPropTable(props.RefOffset()) != arena.NullOffset {
+			for _, sk := range vm.arena.ObjectSymbolKeys(props.RefOffset()) {
+				if idx < len(keys) {
+					keys[idx] = value.SymbolRef(sk)
+					vm.pinnedVals = append(vm.pinnedVals, &keys[idx])
+					idx++
+				}
+			}
+		}
+		keys = keys[:idx]
+	case arena.KindObject, arena.KindClosure:
+		off := props.RefOffset()
+		if ck == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
+			off, err = vm.ensureClosureMeta(off)
+			if err != nil {
+				return err
+			}
+		}
+		names := vm.objectStringKeys(off, false)
+		symCount := len(vm.arena.ObjectSymbolKeys(off))
+		keys = make([]value.Value, len(names)+symCount)
+		idx := 0
+		for _, ks := range names {
+			ka, err := vm.internString(ks)
+			if err != nil {
+				return err
+			}
+			keys[idx] = value.StringRef(ka)
+			vm.pinnedVals = append(vm.pinnedVals, &keys[idx])
+			idx++
+		}
+		for _, sk := range vm.arena.ObjectSymbolKeys(props.RefOffset()) {
+			if idx < len(keys) {
+				keys[idx] = value.SymbolRef(sk)
+				vm.pinnedVals = append(vm.pinnedVals, &keys[idx])
+				idx++
+			}
+		}
+		keys = keys[:idx]
+	}
+
+	if len(keys) == 0 {
 		return nil
 	}
-	keys := vm.arena.ObjectKeysEnumerable(props.RefOffset())
-	names := make([]string, 0, len(keys))
-	for _, k := range keys {
-		ks := vm.arena.ReadString(k)
-		if !isInternalKey(ks) {
-			names = append(names, ks)
-		}
+
+	type pendingProp struct {
+		key  value.Value
+		desc value.Value
 	}
-	for _, ks := range names {
-		ka, err := vm.internString(ks)
+	pending := make([]pendingProp, len(keys))
+	pendingCount := 0
+	for i := range keys {
+		var isEnum bool
+		if ck == arena.KindProxy {
+			propDesc, err := vm.proxyGetOwnPropertyDescriptor(props.RefOffset(), keys[i])
+			if err != nil {
+				return err
+			}
+			if !propDesc.IsObject() {
+				continue
+			}
+			uPD := vm.pinVal(&propDesc)
+			ev, err := vm.getProp(propDesc, "enumerable")
+			uPD()
+			if err != nil {
+				return err
+			}
+			isEnum = vm.isTruthy(ev)
+		} else {
+			pd, err := vm.getOwnPropertyDescriptorObj(props, keys[i])
+			if err != nil {
+				return err
+			}
+			if !pd.IsObject() {
+				continue
+			}
+			uPD := vm.pinVal(&pd)
+			ev, err := vm.getProp(pd, "enumerable")
+			uPD()
+			if err != nil {
+				return err
+			}
+			isEnum = vm.isTruthy(ev)
+		}
+		if !isEnum {
+			continue
+		}
+		descObj, err := vm.getElem(props, keys[i])
 		if err != nil {
 			return err
 		}
-		uK := vm.pinOff(&ka)
-		desc, err := vm.getPropertyAtom(props, ka)
-		if err != nil {
-			uK()
-			return err
+		if !descObj.IsObject() {
+			return vm.throwNewError("TypeError", "Property description must be an object")
 		}
-		err = vm.definePropertyFromDesc(obj, value.StringRef(ka), desc)
-		uK()
-		if err != nil {
-			return err
-		}
+		pending[pendingCount] = pendingProp{key: keys[i], desc: descObj}
+		vm.pinnedVals = append(vm.pinnedVals, &pending[pendingCount].key, &pending[pendingCount].desc)
+		pendingCount++
 	}
-	symKeys := vm.arena.ObjectSymbolKeysEnumerable(props.RefOffset())
-	symVals := make([]value.Value, len(symKeys))
-	for i, sk := range symKeys {
-		symVals[i] = value.SymbolRef(sk)
-	}
-	savedPins := len(vm.pinnedVals)
-	for i := range symVals {
-		vm.pinnedVals = append(vm.pinnedVals, &symVals[i])
-	}
-	for i := range symVals {
-		desc, err := vm.getPropertyAtom(props, symVals[i].RefOffset())
-		if err != nil {
-			vm.pinnedVals = vm.pinnedVals[:savedPins]
-			return err
-		}
-		if err := vm.definePropertyFromDesc(obj, symVals[i], desc); err != nil {
-			vm.pinnedVals = vm.pinnedVals[:savedPins]
+	for i := 0; i < pendingCount; i++ {
+		if err := vm.definePropertyFromDesc(obj, pending[i].key, pending[i].desc); err != nil {
 			return err
 		}
 	}
-	vm.pinnedVals = vm.pinnedVals[:savedPins]
 	return nil
 }
 

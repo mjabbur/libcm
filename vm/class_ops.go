@@ -162,6 +162,13 @@ func (vm *VM) execSetupClass(ctorVal, superVal value.Value, hasSuper bool) (valu
 	uProto := vm.pinOff(&protoOff)
 	defer uProto()
 
+	// Materialize length and name on named class ctors before defining prototype so own key order is [length, name, prototype, ...].
+	// Anonymous class expressions leave meta uninitialized here so SetFunctionName inference can still populate .name.
+	if vm.closureOwnNameAtom(ctorVal.RefOffset()) != vm.atoms.empty {
+		if _, err := vm.ensureClosureMeta(ctorVal.RefOffset()); err != nil {
+			return value.Undefined(), value.Undefined(), err
+		}
+	}
 	// protoObj.constructor = ctor (writable, configurable, non-enumerable)
 	if err := vm.objectDefineProp(protoOff, vm.atoms.constructor, ctorVal, arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 		return value.Undefined(), value.Undefined(), err
@@ -180,7 +187,23 @@ func (vm *VM) execSetupClass(ctorVal, superVal value.Value, hasSuper bool) (valu
 
 func (vm *VM) execSuperCall(frameIdx int, args []value.Value) (value.Value, error) {
 	f := &vm.frames[frameIdx]
-	superOff := vm.protoOf(f.closureOff)
+	closureOff := f.closureOff
+	if f.proto.IsArrow {
+		if closureOff == arena.NullOffset {
+			return value.Undefined(), vm.throwNewError("TypeError", "Super constructor is not a constructor")
+		}
+		_, uvOff, _ := vm.arena.ClosureHandles(closureOff)
+		uvBase := uint32(len(f.proto.Upvalues))
+		if uvOff == arena.NullOffset || vm.arena.ValueArrayLen(uvOff) < uvBase+3 {
+			return value.Undefined(), vm.throwNewError("TypeError", "Super constructor is not a constructor")
+		}
+		superClVal := vm.arena.ValueArrayGet(uvOff, uvBase+2)
+		if !superClVal.IsObject() {
+			return value.Undefined(), vm.throwNewError("TypeError", "Super constructor is not a constructor")
+		}
+		closureOff = superClVal.RefOffset()
+	}
+	superOff := vm.protoOf(closureOff)
 	if superOff == arena.NullOffset {
 		return value.Undefined(), vm.throwNewError("TypeError", "Super constructor is not a constructor")
 	}
@@ -190,7 +213,7 @@ func (vm *VM) execSuperCall(frameIdx int, args []value.Value) (value.Value, erro
 	}
 	newTarget := f.newTarget
 	if newTarget.IsUndefined() {
-		newTarget = value.ObjectRef(f.closureOff)
+		newTarget = value.ObjectRef(closureOff)
 	}
 
 	res, err := vm.constructValue(superVal, newTarget, args)
@@ -198,11 +221,21 @@ func (vm *VM) execSuperCall(frameIdx int, args []value.Value) (value.Value, erro
 		return value.Undefined(), err
 	}
 	// Refresh frame pointer after potential GC / stack reallocation.
-	if !vm.frames[frameIdx].thisVal.IsTDZ() {
+	f = &vm.frames[frameIdx]
+	if f.newObj.IsInternal() {
+		boxOff := f.newObj.RefOffset()
+		if !vm.arena.BoxGet(boxOff).IsTDZ() {
+			return value.Undefined(), vm.throwNewError("ReferenceError", "Super constructor may only be called once")
+		}
+		vm.arena.BoxSet(boxOff, res)
+		f.thisVal = res
+		return res, nil
+	}
+	if !f.thisVal.IsTDZ() {
 		return value.Undefined(), vm.throwNewError("ReferenceError", "Super constructor may only be called once")
 	}
-	vm.frames[frameIdx].thisVal = res
-	vm.frames[frameIdx].newObj = res
+	f.thisVal = res
+	f.newObj = res
 	return res, nil
 }
 
@@ -277,6 +310,8 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 				case arena.KindArray:
 					vm.arena.SetArrayProto(res.RefOffset(), pv.RefOffset())
 				}
+			} else if err := vm.checkFunctionRealm(newTarget); err != nil {
+				return value.Undefined(), err
 			}
 		}
 		return res, nil
@@ -293,11 +328,42 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 	return value.Undefined(), vm.throwNewError("TypeError", "Super constructor is not a constructor")
 }
 
+// checkFunctionRealm implements the revoked-proxy check of ES2023 GetFunctionRealm(obj).
+func (vm *VM) checkFunctionRealm(fn value.Value) error {
+	for step := 0; step < 64 && fn.IsObject(); step++ {
+		off := fn.RefOffset()
+		kind := vm.arena.CellKindOf(off)
+		if kind == arena.KindProxy {
+			targetOff, handlerOff := vm.arena.ProxyHandles(off)
+			if targetOff == arena.NullOffset || handlerOff == arena.NullOffset {
+				return vm.throwNewError("TypeError", "Cannot perform 'GetFunctionRealm' on a proxy that has been revoked")
+			}
+			fn = value.ObjectRef(targetOff)
+			continue
+		}
+		if kind == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
+			if target, ok := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); ok {
+				fn = target
+				continue
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
 func (vm *VM) execSuperGet(home, recv value.Value, keyAtom uint32) (value.Value, error) {
 	if !home.IsObject() {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read properties of null (super)")
 	}
 	superProto := vm.protoOf(home.RefOffset())
+	if superProto == arena.NullOffset {
+		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read properties of null (super)")
+	}
+	return vm.execSuperGetFromProto(superProto, recv, keyAtom)
+}
+
+func (vm *VM) execSuperGetFromProto(superProto uint32, recv value.Value, keyAtom uint32) (value.Value, error) {
 	if superProto == arena.NullOffset {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read properties of null (super)")
 	}
@@ -308,17 +374,26 @@ func (vm *VM) execSuperSet(home, recv value.Value, keyAtom uint32, val value.Val
 	if !home.IsObject() {
 		return vm.throwNewError("TypeError", "Cannot set properties of null (super)")
 	}
+	superProto := vm.protoOf(home.RefOffset())
+	if superProto == arena.NullOffset {
+		return vm.throwNewError("TypeError", "Cannot set properties of null (super)")
+	}
+	return vm.execSuperSetFromProto(superProto, recv, keyAtom, val)
+}
+
+func (vm *VM) execSuperSetFromProto(superProto uint32, recv value.Value, keyAtom uint32, val value.Value) error {
+	if superProto == arena.NullOffset {
+		return vm.throwNewError("TypeError", "Cannot set properties of null (super)")
+	}
 	uRecv := vm.pinVal(&recv)
 	defer uRecv()
 	uVal := vm.pinVal(&val)
 	defer uVal()
 	uKey := vm.pinOff(&keyAtom)
 	defer uKey()
+	uProto := vm.pinOff(&superProto)
+	defer uProto()
 
-	superProto := vm.protoOf(home.RefOffset())
-	if superProto == arena.NullOffset {
-		return vm.throwNewError("TypeError", "Cannot set properties of null (super)")
-	}
 	if pVal, pFl, found := vm.lookupProtoChainEntry(superProto, keyAtom); found {
 			if (pFl & arena.PropFlagAccessor) != 0 {
 				var setter uint32

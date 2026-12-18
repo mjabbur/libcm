@@ -172,14 +172,23 @@ func (vm *VM) initFrame(
 		}
 	}
 
-	// Arrow functions inherit lexical `this` and `new.target` from the last two slots of their upvalue array.
+	// Arrow functions inherit lexical `this` and `new.target` from the trailing slots of their upvalue array.
 	newTarget := value.Undefined()
 	if proto.IsArrow && closureOff != arena.NullOffset {
 		_, uvOff, _ := vm.arena.ClosureHandles(closureOff)
 		if uvOff != arena.NullOffset {
 			uvLen := vm.arena.ValueArrayLen(uvOff)
 			uvBase := uint32(len(proto.Upvalues))
-			if uvLen >= uvBase+2 {
+			if uvLen >= uvBase+3 {
+				thisBoxVal := vm.arena.ValueArrayGet(uvOff, uvBase)
+				newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+				if thisBoxVal.IsInternal() {
+					newObj = thisBoxVal
+					thisVal = vm.arena.BoxGet(thisBoxVal.RefOffset())
+				} else {
+					thisVal = thisBoxVal
+				}
+			} else if uvLen >= uvBase+2 {
 				thisVal = vm.arena.ValueArrayGet(uvOff, uvBase)
 				newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
 			} else if uvLen > uvBase {
@@ -901,10 +910,14 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			nameVal := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx))
 			nameOff := nameVal.RefOffset()
 			if nameOff == vm.atoms.this {
-				if f.thisVal.IsTDZ() {
+				tv := f.thisVal
+				if (f.proto.IsDerivedCtor || f.proto.IsArrow) && f.newObj.IsInternal() {
+					tv = vm.arena.BoxGet(f.newObj.RefOffset())
+				}
+				if tv.IsTDZ() {
 					execErr = vm.throwNewError("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
 				} else {
-					vm.stack = append(vm.stack, f.thisVal)
+					vm.stack = append(vm.stack, tv)
 					continue
 				}
 				break
@@ -937,7 +950,48 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			val := vm.stack[len(vm.stack)-1]
 			vm.stack = vm.stack[:len(vm.stack)-1]
 			globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
-			execErr = vm.objectSet(globalOff, nameOff, val)
+			if val.IsUndefined() {
+				if !vm.arena.ObjectHas(globalOff, nameOff) {
+					po := len(vm.pinOffs)
+					vm.pinOffs = append(vm.pinOffs, globalOff, nameOff)
+					ext, err := vm.isExtensibleVal(value.ObjectRef(globalOff))
+					globalOff = vm.pinOffs[po]
+					nameOff = vm.pinOffs[po+1]
+					vm.pinOffs = vm.pinOffs[:po]
+					if err != nil {
+						execErr = err
+					} else if !ext {
+						execErr = vm.throwNewError("TypeError", "Cannot declare global variable on non-extensible global object")
+					} else {
+						execErr = vm.objectDefineProp(globalOff, nameOff, value.Undefined(), arena.PropFlagWritable|arena.PropFlagEnumerable)
+					}
+				}
+			} else {
+				_, curFl, hasOwn := vm.arena.ObjectGetEntry(globalOff, nameOff)
+				if !hasOwn {
+					po := len(vm.pinOffs)
+					pv := len(vm.pinVals)
+					vm.pinOffs = append(vm.pinOffs, globalOff, nameOff)
+					vm.pinVals = append(vm.pinVals, val)
+					ext, err := vm.isExtensibleVal(value.ObjectRef(globalOff))
+					globalOff = vm.pinOffs[po]
+					nameOff = vm.pinOffs[po+1]
+					val = vm.pinVals[pv]
+					vm.pinOffs = vm.pinOffs[:po]
+					vm.pinVals = vm.pinVals[:pv]
+					if err != nil {
+						execErr = err
+					} else if !ext {
+						execErr = vm.throwNewError("TypeError", "Cannot declare global function on non-extensible global object")
+					} else {
+						execErr = vm.objectDefineProp(globalOff, nameOff, val, arena.PropFlagWritable|arena.PropFlagEnumerable)
+					}
+				} else if (curFl&arena.PropFlagConfigurable) != 0 || ((curFl&arena.PropFlagAccessor) == 0 && (curFl&arena.PropFlagWritable) != 0 && (curFl&arena.PropFlagEnumerable) != 0) {
+					execErr = vm.objectDefineProp(globalOff, nameOff, val, arena.PropFlagWritable|arena.PropFlagEnumerable)
+				} else {
+					execErr = vm.throwNewError("TypeError", fmt.Sprintf("Cannot redeclare global property %s", vm.arena.ReadString(nameOff)))
+				}
+			}
 
 		// ---- Properties & Elements ----
 		case compiler.OpGetProp, compiler.OpGetPropOpt:
@@ -1501,7 +1555,7 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 				continue
 			}
 			vm.stack = vm.stack[:n-2]
-			if res, err := vm.compareLtSlow(b, a); err != nil {
+			if res, err := vm.compareGtSlow(a, b); err != nil {
 				execErr = err
 			} else {
 				vm.stack = append(vm.stack, value.Bool(res))
@@ -1520,7 +1574,7 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 				continue
 			}
 			vm.stack = vm.stack[:n-2]
-			if res, err := vm.compareLteSlow(b, a); err != nil {
+			if res, err := vm.compareGteSlow(a, b); err != nil {
 				execErr = err
 			} else {
 				vm.stack = append(vm.stack, value.Bool(res))
@@ -2136,16 +2190,28 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			recv := vm.stack[len(vm.stack)-2]
 			home := vm.stack[len(vm.stack)-3]
 			vm.stack = vm.stack[:len(vm.stack)-3]
+			if !home.IsObject() {
+				execErr = vm.throwNewError("TypeError", "Cannot read properties of null (super)")
+				break
+			}
+			superProto := vm.protoOf(home.RefOffset())
+			if superProto == arena.NullOffset {
+				execErr = vm.throwNewError("TypeError", "Cannot read properties of null (super)")
+				break
+			}
+			po := len(vm.pinOffs)
 			pv := len(vm.pinVals)
-			vm.pinVals = append(vm.pinVals, home, recv)
+			vm.pinOffs = append(vm.pinOffs, superProto)
+			vm.pinVals = append(vm.pinVals, recv)
 			keyAtom, err := vm.propKeyAtom(key)
-			home = vm.pinVals[pv]
-			recv = vm.pinVals[pv+1]
+			superProto = vm.pinOffs[po]
+			recv = vm.pinVals[pv]
+			vm.pinOffs = vm.pinOffs[:po]
 			vm.pinVals = vm.pinVals[:pv]
 			if err != nil {
 				execErr = err
 			} else {
-				res, err := vm.execSuperGet(home, recv, keyAtom)
+				res, err := vm.execSuperGetFromProto(superProto, recv, keyAtom)
 				if err != nil {
 					execErr = err
 				} else {
@@ -2183,16 +2249,33 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			recv := vm.stack[len(vm.stack)-3]
 			home := vm.stack[len(vm.stack)-4]
 			vm.stack = vm.stack[:len(vm.stack)-4]
+			if !home.IsObject() {
+				execErr = vm.throwNewError("TypeError", "Cannot set properties of null (super)")
+				break
+			}
+			superProto := vm.protoOf(home.RefOffset())
+			if superProto == arena.NullOffset {
+				execErr = vm.throwNewError("TypeError", "Cannot set properties of null (super)")
+				break
+			}
+			po := len(vm.pinOffs)
 			pv := len(vm.pinVals)
-			vm.pinVals = append(vm.pinVals, home, recv, val)
+			vm.pinOffs = append(vm.pinOffs, superProto)
+			vm.pinVals = append(vm.pinVals, recv, val)
 			keyAtom, err := vm.propKeyAtom(key)
+			superProto = vm.pinOffs[po]
+			recv = vm.pinVals[pv]
+			val = vm.pinVals[pv+1]
+			vm.pinOffs = vm.pinOffs[:po]
+			vm.pinVals = vm.pinVals[:pv]
 			if err != nil {
-				vm.pinVals = vm.pinVals[:pv]
 				execErr = err
 			} else {
-				err = vm.execSuperSet(vm.pinVals[pv], vm.pinVals[pv+1], keyAtom, vm.pinVals[pv+2])
-				val = vm.pinVals[pv+2]
-				vm.pinVals = vm.pinVals[:pv]
+				pv2 := len(vm.pinVals)
+				vm.pinVals = append(vm.pinVals, val)
+				err = vm.execSuperSetFromProto(superProto, recv, keyAtom, val)
+				val = vm.pinVals[pv2]
+				vm.pinVals = vm.pinVals[:pv2]
 				if err != nil {
 					execErr = err
 				} else {
@@ -2348,19 +2431,10 @@ func (vm *VM) handleReturn(stopDepth int, retVal value.Value) (done bool, result
 		vm.pending = vm.pending[:len(vm.pending)-1]
 	}
 
-	// For `new fn(...)`, if return value is not an object/closure/array, return the constructed newObj.
-	if f.isNew && !retVal.IsObject() {
-		if f.proto.IsDerivedCtor {
-			if !retVal.IsUndefined() {
-				return false, value.Undefined(), vm.throwNewError("TypeError", "Derived constructors may only return object or undefined")
-			}
-			if f.thisVal.IsTDZ() {
-				return false, value.Undefined(), vm.throwNewError("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
-			}
-		}
-		retVal = f.newObj
-	}
-
+	isNew := f.isNew
+	isDerived := f.proto.IsDerivedCtor
+	newObj := f.newObj
+	thisVal := f.thisVal
 	suspendID := f.suspendID
 	baseSP := f.baseSP
 	if f.baseLP >= 0 {
@@ -2368,6 +2442,26 @@ func (vm *VM) handleReturn(stopDepth int, retVal value.Value) (done bool, result
 	}
 	vm.frames = vm.frames[:frameIdx]
 	vm.stack = vm.stack[:baseSP]
+
+	// For `new fn(...)`, if return value is not an object/closure/array, return the constructed newObj.
+	// Checked after popping the constructor frame so [[Construct]] errors cannot be caught inside the constructor.
+	if isNew && !retVal.IsObject() {
+		if isDerived {
+			if !retVal.IsUndefined() {
+				return false, value.Undefined(), vm.throwNewError("TypeError", "Derived constructors may only return object or undefined")
+			}
+			boundThis := thisVal
+			if newObj.IsInternal() {
+				boundThis = vm.arena.BoxGet(newObj.RefOffset())
+			}
+			if boundThis.IsTDZ() {
+				return false, value.Undefined(), vm.throwNewError("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+			}
+			retVal = boundThis
+		} else {
+			retVal = newObj
+		}
+	}
 
 	if suspendID >= 0 && int(suspendID) < len(vm.suspended) {
 		sf := vm.suspended[suspendID]
@@ -2516,7 +2610,18 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 	uvCount := uint32(len(childProto.Upvalues))
 	extraArrowSlots := uint32(0)
 	if childProto.IsArrow {
-		extraArrowSlots = 2
+		if f.proto.IsDerivedCtor && f.newObj.IsInternal() {
+			extraArrowSlots = 3
+		} else if f.proto.IsArrow && f.closureOff != arena.NullOffset {
+			_, pUV, _ := vm.arena.ClosureHandles(f.closureOff)
+			if pUV != arena.NullOffset && vm.arena.ValueArrayLen(pUV) >= uint32(len(f.proto.Upvalues))+3 {
+				extraArrowSlots = 3
+			} else {
+				extraArrowSlots = 2
+			}
+		} else {
+			extraArrowSlots = 2
+		}
 	}
 
 	var uvOff uint32
@@ -2536,7 +2641,19 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 				vm.arena.ValueArraySet(uvOff, uint32(i), vm.arena.ValueArrayGet(parentUV, uint32(desc.Index)))
 			}
 		}
-		if childProto.IsArrow {
+		if extraArrowSlots == 3 {
+			if f.proto.IsDerivedCtor {
+				vm.arena.ValueArraySet(uvOff, uvCount, f.newObj)
+				vm.arena.ValueArraySet(uvOff, uvCount+1, f.newTarget)
+				vm.arena.ValueArraySet(uvOff, uvCount+2, value.ObjectRef(f.closureOff))
+			} else {
+				_, pUV, _ := vm.arena.ClosureHandles(f.closureOff)
+				pBase := uint32(len(f.proto.Upvalues))
+				vm.arena.ValueArraySet(uvOff, uvCount, vm.arena.ValueArrayGet(pUV, pBase))
+				vm.arena.ValueArraySet(uvOff, uvCount+1, f.newTarget)
+				vm.arena.ValueArraySet(uvOff, uvCount+2, vm.arena.ValueArrayGet(pUV, pBase+2))
+			}
+		} else if extraArrowSlots == 2 {
 			vm.arena.ValueArraySet(uvOff, uvCount, f.thisVal)
 			vm.arena.ValueArraySet(uvOff, uvCount+1, f.newTarget)
 		}
@@ -2643,8 +2760,21 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 			uNT := vm.pinVal(&newTarget)
 			defer uNT()
 			if proto.IsDerivedCtor {
+				savedVals := len(vm.pinnedVals)
+				vm.pinnedVals = append(vm.pinnedVals, &callee)
+				for i := range args {
+					vm.pinnedVals = append(vm.pinnedVals, &args[i])
+				}
+				thisBoxOff, err := vm.allocBoxCell(value.TDZ())
+				vm.pinnedVals = vm.pinnedVals[:savedVals]
+				if err != nil {
+					return err
+				}
+				off = callee.RefOffset()
+				tmplOff, _, _ = vm.arena.ClosureHandles(off)
+				_, _, constsOff, _ = vm.arena.FuncTemplateHandles(tmplOff)
 				thisVal = value.TDZ()
-				newObj = value.Undefined()
+				newObj = value.InternalRef(thisBoxOff)
 			} else {
 				savedVals := len(vm.pinnedVals)
 				vm.pinnedVals = append(vm.pinnedVals, &callee)
@@ -2659,6 +2789,9 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 				}
 				if pv.IsObject() {
 					objProto = pv.RefOffset()
+				} else if err := vm.checkFunctionRealm(newTarget); err != nil {
+					vm.pinnedVals = vm.pinnedVals[:savedVals]
+					return err
 				}
 				objOff, err := vm.allocObject(objProto)
 				vm.pinnedVals = vm.pinnedVals[:savedVals]
@@ -3016,11 +3149,51 @@ func parseJSNumberString(s string) float64 {
 		}
 		return float64(n)
 	}
+	if !isValidJSDecimalString(s) {
+		return math.NaN()
+	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return math.NaN()
 	}
 	return f
+}
+
+func isValidJSDecimalString(s string) bool {
+	i := 0
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		digits++
+		i++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			digits++
+			i++
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expDigits := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			expDigits++
+			i++
+		}
+		if expDigits == 0 {
+			return false
+		}
+	}
+	return i == len(s)
 }
 
 func (vm *VM) toInt32(v value.Value) int32 {
@@ -3422,7 +3595,7 @@ func (vm *VM) opAddSlow(a, b value.Value) (value.Value, error) {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert a Symbol value to a string")
 	}
 	if a.IsString() || b.IsString() {
-		s := vm.toStringNoAlloc(a) + vm.toStringNoAlloc(b)
+		s := concatWTF8(vm.toStringNoAlloc(a), vm.toStringNoAlloc(b))
 		off, err := vm.allocString(s)
 		if err != nil {
 			return value.Undefined(), err
@@ -3611,8 +3784,34 @@ func (vm *VM) compareLtSlow(a, b value.Value) (bool, error) {
 			return false, err
 		}
 	}
+	return vm.compareLtPrimitives(a, b)
+}
+
+func (vm *VM) compareGtSlow(a, b value.Value) (bool, error) {
+	uA := vm.pinVal(&a)
+	defer uA()
+	uB := vm.pinVal(&b)
+	defer uB()
+	if a.IsObject() {
+		var err error
+		a, err = vm.toPrimitive(a, "number")
+		if err != nil {
+			return false, err
+		}
+	}
+	if b.IsObject() {
+		var err error
+		b, err = vm.toPrimitive(b, "number")
+		if err != nil {
+			return false, err
+		}
+	}
+	return vm.compareLtPrimitives(b, a)
+}
+
+func (vm *VM) compareLtPrimitives(a, b value.Value) (bool, error) {
 	if a.IsString() && b.IsString() {
-		return vm.arena.ReadString(a.RefOffset()) < vm.arena.ReadString(b.RefOffset()), nil
+		return compareStringUTF16(vm.arena.ReadString(a.RefOffset()), vm.arena.ReadString(b.RefOffset())) < 0, nil
 	}
 	if a.IsBigInt() && b.IsBigInt() {
 		return vm.valueToBigInt(a).Cmp(vm.valueToBigInt(b)) < 0, nil
@@ -3690,8 +3889,34 @@ func (vm *VM) compareLteSlow(a, b value.Value) (bool, error) {
 			return false, err
 		}
 	}
+	return vm.compareLtePrimitives(a, b)
+}
+
+func (vm *VM) compareGteSlow(a, b value.Value) (bool, error) {
+	uA := vm.pinVal(&a)
+	defer uA()
+	uB := vm.pinVal(&b)
+	defer uB()
+	if a.IsObject() {
+		var err error
+		a, err = vm.toPrimitive(a, "number")
+		if err != nil {
+			return false, err
+		}
+	}
+	if b.IsObject() {
+		var err error
+		b, err = vm.toPrimitive(b, "number")
+		if err != nil {
+			return false, err
+		}
+	}
+	return vm.compareLtePrimitives(b, a)
+}
+
+func (vm *VM) compareLtePrimitives(a, b value.Value) (bool, error) {
 	if a.IsString() && b.IsString() {
-		return vm.arena.ReadString(a.RefOffset()) <= vm.arena.ReadString(b.RefOffset()), nil
+		return compareStringUTF16(vm.arena.ReadString(a.RefOffset()), vm.arena.ReadString(b.RefOffset())) <= 0, nil
 	}
 	if a.IsBigInt() && b.IsBigInt() {
 		return vm.valueToBigInt(a).Cmp(vm.valueToBigInt(b)) <= 0, nil
@@ -4308,6 +4533,64 @@ func (vm *VM) getPropertyAtomWithReceiver(obj value.Value, keyAtom uint32, recei
 						}
 						return value.StringRef(nameOff), nil
 					}
+				}
+			}
+		}
+		if !isSymKey && (fl&objFlagIter) != 0 && vm.arena.ReadString(keyAtom) == "return" {
+			if kv, ok := vm.objectGetName(off, slotIterKind); ok && kv.AsInt32() == iterKindAsyncFromSync {
+				if cachedRet, ok := vm.objectGetName(off, slotIterNext); ok && cachedRet.IsObject() {
+					return cachedRet, nil
+				}
+				if vm.getWellKnown(wkAsyncIterNextFn) != arena.NullOffset {
+					po := len(vm.pinOffs)
+					vm.pinOffs = append(vm.pinOffs, off)
+					syncIter, _ := vm.objectGetName(vm.pinOffs[po], slotIterTarget)
+					cachedNext, _ := vm.objectGetName(vm.pinOffs[po], slotIterExtra)
+					pv := len(vm.pinVals)
+					vm.pinVals = append(vm.pinVals, syncIter, cachedNext)
+
+					hOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+					if err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), err
+					}
+					vm.pinOffs = append(vm.pinOffs, hOff)
+					vm.arena.SetCellFlags(hOff, objFlagIter)
+					if err := vm.objectSetName(vm.pinOffs[po+1], slotIterKind, value.Int32(iterKindAsyncFromSyncReturn)); err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), err
+					}
+					if err := vm.objectSetName(vm.pinOffs[po+1], slotIterTarget, vm.pinVals[pv]); err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), err
+					}
+					if err := vm.objectSetName(vm.pinOffs[po+1], slotIterExtra, vm.pinVals[pv+1]); err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), err
+					}
+					if err := vm.objectSetName(vm.pinOffs[po+1], "apply", value.ObjectRef(vm.getWellKnown(wkAsyncIterNextFn))); err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), err
+					}
+					pOff, err := vm.allocProxy(vm.getWellKnown(wkAsyncIterNextFn), vm.pinOffs[po+1])
+					if err != nil {
+						vm.pinVals = vm.pinVals[:pv]
+						vm.pinOffs = vm.pinOffs[:po]
+						return value.Undefined(), err
+					}
+					vm.arena.SetCellFlags(pOff, proxyFlagCallable)
+					retVal := value.ObjectRef(pOff)
+					vm.pinVals = append(vm.pinVals, retVal)
+					_ = vm.objectSetName(vm.pinOffs[po], slotIterNext, vm.pinVals[pv+2])
+					retVal = vm.pinVals[pv+2]
+					vm.pinVals = vm.pinVals[:pv]
+					vm.pinOffs = vm.pinOffs[:po]
+					return retVal, nil
 				}
 			}
 		}
@@ -5611,8 +5894,8 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
-		r, size := utf8.DecodeRuneInString(s[idx:])
-		sOff, err := vm.allocString(string(r))
+		_, size := decodeWTF8Unit(s, int(idx))
+		sOff, err := vm.allocString(s[idx : int(idx)+size])
 		if err != nil {
 			return value.Undefined(), true, err
 		}
@@ -6463,6 +6746,13 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 			switch vm.arena.CellKindOf(cur) {
 			case arena.KindObject, arena.KindClosure:
 				keys := vm.objectEnumStringKeys(cur)
+				if m := vm.findModuleNamespace(cur); m != nil {
+					for _, ks := range keys {
+						if boxOff, ok := m.exportBoxes[ks]; ok && vm.arena.BoxGet(boxOff).IsTDZ() {
+							return value.Undefined(), vm.throwNewError("ReferenceError", fmt.Sprintf("Cannot access '%s' before initialization", ks))
+						}
+					}
+				}
 				names := make([]string, 0, len(keys))
 				for _, ks := range keys {
 					if _, dup := seen[ks]; dup {
@@ -6470,6 +6760,9 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 					}
 					seen[ks] = struct{}{}
 					names = append(names, ks)
+				}
+				for _, ks := range vm.objectStringKeys(cur, false) {
+					seen[ks] = struct{}{}
 				}
 				for _, ks := range names {
 					sOff, err := vm.internString(ks)
@@ -6549,8 +6842,14 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 				cur = nextProto
 				continue
 			case arena.KindArray:
-				n := vm.arena.ArrayLen(cur)
+				n := vm.arena.ArrayDenseLen(cur)
+				if arrLen := vm.arena.ArrayLen(cur); arrLen < n {
+					n = arrLen
+				}
 				for i := uint32(0); i < n; i++ {
+					if _, has := vm.arena.ArrayHasDenseElem(cur, i); !has {
+						continue
+					}
 					ks := strconv.FormatUint(uint64(i), 10)
 					if _, dup := seen[ks]; dup {
 						continue
@@ -6563,6 +6862,22 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 					if _, err := vm.arrayPush(arrOff, value.StringRef(sOff)); err != nil {
 						return value.Undefined(), err
 					}
+				}
+				for _, ks := range vm.objectEnumStringKeys(cur) {
+					if _, dup := seen[ks]; dup {
+						continue
+					}
+					seen[ks] = struct{}{}
+					sOff, err := vm.internString(ks)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					if _, err := vm.arrayPush(arrOff, value.StringRef(sOff)); err != nil {
+						return value.Undefined(), err
+					}
+				}
+				for _, ks := range vm.objectStringKeys(cur, false) {
+					seen[ks] = struct{}{}
 				}
 			}
 			// Walk prototype chain (skipping frozen built-in root prototypes to avoid enumerating stdlib methods).
@@ -6985,6 +7300,110 @@ func (vm *VM) objectRestCopy(src, exclArr value.Value) (value.Value, error) {
 
 // ---- UTF-16 String Helpers ----
 
+// decodeWTF8Unit decodes one WTF-8 code unit/point at s[pos:], recognizing
+// 3-byte surrogate sequences (0xED 0xA0..0xBF 0x80..0xBF) as 0xD800..0xDFFF.
+func decodeWTF8Unit(s string, pos int) (rune, int) {
+	b0 := s[pos]
+	if b0 < 0x80 {
+		return rune(b0), 1
+	}
+	if b0 == 0xED && pos+2 < len(s) {
+		b1 := s[pos+1]
+		b2 := s[pos+2]
+		if b1 >= 0xA0 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF {
+			cp := rune(0xD000 | (uint32(b1&0x3F) << 6) | uint32(b2&0x3F))
+			return cp, 3
+		}
+	}
+	return utf8.DecodeRuneInString(s[pos:])
+}
+
+func concatWTF8(a, b string) string {
+	if len(a) >= 3 && len(b) >= 3 && a[len(a)-3] == 0xED && b[0] == 0xED {
+		a1, a2 := a[len(a)-2], a[len(a)-1]
+		b1, b2 := b[1], b[2]
+		if a1 >= 0xA0 && a1 <= 0xAF && a2 >= 0x80 && a2 <= 0xBF &&
+			b1 >= 0xB0 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF {
+			hi := uint32(0xD000 | (uint32(a1&0x3F) << 6) | uint32(a2&0x3F))
+			lo := uint32(0xD000 | (uint32(b1&0x3F) << 6) | uint32(b2&0x3F))
+			cp := rune(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+			var buf [4]byte
+			n := utf8.EncodeRune(buf[:], cp)
+			return a[:len(a)-3] + string(buf[:n]) + b[3:]
+		}
+	}
+	return a + b
+}
+
+func nextUTF16CodeUnit(s string, pos int, pending uint16) (unit uint16, newPos int, newPending uint16, ok bool) {
+	if pending != 0 {
+		return pending, pos, 0, true
+	}
+	if pos >= len(s) {
+		return 0, pos, 0, false
+	}
+	r, sz := decodeWTF8Unit(s, pos)
+	if r > 0xFFFF {
+		r -= 0x10000
+		return uint16(0xD800 + (r >> 10)), pos + sz, uint16(0xDC00 + (r & 0x3FF)), true
+	}
+	return uint16(r), pos + sz, 0, true
+}
+
+// compareStringUTF16 compares two strings lexicographically by UTF-16 code units
+// (ECMAScript IsLessThan §7.2.13) with zero heap allocations.
+func compareStringUTF16(a, b string) int {
+	if a == b {
+		return 0
+	}
+	minLen := len(a)
+	if len(b) < minLen {
+		minLen = len(b)
+	}
+	i := 0
+	for i < minLen && a[i] < 0x80 && b[i] < 0x80 {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+		i++
+	}
+	if i == len(a) && i == len(b) {
+		return 0
+	}
+	if i == len(a) {
+		return -1
+	}
+	if i == len(b) {
+		return 1
+	}
+	ia, ib := i, i
+	var pendA, pendB uint16
+	for {
+		ua, nextA, nextPendA, okA := nextUTF16CodeUnit(a, ia, pendA)
+		ub, nextB, nextPendB, okB := nextUTF16CodeUnit(b, ib, pendB)
+		if !okA && !okB {
+			return 0
+		}
+		if !okA {
+			return -1
+		}
+		if !okB {
+			return 1
+		}
+		if ua < ub {
+			return -1
+		}
+		if ua > ub {
+			return 1
+		}
+		ia, pendA = nextA, nextPendA
+		ib, pendB = nextB, nextPendB
+	}
+}
+
 func utf16Len(s string) int {
 	// Fast path for pure ASCII strings.
 	ascii := true
@@ -6998,12 +7417,14 @@ func utf16Len(s string) int {
 		return len(s)
 	}
 	n := 0
-	for _, r := range s {
+	for pos := 0; pos < len(s); {
+		r, sz := decodeWTF8Unit(s, pos)
 		if r > 0xFFFF {
 			n += 2
 		} else {
 			n++
 		}
+		pos += sz
 	}
 	return n
 }
@@ -7027,18 +7448,33 @@ func utf16CharAt(s string, idx int) (string, bool) {
 		return s[idx : idx+1], true
 	}
 	pos := 0
-	for _, r := range s {
+	for byteOff := 0; byteOff < len(s); {
+		r, sz := decodeWTF8Unit(s, byteOff)
 		if pos == idx {
-			return string(r), true
+			if r > 0xFFFF {
+				hi := uint32(0xD800 + ((r - 0x10000) >> 10))
+				var buf [3]byte
+				buf[0] = 0xE0 | byte(hi>>12)
+				buf[1] = 0x80 | byte((hi>>6)&0x3F)
+				buf[2] = 0x80 | byte(hi&0x3F)
+				return string(buf[:]), true
+			}
+			return s[byteOff : byteOff+sz], true
 		}
 		if r > 0xFFFF {
+			if pos+1 == idx {
+				lo := uint32(0xDC00 + ((r - 0x10000) & 0x3FF))
+				var buf [3]byte
+				buf[0] = 0xE0 | byte(lo>>12)
+				buf[1] = 0x80 | byte((lo>>6)&0x3F)
+				buf[2] = 0x80 | byte(lo&0x3F)
+				return string(buf[:]), true
+			}
 			pos += 2
 		} else {
 			pos++
 		}
-		if pos > idx {
-			return "", false
-		}
+		byteOff += sz
 	}
 	return "", false
 }
@@ -7050,15 +7486,17 @@ func utf16ToByteOffset(s string, u16Idx int) (int, bool) {
 		return 0, true
 	}
 	curU16 := 0
-	for byteOff, r := range s {
+	for byteOff := 0; byteOff < len(s); {
 		if curU16 >= u16Idx {
 			return byteOff, true
 		}
+		r, sz := decodeWTF8Unit(s, byteOff)
 		if r > 0xFFFF {
 			curU16 += 2
 		} else {
 			curU16++
 		}
+		byteOff += sz
 	}
 	if curU16 >= u16Idx {
 		return len(s), true
@@ -7090,7 +7528,7 @@ func advanceStringIndexUTF16(s string, index int64, unicode bool) int64 {
 	if !ok || byteOff >= len(s) {
 		return index + 1
 	}
-	r, _ := utf8.DecodeRuneInString(s[byteOff:])
+	r, _ := decodeWTF8Unit(s, byteOff)
 	if r > 0xFFFF {
 		return index + 2
 	}

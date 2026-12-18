@@ -483,3 +483,78 @@ func TestRegression_P2_ImageLeadingWhitespaceAndGoToValueErrors(t *testing.T) {
 		t.Fatalf("expected StatusOutOfMemory from load() OOM, got status=%v err=%v", st, err)
 	}
 }
+
+func TestValueToGoOrderedParityWithNonEnumerable(t *testing.T) {
+	v, err := vm.New(libcm.DefaultConfig())
+	if err != nil {
+		t.Fatalf("vm.New: %v", err)
+	}
+	val, err := v.Eval(`
+		const sym = Symbol("sym");
+		const obj = { visible: "ok", nested: { count: 2 }, fn() { return 1; } };
+		obj[sym] = "ignored";
+		Object.defineProperty(obj, "hidden", { enumerable: false, value: 42 });
+		Object.defineProperty(obj, "hiddenNested", { enumerable: false, value: { inner: true } });
+		Object.defineProperty(obj, "hiddenUndef", { enumerable: false, value: undefined });
+		Object.defineProperty(obj, "hiddenFn", { enumerable: false, value: function() {} });
+		obj;
+	`, compiler.CompileOptions{Mode: compiler.ModeScript})
+	if err != nil {
+		t.Fatalf("Eval: %v", err)
+	}
+
+	lim := host.DefaultConvertLimits()
+	gotUnordered, err := host.ValueToGo(v, val, lim)
+	if err != nil {
+		t.Fatalf("ValueToGo: %v", err)
+	}
+	gotOrdered, err := host.ValueToOrderedGo(v, val, lim)
+	if err != nil {
+		t.Fatalf("ValueToOrderedGo: %v", err)
+	}
+
+	wantMap := map[string]any{
+		"visible":      "ok",
+		"nested":       map[string]any{"count": float64(2)},
+		"hidden":       float64(42),
+		"hiddenNested": map[string]any{"inner": true},
+	}
+	if !reflect.DeepEqual(gotUnordered, wantMap) {
+		t.Fatalf("ValueToGo mismatch:\ngot:  %#v\nwant: %#v", gotUnordered, wantMap)
+	}
+
+	wantOrdered := host.OrderedObject{
+		{Key: "visible", Value: "ok"},
+		{Key: "nested", Value: host.OrderedObject{{Key: "count", Value: float64(2)}}},
+		{Key: "hidden", Value: float64(42)},
+		{Key: "hiddenNested", Value: host.OrderedObject{{Key: "inner", Value: true}}},
+	}
+	if !reflect.DeepEqual(gotOrdered, wantOrdered) {
+		t.Fatalf("ValueToOrderedGo mismatch:\ngot:  %#v\nwant: %#v", gotOrdered, wantOrdered)
+	}
+
+	// Verify ValueToGo and ValueToOrderedGo produce identical key/value sets.
+	orderedAsMap := orderedToMap(gotOrdered).(map[string]any)
+	if !reflect.DeepEqual(gotUnordered, orderedAsMap) {
+		t.Fatalf("ValueToGo vs ValueToOrderedGo parity mismatch:\nunordered: %#v\nordered:   %#v", gotUnordered, orderedAsMap)
+	}
+}
+
+func orderedToMap(v any) any {
+	switch x := v.(type) {
+	case host.OrderedObject:
+		m := make(map[string]any, len(x))
+		for _, kv := range x {
+			m[kv.Key] = orderedToMap(kv.Value)
+		}
+		return m
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = orderedToMap(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}

@@ -255,7 +255,9 @@ func TestWave1Soundness_PromiseAllNonPristineConstructor(t *testing.T) {
 			throw new Error("expected Promise[Symbol.species] getter called, speciesGets=" + speciesGets);
 		}
 
-		// 3. Modified Promise.prototype.constructor getter must be invoked during Promise.allSettled.
+		// 3. Modified Promise.prototype.constructor getter must be invoked during Promise.allSettled
+		// and by Await's PromiseResolve(%Promise%, value) (ECMAScript §27.7.5.3):
+		//   1: PromiseResolve in allSettled, 2: SpeciesConstructor in then, 3: PromiseResolve in await.
 		let protoCtorGets = 0;
 		const origProtoCtorDesc = Object.getOwnPropertyDescriptor(Promise.prototype, "constructor");
 		Object.defineProperty(Promise.prototype, "constructor", {
@@ -271,8 +273,8 @@ func TestWave1Soundness_PromiseAllNonPristineConstructor(t *testing.T) {
 		} finally {
 			Object.defineProperty(Promise.prototype, "constructor", origProtoCtorDesc);
 		}
-		if (settledRes[0].status !== "fulfilled" || settledRes[0].value !== 9 || protoCtorGets !== 2) {
-			throw new Error("expected Promise.prototype.constructor called 2 times, got " + protoCtorGets);
+		if (settledRes[0].status !== "fulfilled" || settledRes[0].value !== 9 || protoCtorGets !== 3) {
+			throw new Error("expected Promise.prototype.constructor called 3 times, got " + protoCtorGets);
 		}
 		return "ok";
 	`

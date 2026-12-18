@@ -966,8 +966,8 @@ func (vm *VM) structuredCloneVal(val value.Value, seenOff *uint32, depth int) (v
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			el := vm.arena.ArrayGet(val.RefOffset(), i)
-			if el.IsHole() {
+			el, has := vm.arena.ArrayHasDenseElem(val.RefOffset(), i)
+			if !has {
 				continue
 			}
 			cEl, err := vm.structuredCloneVal(el, seenOff, depth+1)

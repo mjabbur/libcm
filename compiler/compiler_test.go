@@ -654,8 +654,18 @@ func TestFunctionDeclarationHoisting(t *testing.T) {
 		t.Fatalf("expected NEW_CLOSURE before CALL in hoisted function script:\n%s", dis)
 	}
 	ops := opcodesOf(unit.Main)
-	if !hasOpcodeSubseq(ops, compiler.OpNewClosure, compiler.OpInitLocal, compiler.OpGetLocal, compiler.OpCall) {
-		t.Fatalf("expected hoisted NEW_CLOSURE + INIT_LOCAL before GET_LOCAL + CALL, got ops=%v\n%s", ops, dis)
+	if !hasOpcodeSubseq(ops, compiler.OpNewClosure, compiler.OpDeclareGlobal, compiler.OpGetGlobal, compiler.OpCall) {
+		t.Fatalf("expected hoisted NEW_CLOSURE + DECLARE_GLOBAL before GET_GLOBAL + CALL in ModeScript, got ops=%v\n%s", ops, dis)
+	}
+
+	asyncUnit, err := compiler.Compile(src, compiler.CompileOptions{Mode: compiler.ModeAsyncFunction})
+	if err != nil {
+		t.Fatalf("async compile failed: %v", err)
+	}
+	assertNoUnresolvedNames(t, asyncUnit.Main)
+	asyncOps := opcodesOf(asyncUnit.Main)
+	if !hasOpcodeSubseq(asyncOps, compiler.OpNewClosure, compiler.OpInitLocal, compiler.OpGetLocal, compiler.OpCall) {
+		t.Fatalf("expected hoisted NEW_CLOSURE + INIT_LOCAL before GET_LOCAL + CALL in ModeAsyncFunction, got ops=%v", asyncOps)
 	}
 }
 

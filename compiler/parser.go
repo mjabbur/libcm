@@ -410,6 +410,9 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 		initPC = 0
 	}
 	d := sc.allocDecl(name, kind, targetScopeID, initPC)
+	if p.opts.Mode == ModeScript && p.fn.parent == nil && targetScopeID == 0 && (kind == varVar || kind == varFunc) {
+		d.isGlobalVar = true
+	}
 	sc.insertDecl(d)
 	return d, nil
 }
@@ -1079,7 +1082,12 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 			if err != nil {
 				return err
 			}
-			p.emitInitName(name, p.curScopeID, decl, tokLine)
+			if kind == varVar {
+				p.emitSetName(name, p.curScopeID, tokLine)
+				p.fn.emitOp(OpPop, tokLine)
+			} else {
+				p.emitInitName(name, p.curScopeID, decl, tokLine)
+			}
 		} else {
 			if isStrictBindingForbidden(name) {
 				return p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", name))
@@ -2114,12 +2122,8 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	}
 	bodyCP := p.checkpoint()
 
-	if isForIn || isForAwait {
-		if isForIn {
-			p.fn.emitOp(OpForInInit, line)
-		} else {
-			p.fn.emitOp(OpGetAsyncIter, line)
-		}
+	if isForIn {
+		p.fn.emitOp(OpForInInit, line)
 
 		loopPC := len(p.fn.Code)
 		ctx := &cfEntry{kind: cfLoop, labels: labels, stackSlots: 1, continuePC: loopPC, finallyPC: -1}
@@ -2127,13 +2131,7 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		defer p.popCF()
 
 		p.fn.emitOp(OpDup, line)
-		if isForIn {
-			p.fn.emitOp(OpForInNext, line) // [iter, key, done]
-		} else {
-			p.fn.emitOp(OpAsyncIterNext, line) // [iter, nextPromise]
-			p.fn.emitOp(OpAwait, line)         // [iter, resultObj]
-			p.fn.emitOp(OpIterResult, line)    // [iter, val, done]
-		}
+		p.fn.emitOp(OpForInNext, line) // [iter, key, done]
 		exitJump := p.fn.emitJump(OpJumpIfTrue, line)
 
 		// Bind iteration variable(s) in a fresh per-iteration block scope.
@@ -2168,7 +2166,11 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		return nil
 	}
 
-	p.fn.emitOp(OpGetIter, line)
+	if isForAwait {
+		p.fn.emitOp(OpGetAsyncIter, line)
+	} else {
+		p.fn.emitOp(OpGetIter, line)
+	}
 	p.pushScope(false)
 	iterTmp := p.newTempName()
 	iterDecl, err := p.declareVar(iterTmp, varLet, p.curScopeID)
@@ -2202,13 +2204,19 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	ctx := &cfEntry{kind: cfLoop, labels: labels, stackSlots: 0, continuePC: loopPC, finallyPC: -1}
 	p.pushCF(ctx)
 
-	// Mark done=true before OpIterNext so a throw inside .next() does not trigger IteratorClose.
+	// Mark done=true before OpIterNext / OpAsyncIterNext so a throw inside .next() (or await) does not trigger IteratorClose.
 	p.fn.emitOp(OpPushTrue, line)
 	p.emitSetName(doneTmp, p.curScopeID, line)
 	p.fn.emitOp(OpPop, line)
 	p.emitGetName(iterTmp, p.curScopeID, line)
-	p.fn.emitOp(OpIterNext, line) // [val, done]
-	p.fn.emitOp(OpDup, line)      // [val, done, done]
+	if isForAwait {
+		p.fn.emitOp(OpAsyncIterNext, line) // [nextPromise]
+		p.fn.emitOp(OpAwait, line)         // [resultObj]
+		p.fn.emitOp(OpIterResult, line)    // [val, done]
+	} else {
+		p.fn.emitOp(OpIterNext, line) // [val, done]
+	}
+	p.fn.emitOp(OpDup, line) // [val, done, done]
 	p.emitSetName(doneTmp, p.curScopeID, line)
 	p.fn.emitOp(OpPop, line) // [val, done]
 	exitJump := p.fn.emitJump(OpJumpIfTrue, line)
@@ -2274,14 +2282,108 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	p.fn.patchJump(normJump)
 	p.emitGetName(doneTmp, p.curScopeID, line)
 	skipClose := p.fn.emitJump(OpJumpIfTrue, line)
-	p.emitGetName(iterTmp, p.curScopeID, line)
-	p.emitGetName(isThrowTmp, p.curScopeID, line)
-	notThrowJump := p.fn.emitJump(OpJumpIfFalse, line)
-	p.fn.emitOp(OpIterCloseAbrupt, line)
-	afterCloseJump := p.fn.emitJump(OpJump, line)
-	p.fn.patchJump(notThrowJump)
-	p.fn.emitOp(OpIterClose, line)
-	p.fn.patchJump(afterCloseJump)
+
+	if isForAwait {
+		retPropIdx, err := p.fn.addStringConst("return")
+		if err != nil {
+			p.popScope()
+			return err
+		}
+		objStrIdx, err := p.fn.addStringConst("object")
+		if err != nil {
+			p.popScope()
+			return err
+		}
+		fnStrIdx, err := p.fn.addStringConst("function")
+		if err != nil {
+			p.popScope()
+			return err
+		}
+		errMsgIdx, err := p.fn.addStringConst("Iterator result is not an object")
+		if err != nil {
+			p.popScope()
+			return err
+		}
+
+		innerTryPatch := p.fn.emitPushTry(line)
+		p.emitGetName(iterTmp, p.curScopeID, line)
+		p.fn.emitU16(OpGetProp, retPropIdx, line) // [retMethod]
+		p.fn.emitOp(OpDup, line)
+		p.fn.emitOp(OpPushNull, line)
+		p.fn.emitOp(OpStrictEq, line)
+		isNullJump := p.fn.emitJump(OpJumpIfTrue, line)
+		p.fn.emitOp(OpDup, line)
+		p.fn.emitOp(OpPushUndef, line)
+		p.fn.emitOp(OpStrictEq, line)
+		isUndefJump := p.fn.emitJump(OpJumpIfTrue, line)
+
+		// retMethod is present and non-nullish: call retMethod.call(iterTmp) and await result.
+		p.emitGetName(iterTmp, p.curScopeID, line) // [retMethod, iterTmp]
+		p.fn.emitU16(OpCallWithThis, 0, line)      // [promiseOrVal]
+		p.fn.emitOp(OpAwait, line)                 // [closeRes]
+		p.emitGetName(isThrowTmp, p.curScopeID, line)
+		abruptSkipObjCheck := p.fn.emitJump(OpJumpIfTrue, line)
+
+		// Verify closeRes is an Object (non-null object or function).
+		p.fn.emitOp(OpDup, line)
+		p.fn.emitOp(OpPushNull, line)
+		p.fn.emitOp(OpStrictEq, line)
+		badNullJump := p.fn.emitJump(OpJumpIfTrue, line)
+		p.fn.emitOp(OpDup, line)
+		p.fn.emitOp(OpTypeof, line)
+		p.fn.emitU16(OpPushConst, objStrIdx, line)
+		p.fn.emitOp(OpStrictEq, line)
+		isObjJump := p.fn.emitJump(OpJumpIfTrue, line)
+		p.fn.emitOp(OpDup, line)
+		p.fn.emitOp(OpTypeof, line)
+		p.fn.emitU16(OpPushConst, fnStrIdx, line)
+		p.fn.emitOp(OpStrictEq, line)
+		isFnJump := p.fn.emitJump(OpJumpIfTrue, line)
+
+		p.fn.patchJump(badNullJump)
+		p.fn.emitOp(OpPop, line) // pop closeRes
+		p.emitGetName("TypeError", p.curScopeID, line)
+		p.fn.emitU16(OpPushConst, errMsgIdx, line)
+		p.fn.emitU16(OpNew, 1, line)
+		p.fn.emitOp(OpThrow, line)
+
+		p.fn.patchJump(isObjJump)
+		p.fn.patchJump(isFnJump)
+		p.fn.patchJump(abruptSkipObjCheck)
+		p.fn.emitOp(OpPop, line) // pop closeRes
+		afterAwaitJump := p.fn.emitJump(OpJump, line)
+
+		p.fn.patchJump(isNullJump)
+		p.fn.patchJump(isUndefJump)
+		p.fn.emitOp(OpPop, line) // pop null/undefined retMethod
+
+		p.fn.patchJump(afterAwaitJump)
+		p.fn.emitOp(OpPopTry, line)
+		innerNormJump := p.fn.emitJump(OpJump, line)
+
+		innerCatchPC := len(p.fn.Code)
+		p.fn.emitOp(OpPopTry, line)
+		p.emitGetName(isThrowTmp, p.curScopeID, line)
+		rethrowJump := p.fn.emitJump(OpJumpIfFalse, line)
+		p.fn.emitOp(OpPop, line) // suppress close error when outer completion is throw
+		suppressJump := p.fn.emitJump(OpJump, line)
+		p.fn.patchJump(rethrowJump)
+		p.fn.emitOp(OpThrow, line)
+
+		p.fn.patchTryOffsets(innerTryPatch, innerCatchPC, -1)
+		p.fn.patchJump(innerNormJump)
+		p.fn.patchJump(suppressJump)
+	} else {
+		p.emitGetName(iterTmp, p.curScopeID, line)
+		p.emitGetName(isThrowTmp, p.curScopeID, line)
+		notThrowJump := p.fn.emitJump(OpJumpIfFalse, line)
+		p.fn.emitOp(OpIterCloseAbrupt, line)
+		afterCloseJump := p.fn.emitJump(OpJump, line)
+		p.fn.patchJump(notThrowJump)
+		p.fn.emitOp(OpIterClose, line)
+		p.fn.patchJump(afterCloseJump)
+	}
+
 	p.fn.patchJump(skipClose)
 	endFinPatch := p.fn.emitJump(OpEndFinally, line)
 	p.fn.patchJumpTo(endFinPatch, finallyPC)
@@ -3196,7 +3298,11 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 	isUnicode := strings.ContainsRune(flags, 'u')
 	var sb strings.Builder
 	sb.Grow(len(pattern))
+	numCaps := countRegExpCapturingParens(pattern)
 	inClass := false
+	hasLeftAtom := false
+	prevClassEsc := false
+	pendingDash := false
 
 	parseHex := func(s string) (uint32, bool) {
 		var v uint32
@@ -3218,6 +3324,24 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 		return v, true
 	}
 
+	recordClassAtom := func(isClassEsc bool) error {
+		if !inClass {
+			return nil
+		}
+		if pendingDash {
+			if isUnicode && isClassEsc {
+				return fmt.Errorf("%w: invalid character class range in unicode RegExp", libcm.ErrSyntax)
+			}
+			pendingDash = false
+			hasLeftAtom = false
+			prevClassEsc = false
+			return nil
+		}
+		hasLeftAtom = true
+		prevClassEsc = isClassEsc
+		return nil
+	}
+
 	for i := 0; i < len(pattern); i++ {
 		ch := pattern[i]
 		if ch == '\\' {
@@ -3225,14 +3349,30 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 				return "", fmt.Errorf("%w: trailing backslash in RegExp", libcm.ErrSyntax)
 			}
 			next := pattern[i+1]
-			if !inClass {
-				if next >= '1' && next <= '9' {
+			if next >= '1' && next <= '9' {
+				if inClass {
+					if isUnicode {
+						return "", fmt.Errorf("%w: invalid decimal escape '\\%c' in unicode RegExp class", libcm.ErrSyntax, next)
+					}
+				} else {
+					j := i + 1
+					val := 0
+					for j < len(pattern) && pattern[j] >= '0' && pattern[j] <= '9' {
+						if val <= numCaps {
+							val = val*10 + int(pattern[j]-'0')
+						}
+						j++
+					}
+					if isUnicode && val > numCaps {
+						return "", fmt.Errorf("%w: invalid decimal escape '\\%s' in unicode RegExp", libcm.ErrSyntax, pattern[i+1:j])
+					}
 					return "", fmt.Errorf("%w: RegExp backreference '\\%c' is not supported", libcm.ErrUnsupportedSyntax, next)
 				}
-				if next == 'k' && i+2 < len(pattern) && pattern[i+2] == '<' {
-					return "", fmt.Errorf("%w: RegExp named backreference '\\k<...>' is not supported", libcm.ErrUnsupportedSyntax)
-				}
 			}
+			if !inClass && next == 'k' && i+2 < len(pattern) && pattern[i+2] == '<' {
+				return "", fmt.Errorf("%w: RegExp named backreference '\\k<...>' is not supported", libcm.ErrUnsupportedSyntax)
+			}
+			isClassEsc := false
 			switch next {
 			case '/':
 				sb.WriteByte('/')
@@ -3261,6 +3401,9 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 					if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
 						fmt.Fprintf(&sb, `\x%02x`, c&0x1F)
 						i += 2
+						if err := recordClassAtom(false); err != nil {
+							return "", err
+						}
 						continue
 					}
 				}
@@ -3268,6 +3411,22 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 					return "", fmt.Errorf("%w: invalid control escape in unicode RegExp", libcm.ErrSyntax)
 				}
 				sb.WriteString(`\c`)
+				i++
+			case 'x':
+				if i+3 < len(pattern) {
+					if _, ok := parseHex(pattern[i+2 : i+4]); ok {
+						sb.WriteString(pattern[i : i+4])
+						i += 3
+						if err := recordClassAtom(false); err != nil {
+							return "", err
+						}
+						continue
+					}
+				}
+				if isUnicode {
+					return "", fmt.Errorf("%w: invalid hex escape in unicode RegExp", libcm.ErrSyntax)
+				}
+				sb.WriteByte('x')
 				i++
 			case 'u':
 				if isUnicode && i+2 < len(pattern) && pattern[i+2] == '{' {
@@ -3285,6 +3444,9 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 					}
 					fmt.Fprintf(&sb, `\x{%X}`, v)
 					i = end
+					if err := recordClassAtom(false); err != nil {
+						return "", err
+					}
 					continue
 				}
 				if i+5 < len(pattern) {
@@ -3294,11 +3456,17 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 								cp := 0x10000 + ((h1 - 0xD800) << 10) + (h2 - 0xDC00)
 								fmt.Fprintf(&sb, `\x{%X}`, cp)
 								i += 11
+								if err := recordClassAtom(false); err != nil {
+									return "", err
+								}
 								continue
 							}
 						}
 						fmt.Fprintf(&sb, `\x{%X}`, h1)
 						i += 5
+						if err := recordClassAtom(false); err != nil {
+							return "", err
+						}
 						continue
 					}
 				}
@@ -3307,10 +3475,43 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 				}
 				sb.WriteByte('u')
 				i++
-			default:
+			case 'd', 'D', 's', 'S', 'w', 'W':
+				isClassEsc = true
 				sb.WriteByte('\\')
 				sb.WriteByte(next)
 				i++
+			case 'p', 'P':
+				if isUnicode {
+					if i+2 >= len(pattern) || pattern[i+2] != '{' {
+						return "", fmt.Errorf("%w: invalid unicode property escape in RegExp", libcm.ErrSyntax)
+					}
+					end := i + 3
+					for end < len(pattern) && pattern[end] != '}' {
+						end++
+					}
+					if end >= len(pattern) || end == i+3 {
+						return "", fmt.Errorf("%w: invalid unicode property escape in RegExp", libcm.ErrSyntax)
+					}
+					sb.WriteString(pattern[i : end+1])
+					i = end
+					if err := recordClassAtom(true); err != nil {
+						return "", err
+					}
+					continue
+				}
+				sb.WriteByte('\\')
+				sb.WriteByte(next)
+				i++
+			default:
+				if isUnicode && !isValidUnicodeRegExpIdentityEscape(next, inClass) {
+					return "", fmt.Errorf("%w: invalid escape sequence '\\%c' in unicode RegExp", libcm.ErrSyntax, next)
+				}
+				sb.WriteByte('\\')
+				sb.WriteByte(next)
+				i++
+			}
+			if err := recordClassAtom(isClassEsc); err != nil {
+				return "", err
 			}
 			continue
 		}
@@ -3326,13 +3527,63 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 				continue
 			}
 			inClass = true
+			hasLeftAtom = false
+			prevClassEsc = false
+			pendingDash = false
 			sb.WriteByte('[')
+			if i+1 < len(pattern) && pattern[i+1] == '^' {
+				sb.WriteByte('^')
+				i++
+			}
 			continue
 		}
 		if ch == ']' && inClass {
 			inClass = false
+			hasLeftAtom = false
+			prevClassEsc = false
+			pendingDash = false
 			sb.WriteByte(']')
 			continue
+		}
+		if inClass {
+			if ch == '-' {
+				if !hasLeftAtom {
+					hasLeftAtom = true
+					prevClassEsc = false
+				} else if pendingDash {
+					pendingDash = false
+					hasLeftAtom = false
+					prevClassEsc = false
+				} else if i+1 < len(pattern) && pattern[i+1] == ']' {
+					hasLeftAtom = false
+					prevClassEsc = false
+				} else {
+					if isUnicode && prevClassEsc {
+						return "", fmt.Errorf("%w: invalid character class range in unicode RegExp", libcm.ErrSyntax)
+					}
+					pendingDash = true
+				}
+			} else {
+				if err := recordClassAtom(false); err != nil {
+					return "", err
+				}
+			}
+			sb.WriteByte(ch)
+			continue
+		}
+		if isUnicode {
+			if ch == ']' || ch == '}' {
+				return "", fmt.Errorf("%w: lone syntax character '%c' in unicode RegExp", libcm.ErrSyntax, ch)
+			}
+			if ch == '{' {
+				endIdx, ok := parseRegExpQuantifier(pattern, i)
+				if !ok {
+					return "", fmt.Errorf("%w: invalid quantifier '{' in unicode RegExp", libcm.ErrSyntax)
+				}
+				sb.WriteString(pattern[i : endIdx+1])
+				i = endIdx
+				continue
+			}
 		}
 		if !inClass && ch == '(' && i+1 < len(pattern) && pattern[i+1] == '?' {
 			if i+2 < len(pattern) {
@@ -3369,7 +3620,96 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 		}
 		sb.WriteByte(ch)
 	}
+	if inClass {
+		return "", fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+	}
 	return sb.String(), nil
+}
+
+func countRegExpCapturingParens(pattern string) int {
+	count := 0
+	inCls := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inCls {
+			if c == ']' {
+				inCls = false
+			}
+			continue
+		}
+		if c == '[' {
+			inCls = true
+			continue
+		}
+		if c == '(' {
+			if i+1 < len(pattern) && pattern[i+1] == '?' {
+				if i+2 < len(pattern) && pattern[i+2] == '<' && (i+3 >= len(pattern) || (pattern[i+3] != '=' && pattern[i+3] != '!')) {
+					count++
+				}
+				continue
+			}
+			count++
+		}
+	}
+	return count
+}
+
+func isValidUnicodeRegExpIdentityEscape(c byte, inClass bool) bool {
+	switch c {
+	case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/',
+		'f', 'n', 'r', 't', 'v':
+		return true
+	case 'B':
+		return !inClass
+	case '-':
+		return inClass
+	}
+	return false
+}
+
+func parseRegExpQuantifier(pattern string, openIdx int) (int, bool) {
+	j := openIdx + 1
+	if j >= len(pattern) || pattern[j] < '0' || pattern[j] > '9' {
+		return 0, false
+	}
+	minStart := j
+	for j < len(pattern) && pattern[j] >= '0' && pattern[j] <= '9' {
+		j++
+	}
+	if j >= len(pattern) {
+		return 0, false
+	}
+	if pattern[j] == '}' {
+		return j, true
+	}
+	if pattern[j] != ',' {
+		return 0, false
+	}
+	j++
+	if j >= len(pattern) {
+		return 0, false
+	}
+	if pattern[j] == '}' {
+		return j, true
+	}
+	maxStart := j
+	for j < len(pattern) && pattern[j] >= '0' && pattern[j] <= '9' {
+		j++
+	}
+	if j >= len(pattern) || pattern[j] != '}' || j == maxStart {
+		return 0, false
+	}
+	// Compare decimal strings cleanly without overflow risk
+	minStr := strings.TrimLeft(pattern[minStart:maxStart-1], "0")
+	maxStr := strings.TrimLeft(pattern[maxStart:j], "0")
+	if len(minStr) > len(maxStr) || (len(minStr) == len(maxStr) && minStr > maxStr) {
+		return 0, false
+	}
+	return j, true
 }
 
 func findClosingParenRegExp(pattern string, openIdx int) (int, bool) {

@@ -163,11 +163,11 @@ func TestWave3A_ToLocaleStringMethods(t *testing.T) {
 		let badToStrThrew = false;
 		try { ({ toString: 123 }).toLocaleString(); } catch (e) { badToStrThrew = e instanceof TypeError; }
 
-		// Array.prototype.toLocaleString with mixed elements, sparse holes, and forwarded args
-		const sparse = [1, "a", true, { toLocaleString(x) { return "obj:" + x; } }, null, undefined];
+		// Array.prototype.toLocaleString with mixed elements, sparse holes, and 0-arg element invocation (ES262 non-Intl402)
+		const sparse = [1, "a", true, { toLocaleString(...args) { return "obj:" + args.length; } }, null, undefined];
 		sparse.length = 7;
 		sparse[7] = 2n;
-		const arrOk = sparse.toLocaleString("pt") === "1,a,true,obj:pt,,,,2";
+		const arrOk = sparse.toLocaleString("pt") === "1,a,true,obj:0,,,,2";
 
 		// %TypedArray%.prototype.toLocaleString
 		const taProto = Object.getPrototypeOf(Uint8Array.prototype);

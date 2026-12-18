@@ -185,12 +185,21 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 		}
 	}
 	newTarget := value.Undefined()
+	newObj := value.Undefined()
+	thisVal := sf.ThisVal
 	if proto.IsArrow && sf.ClosureOff != arena.NullOffset {
 		_, uvOff, _ := vm.arena.ClosureHandles(sf.ClosureOff)
 		if uvOff != arena.NullOffset {
 			uvLen := vm.arena.ValueArrayLen(uvOff)
 			uvBase := uint32(len(proto.Upvalues))
-			if uvLen >= uvBase+2 {
+			if uvLen >= uvBase+3 {
+				thisBoxVal := vm.arena.ValueArrayGet(uvOff, uvBase)
+				newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+				if thisBoxVal.IsInternal() {
+					newObj = thisBoxVal
+					thisVal = vm.arena.BoxGet(thisBoxVal.RefOffset())
+				}
+			} else if uvLen >= uvBase+2 {
 				newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
 			}
 		}
@@ -204,8 +213,9 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 		baseSP:      baseSP,
 		baseLP:      -1,
 		localCount:  len(sf.Locals),
-		thisVal:     sf.ThisVal,
+		thisVal:     thisVal,
 		locals:      sf.Locals,
+		newObj:      newObj,
 		newTarget:   newTarget,
 		suspendID:   sf.ID,
 	})
@@ -314,7 +324,7 @@ func (vm *VM) execAwait(stopDepth int, awaitedVal value.Value) (bool, value.Valu
 	uA := vm.pinVal(&awaitedVal)
 	defer uA()
 
-	awaitedPID, _, err := vm.promiseResolveValue(awaitedVal)
+	awaitedPID, _, err := vm.promiseResolveBuiltin(awaitedVal)
 	if err != nil {
 		return false, value.Undefined(), err
 	}
@@ -1755,6 +1765,34 @@ func (vm *VM) createAsyncIterator(iterable value.Value) (value.Value, error) {
 	return vm.newIteratorObject(iterKindAsyncFromSync, syncIter, 0, nextMethod)
 }
 
+const iterKindAsyncFromSyncReturn int32 = 99
+
+func (vm *VM) promiseResolveBuiltin(val value.Value) (int32, value.Value, error) {
+	if pid, ok := vm.getPromiseID(val); ok {
+		uVal := vm.pinVal(&val)
+		ctor, err := vm.getPropertyAtom(val, vm.atoms.constructor)
+		uVal()
+		if err != nil {
+			return -1, value.Undefined(), err
+		}
+		if ctorOff := vm.getWellKnown(wkPromiseCtor); ctorOff != arena.NullOffset && ctor == value.ObjectRef(ctorOff) {
+			return pid, val, nil
+		}
+	}
+	uVal := vm.pinVal(&val)
+	defer uVal()
+	pid, pVal, err := vm.newPromise()
+	if err != nil {
+		return -1, value.Undefined(), err
+	}
+	uP := vm.pinVal(&pVal)
+	defer uP()
+	if err := vm.resolvePromise(pid, val); err != nil {
+		return -1, value.Undefined(), err
+	}
+	return pid, pVal, nil
+}
+
 func (vm *VM) asyncFromSyncStep(syncIter value.Value, methodName string, cachedNext value.Value, arg value.Value, hasArg bool) (value.Value, error) {
 	uSync := vm.pinVal(&syncIter)
 	defer uSync()
@@ -1762,6 +1800,25 @@ func (vm *VM) asyncFromSyncStep(syncIter value.Value, methodName string, cachedN
 	defer uArg()
 	uNext := vm.pinVal(&cachedNext)
 	defer uNext()
+
+	outPID, outPVal, err := vm.newPromise()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uOut := vm.pinVal(&outPVal)
+	defer uOut()
+
+	rejectOut := func(err error) (value.Value, error) {
+		if isFatalVMError(err) {
+			return value.Undefined(), err
+		}
+		var sig jsThrowSignal
+		if errors.As(err, &sig) {
+			vm.rejectPromise(outPID, sig.val)
+			return outPVal, nil
+		}
+		return value.Undefined(), err
+	}
 
 	var method value.Value
 	if methodName == "next" && !cachedNext.IsUndefined() {
@@ -1773,25 +1830,37 @@ func (vm *VM) asyncFromSyncStep(syncIter value.Value, methodName string, cachedN
 		}
 		method, err = vm.getPropertyAtom(syncIter, atom)
 		if err != nil {
-			return value.Undefined(), err
+			return rejectOut(err)
 		}
 	}
 	if methodName != "next" && (method.IsUndefined() || method.IsNull()) {
 		if methodName == "return" {
 			resObj, err := vm.makeIterResult(arg, true)
 			if err != nil {
-				return value.Undefined(), err
+				return rejectOut(err)
 			}
-			_, pVal, err := vm.promiseResolveValue(resObj)
-			return pVal, err
+			if err := vm.resolvePromise(outPID, resObj); err != nil {
+				return rejectOut(err)
+			}
+			return outPVal, nil
 		}
-		if err := vm.iterClose(syncIter, true); err != nil {
+		if err := vm.iterClose(syncIter, false); err != nil {
+			return rejectOut(err)
+		}
+		errObj, err := vm.newErrorObject("TypeError", "The iterator does not provide a 'throw' method")
+		if err != nil {
 			return value.Undefined(), err
 		}
-		return value.Undefined(), vm.throwNewError("TypeError", "The iterator does not provide a 'throw' method")
+		vm.rejectPromise(outPID, errObj)
+		return outPVal, nil
 	}
 	if !vm.isCallable(method) {
-		return value.Undefined(), vm.throwNewError("TypeError", "Iterator method is not a function")
+		errObj, err := vm.newErrorObject("TypeError", "Iterator method is not a function")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		vm.rejectPromise(outPID, errObj)
+		return outPVal, nil
 	}
 	var callArgs []value.Value
 	if hasArg {
@@ -1799,41 +1868,44 @@ func (vm *VM) asyncFromSyncStep(syncIter value.Value, methodName string, cachedN
 	}
 	resObj, err := vm.callValue(method, syncIter, callArgs)
 	if err != nil {
-		return value.Undefined(), err
+		return rejectOut(err)
 	}
 	if !resObj.IsObject() {
-		return value.Undefined(), vm.throwNewError("TypeError", "Iterator result is not an object")
+		errObj, err := vm.newErrorObject("TypeError", "Iterator result is not an object")
+		if err != nil {
+			return value.Undefined(), err
+		}
+		vm.rejectPromise(outPID, errObj)
+		return outPVal, nil
 	}
 	uRes := vm.pinVal(&resObj)
 	defer uRes()
 	doneVal, err := vm.getProp(resObj, "done")
 	if err != nil {
-		return value.Undefined(), err
+		return rejectOut(err)
 	}
 	done := vm.isTruthy(doneVal)
 	v, err := vm.getProp(resObj, "value")
 	if err != nil {
-		return value.Undefined(), err
+		return rejectOut(err)
 	}
 	uV := vm.pinVal(&v)
-	outPID, outPVal, err := vm.newPromise()
+	valPID, _, err := vm.promiseResolveBuiltin(v)
 	uV()
 	if err != nil {
-		return value.Undefined(), err
-	}
-	uOut := vm.pinVal(&outPVal)
-	valPID, _, err := vm.promiseResolveValue(v)
-	uOut()
-	if err != nil {
-		if !done && !isFatalVMError(err) {
-			vm.closeSyncIterBestEffort(syncIter)
+		if !done && !isFatalVMError(err) && methodName != "return" {
+			_ = vm.iterClose(syncIter, true)
 		}
-		return value.Undefined(), err
+		return rejectOut(err)
+	}
+	onFul := syncIter
+	if methodName == "return" {
+		onFul = value.Undefined()
 	}
 	vm.attachReaction(valPID, promiseReaction{
 		kind:        reactAsyncFromSync,
 		childPID:    outPID,
-		onFulfilled: syncIter,
+		onFulfilled: onFul,
 		onRejected:  value.Bool(done),
 	})
 	return outPVal, nil
@@ -1848,10 +1920,17 @@ func (vm *VM) asyncIterNext(itVal value.Value) (value.Value, error) {
 	}
 	off := itVal.RefOffset()
 	if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
-		if kv, ok := vm.objectGetName(off, slotIterKind); ok && kv.AsInt32() == iterKindAsyncFromSync {
-			syncIter, _ := vm.objectGetName(off, slotIterTarget)
-			cachedNext, _ := vm.objectGetName(off, slotIterExtra)
-			return vm.asyncFromSyncStep(syncIter, "next", cachedNext, value.Undefined(), false)
+		if kv, ok := vm.objectGetName(off, slotIterKind); ok {
+			switch kv.AsInt32() {
+			case iterKindAsyncFromSync:
+				syncIter, _ := vm.objectGetName(off, slotIterTarget)
+				cachedNext, _ := vm.objectGetName(off, slotIterExtra)
+				return vm.asyncFromSyncStep(syncIter, "next", cachedNext, value.Undefined(), false)
+			case iterKindAsyncFromSyncReturn:
+				syncIter, _ := vm.objectGetName(off, slotIterTarget)
+				cachedNext, _ := vm.objectGetName(off, slotIterExtra)
+				return vm.asyncFromSyncStep(syncIter, "return", cachedNext, value.Undefined(), false)
+			}
 		}
 	}
 
