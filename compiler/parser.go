@@ -8,15 +8,75 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/value"
 )
 
+type compileScratch struct {
+	scopeSlab    []lexScope
+	scopeSlabPos int
+	nameRefSlab  []nameRef
+	nameRefPos   int
+	cfSlab       []cfEntry
+	cfSlabPos    int
+	cfStack      []*cfEntry
+	resolve      resolveScratch
+}
+
+var compileScratchPool = sync.Pool{
+	New: func() any {
+		return &compileScratch{
+			scopeSlab:   make([]lexScope, 32),
+			nameRefSlab: make([]nameRef, 256),
+			cfSlab:      make([]cfEntry, 16),
+			cfStack:     make([]*cfEntry, 0, 8),
+		}
+	},
+}
+
+func (cs *compileScratch) reset() {
+	for i := 0; i < cs.scopeSlabPos && i < len(cs.scopeSlab); i++ {
+		cs.scopeSlab[i] = lexScope{}
+	}
+	cs.scopeSlabPos = 0
+	if cs.nameRefPos > 0 {
+		n := cs.nameRefPos
+		if n > len(cs.nameRefSlab) {
+			n = len(cs.nameRefSlab)
+		}
+		clear(cs.nameRefSlab[:n])
+		cs.nameRefPos = 0
+	}
+	if cs.cfSlabPos > 0 {
+		n := cs.cfSlabPos
+		if n > len(cs.cfSlab) {
+			n = len(cs.cfSlab)
+		}
+		clear(cs.cfSlab[:n])
+		cs.cfSlabPos = 0
+	}
+}
+
+var tempNames = [16]string{
+	"$tmp0", "$tmp1", "$tmp2", "$tmp3",
+	"$tmp4", "$tmp5", "$tmp6", "$tmp7",
+	"$tmp8", "$tmp9", "$tmp10", "$tmp11",
+	"$tmp12", "$tmp13", "$tmp14", "$tmp15",
+}
+
 // Compile parses, erases TypeScript types, emits stack bytecode, and resolves
 // all variables and closure upvalues for src in a single pass plus deferred resolution.
 func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
+	cs := compileScratchPool.Get().(*compileScratch)
+	defer func() {
+		cs.reset()
+		compileScratchPool.Put(cs)
+	}()
 	var p parser
+	p.cs = cs
+	p.cfStack = cs.cfStack[:0]
 	p.lex = Lexer{
 		src: src,
 		state: LexerState{
@@ -37,7 +97,7 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 		mainName = "<module>"
 		p.ensureModule()
 	}
-	mainFn := newFuncProto(mainName, nil)
+	mainFn := p.newFuncProto(mainName, nil)
 	if opts.Mode == ModeAsyncFunction {
 		mainFn.IsAsync = true
 	}
@@ -79,7 +139,7 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 		Main:     mainFn,
 		Module:   p.module,
 	}
-	if err := resolveUnit(unit); err != nil {
+	if err := resolveUnitWithScratch(unit, &cs.resolve); err != nil {
 		return nil, err
 	}
 	SetModuleIDTree(unit.Main, opts.Filename)
@@ -144,6 +204,34 @@ type parser struct {
 	inArrowAwaitParams bool
 	pendingClassName   string
 	stmtDepth          int
+	speculative        int
+	cs                 *compileScratch
+}
+
+func (p *parser) newFuncProto(name string, parent *FuncProto) *FuncProto {
+	fn := newFuncProto(name, parent)
+	cs := p.cs
+	if cs != nil {
+		if cs.nameRefPos+32 <= len(cs.nameRefSlab) {
+			fn.nameRefs = cs.nameRefSlab[cs.nameRefPos : cs.nameRefPos : cs.nameRefPos+32]
+			cs.nameRefPos += 32
+			return fn
+		}
+		if len(cs.nameRefSlab) < 256 {
+			cs.nameRefSlab = make([]nameRef, 256)
+		}
+	}
+	return fn
+}
+
+func (p *parser) allocCF(e cfEntry) *cfEntry {
+	if cs := p.cs; cs != nil && cs.cfSlabPos < len(cs.cfSlab) {
+		slot := &cs.cfSlab[cs.cfSlabPos]
+		cs.cfSlabPos++
+		*slot = e
+		return slot
+	}
+	return &e
 }
 
 func (p *parser) pushCF(e *cfEntry) {
@@ -207,6 +295,9 @@ func (p *parser) advance() error {
 }
 
 func (p *parser) syntaxErr(msg string) error {
+	if p.speculative > 0 {
+		return libcm.ErrSyntax
+	}
 	return fmt.Errorf("%w: %s at line %d:%d", libcm.ErrSyntax, msg, p.cur.Line, p.cur.Col)
 }
 
@@ -216,6 +307,9 @@ func (p *parser) unsupportedErr(msg string) error {
 
 func (p *parser) expect(k TokenKind) error {
 	if p.cur.Kind != k {
+		if p.speculative > 0 {
+			return libcm.ErrSyntax
+		}
 		return p.syntaxErr(fmt.Sprintf("unexpected token %q", p.cur.Lit))
 	}
 	return p.advance()
@@ -333,12 +427,17 @@ func (p *parser) requireSemi() error {
 
 func (p *parser) pushScope(isFunc bool) int {
 	id := len(p.fn.scopes)
-	sc := &lexScope{
-		id:          id,
-		parentID:    p.curScopeID,
-		isFuncScope: isFunc,
-		entryPC:     len(p.fn.Code),
+	var sc *lexScope
+	if cs := p.cs; cs != nil && cs.scopeSlabPos < len(cs.scopeSlab) {
+		sc = &cs.scopeSlab[cs.scopeSlabPos]
+		cs.scopeSlabPos++
+	} else {
+		sc = &lexScope{}
 	}
+	sc.id = id
+	sc.parentID = p.curScopeID
+	sc.isFuncScope = isFunc
+	sc.entryPC = len(p.fn.Code)
 	sc.declOrder = sc.inlineDeclOrder[:0]
 	p.fn.scopes = append(p.fn.scopes, sc)
 	p.curScopeID = id
@@ -353,7 +452,10 @@ func (p *parser) popScope() {
 
 func (p *parser) newTempName() string {
 	p.tempSeq++
-	return fmt.Sprintf("$tmp%d", p.tempSeq)
+	if p.tempSeq < len(tempNames) {
+		return tempNames[p.tempSeq]
+	}
+	return "$tmp" + strconv.Itoa(p.tempSeq)
 }
 
 func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, error) {
@@ -421,8 +523,7 @@ func (p *parser) addNameRef(name string, scopeID int, line uint32) uint16 {
 	idx := uint16(len(p.fn.nameRefs))
 	p.fn.nameRefs = append(p.fn.nameRefs, nameRef{
 		name:    name,
-		scopeID: scopeID,
-		pc:      len(p.fn.Code),
+		scopeID: int32(scopeID),
 		line:    line,
 	})
 	return idx
@@ -718,7 +819,7 @@ func (p *parser) tryParseLabeledStmt(captureResult bool) (bool, error) {
 	case TokSwitch:
 		return true, p.parseSwitchStmt(labels)
 	default:
-		ctx := &cfEntry{kind: cfLabel, labels: labels, continuePC: -1, finallyPC: -1}
+		ctx := p.allocCF(cfEntry{kind: cfLabel, labels: labels, continuePC: -1, finallyPC: -1})
 		p.pushCF(ctx)
 		err := p.parseStmtEx(captureResult, false)
 		p.popCF()
@@ -1697,7 +1798,7 @@ func (p *parser) parseWhileStmt(labels []string) error {
 		return err
 	}
 	loopPC := len(p.fn.Code)
-	ctx := &cfEntry{kind: cfLoop, labels: labels, continuePC: loopPC, finallyPC: -1}
+	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: loopPC, finallyPC: -1})
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -1729,7 +1830,7 @@ func (p *parser) parseDoWhileStmt(labels []string) error {
 		return err
 	}
 	bodyPC := len(p.fn.Code)
-	ctx := &cfEntry{kind: cfLoop, labels: labels, continuePC: -1, finallyPC: -1}
+	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: -1, finallyPC: -1})
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -2126,7 +2227,7 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		p.fn.emitOp(OpForInInit, line)
 
 		loopPC := len(p.fn.Code)
-		ctx := &cfEntry{kind: cfLoop, labels: labels, stackSlots: 1, continuePC: loopPC, finallyPC: -1}
+		ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, stackSlots: 1, continuePC: loopPC, finallyPC: -1})
 		p.pushCF(ctx)
 		defer p.popCF()
 
@@ -2197,11 +2298,11 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	p.emitInitName(isThrowTmp, p.curScopeID, isThrowDecl, line)
 
 	tryPatch := p.fn.emitPushTry(line)
-	tryEntry := &cfEntry{kind: cfTry, finallyPC: -1}
+	tryEntry := p.allocCF(cfEntry{kind: cfTry, finallyPC: -1})
 	p.pushCF(tryEntry)
 
 	loopPC := len(p.fn.Code)
-	ctx := &cfEntry{kind: cfLoop, labels: labels, stackSlots: 0, continuePC: loopPC, finallyPC: -1}
+	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, stackSlots: 0, continuePC: loopPC, finallyPC: -1})
 	p.pushCF(ctx)
 
 	// Mark done=true before OpIterNext / OpAsyncIterNext so a throw inside .next() (or await) does not trigger IteratorClose.
@@ -2432,7 +2533,7 @@ func (p *parser) parseClassicForTail(labels []string, line uint32, reboxLet bool
 	}
 	afterRParenCP = p.checkpoint()
 
-	ctx := &cfEntry{kind: cfLoop, labels: labels, continuePC: -1, finallyPC: -1}
+	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: -1, finallyPC: -1})
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -2492,7 +2593,7 @@ func (p *parser) parseSwitchStmt(labels []string) error {
 	p.pushScope(false)
 	defer p.popScope()
 
-	ctx := &cfEntry{kind: cfSwitch, labels: labels, stackSlots: 1, continuePC: -1, finallyPC: -1}
+	ctx := p.allocCF(cfEntry{kind: cfSwitch, labels: labels, stackSlots: 1, continuePC: -1, finallyPC: -1})
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -2708,7 +2809,7 @@ func (p *parser) parseTryStmt() error {
 		return err
 	}
 	tryPatch := p.fn.emitPushTry(line)
-	tryEntry := &cfEntry{kind: cfTry, finallyPC: -1}
+	tryEntry := p.allocCF(cfEntry{kind: cfTry, finallyPC: -1})
 	p.pushCF(tryEntry)
 	if err := p.parseBlockStmt(); err != nil {
 		p.popCF()
@@ -2789,7 +2890,7 @@ func (p *parser) parseTryStmt() error {
 		if catchDoneJump >= 0 {
 			p.fn.patchJump(catchDoneJump)
 		}
-		finEntry := &cfEntry{kind: cfFinally, finallyPC: finallyPC}
+		finEntry := p.allocCF(cfEntry{kind: cfFinally, finallyPC: finallyPC})
 		p.pushCF(finEntry)
 		if err := p.parseBlockStmt(); err != nil {
 			p.popCF()
@@ -2868,7 +2969,7 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 	parentInStaticBlock := p.inStaticBlock
 	parentArrowAwaitParams := p.inArrowAwaitParams
 
-	child := newFuncProto(name, parentFn)
+	child := p.newFuncProto(name, parentFn)
 	child.IsAsync = isAsync
 	child.IsGenerator = isGen
 	child.IsArrow = isArrow

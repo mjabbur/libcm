@@ -14,26 +14,22 @@ func (vm *VM) registerNative(name string, fn nativeFn) (uint32, error) {
 }
 
 func (vm *VM) registerNativeLen(name string, length int32, fn nativeFn) (uint32, error) {
-	id := int32(len(vm.natives))
-	vm.natives = append(vm.natives, nativeEntry{name: name, kind: NativeStdlib, length: length, fn: fn})
+	id := vm.appendNative(nativeEntry{name: name, kind: NativeStdlib, length: length, fn: fn})
 	return vm.newNativeObjectLen(name, id, length)
 }
 
 func (vm *VM) registerNativeCtor(name string, length int32, fn nativeFn) (uint32, error) {
-	id := int32(len(vm.natives))
-	vm.natives = append(vm.natives, nativeEntry{name: name, kind: NativeStdlib, isCtor: true, length: length, fn: fn})
+	id := vm.appendNative(nativeEntry{name: name, kind: NativeStdlib, isCtor: true, length: length, fn: fn})
 	return vm.newNativeObjectLen(name, id, length)
 }
 
 func (vm *VM) registerNativeCtorWithNewTarget(name string, length int32, fn nativeFn) (uint32, error) {
-	id := int32(len(vm.natives))
-	vm.natives = append(vm.natives, nativeEntry{name: name, kind: NativeStdlib, isCtor: true, handlesNewTarget: true, length: length, fn: fn})
+	id := vm.appendNative(nativeEntry{name: name, kind: NativeStdlib, isCtor: true, handlesNewTarget: true, length: length, fn: fn})
 	return vm.newNativeObjectLen(name, id, length)
 }
 
 func (vm *VM) registerNativeKind(name string, kind NativeKind, fn nativeFn) (uint32, error) {
-	id := int32(len(vm.natives))
-	vm.natives = append(vm.natives, nativeEntry{name: name, kind: kind, length: 0, fn: fn})
+	id := vm.appendNative(nativeEntry{name: name, kind: kind, length: 0, fn: fn})
 	return vm.newNativeObjectLen(name, id, 0)
 }
 
@@ -42,8 +38,7 @@ func (vm *VM) registerInternalNativeID(name string) int32 {
 }
 
 func (vm *VM) registerInternalNativeIDLen(name string, length int32) int32 {
-	id := int32(len(vm.natives))
-	vm.natives = append(vm.natives, nativeEntry{
+	return vm.appendNative(nativeEntry{
 		name:   name,
 		length: length,
 		kind:   NativeStdlib,
@@ -51,7 +46,6 @@ func (vm *VM) registerInternalNativeIDLen(name string, length int32) int32 {
 			return value.Undefined(), nil
 		},
 	})
-	return id
 }
 
 func (vm *VM) newNativeObject(name string, id int32) (uint32, error) {
@@ -70,27 +64,36 @@ func (vm *VM) newNativeObjectLen(name string, id int32, length int32) (uint32, e
 		return arena.NullOffset, err
 	}
 	vm.arena.SetCellFlags(off, objFlagNativeFn)
-	u := vm.pinOff(&off)
-	defer u()
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, off)
 	if err := vm.objectDefineProp(off, vm.atoms.slotNativeID, value.Int32(id), arena.PropFlagDefault); err != nil {
+		vm.pinOffs = vm.pinOffs[:po]
 		return arena.NullOffset, err
 	}
-	if id >= 0 && int(id) < len(vm.natives) {
-		if name != vm.natives[id].name {
+	off = vm.pinOffs[po]
+	if entry, ok := vm.nativeAt(int(id)); ok {
+		if name != entry.name {
 			sOff, err := vm.internString(name)
 			if err != nil {
+				vm.pinOffs = vm.pinOffs[:po]
 				return arena.NullOffset, err
 			}
+			off = vm.pinOffs[po]
 			if err := vm.objectDefineProp(off, vm.atoms.name, value.StringRef(sOff), arena.PropFlagConfigurable); err != nil {
+				vm.pinOffs = vm.pinOffs[:po]
 				return arena.NullOffset, err
 			}
+			off = vm.pinOffs[po]
 		}
-		if length != vm.natives[id].length {
+		if length != entry.length {
 			if err := vm.objectDefineProp(off, vm.atoms.length, value.Int32(length), arena.PropFlagConfigurable); err != nil {
+				vm.pinOffs = vm.pinOffs[:po]
 				return arena.NullOffset, err
 			}
+			off = vm.pinOffs[po]
 		}
 	}
+	vm.pinOffs = vm.pinOffs[:po]
 	return off, nil
 }
 
@@ -99,15 +102,18 @@ func (vm *VM) setMethod(objOff uint32, name string, fn nativeFn) error {
 }
 
 func (vm *VM) setMethodLen(objOff uint32, name string, length int32, fn nativeFn) error {
-	u := vm.pinOff(&objOff)
-	defer u()
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, objOff, arena.NullOffset)
 	fnOff, err := vm.registerNativeLen(name, length, fn)
 	if err != nil {
+		vm.pinOffs = vm.pinOffs[:po]
 		return err
 	}
-	uFn := vm.pinOff(&fnOff)
-	defer uFn()
+	vm.pinOffs[po+1] = fnOff
 	ka, err := vm.internString(name)
+	objOff = vm.pinOffs[po]
+	fnOff = vm.pinOffs[po+1]
+	vm.pinOffs = vm.pinOffs[:po]
 	if err != nil {
 		return err
 	}
@@ -458,7 +464,7 @@ func (vm *VM) initStdlib() error {
 	vm.revokeProxyNativeID = vm.registerInternalNativeID("revokeProxy")
 	vm.capExecNativeID = vm.registerInternalNativeIDLen("", 2)
 	vm.combElemNativeID = vm.registerInternalNativeIDLen("", 1)
-	vm.stdlibNativeCount = uint32(len(vm.natives))
+	vm.stdlibNativeCount = uint32(vm.nativeCount())
 
 	// Reset fuel counter after stdlib bootstrap so user script gets its full FuelLimit.
 	vm.fuelUsed = 0
@@ -720,11 +726,15 @@ func (vm *VM) initFunctionProto() error {
 }
 
 func (vm *VM) defineBuiltinProp(objOff uint32, name string, val value.Value, flags uint32) error {
-	u1 := vm.pinOff(&objOff)
-	defer u1()
-	u2 := vm.pinVal(&val)
-	defer u2()
+	po := len(vm.pinOffs)
+	pv := len(vm.pinVals)
+	vm.pinOffs = append(vm.pinOffs, objOff)
+	vm.pinVals = append(vm.pinVals, val)
 	ka, err := vm.internString(name)
+	objOff = vm.pinOffs[po]
+	val = vm.pinVals[pv]
+	vm.pinOffs = vm.pinOffs[:po]
+	vm.pinVals = vm.pinVals[:pv]
 	if err != nil {
 		return err
 	}

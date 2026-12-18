@@ -103,11 +103,12 @@ func joinScanCWD(p, cwd string) string {
 }
 
 func (r *Runtime) walkGlobMatches(searchRoot, globPat string, limit int) ([]string, bool, error) {
+	gm := compileGlobMatcher(globPat)
 	results := make([]string, 0, min(limit, 64))
 	truncated := false
 	errLimit := errors.New("limit reached")
 	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
-		return r.visitGlobEntry(searchRoot, globPat, path, d, err, limit, &results, &truncated, errLimit)
+		return r.visitGlobEntry(searchRoot, gm, path, d, err, limit, &results, &truncated, errLimit)
 	})
 	if walkErr != nil && !errors.Is(walkErr, errLimit) {
 		return nil, false, walkErr
@@ -116,13 +117,19 @@ func (r *Runtime) walkGlobMatches(searchRoot, globPat string, limit int) ([]stri
 	return results, truncated, nil
 }
 
-func (r *Runtime) visitGlobEntry(searchRoot, globPat, path string, d fs.DirEntry, err error, limit int, results *[]string, truncated *bool, errLimit error) error {
+func (r *Runtime) visitGlobEntry(searchRoot string, gm globMatcher, path string, d fs.DirEntry, err error, limit int, results *[]string, truncated *bool, errLimit error) error {
 	if err != nil || path == searchRoot {
 		return nil
 	}
-	relFromBase, relErr := filepath.Rel(searchRoot, path)
-	if relErr != nil {
-		return nil
+	var relFromBase string
+	if len(path) > len(searchRoot) && searchRoot != "/" && path[len(searchRoot)] == os.PathSeparator && strings.HasPrefix(path, searchRoot) {
+		relFromBase = path[len(searchRoot)+1:]
+	} else {
+		var relErr error
+		relFromBase, relErr = filepath.Rel(searchRoot, path)
+		if relErr != nil {
+			return nil
+		}
 	}
 	if d.Type()&os.ModeSymlink != 0 {
 		// WalkDir does not follow symlinks. Escaping links are skipped.
@@ -136,7 +143,7 @@ func (r *Runtime) visitGlobEntry(searchRoot, globPat, path string, d fs.DirEntry
 		}
 		return nil
 	}
-	if !matchGlob(globPat, filepath.ToSlash(relFromBase)) {
+	if !gm.match(filepath.ToSlash(relFromBase)) {
 		return nil
 	}
 	if len(*results) >= limit {

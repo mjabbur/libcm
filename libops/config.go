@@ -165,41 +165,70 @@ func Bind(v *vm.VM, cfg Config) (*Runtime, error) {
 		}
 	}
 
-	libObj, err := v.NewObject()
+	libObj, err := v.NewObjectWithCap(48)
 	if err != nil {
 		return nil, err
 	}
-	uLib := v.PinVal(&libObj)
-	defer uLib()
+	poLib := v.PushPinOff(libObj.RefOffset())
 
-	if err := rt.bindPureHelpers(v, libObj); err != nil {
+	if err := rt.bindPureHelpers(v, value.ObjectRef(v.GetPinOff(poLib))); err != nil {
+		v.PopPinOff(poLib)
 		return nil, err
 	}
-	if err := rt.bindFSDocsHelpers(v, libObj); err != nil {
+	if err := rt.bindFSDocsHelpers(v, value.ObjectRef(v.GetPinOff(poLib))); err != nil {
+		v.PopPinOff(poLib)
 		return nil, err
 	}
-	if err := rt.bindSearchHelpers(v, libObj); err != nil {
+	if err := rt.bindSearchHelpers(v, value.ObjectRef(v.GetPinOff(poLib))); err != nil {
+		v.PopPinOff(poLib)
 		return nil, err
 	}
-	if err := rt.bindGitHelpers(v, libObj); err != nil {
+	if err := rt.bindGitHelpers(v, value.ObjectRef(v.GetPinOff(poLib))); err != nil {
+		v.PopPinOff(poLib)
 		return nil, err
 	}
-	if err := rt.bindRipwireHelpers(v, libObj); err != nil {
+	if err := rt.bindRipwireHelpers(v, value.ObjectRef(v.GetPinOff(poLib))); err != nil {
+		v.PopPinOff(poLib)
 		return nil, err
 	}
 	rt.initStaged()
 
-	if err := v.SetGlobal("lib", libObj); err != nil {
+	libVal := value.ObjectRef(v.PopPinOff(poLib))
+	if err := v.SetGlobal("lib", libVal); err != nil {
 		return nil, err
 	}
 
-	// Evaluate the thin JS prelude to attach callback-driven composition helpers
+	// Execute pre-compiled thin JS prelude to attach callback-driven composition helpers
 	// (batch, sequence, parallel, and callback-capable groupBy/dedupe wrappers).
-	if _, err := v.Eval(jsPrelude, compiler.CompileOptions{Mode: compiler.ModeScript}); err != nil {
+	preludeUnit, err := getCompiledPrelude()
+	if err != nil {
+		return nil, fmt.Errorf("libcm/libops: compile JS prelude: %w", err)
+	}
+	if err := v.StartCompiled(preludeUnit); err != nil {
+		return nil, fmt.Errorf("libcm/libops: start JS prelude: %w", err)
+	}
+	status, _, err := v.Step()
+	if err != nil {
 		return nil, fmt.Errorf("libcm/libops: install JS prelude: %w", err)
+	}
+	if status == vm.StatusIdle {
+		return nil, fmt.Errorf("libcm/libops: install JS prelude: %w", libcm.ErrDeadlock)
 	}
 
 	return rt, nil
+}
+
+var (
+	preludeOnce sync.Once
+	preludeUnit *compiler.CompiledUnit
+	preludeErr  error
+)
+
+func getCompiledPrelude() (*compiler.CompiledUnit, error) {
+	preludeOnce.Do(func() {
+		preludeUnit, preludeErr = compiler.Compile(jsPrelude, compiler.CompileOptions{Mode: compiler.ModeScript})
+	})
+	return preludeUnit, preludeErr
 }
 
 func normalizeConfig(cfg Config) Config {
@@ -225,13 +254,10 @@ func normalizeConfig(cfg Config) Config {
 }
 
 func setHostMethod(v *vm.VM, obj value.Value, name string, fn vm.HostFunc) error {
-	fnVal, err := v.NewHostFunc(name, fn)
-	if err != nil {
-		return err
-	}
-	uFn := v.PinVal(&fnVal)
-	defer uFn()
-	return v.ObjectSet(obj, name, fnVal)
+	po := v.PushPinOff(obj.RefOffset())
+	err := v.SetHostMethod(po, name, fn)
+	v.PopPinOff(po)
+	return err
 }
 
 func (r *Runtime) toValue(v *vm.VM, goVal any) (value.Value, error) {

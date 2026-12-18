@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/host"
 	"github.com/mjabbur/libcm/value"
 	"github.com/mjabbur/libcm/vm"
@@ -243,6 +245,9 @@ func (r *Runtime) opGroupByKey(v *vm.VM, args []value.Value) (value.Value, error
 	if len(args) < 2 {
 		return value.Undefined(), v.ThrowTypeError("lib.groupBy(items, keyOrFn) requires 2 arguments")
 	}
+	if fastOut, handled, ferr := r.tryGroupByKeyFast(v, args[0], args[1]); handled {
+		return fastOut, ferr
+	}
 	rawItems, err := r.toGo(v, args[0])
 	if err != nil {
 		return value.Undefined(), err
@@ -277,6 +282,225 @@ func (r *Runtime) opGroupByKey(v *vm.VM, args []value.Value) (value.Value, error
 	return r.toValue(v, groups)
 }
 
+func (r *Runtime) tryGroupByKeyFast(v *vm.VM, arrVal, keyArg value.Value) (value.Value, bool, error) {
+	if r.cfg.Limits != host.DefaultConvertLimits() {
+		return value.Undefined(), false, nil
+	}
+	a := v.Arena()
+	if !arrVal.IsObject() || a.CellKindOf(arrVal.RefOffset()) != arena.KindArray || v.IsCallable(arrVal) {
+		return value.Undefined(), false, nil
+	}
+	tOff := arrVal.RefOffset()
+	tLen := a.ArrayLen(tOff)
+	if tLen > 64 {
+		return value.Undefined(), false, nil
+	}
+	var keyPath string
+	if keyArg.IsString() {
+		keyPath = a.ReadString(keyArg.RefOffset())
+	} else {
+		keyPath = v.ToString(keyArg)
+	}
+	if strings.ContainsRune(keyPath, '.') {
+		return value.Undefined(), false, nil
+	}
+
+	// Pre-check that every item is a plain non-Date object with <= 16 primitive own string properties.
+	var stackKVs [16]arena.PropKV
+	for i := uint32(0); i < tLen; i++ {
+		el := a.ArrayGet(tOff, i)
+		if !el.IsObject() || a.CellKindOf(el.RefOffset()) != arena.KindObject || a.CellFlagsOf(el.RefOffset()) != 0 || v.IsCallable(el) {
+			return value.Undefined(), false, nil
+		}
+		kvs := a.AppendObjectStringKVs(el.RefOffset(), stackKVs[:0], true)
+		if len(kvs) > 16 {
+			return value.Undefined(), false, nil
+		}
+		for _, kv := range kvs {
+			if kv.Val.IsObject() || kv.Val.IsSymbol() {
+				return value.Undefined(), false, nil
+			}
+		}
+	}
+
+	poSrc := v.PushPinOff(tOff)
+	outObj, err := v.NewObjectWithCap(8)
+	if err != nil {
+		v.PopPinOff(poSrc)
+		return value.Undefined(), true, err
+	}
+	poOut := v.PushPinOff(outObj.RefOffset())
+
+	type groupEntry struct {
+		key     string
+		keyAtom uint32
+		arrOff  uint32
+	}
+	var stackGroups [8]groupEntry
+	groups := stackGroups[:0]
+	gcGroups := v.Arena().GCCount()
+	refreshGroups := func() {
+		outCur := v.GetPinOff(poOut)
+		curA := v.Arena()
+		for g := range groups {
+			if gv, ok := curA.ObjectGet(outCur, groups[g].keyAtom); ok {
+				groups[g].arrOff = gv.RefOffset()
+			}
+		}
+		gcGroups = curA.GCCount()
+	}
+
+	for i := uint32(0); i < tLen; i++ {
+		if v.Arena().GCCount() != gcGroups {
+			refreshGroups()
+		}
+		el := v.Arena().ArrayGet(v.GetPinOff(poSrc), i)
+		poEl := v.PushPinOff(el.RefOffset())
+
+		// Compute group key string.
+		gk := "undefined"
+		if kv, ok := v.ObjectGet(el, keyPath); ok && !kv.IsUndefined() && !kv.IsHole() && !kv.IsTDZ() {
+			if kv.IsNull() {
+				gk = "null"
+			} else if kv.IsBool() {
+				if kv.AsBool() {
+					gk = "true"
+				} else {
+					gk = "false"
+				}
+			} else if kv.IsString() {
+				gk = v.Arena().ReadString(kv.RefOffset())
+			} else if kv.IsInt32() {
+				gk = strconv.FormatInt(int64(kv.AsInt32()), 10)
+			} else if kv.IsNumber() {
+				f := kv.AsFloat64()
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					gk = "null"
+				} else {
+					gk = strconv.FormatFloat(f, 'f', -1, 64)
+				}
+			} else {
+				gk = "null"
+			}
+		}
+
+		// Find or create group array owned by poOut (so GC preserves it).
+		grpIdx := -1
+		for g := range groups {
+			if groups[g].key == gk {
+				grpIdx = g
+				break
+			}
+		}
+		if grpIdx < 0 {
+			gArr, err := v.NewArray(0)
+			if err != nil {
+				v.PopPinOff(poEl)
+				v.PopPinOff(poOut)
+				v.PopPinOff(poSrc)
+				return value.Undefined(), true, err
+			}
+			keyAtom, err := v.ObjectSetPinnedAtom(poOut, gk, gArr)
+			if err != nil {
+				v.PopPinOff(poEl)
+				v.PopPinOff(poOut)
+				v.PopPinOff(poSrc)
+				return value.Undefined(), true, err
+			}
+			// Always refresh if GC ran during NewArray or ObjectSetPinnedAtom.
+			if v.Arena().GCCount() != gcGroups {
+				refreshGroups()
+				if gv, ok := v.Arena().ObjectGet(v.GetPinOff(poOut), keyAtom); ok {
+					gArr = gv
+				}
+			}
+			grpIdx = len(groups)
+			groups = append(groups, groupEntry{key: gk, keyAtom: keyAtom, arrOff: gArr.RefOffset()})
+		}
+
+		// Clone element object directly inside the arena (lex-sorted keys to match ValueToGo->GoToValue).
+		curA := v.Arena()
+		curElOff := v.GetPinOff(poEl)
+		kvs := curA.AppendObjectStringKVs(curElOff, stackKVs[:0], true)
+		cloned, err := v.NewObjectWithCap(uint32(len(kvs)))
+		if err != nil {
+			v.PopPinOff(poEl)
+			v.PopPinOff(poOut)
+			v.PopPinOff(poSrc)
+			return value.Undefined(), true, err
+		}
+		poClone := v.PushPinOff(cloned.RefOffset())
+
+		// Refresh kvs after NewObjectWithCap in case GC ran, and sort lexicographically.
+		curA = v.Arena()
+		kvs = curA.AppendObjectStringKVs(v.GetPinOff(poEl), stackKVs[:0], true)
+		for aIdx := 1; aIdx < len(kvs); aIdx++ {
+			cur := kvs[aIdx]
+			curB := curA.StringBytes(cur.KeyOff)
+			j := aIdx - 1
+			for j >= 0 && bytes.Compare(curA.StringBytes(kvs[j].KeyOff), curB) > 0 {
+				kvs[j+1] = kvs[j]
+				j--
+			}
+			kvs[j+1] = cur
+		}
+		for idx := range kvs {
+			gcSnap := v.Arena().GCCount()
+			e := kvs[idx]
+			if e.Val.IsUndefined() {
+				continue
+			}
+			pv := e.Val
+			if pv.IsHole() || pv.IsTDZ() {
+				pv = value.Null()
+			} else if pv.IsNumber() && !pv.IsInt32() {
+				f := pv.AsFloat64()
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					pv = value.Null()
+				}
+			}
+			if err := v.ObjectSetPinnedKeyOff(poClone, e.KeyOff, pv); err != nil {
+				v.PopPinOff(poClone)
+				v.PopPinOff(poEl)
+				v.PopPinOff(poOut)
+				v.PopPinOff(poSrc)
+				return value.Undefined(), true, err
+			}
+			if v.Arena().GCCount() != gcSnap {
+				curA = v.Arena()
+				kvs = curA.AppendObjectStringKVs(v.GetPinOff(poEl), stackKVs[:0], true)
+				for aIdx := 1; aIdx < len(kvs); aIdx++ {
+					cur := kvs[aIdx]
+					curB := curA.StringBytes(cur.KeyOff)
+					j := aIdx - 1
+					for j >= 0 && bytes.Compare(curA.StringBytes(kvs[j].KeyOff), curB) > 0 {
+						kvs[j+1] = kvs[j]
+						j--
+					}
+					kvs[j+1] = cur
+				}
+			}
+		}
+		clonedVal := value.ObjectRef(v.PopPinOff(poClone))
+		v.PopPinOff(poEl)
+		if v.Arena().GCCount() != gcGroups {
+			refreshGroups()
+		}
+		poGrp := v.PushPinOff(groups[grpIdx].arrOff)
+		if err := v.ArrayPushPinned(poGrp, clonedVal); err != nil {
+			v.PopPinOff(poGrp)
+			v.PopPinOff(poOut)
+			v.PopPinOff(poSrc)
+			return value.Undefined(), true, err
+		}
+		groups[grpIdx].arrOff = v.PopPinOff(poGrp)
+	}
+
+	res := value.ObjectRef(v.PopPinOff(poOut))
+	v.PopPinOff(poSrc)
+	return res, true, nil
+}
+
 // lib.pick(objOrArr, keys)
 func (r *Runtime) opPick(v *vm.VM, args []value.Value) (value.Value, error) {
 	if len(args) < 2 {
@@ -284,6 +508,9 @@ func (r *Runtime) opPick(v *vm.VM, args []value.Value) (value.Value, error) {
 	}
 	if args[0].IsNull() || args[0].IsUndefined() {
 		return args[0], nil
+	}
+	if fastOut, handled, ferr := r.tryPickFast(v, args[0], args[1]); handled {
+		return fastOut, ferr
 	}
 	rawTarget, err := r.toGo(v, args[0])
 	if err != nil {
@@ -299,7 +526,11 @@ func (r *Runtime) opPick(v *vm.VM, args []value.Value) (value.Value, error) {
 	}
 	keys := make([]string, len(keysAny))
 	for i, k := range keysAny {
-		keys[i] = fmt.Sprint(k)
+		if s, ok := k.(string); ok {
+			keys[i] = s
+		} else {
+			keys[i] = fmt.Sprint(k)
+		}
 	}
 
 	switch target := rawTarget.(type) {
@@ -318,6 +549,100 @@ func (r *Runtime) opPick(v *vm.VM, args []value.Value) (value.Value, error) {
 	default:
 		return value.Undefined(), v.ThrowTypeError("lib.pick: target must be an object or array of objects")
 	}
+}
+
+func (r *Runtime) tryPickFast(v *vm.VM, targetVal, keysVal value.Value) (value.Value, bool, error) {
+	if r.cfg.Limits != host.DefaultConvertLimits() {
+		return value.Undefined(), false, nil
+	}
+	a := v.Arena()
+	if !targetVal.IsObject() || a.CellKindOf(targetVal.RefOffset()) != arena.KindArray || v.IsCallable(targetVal) {
+		return value.Undefined(), false, nil
+	}
+	if !keysVal.IsObject() || a.CellKindOf(keysVal.RefOffset()) != arena.KindArray || v.IsCallable(keysVal) {
+		return value.Undefined(), false, nil
+	}
+	kLen := a.ArrayLen(keysVal.RefOffset())
+	if kLen > 16 {
+		return value.Undefined(), false, nil
+	}
+	var stackKeys [16]string
+	keys := stackKeys[:0]
+	for i := uint32(0); i < kLen; i++ {
+		kv := a.ArrayGet(keysVal.RefOffset(), i)
+		if !kv.IsString() {
+			return value.Undefined(), false, nil
+		}
+		keys = append(keys, a.ReadString(kv.RefOffset()))
+	}
+
+	tOff := targetVal.RefOffset()
+	tLen := a.ArrayLen(tOff)
+	if tLen > 64 {
+		return value.Undefined(), false, nil
+	}
+	// Pre-check that every element is a plain non-Date object whose picked fields are primitives.
+	for i := uint32(0); i < tLen; i++ {
+		el := a.ArrayGet(tOff, i)
+		if !el.IsObject() || a.CellKindOf(el.RefOffset()) != arena.KindObject || a.CellFlagsOf(el.RefOffset()) != 0 || v.IsCallable(el) {
+			return value.Undefined(), false, nil
+		}
+		for _, k := range keys {
+			if pv, ok := v.ObjectGet(el, k); ok && pv.IsObject() {
+				return value.Undefined(), false, nil
+			}
+		}
+	}
+
+	poSrc := v.PushPinOff(tOff)
+	outArr, err := v.NewArray(tLen)
+	if err != nil {
+		v.PopPinOff(poSrc)
+		return value.Undefined(), true, err
+	}
+	poDst := v.PushPinOff(outArr.RefOffset())
+	for i := uint32(0); i < tLen; i++ {
+		el := a.ArrayGet(v.GetPinOff(poSrc), i)
+		poEl := v.PushPinOff(el.RefOffset())
+		obj, err := v.NewObjectWithCap(uint32(len(keys)))
+		if err != nil {
+			v.PopPinOff(poEl)
+			v.PopPinOff(poDst)
+			v.PopPinOff(poSrc)
+			return value.Undefined(), true, err
+		}
+		poOut := v.PushPinOff(obj.RefOffset())
+		for _, k := range keys {
+			elCur := value.ObjectRef(v.GetPinOff(poEl))
+			if pv, ok := v.ObjectGet(elCur, k); ok && !pv.IsUndefined() {
+				if pv.IsNumber() {
+					f := pv.AsFloat64()
+					if math.IsNaN(f) || math.IsInf(f, 0) {
+						pv = value.Null()
+					}
+				} else if pv.IsHole() || pv.IsTDZ() || pv.IsSymbol() {
+					pv = value.Null()
+				}
+				if err := v.ObjectSetPinned(poOut, k, pv); err != nil {
+					v.PopPinOff(poOut)
+					v.PopPinOff(poEl)
+					v.PopPinOff(poDst)
+					v.PopPinOff(poSrc)
+					return value.Undefined(), true, err
+				}
+			}
+		}
+		objOut := value.ObjectRef(v.PopPinOff(poOut))
+		v.PopPinOff(poEl)
+		if err := v.ArrayPushPinned(poDst, objOut); err != nil {
+			v.PopPinOff(poDst)
+			v.PopPinOff(poSrc)
+			return value.Undefined(), true, err
+		}
+	}
+	res := value.ObjectRef(v.PopPinOff(poDst))
+	v.PopPinOff(poSrc)
+	return res, true, nil
 }
 
 func pickMap(m map[string]any, keys []string) host.OrderedObject {
@@ -382,6 +707,9 @@ func (r *Runtime) opCompact(v *vm.VM, args []value.Value) (value.Value, error) {
 	if len(args) == 0 || args[0].IsUndefined() || args[0].IsNull() {
 		return value.Null(), nil
 	}
+	if fastOut, handled, ferr := r.tryCompactFast(v, args[0]); handled {
+		return fastOut, ferr
+	}
 	raw, err := host.ValueToOrderedGo(v, args[0], r.cfg.Limits)
 	if err != nil {
 		return value.Undefined(), v.ThrowTypeError(err.Error())
@@ -398,6 +726,240 @@ func (r *Runtime) opCompact(v *vm.VM, args []value.Value) (value.Value, error) {
 		}
 	}
 	return r.toValue(v, compacted)
+}
+
+func (r *Runtime) tryCompactFast(v *vm.VM, arg value.Value) (value.Value, bool, error) {
+	if r.cfg.Limits != host.DefaultConvertLimits() {
+		return value.Undefined(), false, nil
+	}
+	var stack [32]uint32
+	nodes := 0
+	if !compactCanFast(v, arg, 0, &nodes, stack[:0]) {
+		return value.Undefined(), false, nil
+	}
+	res, keep, err := compactBuildValue(v, arg)
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if !keep {
+		if arg.IsObject() && !v.IsCallable(arg) {
+			k := v.Arena().CellKindOf(arg.RefOffset())
+			if k == arena.KindArray {
+				arr, aerr := v.NewArray(0)
+				return arr, true, aerr
+			}
+			if k == arena.KindObject {
+				obj, oerr := v.NewObjectWithCap(0)
+				return obj, true, oerr
+			}
+		}
+		return value.Null(), true, nil
+	}
+	return res, true, nil
+}
+
+func compactCanFast(v *vm.VM, val value.Value, depth int, nodes *int, stack []uint32) bool {
+	if depth > 32 {
+		return false
+	}
+	*nodes++
+	if *nodes > 2048 {
+		return false
+	}
+	if !val.IsObject() {
+		return !val.IsSymbol()
+	}
+	if v.IsCallable(val) {
+		return true
+	}
+	off := val.RefOffset()
+	for _, prev := range stack {
+		if prev == off {
+			return false
+		}
+	}
+	a := v.Arena()
+	k := a.CellKindOf(off)
+	if k == arena.KindArray {
+		elems, denseLen, totalLen := a.ArrayValuesInfo(off)
+		if totalLen > 256 {
+			return false
+		}
+		nextStack := append(stack, off)
+		for i := uint32(0); i < denseLen; i++ {
+			ev := a.ValueArrayGet(elems, i)
+			if ev.IsHole() {
+				continue
+			}
+			if !compactCanFast(v, ev, depth+1, nodes, nextStack) {
+				return false
+			}
+		}
+		return true
+	}
+	if k == arena.KindObject {
+		if a.CellFlagsOf(off) != 0 {
+			return false
+		}
+		var stackEntries [16]arena.PropEntry
+		entries := a.AppendObjectStringEntries(off, stackEntries[:0], false, true)
+		if len(entries) > 64 {
+			return false
+		}
+		nextStack := append(stack, off)
+		for _, e := range entries {
+			if e.Val.IsUndefined() || (e.Val.IsObject() && v.IsCallable(e.Val)) {
+				continue
+			}
+			if !compactCanFast(v, e.Val, depth+1, nodes, nextStack) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func sortPropEntriesByOrder(entries []arena.PropEntry) {
+	if len(entries) <= 16 {
+		for i := 1; i < len(entries); i++ {
+			cur := entries[i]
+			j := i - 1
+			for j >= 0 && entries[j].Order > cur.Order {
+				entries[j+1] = entries[j]
+				j--
+			}
+			entries[j+1] = cur
+		}
+		return
+	}
+	slices.SortFunc(entries, func(a, b arena.PropEntry) int {
+		if a.Order < b.Order {
+			return -1
+		}
+		if a.Order > b.Order {
+			return 1
+		}
+		return 0
+	})
+}
+
+func compactBuildValue(v *vm.VM, val value.Value) (value.Value, bool, error) {
+	if !val.IsObject() {
+		if val.IsUndefined() || val.IsNull() || val.IsHole() || val.IsTDZ() {
+			return value.Undefined(), false, nil
+		}
+		if val.IsBool() {
+			return val, true, nil
+		}
+		if val.IsNumber() {
+			if val.IsInt32() {
+				return val, true, nil
+			}
+			f := val.AsFloat64()
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return value.Undefined(), false, nil
+			}
+			return value.NumberOrInt32(f), true, nil
+		}
+		if val.IsString() {
+			if v.Arena().StringLen(val.RefOffset()) == 0 {
+				return value.Undefined(), false, nil
+			}
+			return val, true, nil
+		}
+		return value.Undefined(), false, nil
+	}
+	if v.IsCallable(val) {
+		return value.Undefined(), false, nil
+	}
+
+	off := val.RefOffset()
+	a := v.Arena()
+	k := a.CellKindOf(off)
+	if k == arena.KindArray {
+		poSrc := v.PushPinOff(off)
+		outArr, err := v.NewArray(0)
+		if err != nil {
+			v.PopPinOff(poSrc)
+			return value.Undefined(), false, err
+		}
+		poDst := v.PushPinOff(outArr.RefOffset())
+		totalLen := v.Arena().ArrayLen(v.GetPinOff(poSrc))
+		for i := uint32(0); i < totalLen; i++ {
+			el := v.Arena().ArrayGet(v.GetPinOff(poSrc), i)
+			cv, keep, err := compactBuildValue(v, el)
+			if err != nil {
+				v.PopPinOff(poDst)
+				v.PopPinOff(poSrc)
+				return value.Undefined(), false, err
+			}
+			if !keep {
+				continue
+			}
+			if err := v.ArrayPushPinned(poDst, cv); err != nil {
+				v.PopPinOff(poDst)
+				v.PopPinOff(poSrc)
+				return value.Undefined(), false, err
+			}
+		}
+		dstOff := v.PopPinOff(poDst)
+		v.PopPinOff(poSrc)
+		if v.Arena().ArrayLen(dstOff) == 0 {
+			return value.Undefined(), false, nil
+		}
+		return value.ObjectRef(dstOff), true, nil
+	}
+
+	poSrc := v.PushPinOff(off)
+	var stackEntries [16]arena.PropEntry
+	entries := a.AppendObjectStringEntries(off, stackEntries[:0], false, true)
+	sortPropEntriesByOrder(entries)
+	outObj, err := v.NewObjectWithCap(uint32(len(entries)))
+	if err != nil {
+		v.PopPinOff(poSrc)
+		return value.Undefined(), false, err
+	}
+	poDst := v.PushPinOff(outObj.RefOffset())
+	gcStart := v.Arena().GCCount()
+	entries = v.Arena().AppendObjectStringEntries(v.GetPinOff(poSrc), stackEntries[:0], false, true)
+	sortPropEntriesByOrder(entries)
+
+	kept := 0
+	for i := range entries {
+		if v.Arena().GCCount() != gcStart {
+			gcStart = v.Arena().GCCount()
+			entries = v.Arena().AppendObjectStringEntries(v.GetPinOff(poSrc), stackEntries[:0], false, true)
+			sortPropEntriesByOrder(entries)
+		}
+		e := entries[i]
+		if e.Val.IsUndefined() || (e.Val.IsObject() && v.IsCallable(e.Val)) {
+			continue
+		}
+		poKey := v.PushPinOff(e.KeyOff)
+		cv, keep, err := compactBuildValue(v, e.Val)
+		keyOff := v.PopPinOff(poKey)
+		if err != nil {
+			v.PopPinOff(poDst)
+			v.PopPinOff(poSrc)
+			return value.Undefined(), false, err
+		}
+		if !keep {
+			continue
+		}
+		if err := v.ObjectSetPinnedKeyOff(poDst, keyOff, cv); err != nil {
+			v.PopPinOff(poDst)
+			v.PopPinOff(poSrc)
+			return value.Undefined(), false, err
+		}
+		kept++
+	}
+	dstOff := v.PopPinOff(poDst)
+	v.PopPinOff(poSrc)
+	if kept == 0 {
+		return value.Undefined(), false, nil
+	}
+	return value.ObjectRef(dstOff), true, nil
 }
 
 func compactValue(val any) (any, bool) {

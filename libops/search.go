@@ -2,9 +2,12 @@ package libops
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"strings"
+	"unsafe"
 
+	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/host"
 	"github.com/mjabbur/libcm/value"
 	"github.com/mjabbur/libcm/vm"
@@ -125,32 +128,71 @@ func (r *Runtime) parseGrepArgs(v *vm.VM, args []value.Value, defaultMaxFiles, d
 	}
 
 	if optsVal.IsObject() {
-		raw, err := r.toGo(v, optsVal)
-		if err != nil {
-			return grepArgs{}, err
-		}
-		if m, ok := raw.(map[string]any); ok {
-			if s, ok := optString(m, "path"); ok && s != "" {
-				ga.searchPath = s
-			} else if s, ok := optString(m, "dir"); ok && s != "" {
-				ga.searchPath = s
+		a := v.Arena()
+		off := optsVal.RefOffset()
+		if r.cfg.Limits == host.DefaultConvertLimits() && a.CellKindOf(off) == arena.KindObject && a.CellFlagsOf(off) == 0 && !v.IsCallable(optsVal) && a.ObjectCount(off) <= 8 {
+			if sv, ok := v.ObjectGet(optsVal, "path"); ok && sv.IsString() {
+				if s := a.ReadString(sv.RefOffset()); s != "" {
+					ga.searchPath = s
+				}
+			} else if sv, ok := v.ObjectGet(optsVal, "dir"); ok && sv.IsString() {
+				if s := a.ReadString(sv.RefOffset()); s != "" {
+					ga.searchPath = s
+				}
 			}
-			if b, ok := optBool(m, "isRegex"); ok {
-				ga.isRegex = b
+			if bv, ok := v.ObjectGet(optsVal, "isRegex"); ok && bv.IsBool() {
+				ga.isRegex = bv.AsBool()
 			}
-			if b, ok := optBool(m, "caseSensitive"); ok {
-				ga.caseSensitive = b
+			if bv, ok := v.ObjectGet(optsVal, "caseSensitive"); ok && bv.IsBool() {
+				ga.caseSensitive = bv.AsBool()
 			}
-			if n, ok := optInt(m, "maxFiles"); ok && n > 0 {
-				ga.maxFiles = n
+			if nv, ok := v.ObjectGet(optsVal, "maxFiles"); ok && nv.IsNumber() {
+				if n, ok := optValInt(nv); ok && n > 0 {
+					ga.maxFiles = n
+				}
 			}
-			if n, ok := optInt(m, "maxMatches"); ok && n > 0 {
-				ga.maxMatches = n
-			} else if n, ok := optInt(m, "maxHits"); ok && n > 0 {
-				ga.maxMatches = n
+			if nv, ok := v.ObjectGet(optsVal, "maxMatches"); ok && nv.IsNumber() {
+				if n, ok := optValInt(nv); ok && n > 0 {
+					ga.maxMatches = n
+				}
+			} else if nv, ok := v.ObjectGet(optsVal, "maxHits"); ok && nv.IsNumber() {
+				if n, ok := optValInt(nv); ok && n > 0 {
+					ga.maxMatches = n
+				}
 			}
-			if n, ok := optInt(m, "radius"); ok && n >= 0 {
-				ga.radius = n
+			if nv, ok := v.ObjectGet(optsVal, "radius"); ok && nv.IsNumber() {
+				if n, ok := optValInt(nv); ok && n >= 0 {
+					ga.radius = n
+				}
+			}
+		} else {
+			raw, err := r.toGo(v, optsVal)
+			if err != nil {
+				return grepArgs{}, err
+			}
+			if m, ok := raw.(map[string]any); ok {
+				if s, ok := optString(m, "path"); ok && s != "" {
+					ga.searchPath = s
+				} else if s, ok := optString(m, "dir"); ok && s != "" {
+					ga.searchPath = s
+				}
+				if b, ok := optBool(m, "isRegex"); ok {
+					ga.isRegex = b
+				}
+				if b, ok := optBool(m, "caseSensitive"); ok {
+					ga.caseSensitive = b
+				}
+				if n, ok := optInt(m, "maxFiles"); ok && n > 0 {
+					ga.maxFiles = n
+				}
+				if n, ok := optInt(m, "maxMatches"); ok && n > 0 {
+					ga.maxMatches = n
+				} else if n, ok := optInt(m, "maxHits"); ok && n > 0 {
+					ga.maxMatches = n
+				}
+				if n, ok := optInt(m, "radius"); ok && n >= 0 {
+					ga.radius = n
+				}
 			}
 		}
 	}
@@ -169,6 +211,23 @@ func isRegExpVal(v *vm.VM, val value.Value) bool {
 	return ok
 }
 
+func optValInt(nv value.Value) (int, bool) {
+	if nv.IsInt32() {
+		return int(nv.AsInt32()), true
+	}
+	n := nv.AsFloat64()
+	if math.IsNaN(n) {
+		return 0, false
+	}
+	if n >= float64(math.MaxInt) {
+		return math.MaxInt, true
+	}
+	if n <= float64(math.MinInt) {
+		return math.MinInt, true
+	}
+	return int(n), true
+}
+
 // lib.grepSummary(query, opts?) or lib.grepSummary(dir, query, opts?)
 func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, error) {
 	ga, err := r.parseGrepArgs(v, args, min(15, r.cfg.MaxFiles), r.cfg.MaxMatches, 0)
@@ -179,11 +238,139 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 	if err != nil {
 		return value.Undefined(), v.ThrowTypeError(err.Error())
 	}
-	res, err := r.grepSummaryCore(v, ga, matcher)
+	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
-	return r.toValue(v, res)
+
+	if ga.maxFiles > 64 || r.cfg.Limits != host.DefaultConvertLimits() {
+		res, err := r.grepSummaryFromFiles(ga, files, filesTrunc, matcher)
+		if err != nil {
+			return value.Undefined(), v.ThrowError(err.Error())
+		}
+		return r.toValue(v, res)
+	}
+
+	arrVal, err := v.NewArray(uint32(min(len(files), ga.maxFiles)))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	poArr := v.PushPinOff(arrVal.RefOffset())
+
+	totalMatches := 0
+	matchedCount := 0
+	truncated := filesTrunc
+
+	literalQuery := ""
+	if !ga.isRegex && ga.caseSensitive && len(ga.queryText) > 0 {
+		literalQuery = ga.queryText
+	}
+	bp := getFileBuf()
+	defer putFileBuf(bp)
+
+	for _, relPath := range files {
+		fileLimit := ga.maxMatches - totalMatches
+		if matchedCount >= ga.maxFiles {
+			fileLimit = 0
+		}
+		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
+		if fileTrunc {
+			truncated = true
+		}
+		if matchedCount < ga.maxFiles && fileCount > 0 {
+			totalMatches += fileCount
+			matchedCount++
+			entryVal, err := v.NewObjectWithCap(4)
+			if err != nil {
+				v.PopPinOff(poArr)
+				return value.Undefined(), err
+			}
+			poEntry := v.PushPinOff(entryVal.RefOffset())
+			pStr, err := v.NewString(relPath)
+			if err != nil {
+				v.PopPinOff(poEntry)
+				v.PopPinOff(poArr)
+				return value.Undefined(), err
+			}
+			if err := v.ObjectSetPinned(poEntry, "path", pStr); err != nil {
+				v.PopPinOff(poEntry)
+				v.PopPinOff(poArr)
+				return value.Undefined(), err
+			}
+			if err := v.ObjectSetPinned(poEntry, "count", value.NumberOrInt32(float64(fileCount))); err != nil {
+				v.PopPinOff(poEntry)
+				v.PopPinOff(poArr)
+				return value.Undefined(), err
+			}
+			if err := v.ObjectSetPinned(poEntry, "firstLine", value.NumberOrInt32(float64(firstLine))); err != nil {
+				v.PopPinOff(poEntry)
+				v.PopPinOff(poArr)
+				return value.Undefined(), err
+			}
+			prevStr, err := v.NewString(preview)
+			if err != nil {
+				v.PopPinOff(poEntry)
+				v.PopPinOff(poArr)
+				return value.Undefined(), err
+			}
+			if err := v.ObjectSetPinned(poEntry, "preview", prevStr); err != nil {
+				v.PopPinOff(poEntry)
+				v.PopPinOff(poArr)
+				return value.Undefined(), err
+			}
+			entryVal = value.ObjectRef(v.PopPinOff(poEntry))
+			if err := v.ArrayPushPinned(poArr, entryVal); err != nil {
+				v.PopPinOff(poArr)
+				return value.Undefined(), err
+			}
+		}
+		if hitCap {
+			truncated = true
+			break
+		}
+	}
+
+	resObj, err := v.NewObjectWithCap(5)
+	if err != nil {
+		v.PopPinOff(poArr)
+		return value.Undefined(), err
+	}
+	poRes := v.PushPinOff(resObj.RefOffset())
+	qStr, err := v.NewString(ga.queryText)
+	if err != nil {
+		v.PopPinOff(poRes)
+		v.PopPinOff(poArr)
+		return value.Undefined(), err
+	}
+	if err := v.ObjectSetPinned(poRes, "query", qStr); err != nil {
+		v.PopPinOff(poRes)
+		v.PopPinOff(poArr)
+		return value.Undefined(), err
+	}
+	if err := v.ObjectSetPinned(poRes, "totalMatches", value.NumberOrInt32(float64(totalMatches))); err != nil {
+		v.PopPinOff(poRes)
+		v.PopPinOff(poArr)
+		return value.Undefined(), err
+	}
+	if err := v.ObjectSetPinned(poRes, "totalFiles", value.NumberOrInt32(float64(matchedCount))); err != nil {
+		v.PopPinOff(poRes)
+		v.PopPinOff(poArr)
+		return value.Undefined(), err
+	}
+	if err := v.ObjectSetPinned(poRes, "truncated", value.Bool(truncated)); err != nil {
+		v.PopPinOff(poRes)
+		v.PopPinOff(poArr)
+		return value.Undefined(), err
+	}
+	arrOut := value.ObjectRef(v.GetPinOff(poArr))
+	if err := v.ObjectSetPinned(poRes, "files", arrOut); err != nil {
+		v.PopPinOff(poRes)
+		v.PopPinOff(poArr)
+		return value.Undefined(), err
+	}
+	resOut := value.ObjectRef(v.PopPinOff(poRes))
+	v.PopPinOff(poArr)
+	return resOut, nil
 }
 
 func (r *Runtime) grepSummaryCore(v *vm.VM, ga grepArgs, matcher func(string) bool) (host.OrderedObject, error) {
@@ -191,17 +378,28 @@ func (r *Runtime) grepSummaryCore(v *vm.VM, ga grepArgs, matcher func(string) bo
 	if err != nil {
 		return nil, err
 	}
+	return r.grepSummaryFromFiles(ga, files, filesTrunc, matcher)
+}
+
+func (r *Runtime) grepSummaryFromFiles(ga grepArgs, files []string, filesTrunc bool, matcher func(string) bool) (host.OrderedObject, error) {
 
 	matchedFiles := make([]any, 0)
 	totalMatches := 0
 	truncated := filesTrunc
+
+	bp := getFileBuf()
+	defer putFileBuf(bp)
+	literalQuery := ""
+	if !ga.isRegex && ga.caseSensitive && len(ga.queryText) > 0 {
+		literalQuery = ga.queryText
+	}
 
 	for _, relPath := range files {
 		fileLimit := ga.maxMatches - totalMatches
 		if len(matchedFiles) >= ga.maxFiles {
 			fileLimit = 0
 		}
-		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatches(relPath, matcher, fileLimit)
+		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
 		if fileTrunc {
 			truncated = true
 		}
@@ -229,23 +427,76 @@ func (r *Runtime) grepSummaryCore(v *vm.VM, ga grepArgs, matcher func(string) bo
 	}, nil
 }
 
-func (r *Runtime) scanFileMatches(relPath string, matcher func(string) bool, maxMatches int) (count, firstLine int, preview string, hitCap, fileTrunc bool) {
-	data, fileTrunc, _, rerr := r.readFileBounded(relPath, r.cfg.MaxBytes)
+func (r *Runtime) scanFileMatchesBuf(relPath string, matcher func(string) bool, literalQuery string, maxMatches int, bp *[]byte) (count, firstLine int, preview string, hitCap, fileTrunc bool) {
+	resolved, rerr := r.resolvePath(relPath)
+	if rerr != nil {
+		return 0, 0, "", false, false
+	}
+	data, fileTrunc, rerr := r.readResolvedFileBoundedInto(resolved, relPath, r.cfg.MaxBytes, *bp)
+	if rerr == nil && cap(data) >= cap(*bp) {
+		*bp = data[:0]
+	}
 	if rerr != nil || bytes.IndexByte(data, 0) >= 0 {
 		return 0, 0, "", false, false
 	}
-	for i, line := range splitLines(string(data)) {
-		if !matcher(line) {
-			continue
+	if len(data) == 0 {
+		return 0, 0, "", false, fileTrunc
+	}
+	if literalQuery != "" {
+		sAll := unsafe.String(unsafe.SliceData(data), len(data))
+		if !strings.Contains(sAll, literalQuery) {
+			return 0, 0, "", false, fileTrunc
 		}
-		if count >= maxMatches {
-			return count, firstLine, preview, true, fileTrunc
+	}
+	lineNum := 0
+	for pos := 0; pos <= len(data); {
+		var lineBytes []byte
+		if pos == len(data) {
+			if data[len(data)-1] != '\n' {
+				break
+			}
+			lineBytes = nil
+			pos++
+		} else {
+			nl := bytes.IndexByte(data[pos:], '\n')
+			if nl < 0 {
+				lineBytes = data[pos:]
+				pos = len(data) + 1
+			} else {
+				end := pos + nl
+				if end > pos && data[end-1] == '\r' {
+					lineBytes = data[pos : end-1]
+				} else {
+					lineBytes = data[pos:end]
+				}
+				pos = end + 1
+			}
 		}
-		count++
-		if firstLine == 0 {
-			firstLine = i + 1
-			preview = truncateText(strings.TrimSpace(line), 160, 160, "...")
+		var line string
+		if len(lineBytes) > 0 {
+			line = unsafe.String(unsafe.SliceData(lineBytes), len(lineBytes))
 		}
+		var matched bool
+		if literalQuery != "" {
+			matched = strings.Contains(line, literalQuery)
+		} else {
+			matched = matcher(line)
+		}
+		if matched {
+			if count >= maxMatches {
+				return count, firstLine, preview, true, fileTrunc
+			}
+			count++
+			if firstLine == 0 {
+				firstLine = lineNum + 1
+				trimmed := strings.TrimSpace(line)
+				preview = truncateText(trimmed, 160, 160, "...")
+				if len(preview) > 0 {
+					preview = strings.Clone(preview)
+				}
+			}
+		}
+		lineNum++
 	}
 	return count, firstLine, preview, false, fileTrunc
 }
@@ -310,12 +561,18 @@ func (r *Runtime) parseGrepPerFileOpt(v *vm.VM, args []value.Value) (bool, error
 
 func (r *Runtime) grepCountFiles(files []string, matcher func(string) bool, ga grepArgs) (count, matchedFiles int, breakdown []any, truncated bool) {
 	breakdown = make([]any, 0)
+	bp := getFileBuf()
+	defer putFileBuf(bp)
+	literalQuery := ""
+	if !ga.isRegex && ga.caseSensitive && len(ga.queryText) > 0 {
+		literalQuery = ga.queryText
+	}
 	for _, relPath := range files {
 		fileLimit := ga.maxMatches - count
 		if matchedFiles >= ga.maxFiles {
 			fileLimit = 0
 		}
-		fileCount, _, _, hitCap, fileTrunc := r.scanFileMatches(relPath, matcher, fileLimit)
+		fileCount, _, _, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
 		if fileTrunc {
 			truncated = true
 		}

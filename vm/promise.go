@@ -1785,7 +1785,7 @@ func (vm *VM) initPromiseStdlib() error {
 	}); err != nil {
 		return err
 	}
-	vm.promiseThenNativeID = int32(len(vm.natives) - 1)
+	vm.promiseThenNativeID = int32(vm.nativeCount() - 1)
 
 	// Promise.prototype.catch(onRejected)
 	if err := vm.setMethodLen(proto, "catch", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
@@ -1967,7 +1967,7 @@ func (vm *VM) initPromiseStdlib() error {
 		return err
 	}
 	if vm.getWellKnown(wkSymSpecies) != arena.NullOffset {
-		vm.promiseSpeciesNativeID = int32(len(vm.natives) - 1)
+		vm.promiseSpeciesNativeID = int32(vm.nativeCount() - 1)
 	}
 
 	// Promise.resolve(value)
@@ -2056,7 +2056,7 @@ func (vm *VM) initPromiseStdlib() error {
 	}); err != nil {
 		return err
 	}
-	vm.promiseResolveNativeID = int32(len(vm.natives) - 1)
+	vm.promiseResolveNativeID = int32(vm.nativeCount() - 1)
 
 	// Promise.reject(reason)
 	if err := vm.setMethodLen(ctorOff, "reject", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {

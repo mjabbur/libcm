@@ -175,77 +175,77 @@ func (v Value) Tag() Tag {
 
 // IsFloat reports whether v is an unboxed IEEE-754 float64 (including +/-0, +/-Inf, CanonicalNaN).
 func (v Value) IsFloat() bool {
-	return !v.IsTagged()
+	return (uint64(v) & tagPrefixMask) != tagPrefix
 }
 
 // IsInt32 reports whether v is a tagged int32 Number.
 func (v Value) IsInt32() bool {
-	return v.Tag() == TagInt32
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagInt32) << tagShift))
 }
 
 // IsNumber reports whether v is a JavaScript Number (either unboxed float64 or tagged int32).
 func (v Value) IsNumber() bool {
-	return v.IsFloat() || v.IsInt32()
+	return (uint64(v)&tagPrefixMask) != tagPrefix || (uint64(v)&(tagPrefixMask|tagMask)) == (tagPrefix|(uint64(TagInt32)<<tagShift))
 }
 
 // IsUndefined reports whether v is undefined.
 func (v Value) IsUndefined() bool {
-	return v.Tag() == TagUndefined
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagUndefined) << tagShift))
 }
 
 // IsNull reports whether v is null.
 func (v Value) IsNull() bool {
-	return v.Tag() == TagNull
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagNull) << tagShift))
 }
 
 // IsBool reports whether v is a boolean.
 func (v Value) IsBool() bool {
-	return v.Tag() == TagBool
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagBool) << tagShift))
 }
 
 // IsHole reports whether v is the internal sparse-array hole marker.
 func (v Value) IsHole() bool {
-	return v.Tag() == TagHole
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagHole) << tagShift))
 }
 
 // IsTDZ reports whether v is the internal TDZ uninitialized marker.
 func (v Value) IsTDZ() bool {
-	return v.Tag() == TagTDZ
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagTDZ) << tagShift))
 }
 
 // IsRef reports whether v is a GC-traced arena-offset reference (tag >= 8).
 func (v Value) IsRef() bool {
-	return v.Tag() >= tagRefMin
+	return (uint64(v) & (tagPrefixMask | 0x0000_FFF8_0000_0000)) == (tagPrefix | (uint64(tagRefMin) << tagShift))
 }
 
 // IsString reports whether v is a StringRef.
 func (v Value) IsString() bool {
-	return v.Tag() == TagString
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagString) << tagShift))
 }
 
 // IsObject reports whether v is an ObjectRef.
 func (v Value) IsObject() bool {
-	return v.Tag() == TagObject
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagObject) << tagShift))
 }
 
 // IsHostRef reports whether v is a HostRef.
 func (v Value) IsHostRef() bool {
-	return v.Tag() == TagHostRef
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagHostRef) << tagShift))
 }
 
 // IsInternal reports whether v is an InternalRef.
 func (v Value) IsInternal() bool {
-	return v.Tag() == TagInternal
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagInternal) << tagShift))
 }
 
 // IsSymbol reports whether v is a SymbolRef.
 func (v Value) IsSymbol() bool {
-	return v.Tag() == TagSymbol
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagSymbol) << tagShift))
 }
 
 // IsBigInt reports whether v is a BigIntRef.
 func (v Value) IsBigInt() bool {
-	return v.Tag() == TagBigInt
+	return (uint64(v) & (tagPrefixMask | tagMask)) == (tagPrefix | (uint64(TagBigInt) << tagShift))
 }
 
 // AsFloat64 extracts the float64 value of a Number (both unboxed float64 and tagged int32).
@@ -284,7 +284,7 @@ func (v Value) RefOffset() uint32 {
 	if !v.IsRef() {
 		return 0
 	}
-	return uint32(uint64(v) & payloadMask)
+	return uint32(v)
 }
 
 // WithRefOffset returns a copy of v with its lower 32-bit payload replaced by off.

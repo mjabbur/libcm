@@ -992,42 +992,87 @@ func (vm *VM) initArrayStdlib() error {
 	defer uAP()
 
 	if err := vm.setMethodLen(ap, "push", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		uT := vm.pinVal(&thisVal)
-		defer uT()
-		for i := range args {
-			uA := vm.pinVal(&args[i])
-			defer uA()
+		if thisVal.IsObject() {
+			off := thisVal.RefOffset()
+			if vm.arena.CellKindOf(off) == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset {
+				fl := vm.arena.CellFlagsOf(off)
+				n := int64(vm.arena.ArrayLen(off))
+				argCount := int64(len(args))
+				if n+argCount <= maxSafeInt &&
+					(fl&(objFlagFrozen|arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 &&
+					!vm.arrayProtoChainHasIndexProp(off) &&
+					n+argCount <= math.MaxUint32 && n+argCount < sparseDenseIndexLimit {
+					if len(args) == 0 {
+						return value.Int32(int32(n)), nil
+					}
+					if len(args) == 1 {
+						newLen, err := vm.arrayPush(off, args[0])
+						if err != nil {
+							return value.Undefined(), err
+						}
+						return value.Int32(int32(newLen)), nil
+					}
+					pv := len(vm.pinVals)
+					vm.pinVals = append(vm.pinVals, thisVal)
+					vm.pinVals = append(vm.pinVals, args...)
+					for i := range args {
+						if _, err := vm.arrayPush(vm.pinVals[pv].RefOffset(), vm.pinVals[pv+1+i]); err != nil {
+							vm.pinVals = vm.pinVals[:pv]
+							return value.Undefined(), err
+						}
+					}
+					resLen := vm.arena.ArrayLen(vm.pinVals[pv].RefOffset())
+					vm.pinVals = vm.pinVals[:pv]
+					return value.Int32(int32(resLen)), nil
+				}
+			}
 		}
-		n, isArr, err := vm.arrayLikeLen(&thisVal, "push")
+		pv := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, thisVal)
+		if len(args) > 0 {
+			vm.pinVals = append(vm.pinVals, args...)
+		}
+		tv := vm.pinVals[pv]
+		n, isArr, err := vm.arrayLikeLen(&tv, "push")
+		vm.pinVals[pv] = tv
 		if err != nil {
+			vm.pinVals = vm.pinVals[:pv]
 			return value.Undefined(), err
 		}
 		argCount := int64(len(args))
 		if n+argCount > maxSafeInt {
+			vm.pinVals = vm.pinVals[:pv]
 			return value.Undefined(), vm.throwNewError("TypeError", "Invalid array length")
 		}
 		if isArr {
-			off := thisVal.RefOffset()
+			off := tv.RefOffset()
 			fl := vm.arena.CellFlagsOf(off)
 			if vm.arena.ArrayPropTable(off) == arena.NullOffset &&
 				(fl&(objFlagFrozen|arrFlagNonExtensible|arrFlagLengthNonWritable)) == 0 &&
 				!vm.arrayProtoChainHasIndexProp(off) &&
 				n+argCount <= math.MaxUint32 && n+argCount < sparseDenseIndexLimit {
-				for _, a := range args {
-					if _, err := vm.arrayPush(thisVal.RefOffset(), a); err != nil {
+				for i := range args {
+					if _, err := vm.arrayPush(vm.pinVals[pv].RefOffset(), vm.pinVals[pv+1+i]); err != nil {
+						vm.pinVals = vm.pinVals[:pv]
 						return value.Undefined(), err
 					}
 				}
-				return value.NumberOrInt32(float64(vm.arena.ArrayLen(thisVal.RefOffset()))), nil
+				resLen := vm.arena.ArrayLen(vm.pinVals[pv].RefOffset())
+				vm.pinVals = vm.pinVals[:pv]
+				return value.NumberOrInt32(float64(resLen)), nil
 			}
 		}
-		for _, a := range args {
-			if err := vm.arrayLikeSet(&thisVal, isArr, n, a); err != nil {
+		for i := range args {
+			tv = vm.pinVals[pv]
+			if err := vm.arrayLikeSet(&tv, isArr, n, vm.pinVals[pv+1+i]); err != nil {
+				vm.pinVals = vm.pinVals[:pv]
 				return value.Undefined(), err
 			}
 			n++
 		}
-		if err := vm.setPropertyAtom(thisVal, vm.atoms.length, value.NumberOrInt32(float64(n))); err != nil {
+		tv = vm.pinVals[pv]
+		vm.pinVals = vm.pinVals[:pv]
+		if err := vm.setPropertyAtom(tv, vm.atoms.length, value.NumberOrInt32(float64(n))); err != nil {
 			return value.Undefined(), err
 		}
 		return value.NumberOrInt32(float64(n)), nil

@@ -10,7 +10,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+var errPathIsDir = errors.New("path is a directory")
+
+var fileBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
+func getFileBuf() *[]byte {
+	return fileBufPool.Get().(*[]byte)
+}
+
+func putFileBuf(bp *[]byte) {
+	if cap(*bp) <= 64*1024 {
+		*bp = (*bp)[:0]
+		fileBufPool.Put(bp)
+	}
+}
 
 // resolvePath confines relOrAbs strictly inside r.resolvedRoot.
 // It rejects NUL bytes, lexical path traversal (..), absolute paths outside
@@ -37,6 +58,26 @@ func (r *Runtime) resolvePath(relOrAbs string) (string, error) {
 
 	if !isWithinRoot(r.resolvedRoot, candidate) {
 		return "", fmt.Errorf("%w: %q", ErrSandboxEscape, relOrAbs)
+	}
+	if candidate == r.resolvedRoot {
+		return candidate, nil
+	}
+	if len(r.resolvedRoot) > 1 && len(candidate) > len(r.resolvedRoot)+1 && candidate[len(r.resolvedRoot)] == os.PathSeparator && strings.HasPrefix(candidate, r.resolvedRoot) {
+		rel := candidate[len(r.resolvedRoot)+1:]
+		allRegular := true
+		for i := 0; i <= len(rel); i++ {
+			if i == len(rel) || rel[i] == os.PathSeparator {
+				sub := candidate[:len(r.resolvedRoot)+1+i]
+				info, lerr := os.Lstat(sub)
+				if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+					allRegular = false
+					break
+				}
+			}
+		}
+		if allRegular {
+			return candidate, nil
+		}
 	}
 
 	// Resolve symlinks on candidate if it exists, otherwise on its nearest existing ancestor.
@@ -86,6 +127,9 @@ func isWithinRoot(root, target string) bool {
 	if target == root {
 		return true
 	}
+	if len(target) > len(root) && root != "/" && target[len(root)] == os.PathSeparator && strings.HasPrefix(target, root) {
+		return true
+	}
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
 		return false
@@ -100,6 +144,12 @@ func isWithinRoot(root, target string) bool {
 }
 
 func (r *Runtime) relSlash(absPath string) string {
+	if len(absPath) > len(r.resolvedRoot) && r.resolvedRoot != "/" && absPath[len(r.resolvedRoot)] == os.PathSeparator && strings.HasPrefix(absPath, r.resolvedRoot) {
+		return filepath.ToSlash(absPath[len(r.resolvedRoot)+1:])
+	}
+	if absPath == r.resolvedRoot {
+		return "."
+	}
 	rel, err := filepath.Rel(r.resolvedRoot, absPath)
 	if err != nil {
 		return filepath.ToSlash(absPath)
@@ -114,33 +164,72 @@ func (r *Runtime) readFileBounded(relOrAbs string, maxBytes int) (data []byte, t
 	if err != nil {
 		return nil, false, "", err
 	}
+	data, truncated, err = r.readResolvedFileBounded(resolved, relOrAbs, maxBytes)
+	return data, truncated, resolved, err
+}
+
+func (r *Runtime) readResolvedFileBounded(resolved, origLabel string, maxBytes int) (data []byte, truncated bool, err error) {
+	return r.readResolvedFileBoundedInto(resolved, origLabel, maxBytes, nil)
+}
+
+func (r *Runtime) readResolvedFileBoundedInto(resolved, origLabel string, maxBytes int, scratch []byte) (data []byte, truncated bool, err error) {
 	if maxBytes <= 0 || maxBytes > r.cfg.MaxBytes {
 		maxBytes = r.cfg.MaxBytes
 	}
 	f, err := os.Open(resolved)
 	if err != nil {
-		return nil, false, resolved, err
+		return nil, false, err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, false, resolved, err
+		return nil, false, err
 	}
 	if info.IsDir() {
-		return nil, false, resolved, fmt.Errorf("path %q is a directory", relOrAbs)
+		return nil, false, fmt.Errorf("%w: %q", errPathIsDir, origLabel)
 	}
 
-	lr := io.LimitReader(f, int64(maxBytes)+1)
-	buf, err := io.ReadAll(lr)
-	if err != nil {
-		return nil, false, resolved, err
+	size := info.Size()
+	if size <= 0 {
+		lr := io.LimitReader(f, int64(maxBytes)+1)
+		buf, err := io.ReadAll(lr)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(buf) > maxBytes {
+			return buf[:maxBytes], true, nil
+		}
+		return buf, false, nil
+	}
+
+	capHint := int(size)
+	if capHint > maxBytes {
+		capHint = maxBytes
+	}
+	var buf []byte
+	if cap(scratch) >= capHint+1 {
+		buf = scratch[:0]
+	} else {
+		buf = make([]byte, 0, capHint+1)
+	}
+	for len(buf) < capHint+1 {
+		if len(buf) == cap(buf) {
+			break
+		}
+		n, rerr := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, false, rerr
+		}
 	}
 	if len(buf) > maxBytes {
-		truncated = true
-		buf = buf[:maxBytes]
+		return buf[:maxBytes], true, nil
 	}
-	return buf, truncated, resolved, nil
+	return buf, false, nil
 }
 
 // isDefaultSkippedDir reports directories skipped by default during recursive workspace walks.
@@ -153,17 +242,42 @@ func isDefaultSkippedDir(name string) bool {
 	}
 }
 
+type globMatcher struct {
+	matchAll  bool
+	extSuffix string // e.g. ".go" for "**/*.go"
+	pSegs     []string
+}
+
+func compileGlobMatcher(pattern string) globMatcher {
+	pattern = filepath.ToSlash(filepath.Clean(pattern))
+	if pattern == "." || pattern == "**" || pattern == "**/*" {
+		return globMatcher{matchAll: true}
+	}
+	if strings.HasPrefix(pattern, "**/*") {
+		rest := pattern[4:]
+		if len(rest) > 0 && !strings.ContainsAny(rest, "/*?[\\") {
+			return globMatcher{extSuffix: rest}
+		}
+	}
+	return globMatcher{pSegs: strings.Split(pattern, "/")}
+}
+
+func (m globMatcher) match(relPath string) bool {
+	if m.matchAll {
+		return true
+	}
+	relPath = filepath.ToSlash(filepath.Clean(relPath))
+	if m.extSuffix != "" {
+		return strings.HasSuffix(relPath, m.extSuffix)
+	}
+	sSegs := strings.Split(relPath, "/")
+	return matchSegments(m.pSegs, sSegs)
+}
+
 // matchGlob matches a slash-separated relative path against a glob pattern supporting
 // '*', '?', and '**' path segments.
 func matchGlob(pattern, relPath string) bool {
-	pattern = filepath.ToSlash(filepath.Clean(pattern))
-	relPath = filepath.ToSlash(filepath.Clean(relPath))
-	if pattern == "." || pattern == "**" || pattern == "**/*" {
-		return true
-	}
-	pSegs := strings.Split(pattern, "/")
-	sSegs := strings.Split(relPath, "/")
-	return matchSegments(pSegs, sSegs)
+	return compileGlobMatcher(pattern).match(relPath)
 }
 
 func matchSegments(pSegs, sSegs []string) bool {

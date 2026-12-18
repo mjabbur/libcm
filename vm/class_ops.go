@@ -281,22 +281,23 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 			return value.Undefined(), vm.throwNewError("TypeError", "invalid native constructor")
 		}
 		nid := int(nidVal.AsInt32())
-		if nid < 0 || nid >= len(vm.natives) {
+		entry, ok := vm.nativeAt(nid)
+		if !ok {
 			return value.Undefined(), vm.throwNewError("TypeError", "unknown native constructor")
 		}
-		if !vm.natives[nid].isCtor {
-			return value.Undefined(), vm.throwNewError("TypeError", fmt.Sprintf("%s is not a constructor", vm.natives[nid].name))
+		if !entry.isCtor {
+			return value.Undefined(), vm.throwNewError("TypeError", fmt.Sprintf("%s is not a constructor", entry.name))
 		}
 		callThis := value.Undefined()
 		if newTarget.IsObject() {
 			callThis = newTarget
 		}
-		res, err := vm.natives[nid].fn(vm, callThis, args, true)
+		res, err := entry.fn(vm, callThis, args, true)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		// Set prototype of newly constructed object to newTarget.prototype if available.
-		if !vm.natives[nid].handlesNewTarget && res.IsObject() && newTarget.IsObject() {
+		if !entry.handlesNewTarget && res.IsObject() && newTarget.IsObject() {
 			uRes := vm.pinVal(&res)
 			pv, err := vm.getPropertyAtom(newTarget, vm.atoms.prototype)
 			uRes()

@@ -224,6 +224,10 @@ const (
 	OpMulLocalInt32         // [u16 slot, i32 imm] fuses GetLocal+PushInt32+Mul (3 fuel)
 	OpBitAndLocalInt32      // [u16 slot, i32 imm] fuses GetLocal+PushInt32+BitAnd (3 fuel)
 	OpUShrLocalInt32        // [u16 slot, i32 imm] fuses GetLocal+PushInt32+UShr (3 fuel)
+	OpShrLocalInt32         // [u16 slot, i32 imm] fuses GetLocal+PushInt32+Shr (3 fuel)
+	OpSetLocalPop           // [u16 slot] fuses SetLocal+Pop (2 fuel)
+	OpGetElemMethod         // (obj, key) -> (fn, obj) fuses Dup2+GetElem+Rot3+Pop (4 fuel)
+	OpIncLocalInt32Jump     // [u16 slot, rel32] fuses IncLocalInt32+Jump (8 fuel)
 
 	opMax
 )
@@ -240,6 +244,7 @@ const (
 	FmtRel32x2                       // 8 bytes: int32 catchRel, int32 finallyRel
 	FmtU16U16Rel32                   // 8 bytes: uint16 tryCount, uint16 stackPops, int32 relOffset
 	FmtU16I32                        // 6 bytes: uint16 slot, int32 imm
+	FmtU16Rel32                      // 6 bytes: uint16 slot, int32 relOffset
 	FmtU16I32Rel32                   // 10 bytes: uint16 slot, int32 imm, int32 relOffset
 )
 
@@ -397,6 +402,36 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpMulLocalInt32:         {"MUL_LOCAL_I32", FmtU16I32},
 	OpBitAndLocalInt32:      {"BIT_AND_LOCAL_I32", FmtU16I32},
 	OpUShrLocalInt32:        {"USHR_LOCAL_I32", FmtU16I32},
+	OpShrLocalInt32:         {"SHR_LOCAL_I32", FmtU16I32},
+	OpSetLocalPop:           {"SET_LOCAL_POP", FmtU16},
+	OpGetElemMethod:         {"GET_ELEM_METHOD", FmtNone},
+	OpIncLocalInt32Jump:     {"INC_LOCAL_I32_JMP", FmtU16Rel32},
+}
+
+var opSizeTable [256]uint8
+
+func init() {
+	for i := Opcode(0); i < opMax; i++ {
+		var sz uint8 = 1
+		switch opcodeTable[i].Format {
+		case FmtNone:
+			sz = 1
+		case FmtU16:
+			sz = 3
+		case FmtI32, FmtU16U16, FmtRel32:
+			sz = 5
+		case FmtU16I32, FmtU16Rel32:
+			sz = 7
+		case FmtRel32x2, FmtU16U16Rel32:
+			sz = 9
+		case FmtU16I32Rel32:
+			sz = 11
+		}
+		opSizeTable[i] = sz
+	}
+	for i := int(opMax); i < 256; i++ {
+		opSizeTable[i] = 1
+	}
 }
 
 // Info returns the static metadata for op.
@@ -414,22 +449,7 @@ func (op Opcode) String() string {
 
 // InstSize returns the total byte size (opcode + operands) of an instruction.
 func (op Opcode) InstSize() int {
-	switch op.Info().Format {
-	case FmtNone:
-		return 1
-	case FmtU16:
-		return 3
-	case FmtI32, FmtU16U16, FmtRel32:
-		return 5
-	case FmtU16I32:
-		return 7
-	case FmtRel32x2, FmtU16U16Rel32:
-		return 9
-	case FmtU16I32Rel32:
-		return 11
-	default:
-		return 1
-	}
+	return int(opSizeTable[op])
 }
 
 // ConstKind discriminates constant pool entries.
@@ -507,12 +527,14 @@ type FuncProto struct {
 	HasRestParam   bool
 	IsAsync        bool
 	IsGenerator    bool
-	IsArrow        bool
-	IsMethod       bool
-	IsClassCtor    bool
-	IsDerivedCtor  bool
-	HasParamInit   bool
-	ArgumentsSlot  int32  // local slot for `arguments` object, or -1 if unused
+	IsArrow          bool
+	NeedsArrowEnv    bool
+	IsMethod         bool
+	IsClassCtor      bool
+	IsDerivedCtor    bool
+	HasParamInit     bool
+	HasCapturedLocal bool
+	ArgumentsSlot    int32  // local slot for `arguments` object, or -1 if unused
 	ModuleID       string // logical referrer ID for modules (used by dynamic import())
 	Code           []byte
 	Consts         []ConstValue
@@ -534,13 +556,12 @@ type FuncProto struct {
 	parent        *FuncProto
 	parentScopeID int
 	rootScope     lexScope
-	inlineScopes  [1]*lexScope
-	inlineCode    [32]byte
-	inlineLines      [2]LineEntry
-	inlineConsts     [2]ConstValue
-	inlineNameRefs   [4]nameRef
-	inlineCaptured   [4]bool
-	inlineTDZ        [4]bool
+	inlineScopes  [8]*lexScope
+	inlineCode    [96]byte
+	inlineLines      [16]LineEntry
+	inlineConsts     [4]ConstValue
+	inlineCaptured   [8]bool
+	inlineTDZ        [8]bool
 	inlineChildFuncs [4]*FuncProto
 }
 
@@ -622,11 +643,10 @@ func newFuncProto(name string, parent *FuncProto) *FuncProto {
 	fn.Code = fn.inlineCode[:0]
 	fn.LineTable = fn.inlineLines[:0]
 	fn.Consts = fn.inlineConsts[:0]
-	fn.nameRefs = fn.inlineNameRefs[:0]
 	fn.ChildFuncs = fn.inlineChildFuncs[:0]
 	fn.rootScope.declOrder = fn.rootScope.inlineDeclOrder[:0]
 	fn.inlineScopes[0] = &fn.rootScope
-	fn.scopes = fn.inlineScopes[:]
+	fn.scopes = fn.inlineScopes[:1]
 	return fn
 }
 

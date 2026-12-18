@@ -141,6 +141,7 @@ type Arena struct {
 	// Reusable GC scratch slices to avoid per-collection Go heap churn.
 	gcWork       []uint32
 	gcFwd        []fwdEntry
+	gcFwdMap     []uint32
 	gcPageIdx    []uint32
 	gcWeakMaps   []uint32
 	gcWeakSets   []uint32
@@ -153,11 +154,20 @@ type Arena struct {
 // The limit is aligned down to a multiple of 8 bytes. Offset 0 is initialized
 // with the permanent KindRoots cell.
 func New(memoryLimit uint32) (*Arena, error) {
+	return NewWithInitialCap(memoryLimit, initialBufSize)
+}
+
+// NewWithInitialCap creates a new Arena with the given hard memoryLimit and an
+// initial backing buffer capacity (clamped to [initialBufSize, limit] and aligned).
+func NewWithInitialCap(memoryLimit, initialCap uint32) (*Arena, error) {
 	if memoryLimit < MinMemoryLimit {
 		return nil, fmt.Errorf("arena: memoryLimit %d is below minimum %d", memoryLimit, MinMemoryLimit)
 	}
 	limit := memoryLimit &^ 7
-	initLen := initialBufSize
+	initLen := Align8(initialCap)
+	if initLen < initialBufSize {
+		initLen = initialBufSize
+	}
 	if initLen > limit {
 		initLen = limit
 	}
@@ -178,7 +188,7 @@ func computeInitialThreshold(top, limit uint32) uint32 {
 }
 
 func cloneBufferLen(top, limit uint32) uint32 {
-	const cloneHeadroom uint32 = 64 * 1024
+	const cloneHeadroom uint32 = 4096
 	cloneLen := top
 	if cloneLen < initialBufSize {
 		cloneLen = initialBufSize
@@ -225,6 +235,47 @@ func (a *Arena) Clone() *Arena {
 		copy(clone.dirtyBase, a.dirtyBase)
 	}
 	return clone
+}
+
+// CloneWithLimit returns an independent copy of the Arena with hard memoryLimit
+// set to limit (aligned down to 8 bytes, must be >= MinMemoryLimit and >= a.top).
+func (a *Arena) CloneWithLimit(limit uint32) (*Arena, error) {
+	targetLimit := limit &^ 7
+	if targetLimit < MinMemoryLimit || targetLimit < a.top {
+		return nil, fmt.Errorf("%w: configured memory limit %d < arena size %d",
+			libcm.ErrOutOfMemory, limit, a.top)
+	}
+	cloneLen := cloneBufferLen(a.top, targetLimit)
+	cloneBuf := make([]byte, cloneLen)
+	copy(cloneBuf, a.buf[:a.top])
+	threshold := a.gcThreshold
+	if targetLimit != a.limit {
+		threshold = computeNextThreshold(a.top, a.baseEnd, targetLimit)
+	}
+	clone := &Arena{
+		buf:               cloneBuf,
+		limit:             targetLimit,
+		top:               a.top,
+		baseEnd:           a.baseEnd,
+		gcThreshold:       threshold,
+		gcPending:         a.top >= threshold,
+		gcCount:           a.gcCount,
+		baseCardFirstCell: a.baseCardFirstCell,
+	}
+	if nWords := len(a.dirtyBase); nWords > 0 {
+		if nWords <= len(clone.dirtyBaseInline) {
+			clone.dirtyBase = clone.dirtyBaseInline[:nWords]
+		} else {
+			clone.dirtyBase = make([]uint64, nWords)
+		}
+		copy(clone.dirtyBase, a.dirtyBase)
+	}
+	return clone, nil
+}
+
+// ResetGCCount resets the completed GC cycle counter to zero.
+func (a *Arena) ResetGCCount() {
+	a.gcCount = 0
 }
 
 // ResetFrom resets a to match src, reusing a's backing buffer and GC scratch
@@ -278,6 +329,7 @@ func (a *Arena) resetDirtyBaseFrom(src *Arena) {
 func (a *Arena) clearGCScratch() {
 	a.gcWork = a.gcWork[:0]
 	a.gcFwd = a.gcFwd[:0]
+	a.gcFwdMap = a.gcFwdMap[:0]
 	a.gcPageIdx = a.gcPageIdx[:0]
 	a.gcWeakMaps = a.gcWeakMaps[:0]
 	a.gcWeakSets = a.gcWeakSets[:0]

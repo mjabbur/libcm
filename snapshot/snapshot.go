@@ -73,7 +73,7 @@ func Encode(v *vm.VM) ([]byte, error) {
 	if v == nil {
 		return nil, fmt.Errorf("%w: nil vm", libcm.ErrNotIdle)
 	}
-	st, err := v.ExportIdleState()
+	st, err := v.ExportIdleStateView()
 	if err != nil {
 		return nil, err
 	}

@@ -38,8 +38,8 @@ type lexScope struct {
 	decls           map[string]*varDecl
 	declOrder       []*varDecl
 	varCrossed      map[string]struct{} // var names hoisted through this block scope
-	inlineDeclOrder [2]*varDecl
-	inlineDecls     [2]varDecl
+	inlineDeclOrder [4]*varDecl
+	inlineDecls     [4]varDecl
 	inlineDeclUsed  uint8
 }
 
@@ -99,9 +99,42 @@ type reboxSite struct {
 
 type nameRef struct {
 	name    string
-	scopeID int
-	pc      int
+	scopeID int32
 	line    uint32
+}
+
+type resetEntry struct {
+	pc   int
+	slot uint16
+}
+
+type resolveScratch struct {
+	oldToNew []int32
+	isTarget []bool
+	codeBuf  []byte
+	jFixups  []jumpFixup
+	tFixups  []tryFixup
+	resets   []resetEntry
+}
+
+func (s *resolveScratch) getOldToNew(n int) []int32 {
+	if cap(s.oldToNew) < n {
+		s.oldToNew = make([]int32, n)
+	}
+	res := s.oldToNew[:n]
+	for i := range res {
+		res[i] = -1
+	}
+	return res
+}
+
+func (s *resolveScratch) getIsTarget(n int) []bool {
+	if cap(s.isTarget) < n {
+		s.isTarget = make([]bool, n)
+	}
+	res := s.isTarget[:n]
+	clear(res)
+	return res
 }
 
 type resolveKind uint8
@@ -115,6 +148,11 @@ const (
 // resolveUnit assigns deterministic pre-order ProtoIDs, local slots, and runs
 // the deferred variable/upvalue resolution pass across the FuncProto tree.
 func resolveUnit(unit *CompiledUnit) error {
+	var scratch resolveScratch
+	return resolveUnitWithScratch(unit, &scratch)
+}
+
+func resolveUnitWithScratch(unit *CompiledUnit, scratch *resolveScratch) error {
 	if unit == nil || unit.Main == nil {
 		return nil
 	}
@@ -127,7 +165,7 @@ func resolveUnit(unit *CompiledUnit) error {
 			return err
 		}
 	}
-	return resolveFuncTree(unit.Main)
+	return resolveFuncTree(unit.Main, scratch)
 }
 
 func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
@@ -148,6 +186,7 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 		d.captured = true
 		if int(d.slot) < len(mainFn.CapturedLocals) {
 			mainFn.CapturedLocals[d.slot] = true
+			mainFn.HasCapturedLocal = true
 		}
 		if int(d.slot) < len(mainFn.LocalTDZ) {
 			// Imported bindings inherit the target module's live BoxCell (which carries its own TDZ state).
@@ -173,6 +212,7 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 			d.captured = true
 			if int(d.slot) < len(mainFn.CapturedLocals) {
 				mainFn.CapturedLocals[d.slot] = true
+				mainFn.HasCapturedLocal = true
 			}
 		}
 	}
@@ -272,15 +312,21 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 	return nil
 }
 
-func resolveFuncTree(fn *FuncProto) error {
+func resolveFuncTree(fn *FuncProto, s *resolveScratch) error {
 	// Resolve children before parent so parent's CapturedLocals and upvalue
 	// chains are finalized before parent's bytecode is rewritten.
+	if fn.IsAsync || fn.IsGenerator {
+		fn.NeedsArrowEnv = true
+	}
 	for _, child := range fn.ChildFuncs {
-		if err := resolveFuncTree(child); err != nil {
+		if err := resolveFuncTree(child, s); err != nil {
 			return err
 		}
+		if child.NeedsArrowEnv {
+			fn.NeedsArrowEnv = true
+		}
 	}
-	return rewriteFuncBytecode(fn)
+	return rewriteFuncBytecode(fn, s)
 }
 
 func lookupInFuncScopes(fn *FuncProto, scopeID int, name string) *varDecl {
@@ -332,12 +378,13 @@ func resolveName(fn *FuncProto, scopeID int, name string) (resolveKind, uint16, 
 		return resGlobal, 0, nil, nil
 	}
 	isLocal := parentKind == resLocal
-	if isLocal && decl != nil {
-		decl.captured = true
-		if int(decl.slot) < len(fn.parent.CapturedLocals) {
-			fn.parent.CapturedLocals[decl.slot] = true
+		if isLocal && decl != nil {
+			decl.captured = true
+			if int(decl.slot) < len(fn.parent.CapturedLocals) {
+				fn.parent.CapturedLocals[decl.slot] = true
+				fn.parent.HasCapturedLocal = true
+			}
 		}
-	}
 	uvIdx, err := addUpvalue(fn, UpvalueDesc{
 		Name:    name,
 		IsLocal: isLocal,
@@ -387,24 +434,32 @@ func clearPhase1State(fn *FuncProto) {
 	fn.constBigIntMap = nil
 }
 
-func rewriteFuncBytecode(fn *FuncProto) error {
+func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 	oldCode := fn.Code
 	// Non-function lexical scopes reset their let/const slots (and allocate fresh
 	// TDZ boxes for captured ones) on every scope entry, before any body code runs.
-	var resetByPC map[int][]uint16
+	resets := s.resets[:0]
 	for _, sc := range fn.scopes {
 		if sc.isFuncScope || sc.entryPC < 0 || sc.entryPC >= len(oldCode) {
 			continue
 		}
 		for _, d := range sc.declOrder {
 			if d.kind == varLet || d.kind == varConst {
-				if resetByPC == nil {
-					resetByPC = make(map[int][]uint16)
-				}
-				resetByPC[sc.entryPC] = append(resetByPC[sc.entryPC], d.slot)
+				resets = append(resets, resetEntry{pc: sc.entryPC, slot: d.slot})
 			}
 		}
 	}
+	for i := 1; i < len(resets); i++ {
+		key := resets[i]
+		j := i - 1
+		for j >= 0 && resets[j].pc > key.pc {
+			resets[j+1] = resets[j]
+			j--
+		}
+		resets[j+1] = key
+	}
+	s.resets = resets[:0]
+
 	var globalVars []string
 	if fn.parent == nil && len(fn.scopes) > 0 {
 		for _, d := range fn.scopes[0].declOrder {
@@ -413,15 +468,15 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			}
 		}
 	}
-	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(fn.nameRefs) == 0 && len(resetByPC) == 0 && len(globalVars) == 0 {
+	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(fn.nameRefs) == 0 && len(resets) == 0 && len(globalVars) == 0 {
 		clearPhase1State(fn)
-		peepholeOptimize(fn)
+		peepholeOptimize(fn, s)
 		return nil
 	}
 
 	// Fast in-place rewrite when no instructions are inserted (only 3-byte name ops
 	// are replaced by 3-byte resolved ops, preserving all PCs, jumps, and line entries).
-	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(resetByPC) == 0 && len(globalVars) == 0 {
+	if len(fn.hoistedFuncs) == 0 && len(fn.reboxSites) == 0 && len(resets) == 0 && len(globalVars) == 0 {
 		for pc := 0; pc < len(oldCode); {
 			op := Opcode(oldCode[pc])
 			size := op.InstSize()
@@ -432,7 +487,7 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			case OpGetName, OpGetNameSoft:
 				refIdx := readU16(oldCode, pc+1)
 				ref := fn.nameRefs[refIdx]
-				kind, idx, _, err := resolveName(fn, ref.scopeID, ref.name)
+				kind, idx, _, err := resolveName(fn, int(ref.scopeID), ref.name)
 				if err != nil {
 					return err
 				}
@@ -460,7 +515,7 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			case OpSetName:
 				refIdx := readU16(oldCode, pc+1)
 				ref := fn.nameRefs[refIdx]
-				kind, idx, decl, err := resolveName(fn, ref.scopeID, ref.name)
+				kind, idx, decl, err := resolveName(fn, int(ref.scopeID), ref.name)
 				if err != nil {
 					return err
 				}
@@ -493,7 +548,7 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			case OpInitName:
 				refIdx := readU16(oldCode, pc+1)
 				ref := fn.nameRefs[refIdx]
-				decl := lookupInFuncScopes(fn, ref.scopeID, ref.name)
+				decl := lookupInFuncScopes(fn, int(ref.scopeID), ref.name)
 				var newOp Opcode
 				var idx uint16
 				if decl != nil && !decl.isGlobalVar {
@@ -514,94 +569,100 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			pc += size
 		}
 		clearPhase1State(fn)
-		peepholeOptimize(fn)
+		peepholeOptimize(fn, s)
 		return nil
 	}
 
-	newCode := make([]byte, 0, len(oldCode))
-	var oldToNewBuf [128]int
-	var oldToNew []int
-	if len(oldCode)+1 <= len(oldToNewBuf) {
-		oldToNew = oldToNewBuf[:len(oldCode)+1]
-	} else {
-		oldToNew = make([]int, len(oldCode)+1)
+	if cap(s.codeBuf) < len(oldCode) {
+		s.codeBuf = make([]byte, 0, len(oldCode))
 	}
-	for i := range oldToNew {
-		oldToNew[i] = -1
-	}
-	var jFixups []jumpFixup
-	var tFixups []tryFixup
-	var hoistedByPC map[int][]hoistedFunc
-	if len(fn.hoistedFuncs) > 0 {
-		hoistedByPC = make(map[int][]hoistedFunc)
-		for _, hf := range fn.hoistedFuncs {
-			hoistedByPC[hf.entryPC] = append(hoistedByPC[hf.entryPC], hf)
+	newCode := s.codeBuf[:0]
+	oldToNew := s.getOldToNew(len(oldCode) + 1)
+	jFixups := s.jFixups[:0]
+	tFixups := s.tFixups[:0]
+
+	hoisted := fn.hoistedFuncs
+	for i := 1; i < len(hoisted); i++ {
+		key := hoisted[i]
+		j := i - 1
+		for j >= 0 && hoisted[j].entryPC > key.entryPC {
+			hoisted[j+1] = hoisted[j]
+			j--
 		}
+		hoisted[j+1] = key
 	}
-	var reboxByPC map[int][]int
-	if len(fn.reboxSites) > 0 {
-		reboxByPC = make(map[int][]int)
-		for _, rs := range fn.reboxSites {
-			reboxByPC[rs.pc] = append(reboxByPC[rs.pc], rs.scopeID)
+	reboxes := fn.reboxSites
+	for i := 1; i < len(reboxes); i++ {
+		key := reboxes[i]
+		j := i - 1
+		for j >= 0 && reboxes[j].pc > key.pc {
+			reboxes[j+1] = reboxes[j]
+			j--
 		}
+		reboxes[j+1] = key
 	}
 
-	appendU16 := func(op Opcode, v uint16) {
-		newCode = append(newCode, byte(op), byte(v), byte(v>>8))
-	}
+	resetIdx := 0
+	hoistedIdx := 0
+	reboxIdx := 0
 
 	for oldPC := 0; oldPC < len(oldCode); {
-		oldToNew[oldPC] = len(newCode)
-		if slots := resetByPC[oldPC]; len(slots) > 0 {
-			for _, slot := range slots {
-				appendU16(OpResetLocal, slot)
-			}
+		oldToNew[oldPC] = int32(len(newCode))
+		for resetIdx < len(resets) && resets[resetIdx].pc == oldPC {
+			v := resets[resetIdx].slot
+			newCode = append(newCode, byte(OpResetLocal), byte(v), byte(v>>8))
+			resetIdx++
 		}
-		if hlist := hoistedByPC[oldPC]; len(hlist) > 0 {
-			for _, hf := range hlist {
-				appendU16(OpNewClosure, hf.childIdx)
-				decl := lookupInFuncScopes(fn, hf.scopeID, hf.name)
-				if decl != nil && !decl.isGlobalVar {
-					appendU16(OpInitLocal, decl.slot)
-				} else {
-					cidx, err := fn.addStringConst(hf.name)
-					if err != nil {
-						return err
-					}
-					appendU16(OpDeclareGlobal, cidx)
+		hoistedTopEnd := 0
+		for hoistedIdx < len(hoisted) && hoisted[hoistedIdx].entryPC == oldPC {
+			hf := hoisted[hoistedIdx]
+			newCode = append(newCode, byte(OpNewClosure), byte(hf.childIdx), byte(hf.childIdx>>8))
+			decl := lookupInFuncScopes(fn, hf.scopeID, hf.name)
+			if decl != nil && !decl.isGlobalVar {
+				v := decl.slot
+				newCode = append(newCode, byte(OpInitLocal), byte(v), byte(v>>8))
+			} else {
+				cidx, err := fn.addStringConst(hf.name)
+				if err != nil {
+					return err
 				}
+				newCode = append(newCode, byte(OpDeclareGlobal), byte(cidx), byte(cidx>>8))
+			}
+			hoistedIdx++
+			if oldPC == 0 {
+				hoistedTopEnd = hoistedIdx
 			}
 		}
 		if oldPC == 0 && len(globalVars) > 0 {
-			var hoistedTop map[string]struct{}
-			if hlist := hoistedByPC[0]; len(hlist) > 0 {
-				hoistedTop = make(map[string]struct{}, len(hlist))
-				for _, hf := range hlist {
-					hoistedTop[hf.name] = struct{}{}
-				}
-			}
 			for _, gname := range globalVars {
-				if _, already := hoistedTop[gname]; already {
+				already := false
+				for hi := 0; hi < hoistedTopEnd; hi++ {
+					if hoisted[hi].name == gname {
+						already = true
+						break
+					}
+				}
+				if already {
 					continue
 				}
 				cidx, err := fn.addStringConst(gname)
 				if err != nil {
 					return err
 				}
-				newCode = append(newCode, byte(OpPushUndef))
-				appendU16(OpDeclareGlobal, cidx)
+				newCode = append(newCode, byte(OpPushUndef), byte(OpDeclareGlobal), byte(cidx), byte(cidx>>8))
 			}
 		}
-		if rlist := reboxByPC[oldPC]; len(rlist) > 0 {
-			for _, sid := range rlist {
-				if sid >= 0 && sid < len(fn.scopes) {
-					for _, d := range fn.scopes[sid].declOrder {
-						if d.kind == varLet && d.captured {
-							appendU16(OpReboxLocal, d.slot)
-						}
+		for reboxIdx < len(reboxes) && reboxes[reboxIdx].pc == oldPC {
+			sid := reboxes[reboxIdx].scopeID
+			if sid >= 0 && sid < len(fn.scopes) {
+				for _, d := range fn.scopes[sid].declOrder {
+					if d.kind == varLet && d.captured {
+						v := d.slot
+						newCode = append(newCode, byte(OpReboxLocal), byte(v), byte(v>>8))
 					}
 				}
 			}
+			reboxIdx++
 		}
 		op := Opcode(oldCode[oldPC])
 		size := op.InstSize()
@@ -613,70 +674,71 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 		case OpGetName, OpGetNameSoft:
 			refIdx := readU16(oldCode, oldPC+1)
 			ref := fn.nameRefs[refIdx]
-			kind, idx, _, err := resolveName(fn, ref.scopeID, ref.name)
+			kind, idx, _, err := resolveName(fn, int(ref.scopeID), ref.name)
 			if err != nil {
 				return err
 			}
 			switch kind {
 			case resLocal:
 				// OpGetLocal checks TDZ directly, so no separate OpCheckTDZ is needed.
-				appendU16(OpGetLocal, idx)
+				newCode = append(newCode, byte(OpGetLocal), byte(idx), byte(idx>>8))
 			case resUpvalue:
-				appendU16(OpGetUpvalue, idx)
+				newCode = append(newCode, byte(OpGetUpvalue), byte(idx), byte(idx>>8))
 			case resGlobal:
 				cidx, err := fn.addStringConst(ref.name)
 				if err != nil {
 					return err
 				}
 				if op == OpGetNameSoft {
-					appendU16(OpGetGlobalSoft, cidx)
+					newCode = append(newCode, byte(OpGetGlobalSoft), byte(cidx), byte(cidx>>8))
 				} else {
-					appendU16(OpGetGlobal, cidx)
+					newCode = append(newCode, byte(OpGetGlobal), byte(cidx), byte(cidx>>8))
 				}
 			}
 
 		case OpSetName:
 			refIdx := readU16(oldCode, oldPC+1)
 			ref := fn.nameRefs[refIdx]
-			kind, idx, decl, err := resolveName(fn, ref.scopeID, ref.name)
+			kind, idx, decl, err := resolveName(fn, int(ref.scopeID), ref.name)
 			if err != nil {
 				return err
 			}
 			if decl != nil && decl.kind == varConst {
 				switch kind {
 				case resLocal:
-					appendU16(OpSetConstLocal, idx)
+					newCode = append(newCode, byte(OpSetConstLocal), byte(idx), byte(idx>>8))
 				case resUpvalue:
-					appendU16(OpSetConstUpvalue, idx)
+					newCode = append(newCode, byte(OpSetConstUpvalue), byte(idx), byte(idx>>8))
 				}
 				break
 			}
 			switch kind {
 			case resLocal:
 				// OpSetLocal checks TDZ directly, so no separate OpCheckTDZ is needed.
-				appendU16(OpSetLocal, idx)
+				newCode = append(newCode, byte(OpSetLocal), byte(idx), byte(idx>>8))
 			case resUpvalue:
-				appendU16(OpSetUpvalue, idx)
+				newCode = append(newCode, byte(OpSetUpvalue), byte(idx), byte(idx>>8))
 			case resGlobal:
 				cidx, err := fn.addStringConst(ref.name)
 				if err != nil {
 					return err
 				}
-				appendU16(OpSetGlobal, cidx)
+				newCode = append(newCode, byte(OpSetGlobal), byte(cidx), byte(cidx>>8))
 			}
 
 		case OpInitName:
 			refIdx := readU16(oldCode, oldPC+1)
 			ref := fn.nameRefs[refIdx]
-			decl := lookupInFuncScopes(fn, ref.scopeID, ref.name)
+			decl := lookupInFuncScopes(fn, int(ref.scopeID), ref.name)
 			if decl != nil && !decl.isGlobalVar {
-				appendU16(OpInitLocal, decl.slot)
+				v := decl.slot
+				newCode = append(newCode, byte(OpInitLocal), byte(v), byte(v>>8))
 			} else {
 				cidx, err := fn.addStringConst(ref.name)
 				if err != nil {
 					return err
 				}
-				appendU16(OpDeclareGlobal, cidx)
+				newCode = append(newCode, byte(OpDeclareGlobal), byte(cidx), byte(cidx>>8))
 			}
 
 		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending:
@@ -721,13 +783,13 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 
 		oldPC += size
 	}
-	oldToNew[len(oldCode)] = len(newCode)
+	oldToNew[len(oldCode)] = int32(len(newCode))
 
 	for _, f := range jFixups {
 		if f.oldTarget < 0 || f.oldTarget >= len(oldToNew) || oldToNew[f.oldTarget] < 0 {
 			return fmt.Errorf("%w: invalid jump target %d in %q", libcm.ErrSyntax, f.oldTarget, fn.Name)
 		}
-		newTarget := oldToNew[f.oldTarget]
+		newTarget := int(oldToNew[f.oldTarget])
 		rel := int32(newTarget - (f.newPatchPos + 4))
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(rel))
 	}
@@ -739,13 +801,13 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 			if f.oldCatchTarget >= len(oldToNew) || oldToNew[f.oldCatchTarget] < 0 {
 				return fmt.Errorf("%w: invalid try catch target %d in %q", libcm.ErrSyntax, f.oldCatchTarget, fn.Name)
 			}
-			catchRel = int32(oldToNew[f.oldCatchTarget] - instEnd)
+			catchRel = oldToNew[f.oldCatchTarget] - int32(instEnd)
 		}
 		if f.oldFinTarget >= 0 {
 			if f.oldFinTarget >= len(oldToNew) || oldToNew[f.oldFinTarget] < 0 {
 				return fmt.Errorf("%w: invalid try finally target %d in %q", libcm.ErrSyntax, f.oldFinTarget, fn.Name)
 			}
-			finRel = int32(oldToNew[f.oldFinTarget] - instEnd)
+			finRel = oldToNew[f.oldFinTarget] - int32(instEnd)
 		}
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(catchRel))
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
@@ -769,9 +831,19 @@ func rewriteFuncBytecode(fn *FuncProto) error {
 		fn.LineTable = fn.LineTable[:outIdx]
 	}
 
-	fn.Code = newCode
+	if cap(oldCode) >= len(newCode) {
+		copy(oldCode[:len(newCode)], newCode)
+		fn.Code = oldCode[:len(newCode)]
+	} else {
+		dst := make([]byte, len(newCode))
+		copy(dst, newCode)
+		fn.Code = dst
+	}
+	s.codeBuf = newCode[:0]
+	s.jFixups = jFixups[:0]
+	s.tFixups = tFixups[:0]
 	clearPhase1State(fn)
-	peepholeOptimize(fn)
+	peepholeOptimize(fn, s)
 	return nil
 }
 
@@ -782,7 +854,7 @@ func isUncapturedLocal(fn *FuncProto, slot uint16) bool {
 
 // peepholeOptimize fuses high-frequency uncaptured-local numeric & loop sequences
 // into fuel-exact superinstructions without altering observable semantics.
-func peepholeOptimize(fn *FuncProto) {
+func peepholeOptimize(fn *FuncProto, s *resolveScratch) {
 	code := fn.Code
 	if len(code) < 9 {
 		return
@@ -812,7 +884,7 @@ func peepholeOptimize(fn *FuncProto) {
 				}
 				if pc+9 <= len(code) && Opcode(code[pc+3]) == OpPushInt32 {
 					op3 := Opcode(code[pc+8])
-					if op3 == OpAdd || op3 == OpSub || op3 == OpMul || op3 == OpBitAnd || op3 == OpUShr {
+					if op3 == OpAdd || op3 == OpSub || op3 == OpMul || op3 == OpBitAnd || op3 == OpUShr || op3 == OpShr {
 						hasCandidate = true
 						break
 					}
@@ -830,6 +902,15 @@ func peepholeOptimize(fn *FuncProto) {
 					break
 				}
 			}
+		} else if op == OpSetLocal {
+			slot := readU16(code, pc+1)
+			if isUncapturedLocal(fn, slot) &&
+				pc+4 <= len(code) &&
+				Opcode(code[pc+3]) == OpPop &&
+				!(pc+7 <= len(code) && Opcode(code[pc+4]) == OpGetLocal && readU16(code, pc+5) == slot) {
+				hasCandidate = true
+				break
+			}
 		}
 		pc += sz
 	}
@@ -838,56 +919,47 @@ func peepholeOptimize(fn *FuncProto) {
 	}
 
 	// Pass 1: mark all jump and try handler target PCs so we never fuse across a label.
-	var targetBuf [256]bool
-	var isTarget []bool
-	if len(code)+1 <= len(targetBuf) {
-		isTarget = targetBuf[:len(code)+1]
-	} else {
-		isTarget = make([]bool, len(code)+1)
-	}
-	markTarget := func(t int) {
-		if t >= 0 && t < len(isTarget) {
-			isTarget[t] = true
-		}
-	}
+	isTarget := s.getIsTarget(len(code) + 1)
 	for pc := 0; pc < len(code); {
 		op := Opcode(code[pc])
 		sz := op.InstSize()
 		switch op {
 		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending:
-			markTarget(pc + sz + int(readI32(code, pc+1)))
+			if t := pc + sz + int(readI32(code, pc+1)); t >= 0 && t < len(isTarget) {
+				isTarget[t] = true
+			}
 		case OpUnwindJump:
-			markTarget(pc + sz + int(readI32(code, pc+5)))
+			if t := pc + sz + int(readI32(code, pc+5)); t >= 0 && t < len(isTarget) {
+				isTarget[t] = true
+			}
 		case OpPushTry:
 			if catchRel := readI32(code, pc+1); catchRel != 0 {
-				markTarget(pc + sz + int(catchRel))
+				if t := pc + sz + int(catchRel); t >= 0 && t < len(isTarget) {
+					isTarget[t] = true
+				}
 			}
 			if finRel := readI32(code, pc+5); finRel != 0 {
-				markTarget(pc + sz + int(finRel))
+				if t := pc + sz + int(finRel); t >= 0 && t < len(isTarget) {
+					isTarget[t] = true
+				}
 			}
 		}
 		pc += sz
 	}
 
 	// Pass 2: emit fused bytecode while recording PC mapping and jump/try fixups.
-	var oldToNewBuf [256]int
-	var oldToNew []int
-	if len(code)+1 <= len(oldToNewBuf) {
-		oldToNew = oldToNewBuf[:len(code)+1]
-	} else {
-		oldToNew = make([]int, len(code)+1)
-	}
-	for i := range oldToNew {
-		oldToNew[i] = -1
-	}
+	oldToNew := s.getOldToNew(len(code) + 1)
 
-	newCode := make([]byte, 0, len(code))
-	var jFixups []jumpFixup
-	var tFixups []tryFixup
+	if cap(s.codeBuf) < len(code) {
+		s.codeBuf = make([]byte, 0, len(code))
+	}
+	newCode := s.codeBuf[:0]
+	jFixups := s.jFixups[:0]
+	tFixups := s.tFixups[:0]
 	fusedAny := false
 
 	for pc := 0; pc < len(code); {
-		oldToNew[pc] = len(newCode)
+		oldToNew[pc] = int32(len(newCode))
 		op := Opcode(code[pc])
 		sz := op.InstSize()
 
@@ -905,6 +977,17 @@ func peepholeOptimize(fn *FuncProto) {
 					readU16(code, pc+7) == slot &&
 					Opcode(code[pc+9]) == OpPop &&
 					Opcode(code[pc+10]) == OpPop {
+					if pc+16 <= len(code) && !isTarget[pc+11] && Opcode(code[pc+11]) == OpJump {
+						rel := readI32(code, pc+12)
+						oldTarget := pc + 16 + int(rel)
+						newCode = append(newCode, byte(OpIncLocalInt32Jump), byte(slot), byte(slot>>8))
+						patchPos := len(newCode)
+						newCode = append(newCode, 0, 0, 0, 0)
+						jFixups = append(jFixups, jumpFixup{newPatchPos: patchPos, oldTarget: oldTarget})
+						fusedAny = true
+						pc += 16
+						continue
+					}
 					newCode = append(newCode, byte(OpIncLocalInt32), byte(slot), byte(slot>>8))
 					fusedAny = true
 					pc += 11
@@ -950,7 +1033,7 @@ func peepholeOptimize(fn *FuncProto) {
 					continue
 				}
 
-				// Pattern 4: GetLocal(s) + PushInt32(imm) + {Add, Sub, Mul, BitAnd, UShr}
+				// Pattern 4: GetLocal(s) + PushInt32(imm) + {Add, Sub, Mul, BitAnd, UShr, Shr}
 				if pc+9 <= len(code) &&
 					!isTarget[pc+3] && !isTarget[pc+8] &&
 					Opcode(code[pc+3]) == OpPushInt32 {
@@ -966,6 +1049,8 @@ func peepholeOptimize(fn *FuncProto) {
 						fusedOp = OpBitAndLocalInt32
 					case OpUShr:
 						fusedOp = OpUShrLocalInt32
+					case OpShr:
+						fusedOp = OpShrLocalInt32
 					}
 					if fusedOp != 0 {
 						newCode = append(newCode, byte(fusedOp),
@@ -976,6 +1061,18 @@ func peepholeOptimize(fn *FuncProto) {
 						continue
 					}
 				}
+			}
+		} else if op == OpSetLocal {
+			slot := readU16(code, pc+1)
+			if isUncapturedLocal(fn, slot) &&
+				pc+4 <= len(code) &&
+				!isTarget[pc+3] &&
+				Opcode(code[pc+3]) == OpPop &&
+				!(pc+7 <= len(code) && Opcode(code[pc+4]) == OpGetLocal && readU16(code, pc+5) == slot) {
+				newCode = append(newCode, byte(OpSetLocalPop), code[pc+1], code[pc+2])
+				fusedAny = true
+				pc += 4
+				continue
 			}
 		}
 
@@ -1020,12 +1117,15 @@ func peepholeOptimize(fn *FuncProto) {
 		pc += sz
 	}
 	if !fusedAny {
+		s.codeBuf = newCode[:0]
+		s.jFixups = jFixups[:0]
+		s.tFixups = tFixups[:0]
 		return
 	}
-	oldToNew[len(code)] = len(newCode)
+	oldToNew[len(code)] = int32(len(newCode))
 
 	for _, f := range jFixups {
-		newTarget := oldToNew[f.oldTarget]
+		newTarget := int(oldToNew[f.oldTarget])
 		rel := int32(newTarget - (f.newPatchPos + 4))
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(rel))
 	}
@@ -1033,10 +1133,10 @@ func peepholeOptimize(fn *FuncProto) {
 		instEnd := f.newPatchPos + 8
 		var catchRel, finRel int32
 		if f.oldCatchTarget >= 0 {
-			catchRel = int32(oldToNew[f.oldCatchTarget] - instEnd)
+			catchRel = oldToNew[f.oldCatchTarget] - int32(instEnd)
 		}
 		if f.oldFinTarget >= 0 {
-			finRel = int32(oldToNew[f.oldFinTarget] - instEnd)
+			finRel = oldToNew[f.oldFinTarget] - int32(instEnd)
 		}
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(catchRel))
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
@@ -1059,5 +1159,9 @@ func peepholeOptimize(fn *FuncProto) {
 		fn.LineTable = fn.LineTable[:outIdx]
 	}
 
-	fn.Code = newCode
+	copy(code[:len(newCode)], newCode)
+	fn.Code = code[:len(newCode)]
+	s.codeBuf = newCode[:0]
+	s.jFixups = jFixups[:0]
+	s.tFixups = tFixups[:0]
 }

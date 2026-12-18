@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -35,6 +37,14 @@ func (vm *VM) initJSONStdlib() error {
 		if len(args) > 1 {
 			reviver = args[1]
 		}
+		hasReviver := vm.isCallable(reviver)
+		if rawArg.IsString() && !hasReviver {
+			rb := vm.arena.StringBytes(rawArg.RefOffset())
+			if err := vm.chargeFuel(1 + uint64(len(rb))/16); err != nil {
+				return value.Undefined(), err
+			}
+			return vm.parseJSONArenaStringBytes(rb)
+		}
 		pv := len(vm.pinVals)
 		vm.pinVals = append(vm.pinVals, reviver)
 		raw, err := vm.toStringVal(rawArg)
@@ -46,43 +56,10 @@ func (vm *VM) initJSONStdlib() error {
 		if err := vm.chargeFuel(1 + uint64(len(raw))/16); err != nil {
 			return value.Undefined(), err
 		}
-		pv = len(vm.pinVals)
-		vm.pinVals = append(vm.pinVals, reviver)
-		var unfiltered value.Value
-		var srcTree *jsonSourceNode
-		hasReviver := vm.isCallable(reviver)
-		if hasReviver {
-			unfiltered, srcTree, err = vm.parseJSONStringWithSource(raw)
-		} else {
-			unfiltered, err = vm.parseJSONString(raw)
-		}
-		reviver = vm.pinVals[pv]
-		if err != nil {
-			vm.pinVals = vm.pinVals[:pv]
-			return value.Undefined(), err
-		}
 		if !hasReviver {
-			vm.pinVals = vm.pinVals[:pv]
-			return unfiltered, nil
+			return vm.parseJSONString(raw)
 		}
-		defer func() {
-			vm.pinVals = vm.pinVals[:pv]
-		}()
-		uUnf := vm.pinVal(&unfiltered)
-		defer uUnf()
-		uRev := vm.pinVal(&reviver)
-		defer uRev()
-		rootOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		rootVal := value.ObjectRef(rootOff)
-		uRoot := vm.pinVal(&rootVal)
-		defer uRoot()
-		if _, err := vm.createDataProperty(rootVal, vm.atoms.empty, unfiltered, true); err != nil {
-			return value.Undefined(), err
-		}
-		return vm.internalizeJSONProperty(rootVal, vm.atoms.empty, reviver, srcTree, 0)
+		return vm.parseJSONWithReviver(raw, reviver)
 	}); err != nil {
 		return err
 	}
@@ -143,17 +120,22 @@ func (vm *VM) initJSONStdlib() error {
 		}
 		val = vm.pinVals[valPin]
 
-		toJSONAtom, err := vm.internString("toJSON")
-		if err != nil {
-			return value.Undefined(), err
-		}
-		toJSONPin := len(vm.pinOffs)
-		vm.pinOffs = append(vm.pinOffs, toJSONAtom)
-
+		toJSONPin := -1
 		primValPin := -1
-		if pAtom, ok := vm.arena.FindInternedString(slotPrimitiveVal); ok {
-			primValPin = len(vm.pinOffs)
-			vm.pinOffs = append(vm.pinOffs, pAtom)
+		if val.IsObject() || val.IsBigInt() {
+			toJSONAtom, err := vm.internString("toJSON")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			toJSONPin = len(vm.pinOffs)
+			vm.pinOffs = append(vm.pinOffs, toJSONAtom)
+
+			if pAtom, ok := vm.arena.FindInternedString(slotPrimitiveVal); ok {
+				primValPin = len(vm.pinOffs)
+				vm.pinOffs = append(vm.pinOffs, pAtom)
+			} else {
+				primValPin = -2
+			}
 		}
 
 		replPin := -1
@@ -190,31 +172,29 @@ func (vm *VM) initJSONStdlib() error {
 			val = vm.pinVals[valPin]
 		}
 
-		st := stringifyState{
-			vm:         vm,
-			allowCount: len(allowKeys),
-			allowBase:  allowBase,
-			hasAllow:   hasAllowList,
-			replPin:    replPin,
-			hasReplFn:  hasReplFn,
-			indent:     indent,
-			toJSONPin:  toJSONPin,
-			primValPin: primValPin,
-			maxOut:     vm.cfg.MaxOutputBytes,
-		}
-		if val.IsObject() {
-			st.sb.Grow(128)
-		}
-		st.activePins = st.activeBuf[:0]
+		st := getStringifyState()
+		st.vm = vm
+		st.allowCount = len(allowKeys)
+		st.allowBase = allowBase
+		st.hasAllow = hasAllowList
+		st.replPin = replPin
+		st.hasReplFn = hasReplFn
+		st.indent = indent
+		st.toJSONPin = toJSONPin
+		st.primValPin = primValPin
+		st.maxOut = vm.cfg.MaxOutputBytes
 
 		ok, err := st.stringifyNode(val, -1, vm.atoms.empty, holder, 0)
 		if err != nil {
+			putStringifyState(st)
 			return value.Undefined(), err
 		}
 		if !ok {
+			putStringifyState(st)
 			return value.Undefined(), nil
 		}
-		off, err := vm.allocString(st.sb.String())
+		off, err := vm.AllocStringBytes(st.buf)
+		putStringifyState(st)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -419,7 +399,7 @@ func (vm *VM) collectReplacerAllowList(replacer value.Value) ([]string, error) {
 
 type stringifyState struct {
 	vm         *VM
-	sb         strings.Builder
+	buf        []byte
 	allowCount int
 	allowBase  int
 	hasAllow   bool
@@ -430,11 +410,42 @@ type stringifyState struct {
 	primValPin int
 	maxOut     int
 	activePins []int
-	activeBuf  [16]int
+}
+
+var stringifyStatePool = sync.Pool{
+	New: func() any {
+		return &stringifyState{
+			buf:        make([]byte, 0, 512),
+			activePins: make([]int, 0, 16),
+		}
+	},
+}
+
+func getStringifyState() *stringifyState {
+	st := stringifyStatePool.Get().(*stringifyState)
+	st.buf = st.buf[:0]
+	st.activePins = st.activePins[:0]
+	return st
+}
+
+func putStringifyState(st *stringifyState) {
+	st.vm = nil
+	st.indent = ""
+	if cap(st.buf) > 64*1024 {
+		st.buf = make([]byte, 0, 512)
+	} else {
+		st.buf = st.buf[:0]
+	}
+	if cap(st.activePins) > 256 {
+		st.activePins = make([]int, 0, 16)
+	} else {
+		st.activePins = st.activePins[:0]
+	}
+	stringifyStatePool.Put(st)
 }
 
 func (st *stringifyState) checkMaxOut() error {
-	if st.maxOut > 0 && st.sb.Len() > st.maxOut {
+	if st.maxOut > 0 && len(st.buf) > st.maxOut {
 		return st.vm.throwNewError("RangeError", fmt.Sprintf("JSON.stringify output exceeds MaxOutputBytes (%d)", st.maxOut))
 	}
 	return nil
@@ -462,6 +473,27 @@ func (st *stringifyState) stringifyNode(val value.Value, keyIdx int64, keyAtom u
 	return true, st.writePrepared(prepared, depth)
 }
 
+func (st *stringifyState) ensureKeyVal(keyPin *int, keyIdx int64) (value.Value, error) {
+	vm := st.vm
+	if *keyPin >= 0 {
+		return value.StringRef(vm.pinOffs[*keyPin]), nil
+	}
+	var kOff uint32
+	var err error
+	if keyIdx >= 0 {
+		var idxBuf [24]byte
+		kOff, err = vm.allocString(string(strconv.AppendInt(idxBuf[:0], keyIdx, 10)))
+	} else {
+		kOff = vm.atoms.empty
+	}
+	if err != nil {
+		return value.Undefined(), err
+	}
+	*keyPin = len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, kOff)
+	return value.StringRef(kOff), nil
+}
+
 func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom uint32, holder value.Value) (value.Value, bool, error) {
 	vm := st.vm
 	pv := len(vm.pinVals)
@@ -474,49 +506,41 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 		keyPin = po
 		vm.pinOffs = append(vm.pinOffs, keyAtom)
 	}
-	defer func() {
-		vm.pinVals = vm.pinVals[:pv]
-		vm.pinOffs = vm.pinOffs[:po]
-	}()
-
-	getKeyVal := func() (value.Value, error) {
-		if keyPin >= 0 {
-			return value.StringRef(vm.pinOffs[keyPin]), nil
-		}
-		var kOff uint32
-		var err error
-		if keyIdx >= 0 {
-			var idxBuf [24]byte
-			kOff, err = vm.allocString(string(strconv.AppendInt(idxBuf[:0], keyIdx, 10)))
-		} else {
-			kOff = vm.atoms.empty
-		}
-		if err != nil {
-			return value.Undefined(), err
-		}
-		keyPin = len(vm.pinOffs)
-		vm.pinOffs = append(vm.pinOffs, kOff)
-		return value.StringRef(kOff), nil
-	}
 
 	if val.IsObject() || val.IsBigInt() {
+		if st.toJSONPin < 0 {
+			toJSONAtom, err := vm.internString("toJSON")
+			if err != nil {
+				vm.pinVals = vm.pinVals[:pv]
+				vm.pinOffs = vm.pinOffs[:po]
+				return value.Undefined(), false, err
+			}
+			st.toJSONPin = len(vm.pinOffs)
+			vm.pinOffs = append(vm.pinOffs, toJSONAtom)
+		}
 		toJSONAtom := vm.pinOffs[st.toJSONPin]
 		toJSONFn, err := vm.getPropertyAtom(val, toJSONAtom)
 		if err != nil {
+			vm.pinVals = vm.pinVals[:pv]
+			vm.pinOffs = vm.pinOffs[:po]
 			return value.Undefined(), false, err
 		}
 		val = vm.pinVals[valPin]
 		if vm.isCallable(toJSONFn) {
 			fnPin := len(vm.pinVals)
 			vm.pinVals = append(vm.pinVals, toJSONFn)
-			keyVal, err := getKeyVal()
+			keyVal, err := st.ensureKeyVal(&keyPin, keyIdx)
 			toJSONFn = vm.pinVals[fnPin]
 			val = vm.pinVals[valPin]
 			if err != nil {
+				vm.pinVals = vm.pinVals[:pv]
+				vm.pinOffs = vm.pinOffs[:po]
 				return value.Undefined(), false, err
 			}
 			val, err = vm.callValue(toJSONFn, val, []value.Value{keyVal})
 			if err != nil {
+				vm.pinVals = vm.pinVals[:pv]
+				vm.pinOffs = vm.pinOffs[:po]
 				return value.Undefined(), false, err
 			}
 			vm.pinVals[valPin] = val
@@ -524,8 +548,10 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 	}
 
 	if st.hasReplFn {
-		keyVal, err := getKeyVal()
+		keyVal, err := st.ensureKeyVal(&keyPin, keyIdx)
 		if err != nil {
+			vm.pinVals = vm.pinVals[:pv]
+			vm.pinOffs = vm.pinOffs[:po]
 			return value.Undefined(), false, err
 		}
 		val = vm.pinVals[valPin]
@@ -533,11 +559,23 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 		replFn := vm.pinVals[st.replPin]
 		val, err = vm.callValue(replFn, holder, []value.Value{keyVal, val})
 		if err != nil {
+			vm.pinVals = vm.pinVals[:pv]
+			vm.pinOffs = vm.pinOffs[:po]
 			return value.Undefined(), false, err
 		}
 		vm.pinVals[valPin] = val
 	}
 
+	if val.IsObject() && vm.arena.CellKindOf(val.RefOffset()) == arena.KindObject {
+		if st.primValPin == -1 {
+			if pAtom, ok := vm.arena.FindInternedString(slotPrimitiveVal); ok {
+				st.primValPin = len(vm.pinOffs)
+				vm.pinOffs = append(vm.pinOffs, pAtom)
+			} else {
+				st.primValPin = -2
+			}
+		}
+	}
 	if val.IsObject() && vm.arena.CellKindOf(val.RefOffset()) == arena.KindObject && st.primValPin >= 0 {
 		primAtom := vm.pinOffs[st.primValPin]
 		if prim, ok := vm.arena.ObjectGet(val.RefOffset(), primAtom); ok {
@@ -545,27 +583,37 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 			case prim.IsNumber():
 				nf, err := vm.toNumberVal(val)
 				if err != nil {
+					vm.pinVals = vm.pinVals[:pv]
+					vm.pinOffs = vm.pinOffs[:po]
 					return value.Undefined(), false, err
 				}
 				val = value.Number(nf)
 			case prim.IsString():
 				s, err := vm.toStringVal(val)
 				if err != nil {
+					vm.pinVals = vm.pinVals[:pv]
+					vm.pinOffs = vm.pinOffs[:po]
 					return value.Undefined(), false, err
 				}
 				sOff, err := vm.allocString(s)
 				if err != nil {
+					vm.pinVals = vm.pinVals[:pv]
+					vm.pinOffs = vm.pinOffs[:po]
 					return value.Undefined(), false, err
 				}
 				val = value.StringRef(sOff)
 			case prim.IsBool():
 				val = prim
 			case prim.IsBigInt():
+				vm.pinVals = vm.pinVals[:pv]
+				vm.pinOffs = vm.pinOffs[:po]
 				return value.Undefined(), false, vm.throwNewError("TypeError", "Do not know how to serialize a BigInt")
 			}
 		}
 	}
 
+	vm.pinVals = vm.pinVals[:pv]
+	vm.pinOffs = vm.pinOffs[:po]
 	if val.IsUndefined() || val.IsHole() || val.IsTDZ() || val.IsSymbol() {
 		return value.Undefined(), false, nil
 	}
@@ -595,32 +643,36 @@ func (st *stringifyState) writePrepared(val value.Value, depth int) error {
 		}
 	}
 	st.activePins = append(st.activePins, objPin)
-	defer func() {
-		st.activePins = st.activePins[:len(st.activePins)-1]
-		vm.pinOffs = vm.pinOffs[:objPin]
-	}()
 
 	k := vm.arena.CellKindOf(off)
-	if k == arena.KindObject {
+	var err error
+	if k == arena.KindObject && vm.arena.CellFlagsOf(off) != 0 {
 		if rawVal, ok := vm.objectGetName(off, slotRawJSON); ok && rawVal.IsString() {
-			st.sb.WriteString(vm.arena.ReadString(rawVal.RefOffset()))
-			return st.checkMaxOut()
+			st.buf = append(st.buf, vm.arena.StringBytes(rawVal.RefOffset())...)
+			err = st.checkMaxOut()
+			st.activePins = st.activePins[:len(st.activePins)-1]
+			vm.pinOffs = vm.pinOffs[:objPin]
+			return err
 		}
 	}
 	if k == arena.KindArray {
-		return st.writeArray(objPin, depth)
-	}
-	if k == arena.KindProxy {
-		isArr, err := vm.isArrayValue(value.ObjectRef(off))
-		if err != nil {
-			return err
+		err = st.writeArray(objPin, depth)
+	} else if k == arena.KindProxy {
+		var isArr bool
+		isArr, err = vm.isArrayValue(value.ObjectRef(off))
+		if err == nil {
+			if isArr {
+				err = st.writeProxyArray(objPin, depth)
+			} else {
+				err = st.writeProxyObject(objPin, depth)
+			}
 		}
-		if isArr {
-			return st.writeProxyArray(objPin, depth)
-		}
-		return st.writeProxyObject(objPin, depth)
+	} else {
+		err = st.writeObject(objPin, depth)
 	}
-	return st.writeObject(objPin, depth)
+	st.activePins = st.activePins[:len(st.activePins)-1]
+	vm.pinOffs = vm.pinOffs[:objPin]
+	return err
 }
 
 func (st *stringifyState) writeArray(arrPin int, depth int) error {
@@ -628,17 +680,17 @@ func (st *stringifyState) writeArray(arrPin int, depth int) error {
 	off := vm.pinOffs[arrPin]
 	n := vm.arena.ArrayLen(off)
 	if n == 0 {
-		st.sb.WriteString("[]")
+		st.buf = append(st.buf, '[', ']')
 		return st.checkMaxOut()
 	}
-	st.sb.WriteByte('[')
+	st.buf = append(st.buf, '[')
 	for i := uint32(0); i < n; i++ {
 		if i > 0 {
-			st.sb.WriteByte(',')
+			st.buf = append(st.buf, ',')
 		}
 		if st.indent != "" {
-			st.sb.WriteByte('\n')
-			writeIndent(&st.sb, st.indent, depth+1)
+			st.buf = append(st.buf, '\n')
+			st.buf = appendIndent(st.buf, st.indent, depth+1)
 		}
 		off = vm.pinOffs[arrPin]
 		var el value.Value
@@ -659,17 +711,17 @@ func (st *stringifyState) writeArray(arrPin int, depth int) error {
 			return err
 		}
 		if !ok {
-			st.sb.WriteString("null")
+			st.buf = append(st.buf, "null"...)
 			if err := st.checkMaxOut(); err != nil {
 				return err
 			}
 		}
 	}
 	if st.indent != "" {
-		st.sb.WriteByte('\n')
-		writeIndent(&st.sb, st.indent, depth)
+		st.buf = append(st.buf, '\n')
+		st.buf = appendIndent(st.buf, st.indent, depth)
 	}
-	st.sb.WriteByte(']')
+	st.buf = append(st.buf, ']')
 	return st.checkMaxOut()
 }
 
@@ -685,17 +737,17 @@ func (st *stringifyState) writeProxyArray(arrPin int, depth int) error {
 		return err
 	}
 	if arrLen == 0 {
-		st.sb.WriteString("[]")
+		st.buf = append(st.buf, '[', ']')
 		return st.checkMaxOut()
 	}
-	st.sb.WriteByte('[')
+	st.buf = append(st.buf, '[')
 	for i := int64(0); i < arrLen; i++ {
 		if i > 0 {
-			st.sb.WriteByte(',')
+			st.buf = append(st.buf, ',')
 		}
 		if st.indent != "" {
-			st.sb.WriteByte('\n')
-			writeIndent(&st.sb, st.indent, depth+1)
+			st.buf = append(st.buf, '\n')
+			st.buf = appendIndent(st.buf, st.indent, depth+1)
 		}
 		off = vm.pinOffs[arrPin]
 		el, err := vm.getElem(value.ObjectRef(off), value.NumberOrInt32(float64(i)))
@@ -708,112 +760,299 @@ func (st *stringifyState) writeProxyArray(arrPin int, depth int) error {
 			return err
 		}
 		if !ok {
-			st.sb.WriteString("null")
+			st.buf = append(st.buf, "null"...)
 			if err := st.checkMaxOut(); err != nil {
 				return err
 			}
 		}
 	}
 	if st.indent != "" {
-		st.sb.WriteByte('\n')
-		writeIndent(&st.sb, st.indent, depth)
+		st.buf = append(st.buf, '\n')
+		st.buf = appendIndent(st.buf, st.indent, depth)
 	}
-	st.sb.WriteByte(']')
+	st.buf = append(st.buf, ']')
 	return st.checkMaxOut()
+}
+
+type jsonIdxEntry struct {
+	idx   uint32
+	entry arena.PropEntry
 }
 
 func (st *stringifyState) writeObject(objPin int, depth int) error {
 	vm := st.vm
 	off := vm.pinOffs[objPin]
 
-	var keysBase int
-	var keyCount int
-	if st.hasAllow {
-		keysBase = st.allowBase
-		keyCount = st.allowCount
-	} else {
-		rawKeys := vm.arena.ObjectKeysEnumerable(off)
-		if len(rawKeys) == 0 {
-			st.sb.WriteString("{}")
+	if !st.hasAllow {
+		var stackEntries [32]arena.PropEntry
+		entries := vm.arena.AppendObjectStringEntries(off, stackEntries[:0], true, true)
+		if len(entries) == 0 {
+			st.buf = append(st.buf, '{', '}')
 			return st.checkMaxOut()
 		}
-		type idxKey struct {
-			idx  uint32
-			atom uint32
+		if len(entries) <= 32 {
+			for i := 1; i < len(entries); i++ {
+				cur := entries[i]
+				j := i - 1
+				for j >= 0 && entries[j].Order > cur.Order {
+					entries[j+1] = entries[j]
+					j--
+				}
+				entries[j+1] = cur
+			}
+		} else {
+			slices.SortFunc(entries, func(a, b arena.PropEntry) int {
+				if a.Order < b.Order {
+					return -1
+				}
+				if a.Order > b.Order {
+					return 1
+				}
+				return 0
+			})
 		}
-		var idxKeys []idxKey
-		var strKeys []uint32
-		for _, ka := range rawKeys {
-			if vm.isInternalKeyAtom(ka) {
+
+		hasIdx := false
+		hasComplex := st.hasReplFn
+		for i := range entries {
+			if b, ok := vm.arena.StringFirstByte(entries[i].KeyOff); ok && b >= '0' && b <= '9' {
+				if _, isIdx := vm.arena.StringParseArrayIndex(entries[i].KeyOff); isIdx {
+					hasIdx = true
+				}
+			}
+			if (entries[i].Flags&arena.PropFlagAccessor) != 0 || entries[i].Val.IsObject() || entries[i].Val.IsBigInt() {
+				hasComplex = true
+			}
+		}
+
+		// Fast path: no array-index keys, no replacer function, no accessors/nested objects/BigInts.
+		// Nothing in this loop mutates the arena or triggers GC, so entries remain valid without pinning.
+		if !hasIdx && !hasComplex {
+			st.buf = append(st.buf, '{')
+			written := 0
+			for i := range entries {
+				if depth+1 > vm.cfg.MaxJSONDepth {
+					return vm.throwNewError("RangeError", "JSON.stringify maximum depth exceeded")
+				}
+				if err := vm.chargeFuel(1); err != nil {
+					return err
+				}
+				v := entries[i].Val
+				if v.IsUndefined() || v.IsHole() || v.IsTDZ() || v.IsSymbol() {
+					continue
+				}
+				if written > 0 {
+					st.buf = append(st.buf, ',')
+				}
+				if st.indent != "" {
+					st.buf = append(st.buf, '\n')
+					st.buf = appendIndent(st.buf, st.indent, depth+1)
+				}
+				st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(entries[i].KeyOff))
+				if st.indent != "" {
+					st.buf = append(st.buf, ':', ' ')
+				} else {
+					st.buf = append(st.buf, ':')
+				}
+				st.writePrimitive(v)
+				if err := st.checkMaxOut(); err != nil {
+					return err
+				}
+				written++
+			}
+			if written > 0 && st.indent != "" {
+				st.buf = append(st.buf, '\n')
+				st.buf = appendIndent(st.buf, st.indent, depth)
+			}
+			st.buf = append(st.buf, '}')
+			return st.checkMaxOut()
+		}
+
+		keysBase := len(vm.pinOffs)
+		keyCount := len(entries)
+		if !hasIdx {
+			for i := range entries {
+				vm.pinOffs = append(vm.pinOffs, entries[i].KeyOff)
+			}
+		} else {
+			var stackIdx [16]jsonIdxEntry
+			idxKeys := stackIdx[:0]
+			strCount := 0
+			for i := range entries {
+				if b, ok := vm.arena.StringFirstByte(entries[i].KeyOff); ok && b >= '0' && b <= '9' {
+					if idx, ok := vm.arena.StringParseArrayIndex(entries[i].KeyOff); ok {
+						idxKeys = append(idxKeys, jsonIdxEntry{idx: idx, entry: entries[i]})
+						continue
+					}
+				}
+				entries[strCount] = entries[i]
+				strCount++
+			}
+			if len(idxKeys) <= 16 {
+				for i := 1; i < len(idxKeys); i++ {
+					cur := idxKeys[i]
+					j := i - 1
+					for j >= 0 && idxKeys[j].idx > cur.idx {
+						idxKeys[j+1] = idxKeys[j]
+						j--
+					}
+					idxKeys[j+1] = cur
+				}
+			} else {
+				slices.SortFunc(idxKeys, func(a, b jsonIdxEntry) int {
+					if a.idx < b.idx {
+						return -1
+					}
+					if a.idx > b.idx {
+						return 1
+					}
+					return 0
+				})
+			}
+			idxN := len(idxKeys)
+			for i := range idxKeys {
+				vm.pinOffs = append(vm.pinOffs, idxKeys[i].entry.KeyOff)
+			}
+			for i := 0; i < strCount; i++ {
+				vm.pinOffs = append(vm.pinOffs, entries[i].KeyOff)
+			}
+			// Keep entries aligned with vm.pinOffs[keysBase:] only when idxKeys fits cleanly,
+			// otherwise fall back to ObjectGetEntry by marking mutated.
+			_ = idxN
+		}
+
+		gcStart := vm.arena.GCCount()
+		mutated := hasIdx || st.hasReplFn
+
+		st.buf = append(st.buf, '{')
+		written := 0
+		for i := 0; i < keyCount; i++ {
+			ka := vm.pinOffs[keysBase+i]
+			if depth+1 > vm.cfg.MaxJSONDepth {
+				vm.pinOffs = vm.pinOffs[:keysBase]
+				return vm.throwNewError("RangeError", "JSON.stringify maximum depth exceeded")
+			}
+			if err := vm.chargeFuel(1); err != nil {
+				vm.pinOffs = vm.pinOffs[:keysBase]
+				return err
+			}
+			off = vm.pinOffs[objPin]
+			var v value.Value
+			var err error
+			if !mutated && vm.arena.GCCount() == gcStart {
+				e := entries[i]
+				v = e.Val
+				if (e.Flags & arena.PropFlagAccessor) != 0 {
+					mutated = true
+					v, err = vm.resolvePropEntry(value.ObjectRef(off), v, e.Flags)
+					if err != nil {
+						vm.pinOffs = vm.pinOffs[:keysBase]
+						return err
+					}
+				}
+			} else {
+				var pFl uint32
+				var ok bool
+				v, pFl, ok = vm.arena.ObjectGetEntry(off, ka)
+				if !ok {
+					v, err = vm.getPropertyAtom(value.ObjectRef(off), ka)
+					if err != nil {
+						vm.pinOffs = vm.pinOffs[:keysBase]
+						return err
+					}
+				} else if (pFl & arena.PropFlagAccessor) != 0 {
+					mutated = true
+					v, err = vm.resolvePropEntry(value.ObjectRef(off), v, pFl)
+					if err != nil {
+						vm.pinOffs = vm.pinOffs[:keysBase]
+						return err
+					}
+				}
+			}
+			off = vm.pinOffs[objPin]
+			ka = vm.pinOffs[keysBase+i]
+
+			if !st.hasReplFn && !v.IsObject() && !v.IsBigInt() {
+				if v.IsUndefined() || v.IsHole() || v.IsTDZ() || v.IsSymbol() {
+					continue
+				}
+				if written > 0 {
+					st.buf = append(st.buf, ',')
+				}
+				if st.indent != "" {
+					st.buf = append(st.buf, '\n')
+					st.buf = appendIndent(st.buf, st.indent, depth+1)
+				}
+				st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
+				if st.indent != "" {
+					st.buf = append(st.buf, ':', ' ')
+				} else {
+					st.buf = append(st.buf, ':')
+				}
+				st.writePrimitive(v)
+				if err := st.checkMaxOut(); err != nil {
+					vm.pinOffs = vm.pinOffs[:keysBase]
+					return err
+				}
+				written++
 				continue
 			}
-			if idx, ok := vm.arena.StringParseArrayIndex(ka); ok {
-				idxKeys = append(idxKeys, idxKey{idx: idx, atom: ka})
-			} else {
-				strKeys = append(strKeys, ka)
+
+			// Nested object/array or replacer: prepareValue/writePrepared may run JS (toJSON, Proxy traps, etc.).
+			mutated = true
+			prepared, keep, err := st.prepareValue(v, -1, ka, value.ObjectRef(off))
+			if err != nil {
+				vm.pinOffs = vm.pinOffs[:keysBase]
+				return err
 			}
+			if !keep {
+				continue
+			}
+			ka = vm.pinOffs[keysBase+i]
+			if written > 0 {
+				st.buf = append(st.buf, ',')
+			}
+			if st.indent != "" {
+				st.buf = append(st.buf, '\n')
+				st.buf = appendIndent(st.buf, st.indent, depth+1)
+			}
+			st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
+			if st.indent != "" {
+				st.buf = append(st.buf, ':', ' ')
+			} else {
+				st.buf = append(st.buf, ':')
+			}
+			if err := st.writePrepared(prepared, depth+1); err != nil {
+				vm.pinOffs = vm.pinOffs[:keysBase]
+				return err
+			}
+			written++
 		}
-		if len(idxKeys) > 1 {
-			sort.Slice(idxKeys, func(i, j int) bool { return idxKeys[i].idx < idxKeys[j].idx })
+		vm.pinOffs = vm.pinOffs[:keysBase]
+		if written > 0 && st.indent != "" {
+			st.buf = append(st.buf, '\n')
+			st.buf = appendIndent(st.buf, st.indent, depth)
 		}
-		keysBase = len(vm.pinOffs)
-		for _, ik := range idxKeys {
-			vm.pinOffs = append(vm.pinOffs, ik.atom)
-		}
-		vm.pinOffs = append(vm.pinOffs, strKeys...)
-		keyCount = len(idxKeys) + len(strKeys)
-		if keyCount == 0 {
-			st.sb.WriteString("{}")
-			return st.checkMaxOut()
-		}
-	}
-	popKeys := func() {
-		if !st.hasAllow {
-			vm.pinOffs = vm.pinOffs[:keysBase]
-		}
+		st.buf = append(st.buf, '}')
+		return st.checkMaxOut()
 	}
 
-	st.sb.WriteByte('{')
+	keysBase := st.allowBase
+	keyCount := st.allowCount
+	st.buf = append(st.buf, '{')
 	written := 0
 	for i := 0; i < keyCount; i++ {
 		ka := vm.pinOffs[keysBase+i]
-		if !st.hasAllow && vm.isInternalKeyAtom(ka) {
-			continue
-		}
 		if depth+1 > vm.cfg.MaxJSONDepth {
-			popKeys()
 			return vm.throwNewError("RangeError", "JSON.stringify maximum depth exceeded")
 		}
 		if err := vm.chargeFuel(1); err != nil {
-			popKeys()
 			return err
 		}
 		off = vm.pinOffs[objPin]
-		var v value.Value
-		var err error
-		if !st.hasAllow {
-			var pFl uint32
-			var ok bool
-			v, pFl, ok = vm.arena.ObjectGetEntry(off, ka)
-			if !ok {
-				v, err = vm.getPropertyAtom(value.ObjectRef(off), ka)
-				if err != nil {
-					popKeys()
-					return err
-				}
-			} else if (pFl & arena.PropFlagAccessor) != 0 {
-				v, err = vm.resolvePropEntry(value.ObjectRef(off), v, pFl)
-				if err != nil {
-					popKeys()
-					return err
-				}
-			}
-		} else {
-			v, err = vm.getPropertyAtom(value.ObjectRef(off), ka)
-			if err != nil {
-				popKeys()
-				return err
-			}
+		v, err := vm.getPropertyAtom(value.ObjectRef(off), ka)
+		if err != nil {
+			return err
 		}
 		off = vm.pinOffs[objPin]
 		ka = vm.pinOffs[keysBase+i]
@@ -823,21 +1062,20 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 				continue
 			}
 			if written > 0 {
-				st.sb.WriteByte(',')
+				st.buf = append(st.buf, ',')
 			}
 			if st.indent != "" {
-				st.sb.WriteByte('\n')
-				writeIndent(&st.sb, st.indent, depth+1)
+				st.buf = append(st.buf, '\n')
+				st.buf = appendIndent(st.buf, st.indent, depth+1)
 			}
-			writeJSONString(&st.sb, vm.arena.ReadString(ka))
+			st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
 			if st.indent != "" {
-				st.sb.WriteString(": ")
+				st.buf = append(st.buf, ':', ' ')
 			} else {
-				st.sb.WriteByte(':')
+				st.buf = append(st.buf, ':')
 			}
 			st.writePrimitive(v)
 			if err := st.checkMaxOut(); err != nil {
-				popKeys()
 				return err
 			}
 			written++
@@ -846,7 +1084,6 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 
 		prepared, keep, err := st.prepareValue(v, -1, ka, value.ObjectRef(off))
 		if err != nil {
-			popKeys()
 			return err
 		}
 		if !keep {
@@ -854,30 +1091,28 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 		}
 		ka = vm.pinOffs[keysBase+i]
 		if written > 0 {
-			st.sb.WriteByte(',')
+			st.buf = append(st.buf, ',')
 		}
 		if st.indent != "" {
-			st.sb.WriteByte('\n')
-			writeIndent(&st.sb, st.indent, depth+1)
+			st.buf = append(st.buf, '\n')
+			st.buf = appendIndent(st.buf, st.indent, depth+1)
 		}
-		writeJSONString(&st.sb, vm.arena.ReadString(ka))
+		st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
 		if st.indent != "" {
-			st.sb.WriteString(": ")
+			st.buf = append(st.buf, ':', ' ')
 		} else {
-			st.sb.WriteByte(':')
+			st.buf = append(st.buf, ':')
 		}
 		if err := st.writePrepared(prepared, depth+1); err != nil {
-			popKeys()
 			return err
 		}
 		written++
 	}
-	popKeys()
 	if written > 0 && st.indent != "" {
-		st.sb.WriteByte('\n')
-		writeIndent(&st.sb, st.indent, depth)
+		st.buf = append(st.buf, '\n')
+		st.buf = appendIndent(st.buf, st.indent, depth)
 	}
-	st.sb.WriteByte('}')
+	st.buf = append(st.buf, '}')
 	return st.checkMaxOut()
 }
 
@@ -898,7 +1133,7 @@ func (st *stringifyState) writeProxyObject(objPin int, depth int) error {
 		keysOff := keysArrVal.RefOffset()
 		n := int(vm.arena.ArrayLen(keysOff))
 		if n == 0 {
-			st.sb.WriteString("{}")
+			st.buf = append(st.buf, '{', '}')
 			return st.checkMaxOut()
 		}
 		keysBase = len(vm.pinOffs)
@@ -920,7 +1155,7 @@ func (st *stringifyState) writeProxyObject(objPin int, depth int) error {
 		defer func() { vm.pinOffs = vm.pinOffs[:keysBase] }()
 	}
 
-	st.sb.WriteByte('{')
+	st.buf = append(st.buf, '{')
 	written := 0
 	for i := 0; i < keyCount; i++ {
 		if depth+1 > vm.cfg.MaxJSONDepth {
@@ -946,17 +1181,17 @@ func (st *stringifyState) writeProxyObject(objPin int, depth int) error {
 		}
 		ka = vm.pinOffs[keysBase+i]
 		if written > 0 {
-			st.sb.WriteByte(',')
+			st.buf = append(st.buf, ',')
 		}
 		if st.indent != "" {
-			st.sb.WriteByte('\n')
-			writeIndent(&st.sb, st.indent, depth+1)
+			st.buf = append(st.buf, '\n')
+			st.buf = appendIndent(st.buf, st.indent, depth+1)
 		}
-		writeJSONString(&st.sb, vm.arena.ReadString(ka))
+		st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
 		if st.indent != "" {
-			st.sb.WriteString(": ")
+			st.buf = append(st.buf, ':', ' ')
 		} else {
-			st.sb.WriteByte(':')
+			st.buf = append(st.buf, ':')
 		}
 		if err := st.writePrepared(prepared, depth+1); err != nil {
 			return err
@@ -964,89 +1199,81 @@ func (st *stringifyState) writeProxyObject(objPin int, depth int) error {
 		written++
 	}
 	if written > 0 && st.indent != "" {
-		st.sb.WriteByte('\n')
-		writeIndent(&st.sb, st.indent, depth)
+		st.buf = append(st.buf, '\n')
+		st.buf = appendIndent(st.buf, st.indent, depth)
 	}
-	st.sb.WriteByte('}')
+	st.buf = append(st.buf, '}')
 	return st.checkMaxOut()
 }
 
 func (st *stringifyState) writePrimitive(v value.Value) {
 	if v.IsNull() {
-		st.sb.WriteString("null")
+		st.buf = append(st.buf, "null"...)
 		return
 	}
 	if v.IsBool() {
 		if v.AsBool() {
-			st.sb.WriteString("true")
+			st.buf = append(st.buf, "true"...)
 		} else {
-			st.sb.WriteString("false")
+			st.buf = append(st.buf, "false"...)
 		}
 		return
 	}
 	if v.IsNumber() {
-		writeJSONNumber(&st.sb, v)
+		st.buf = appendJSONNumber(st.buf, v)
 		return
 	}
 	if v.IsString() {
-		writeJSONString(&st.sb, st.vm.arena.ReadString(v.RefOffset()))
+		st.buf = writeJSONStringBytes(st.buf, st.vm.arena.StringBytes(v.RefOffset()))
 		return
 	}
 }
 
-func writeIndent(sb *strings.Builder, indent string, count int) {
+func appendIndent(buf []byte, indent string, count int) []byte {
 	for i := 0; i < count; i++ {
-		sb.WriteString(indent)
+		buf = append(buf, indent...)
 	}
+	return buf
 }
 
-func writeJSONNumber(sb *strings.Builder, v value.Value) {
+func appendJSONNumber(buf []byte, v value.Value) []byte {
 	if v.IsInt32() {
-		var buf [16]byte
-		sb.Write(strconv.AppendInt(buf[:0], int64(v.AsInt32()), 10))
-		return
+		return strconv.AppendInt(buf, int64(v.AsInt32()), 10)
 	}
 	f := v.AsFloat64()
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		sb.WriteString("null")
-		return
+		return append(buf, "null"...)
 	}
 	if f == 0 {
-		sb.WriteByte('0')
-		return
+		return append(buf, '0')
 	}
 	if math.Trunc(f) == f && f >= -9007199254740991 && f <= 9007199254740991 {
-		var buf [24]byte
-		sb.Write(strconv.AppendInt(buf[:0], int64(f), 10))
-		return
+		return strconv.AppendInt(buf, int64(f), 10)
 	}
-	var buf [32]byte
 	abs := math.Abs(f)
 	if abs >= 1e-6 && abs < 1e21 {
-		sb.Write(strconv.AppendFloat(buf[:0], f, 'f', -1, 64))
-		return
+		return strconv.AppendFloat(buf, f, 'f', -1, 64)
 	}
-	b := strconv.AppendFloat(buf[:0], f, 'e', -1, 64)
+	var tmp [32]byte
+	b := strconv.AppendFloat(tmp[:0], f, 'e', -1, 64)
 	if idx := bytes.IndexByte(b, 'e'); idx >= 0 && idx+3 < len(b) && b[idx+2] == '0' {
-		sb.Write(b[:idx+2])
-		sb.Write(b[idx+3:])
-		return
+		buf = append(buf, b[:idx+2]...)
+		return append(buf, b[idx+3:]...)
 	}
-	sb.Write(b)
+	return append(buf, b...)
 }
 
-func writeJSONString(sb *strings.Builder, s string) {
-	sb.WriteByte('"')
+func writeJSONStringBytes(buf []byte, s []byte) []byte {
+	buf = append(buf, '"')
 	start := 0
 	for i := 0; i < len(s); {
 		b := s[i]
 		if b >= 0x20 && b < 0x80 {
 			if b == '"' || b == '\\' {
 				if start < i {
-					sb.WriteString(s[start:i])
+					buf = append(buf, s[start:i]...)
 				}
-				sb.WriteByte('\\')
-				sb.WriteByte(b)
+				buf = append(buf, '\\', b)
 				i++
 				start = i
 				continue
@@ -1056,35 +1283,33 @@ func writeJSONString(sb *strings.Builder, s string) {
 		}
 		if b < 0x20 {
 			if start < i {
-				sb.WriteString(s[start:i])
+				buf = append(buf, s[start:i]...)
 			}
 			switch b {
 			case '\b':
-				sb.WriteString(`\b`)
+				buf = append(buf, `\b`...)
 			case '\f':
-				sb.WriteString(`\f`)
+				buf = append(buf, `\f`...)
 			case '\n':
-				sb.WriteString(`\n`)
+				buf = append(buf, `\n`...)
 			case '\r':
-				sb.WriteString(`\r`)
+				buf = append(buf, `\r`...)
 			case '\t':
-				sb.WriteString(`\t`)
+				buf = append(buf, `\t`...)
 			default:
 				const hex = "0123456789abcdef"
-				sb.WriteString(`\u00`)
-				sb.WriteByte(hex[b>>4])
-				sb.WriteByte(hex[b&0x0f])
+				buf = append(buf, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f])
 			}
 			i++
 			start = i
 			continue
 		}
-		r, w := utf8.DecodeRuneInString(s[i:])
+		r, w := utf8.DecodeRune(s[i:])
 		if r == utf8.RuneError && w == 1 {
 			if start < i {
-				sb.WriteString(s[start:i])
+				buf = append(buf, s[start:i]...)
 			}
-			sb.WriteString(`\ufffd`)
+			buf = append(buf, `\ufffd`...)
 			i++
 			start = i
 			continue
@@ -1092,31 +1317,147 @@ func writeJSONString(sb *strings.Builder, s string) {
 		i += w
 	}
 	if start < len(s) {
-		sb.WriteString(s[start:])
+		buf = append(buf, s[start:]...)
 	}
-	sb.WriteByte('"')
+	return append(buf, '"')
 }
 
-// parseJSONString deterministically parses a JSON string in a single recursive-descent
-// pass directly into arena cells, preserving exact source key insertion order,
-// strict RFC 8259 syntax validation, MaxJSONDepth, fuel metering, and GC rooting.
-func (vm *VM) parseJSONString(raw string) (value.Value, error) {
+type jsonAtomCacheEntry struct {
+	key   string
+	off   uint32
+	gcGen uint64
+}
+
+type jsonParser struct {
+	vm         *VM
+	s          string
+	pos        int
+	scanBudget int
+	buf        []byte
+	rawBuf     []byte
+	trackSrc   bool
+	lastNode   *jsonSourceNode
+	atomCache  [16]jsonAtomCacheEntry
+}
+
+var jsonParserPool = sync.Pool{
+	New: func() any {
+		return &jsonParser{
+			rawBuf: make([]byte, 0, 512),
+		}
+	},
+}
+
+func getJSONParser(vm *VM, raw string, trackSrc bool) *jsonParser {
 	scanBudget := len(raw) * 4
 	if len(raw) > math.MaxInt/4 {
 		scanBudget = math.MaxInt
 	} else if scanBudget < 4096 {
 		scanBudget = 4096
 	}
-	p := jsonParser{vm: vm, s: raw, scanBudget: scanBudget}
+	p := jsonParserPool.Get().(*jsonParser)
+	p.vm = vm
+	p.s = raw
+	p.pos = 0
+	p.scanBudget = scanBudget
+	p.trackSrc = trackSrc
+	p.lastNode = nil
+	return p
+}
+
+func putJSONParser(p *jsonParser) {
+	p.vm = nil
+	p.s = ""
+	p.lastNode = nil
+	for i := range p.atomCache {
+		p.atomCache[i] = jsonAtomCacheEntry{}
+	}
+	if cap(p.rawBuf) > 64*1024 {
+		p.rawBuf = make([]byte, 0, 512)
+	} else {
+		p.rawBuf = p.rawBuf[:0]
+	}
+	if cap(p.buf) > 64*1024 {
+		p.buf = nil
+	} else {
+		p.buf = p.buf[:0]
+	}
+	jsonParserPool.Put(p)
+}
+
+func (vm *VM) parseJSONArenaStringBytes(rb []byte) (value.Value, error) {
+	p := jsonParserPool.Get().(*jsonParser)
+	if cap(p.rawBuf) < len(rb) {
+		p.rawBuf = make([]byte, len(rb))
+	} else {
+		p.rawBuf = p.rawBuf[:len(rb)]
+	}
+	copy(p.rawBuf, rb)
+	raw := unsafe.String(unsafe.SliceData(p.rawBuf), len(rb))
+	scanBudget := len(raw) * 4
+	if len(raw) > math.MaxInt/4 {
+		scanBudget = math.MaxInt
+	} else if scanBudget < 4096 {
+		scanBudget = 4096
+	}
+	p.vm = vm
+	p.s = raw
+	p.pos = 0
+	p.scanBudget = scanBudget
+	p.trackSrc = false
+	p.lastNode = nil
 	val, err := p.parseValue(0)
+	if err == nil {
+		p.skipWS()
+		if p.pos < len(p.s) {
+			err = p.syntaxError("Unexpected non-whitespace character after JSON data")
+			val = value.Undefined()
+		}
+	}
+	putJSONParser(p)
+	return val, err
+}
+
+func (p *jsonParser) internKeyCached(key string) (uint32, error) {
+	var h uint32
+	if len(key) > 0 {
+		h = uint32(key[0]) ^ uint32(len(key))*31 ^ uint32(key[len(key)-1])*131
+	}
+	slot := &p.atomCache[h&15]
+	gcNow := p.vm.arena.GCCount()
+	if slot.off != 0 && slot.gcGen == gcNow && slot.key == key {
+		if err := p.vm.chargeFuel(1 + uint64(len(key))/32); err != nil {
+			return arena.NullOffset, err
+		}
+		return slot.off, nil
+	}
+	atom, err := p.vm.internString(key)
 	if err != nil {
-		return value.Undefined(), err
+		return arena.NullOffset, err
 	}
-	p.skipWS()
-	if p.pos < len(p.s) {
-		return value.Undefined(), p.syntaxError("Unexpected non-whitespace character after JSON data")
+	if p.vm.arena.GCCount() == gcNow {
+		slot.key = key
+		slot.off = atom
+		slot.gcGen = gcNow
 	}
-	return val, nil
+	return atom, nil
+}
+
+// parseJSONString deterministically parses a JSON string in a single recursive-descent
+// pass directly into arena cells, preserving exact source key insertion order,
+// strict RFC 8259 syntax validation, MaxJSONDepth, fuel metering, and GC rooting.
+func (vm *VM) parseJSONString(raw string) (value.Value, error) {
+	p := getJSONParser(vm, raw, false)
+	val, err := p.parseValue(0)
+	if err == nil {
+		p.skipWS()
+		if p.pos < len(p.s) {
+			err = p.syntaxError("Unexpected non-whitespace character after JSON data")
+			val = value.Undefined()
+		}
+	}
+	putJSONParser(p)
+	return val, err
 }
 
 type jsonSourceNode struct {
@@ -1128,32 +1469,49 @@ type jsonSourceNode struct {
 }
 
 func (vm *VM) parseJSONStringWithSource(raw string) (value.Value, *jsonSourceNode, error) {
-	scanBudget := len(raw) * 4
-	if len(raw) > math.MaxInt/4 {
-		scanBudget = math.MaxInt
-	} else if scanBudget < 4096 {
-		scanBudget = 4096
-	}
-	p := jsonParser{vm: vm, s: raw, scanBudget: scanBudget, trackSrc: true}
+	p := getJSONParser(vm, raw, true)
 	val, err := p.parseValue(0)
+	if err == nil {
+		p.skipWS()
+		if p.pos < len(p.s) {
+			err = p.syntaxError("Unexpected non-whitespace character after JSON data")
+			val = value.Undefined()
+		}
+	}
+	lastNode := p.lastNode
+	putJSONParser(p)
 	if err != nil {
 		return value.Undefined(), nil, err
 	}
-	p.skipWS()
-	if p.pos < len(p.s) {
-		return value.Undefined(), nil, p.syntaxError("Unexpected non-whitespace character after JSON data")
-	}
-	return val, p.lastNode, nil
+	return val, lastNode, nil
 }
 
-type jsonParser struct {
-	vm         *VM
-	s          string
-	pos        int
-	scanBudget int
-	buf        []byte
-	trackSrc   bool
-	lastNode   *jsonSourceNode
+func (vm *VM) parseJSONWithReviver(raw string, reviver value.Value) (value.Value, error) {
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, reviver)
+	defer func() {
+		vm.pinVals = vm.pinVals[:pv]
+	}()
+	unfiltered, srcTree, err := vm.parseJSONStringWithSource(raw)
+	reviver = vm.pinVals[pv]
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uUnf := vm.pinVal(&unfiltered)
+	defer uUnf()
+	uRev := vm.pinVal(&reviver)
+	defer uRev()
+	rootOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	rootVal := value.ObjectRef(rootOff)
+	uRoot := vm.pinVal(&rootVal)
+	defer uRoot()
+	if _, err := vm.createDataProperty(rootVal, vm.atoms.empty, unfiltered, true); err != nil {
+		return value.Undefined(), err
+	}
+	return vm.internalizeJSONProperty(rootVal, vm.atoms.empty, reviver, srcTree, 0)
 }
 
 // countContainerEntries performs a zero-allocation byte scan over p.s[p.pos:]
@@ -1319,12 +1677,14 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 		}
 		return value.ObjectRef(arrOff), nil
 	}
-	initCap := p.countContainerEntries(']')
-	if initCap == 0 {
-		initCap = 4
+	var initCap uint32 = 4
+	if len(p.s)-p.pos > 256 {
+		if c := p.countContainerEntries(']'); c > 0 {
+			initCap = c
+		}
 	}
 	arrOff, err := p.vm.allocArray(initCap)
-	if err != nil && initCap > 4 && errors.Is(err, libcm.ErrOutOfMemory) {
+	if err != nil && initCap > 4 && (err == libcm.ErrOutOfMemory || errors.Is(err, libcm.ErrOutOfMemory)) {
 		arrOff, err = p.vm.allocArray(4)
 	}
 	if err != nil {
@@ -1391,14 +1751,19 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 		return value.ObjectRef(objOff), nil
 	}
 	protoOff := p.vm.arena.GetRoot(arena.RootObjectProto)
-	propCap := arena.PropTableCapForCount(p.countContainerEntries('}'))
+	var propCap uint32
+	if len(p.s)-p.pos > 256 {
+		propCap = arena.PropTableCapForCount(p.countContainerEntries('}'))
+	} else if depth == 0 && len(p.s)-p.pos > 64 {
+		propCap = 8
+	}
 	var (
 		objOff uint32
 		err    error
 	)
 	if propCap > 0 {
 		objOff, err = p.vm.allocObjectWithPropCap(protoOff, propCap)
-		if err != nil && propCap > 4 && errors.Is(err, libcm.ErrOutOfMemory) {
+		if err != nil && propCap > 4 && (err == libcm.ErrOutOfMemory || errors.Is(err, libcm.ErrOutOfMemory)) {
 			objOff, err = p.vm.allocObject(p.vm.arena.GetRoot(arena.RootObjectProto))
 		}
 	} else {
@@ -1430,7 +1795,7 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 			return value.Undefined(), p.syntaxError("Expected ':' after property name in JSON object")
 		}
 		p.pos++ // consume ':'
-		keyAtom, err := p.vm.internString(key)
+		keyAtom, err := p.internKeyCached(key)
 		objOff = p.vm.pinOffs[po]
 		if err != nil {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
@@ -1731,7 +2096,7 @@ func (vm *VM) goToValueDepth(v any, depth int) (value.Value, error) {
 		)
 		if propCap > 0 {
 			objOff, err = vm.allocObjectWithPropCap(protoOff, propCap)
-			if err != nil && propCap > 4 && errors.Is(err, libcm.ErrOutOfMemory) {
+			if err != nil && propCap > 4 && (err == libcm.ErrOutOfMemory || errors.Is(err, libcm.ErrOutOfMemory)) {
 				objOff, err = vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
 			}
 		} else {

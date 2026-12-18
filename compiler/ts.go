@@ -58,7 +58,10 @@ func (p *parser) trySkipTypeParams() bool {
 		return false
 	}
 	cp := p.checkpoint()
-	if err := p.skipTypeParamList(); err != nil {
+	p.speculative++
+	err := p.skipTypeParamList()
+	p.speculative--
+	if err != nil {
 		p.restore(cp)
 		return false
 	}
@@ -138,7 +141,10 @@ func (p *parser) trySkipTypeArgs() bool {
 		return false
 	}
 	cp := p.checkpoint()
-	if err := p.skipTypeArgList(); err != nil {
+	p.speculative++
+	err := p.skipTypeArgList()
+	p.speculative--
+	if err != nil {
 		p.restore(cp)
 		return false
 	}
@@ -437,7 +443,10 @@ func (p *parser) skipPrimaryType() error {
 	case TokLParen:
 		// Disambiguate `(params) => ReturnType` vs `(ParenthesizedType)` using checkpoint.
 		cp := p.checkpoint()
-		if err := p.skipTypeParamParenList(); err == nil && p.cur.Kind == TokArrow {
+		p.speculative++
+		err := p.skipTypeParamParenList()
+		p.speculative--
+		if err == nil && p.cur.Kind == TokArrow {
 			if err := p.advance(); err != nil {
 				return err
 			}

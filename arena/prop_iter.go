@@ -1,0 +1,244 @@
+package arena
+
+import "github.com/mjabbur/libcm/value"
+
+// PropKV describes an own string-keyed (keyOff, val) property table entry.
+type PropKV struct {
+	KeyOff uint32
+	Val    value.Value
+}
+
+// AppendObjectStringKVs appends all own string-keyed (keyOff, val) pairs of objOff
+// into dst without heap allocations when dst has sufficient capacity.
+func (a *Arena) AppendObjectStringKVs(objOff uint32, dst []PropKV, skipInternal bool) []PropKV {
+	tableOff := a.propTableOff(objOff)
+	if tableOff == NullOffset {
+		return dst
+	}
+	count := a.getU32(tableOff + ptCountOff)
+	if count == 0 {
+		return dst
+	}
+	capVal := a.getU32(tableOff + ptCapOff)
+	seen := uint32(0)
+	for i := uint32(0); i < capVal && seen < count; i++ {
+		eOff := tableOff + ptEntriesOff + i*ptEntrySize
+		k := a.getU32(eOff + ptEntryKeyOff)
+		if k == NullOffset {
+			continue
+		}
+		seen++
+		if a.CellKindOf(k) != KindString {
+			continue
+		}
+		if skipInternal {
+			if a.getU32(k+strLenOff) > 0 && a.buf[k+strDataOff] == 0 {
+				continue
+			}
+		}
+		dst = append(dst, PropKV{
+			KeyOff: k,
+			Val:    a.getVal(eOff + ptEntryValOff),
+		})
+	}
+	return dst
+}
+
+// ArrayValuesInfo returns the backing KindValueArray cell offset, dense element count
+// clamped to ValueArrayLen, and logical array length for a KindArray cell.
+func (a *Arena) ArrayValuesInfo(arrOff uint32) (elems, denseLen, totalLen uint32) {
+	totalLen = a.getU32(arrOff + arrLenOff)
+	elems = a.getU32(arrOff + arrElemsOff)
+	if elems == NullOffset || totalLen == 0 {
+		return NullOffset, 0, totalLen
+	}
+	vaLen := a.ValueArrayLen(elems)
+	if vaLen < totalLen {
+		denseLen = vaLen
+	} else {
+		denseLen = totalLen
+	}
+	return elems, denseLen, totalLen
+}
+
+// PropTableFindAny3 looks up up to three key atoms on objOff, skipping empty tables
+// and scanning small tables once instead of issuing three separate hash probes.
+func (a *Arena) PropTableFindAny3(objOff, k1, k2, k3 uint32) (
+	v1 value.Value, has1 bool,
+	v2 value.Value, has2 bool,
+	v3 value.Value, has3 bool,
+) {
+	tableOff := a.propTableOff(objOff)
+	if tableOff == NullOffset {
+		return value.Undefined(), false, value.Undefined(), false, value.Undefined(), false
+	}
+	count := a.getU32(tableOff + ptCountOff)
+	if count == 0 {
+		return value.Undefined(), false, value.Undefined(), false, value.Undefined(), false
+	}
+	capVal := a.getU32(tableOff + ptCapOff)
+	if capVal <= 16 {
+		var h1, h2, h3 uint32
+		var isStr1, isStr2, isStr3 bool
+		if k1 != NullOffset && a.CellKindOf(k1) == KindString {
+			h1 = a.getU32(k1 + strHashOff)
+			isStr1 = true
+		}
+		if k2 != NullOffset && a.CellKindOf(k2) == KindString {
+			h2 = a.getU32(k2 + strHashOff)
+			isStr2 = true
+		}
+		if k3 != NullOffset && a.CellKindOf(k3) == KindString {
+			h3 = a.getU32(k3 + strHashOff)
+			isStr3 = true
+		}
+		seen := uint32(0)
+		for i := uint32(0); i < capVal && seen < count; i++ {
+			eOff := tableOff + ptEntriesOff + i*ptEntrySize
+			k := a.getU32(eOff + ptEntryKeyOff)
+			if k == NullOffset {
+				continue
+			}
+			seen++
+			if k == k1 || k == k2 || k == k3 {
+				val := a.getVal(eOff + ptEntryValOff)
+				if k1 != NullOffset && !has1 && k == k1 {
+					v1, has1 = val, true
+				}
+				if k2 != NullOffset && !has2 && k == k2 {
+					v2, has2 = val, true
+				}
+				if k3 != NullOffset && !has3 && k == k3 {
+					v3, has3 = val, true
+				}
+				continue
+			}
+			if a.CellKindOf(k) == KindString {
+				kh := a.getU32(k + strHashOff)
+				if k1 != NullOffset && !has1 && isStr1 && kh == h1 && a.StringsEqual(k, k1) {
+					v1 = a.getVal(eOff + ptEntryValOff)
+					has1 = true
+				}
+				if k2 != NullOffset && !has2 && isStr2 && kh == h2 && a.StringsEqual(k, k2) {
+					v2 = a.getVal(eOff + ptEntryValOff)
+					has2 = true
+				}
+				if k3 != NullOffset && !has3 && isStr3 && kh == h3 && a.StringsEqual(k, k3) {
+					v3 = a.getVal(eOff + ptEntryValOff)
+					has3 = true
+				}
+			} else {
+				if k1 != NullOffset && !has1 && a.propKeysEqual(k, k1) {
+					v1 = a.getVal(eOff + ptEntryValOff)
+					has1 = true
+				}
+				if k2 != NullOffset && !has2 && a.propKeysEqual(k, k2) {
+					v2 = a.getVal(eOff + ptEntryValOff)
+					has2 = true
+				}
+				if k3 != NullOffset && !has3 && a.propKeysEqual(k, k3) {
+					v3 = a.getVal(eOff + ptEntryValOff)
+					has3 = true
+				}
+			}
+		}
+		return v1, has1, v2, has2, v3, has3
+	}
+	if k1 != NullOffset {
+		if slot, ok := a.propTableFind(tableOff, k1); ok {
+			v1 = a.getVal(tableOff + ptEntriesOff + slot*ptEntrySize + ptEntryValOff)
+			has1 = true
+		}
+	}
+	if k2 != NullOffset {
+		if slot, ok := a.propTableFind(tableOff, k2); ok {
+			v2 = a.getVal(tableOff + ptEntriesOff + slot*ptEntrySize + ptEntryValOff)
+			has2 = true
+		}
+	}
+	if k3 != NullOffset {
+		if slot, ok := a.propTableFind(tableOff, k3); ok {
+			v3 = a.getVal(tableOff + ptEntriesOff + slot*ptEntrySize + ptEntryValOff)
+			has3 = true
+		}
+	}
+	return v1, has1, v2, has2, v3, has3
+}
+
+// PropEntry describes an own string-keyed property table entry read in a single scan.
+type PropEntry struct {
+	KeyOff uint32
+	Val    value.Value
+	Flags  uint32
+	Order  uint32
+}
+
+// AppendObjectStringEntries appends all own string-keyed property entries of objOff
+// into dst without heap allocations when dst has sufficient capacity.
+func (a *Arena) AppendObjectStringEntries(objOff uint32, dst []PropEntry, onlyEnum bool, skipInternal bool) []PropEntry {
+	tableOff := a.propTableOff(objOff)
+	if tableOff == NullOffset {
+		return dst
+	}
+	count := a.getU32(tableOff + ptCountOff)
+	if count == 0 {
+		return dst
+	}
+	capVal := a.getU32(tableOff + ptCapOff)
+	seen := uint32(0)
+	for i := uint32(0); i < capVal && seen < count; i++ {
+		eOff := tableOff + ptEntriesOff + i*ptEntrySize
+		k := a.getU32(eOff + ptEntryKeyOff)
+		if k == NullOffset {
+			continue
+		}
+		seen++
+		if a.CellKindOf(k) != KindString {
+			continue
+		}
+		if skipInternal {
+			if b, ok := a.StringFirstByte(k); ok && b == 0 {
+				continue
+			}
+		}
+		rawFlg := a.getU32(eOff + ptEntryFlgOff)
+		flg := rawFlg & 0xFF
+		if onlyEnum && (flg&PropFlagEnumerable) == 0 {
+			continue
+		}
+		dst = append(dst, PropEntry{
+			KeyOff: k,
+			Val:    a.getVal(eOff + ptEntryValOff),
+			Flags:  flg,
+			Order:  rawFlg >> propOrderShift,
+		})
+	}
+	return dst
+}
+
+// StringBytes returns a read-only view of the UTF-8 bytes of a KindString cell at off.
+// The returned slice aliases the arena buffer and is valid only until the next arena mutation or GC.
+func (a *Arena) StringBytes(off uint32) []byte {
+	n := a.getU32(off + strLenOff)
+	return a.buf[off+strDataOff : off+strDataOff+n]
+}
+
+// LiveBytesView returns a read-only view of the arena's live buffer [0:top].
+// Valid only until the next arena mutation or GC.
+func (a *Arena) LiveBytesView() []byte {
+	return a.buf[:a.top]
+}
+
+// ExportSnapshotView returns a Snapshot whose LiveBytes aliases the arena's internal
+// buffer [0:top] without allocating or copying. Valid only until the next arena mutation or GC.
+func (a *Arena) ExportSnapshotView() Snapshot {
+	return Snapshot{
+		Limit:       a.limit,
+		Top:         a.top,
+		BaseEnd:     a.baseEnd,
+		GCThreshold: a.gcThreshold,
+		GCPending:   a.gcPending,
+		GCCount:     a.gcCount,
+		LiveBytes:   a.buf[:a.top],
+	}
+}

@@ -70,37 +70,42 @@ func (vm *VM) setGetter(objOff uint32, name string, fn nativeFn) error {
 
 // setGetterSetter defines a native getter/setter accessor property on objOff.
 func (vm *VM) setGetterSetter(objOff uint32, name string, getFn, setFn nativeFn) error {
-	uObj := vm.pinOff(&objOff)
-	defer uObj()
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, objOff, arena.NullOffset, arena.NullOffset, arena.NullOffset)
 
 	var getOff, setOff uint32
 	var err error
 	if getFn != nil {
 		getOff, err = vm.registerNative("get "+name, getFn)
 		if err != nil {
+			vm.pinOffs = vm.pinOffs[:po]
 			return err
 		}
+		vm.pinOffs[po+1] = getOff
 	}
-	uGet := vm.pinOff(&getOff)
-	defer uGet()
 
 	if setFn != nil {
 		setOff, err = vm.registerNative("set "+name, setFn)
 		if err != nil {
+			vm.pinOffs = vm.pinOffs[:po]
 			return err
 		}
+		vm.pinOffs[po+2] = setOff
 	}
-	uSet := vm.pinOff(&setOff)
-	defer uSet()
 
+	getOff = vm.pinOffs[po+1]
+	setOff = vm.pinOffs[po+2]
 	accOff, err := vm.allocAccessor(getOff, setOff)
 	if err != nil {
+		vm.pinOffs = vm.pinOffs[:po]
 		return err
 	}
-	uAcc := vm.pinOff(&accOff)
-	defer uAcc()
+	vm.pinOffs[po+3] = accOff
 
 	keyAtom, err := vm.internString(name)
+	objOff = vm.pinOffs[po]
+	accOff = vm.pinOffs[po+3]
+	vm.pinOffs = vm.pinOffs[:po]
 	if err != nil {
 		return err
 	}

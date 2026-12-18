@@ -498,7 +498,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		if len(p.fn.ChildFuncs) >= math.MaxUint16 {
 			return p.syntaxErr("too many nested functions")
 		}
-		instInitFn = newFuncProto("<initFields>", p.fn)
+		instInitFn = p.newFuncProto("<initFields>", p.fn)
 		instInitFn.parentScopeID = classScopeID
 		instInitIdx = uint16(len(p.fn.ChildFuncs))
 		p.fn.ChildFuncs = append(p.fn.ChildFuncs, instInitFn)
@@ -512,7 +512,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		if len(p.fn.ChildFuncs) >= math.MaxUint16 {
 			return p.syntaxErr("too many nested functions")
 		}
-		staticInitFn = newFuncProto("<initStatic>", p.fn)
+		staticInitFn = p.newFuncProto("<initStatic>", p.fn)
 		staticInitFn.parentScopeID = classScopeID
 		staticInitIdx = uint16(len(p.fn.ChildFuncs))
 		p.fn.ChildFuncs = append(p.fn.ChildFuncs, staticInitFn)
@@ -577,7 +577,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			if len(staticInitFn.ChildFuncs) >= math.MaxUint16 {
 				return p.syntaxErr("too many nested functions")
 			}
-			blockFn := newFuncProto("<staticBlock>", staticInitFn)
+			blockFn := p.newFuncProto("<staticBlock>", staticInitFn)
 			blockFn.parentScopeID = 0
 			blockIdx := uint16(len(staticInitFn.ChildFuncs))
 			staticInitFn.ChildFuncs = append(staticInitFn.ChildFuncs, blockFn)
@@ -1008,7 +1008,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			p.fn.emitU16(OpNewClosure, instInitIdx, line)
 			p.emitInitName(instFieldVar, classScopeID, instFieldDecl, line)
 
-			wrapFn := newFuncProto("<initInstance>", p.fn)
+			wrapFn := p.newFuncProto("<initInstance>", p.fn)
 			wrapFn.parentScopeID = classScopeID
 			wrapIdx := uint16(len(p.fn.ChildFuncs))
 			p.fn.ChildFuncs = append(p.fn.ChildFuncs, wrapFn)
@@ -1154,7 +1154,7 @@ func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstIn
 	parentScope := p.curScopeID
 	parentCF := p.cfStack
 
-	child := newFuncProto(className, parentFn)
+	child := p.newFuncProto(className, parentFn)
 	child.IsClassCtor = true
 	child.IsDerivedCtor = hasSuper
 	child.parentScopeID = parentScope
@@ -1238,7 +1238,7 @@ func (p *parser) synthesizeDefaultCtor(className string, hasSuper, hasInstInit b
 	parentScope := p.curScopeID
 	parentCF := p.cfStack
 
-	child := newFuncProto(className, parentFn)
+	child := p.newFuncProto(className, parentFn)
 	child.IsClassCtor = true
 	child.IsDerivedCtor = hasSuper
 	child.parentScopeID = classScopeID
@@ -1290,6 +1290,7 @@ func (p *parser) synthesizeDefaultCtor(className string, hasSuper, hasInstInit b
 }
 
 func (p *parser) parseSuperPrimary(line uint32) (lhsInfo, error) {
+	p.fn.NeedsArrowEnv = true
 	if err := p.advance(); err != nil { // consume 'super'
 		return lhsInfo{}, err
 	}

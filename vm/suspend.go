@@ -187,27 +187,29 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 	newTarget := value.Undefined()
 	newObj := value.Undefined()
 	thisVal := sf.ThisVal
-	if proto.IsArrow && sf.ClosureOff != arena.NullOffset {
-		_, uvOff, _ := vm.arena.ClosureHandles(sf.ClosureOff)
-		if uvOff != arena.NullOffset {
-			uvLen := vm.arena.ValueArrayLen(uvOff)
-			uvBase := uint32(len(proto.Upvalues))
-			if uvLen >= uvBase+3 {
-				thisBoxVal := vm.arena.ValueArrayGet(uvOff, uvBase)
-				newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
-				if thisBoxVal.IsInternal() {
-					newObj = thisBoxVal
-					thisVal = vm.arena.BoxGet(thisBoxVal.RefOffset())
-				}
-			} else if uvLen >= uvBase+2 {
-				newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+	uvOff := arena.NullOffset
+	if sf.ClosureOff != arena.NullOffset {
+		_, uvOff, _ = vm.arena.ClosureHandles(sf.ClosureOff)
+	}
+	if proto.IsArrow && uvOff != arena.NullOffset {
+		uvLen := vm.arena.ValueArrayLen(uvOff)
+		uvBase := uint32(len(proto.Upvalues))
+		if uvLen >= uvBase+3 {
+			thisBoxVal := vm.arena.ValueArrayGet(uvOff, uvBase)
+			newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+			if thisBoxVal.IsInternal() {
+				newObj = thisBoxVal
+				thisVal = vm.arena.BoxGet(thisBoxVal.RefOffset())
 			}
+		} else if uvLen >= uvBase+2 {
+			newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
 		}
 	}
 	vm.frames = append(vm.frames, callFrame{
 		proto:       proto,
 		protoBaseID: sf.ProtoBaseID,
 		closureOff:  sf.ClosureOff,
+		uvOff:       uvOff,
 		constsOff:   constsOff,
 		pc:          sf.PC,
 		baseSP:      baseSP,

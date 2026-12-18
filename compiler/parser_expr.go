@@ -1211,19 +1211,14 @@ func (p *parser) checkUnsupportedCallTarget(lhs lhsInfo) error {
 }
 
 // prepareElemMethodCall rewinds OpGetElem/OpGetElemOpt (leaving [obj, key] on stack),
-// fetches fn once via OpGetElem, and arranges the stack as [obj, fn].
-func (p *parser) prepareElemMethodCall(calleeLHS lhsInfo, line uint32) error {
+// fetches fn once via OpGetElem, and arranges the stack as [fn, obj] when fnFirst
+// is true, or [obj, fn] otherwise.
+func (p *parser) prepareElemMethodCall(calleeLHS lhsInfo, fnFirst bool, line uint32) error {
 	p.rewindLHS(calleeLHS)
-	p.fn.emitOp(OpDup2, line)
-	p.fn.emitOp(OpGetElem, line)
-	tmpFn := p.newTempName()
-	decl, err := p.declareVar(tmpFn, varLet, p.curScopeID)
-	if err != nil {
-		return err
+	p.fn.emitOp(OpGetElemMethod, line)
+	if !fnFirst {
+		p.fn.emitOp(OpSwap, line)
 	}
-	p.emitInitName(tmpFn, p.curScopeID, decl, line)
-	p.fn.emitOp(OpPop, line)
-	p.emitGetName(tmpFn, p.curScopeID, line)
 	return nil
 }
 
@@ -1237,7 +1232,7 @@ func (p *parser) emitOptionalMethodCall(lhs lhsInfo, optShortJumps *[]int, line 
 		p.fn.emitOp(OpDup, line)
 		p.fn.emitU16(OpGetProp, lhs.propIdx, line)
 	case lhsElem:
-		if err := p.prepareElemMethodCall(lhs, line); err != nil {
+		if err := p.prepareElemMethodCall(lhs, false, line); err != nil {
 			return err
 		}
 	case lhsSuperProp, lhsSuperElem:
@@ -1337,10 +1332,9 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 			p.fn.emitU16(OpGetProp, calleeLHS.propIdx, line)
 			p.fn.emitOp(OpSwap, line)
 		case lhsElem:
-			if err := p.prepareElemMethodCall(calleeLHS, line); err != nil {
+			if err := p.prepareElemMethodCall(calleeLHS, true, line); err != nil {
 				return err
 			}
-			p.fn.emitOp(OpSwap, line)
 		case lhsPrivate:
 			// Stack before rewind: [obj, privSym] -> produce [callee, obj]
 			p.rewindLHS(calleeLHS)
@@ -1473,6 +1467,7 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
 		}
+		p.fn.NeedsArrowEnv = true
 		p.emitGetName("this", p.curScopeID, line)
 		return lhsInfo{kind: lhsNone}, nil
 
@@ -1722,10 +1717,9 @@ func (p *parser) parseTaggedTemplate(calleeLHS lhsInfo, line uint32) error {
 	} else if useCallWithThis {
 		switch calleeLHS.kind {
 		case lhsElem:
-			if err := p.prepareElemMethodCall(calleeLHS, line); err != nil {
+			if err := p.prepareElemMethodCall(calleeLHS, true, line); err != nil {
 				return err
 			}
-			p.fn.emitOp(OpSwap, line)
 		case lhsPrivate:
 			p.rewindLHS(calleeLHS)
 			tmpSym := p.newTempName()
@@ -2240,6 +2234,7 @@ func (p *parser) parseNewExpr() error {
 		if fn == nil || (fn.parent == nil && p.opts.Mode != ModeAsyncFunction) {
 			return p.syntaxErr("'new.target' expression is not allowed outside of a function")
 		}
+		p.fn.NeedsArrowEnv = true
 		p.fn.emitOp(OpNewTarget, line)
 		return nil
 	}

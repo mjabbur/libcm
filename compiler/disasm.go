@@ -135,6 +135,11 @@ func disassembleFunc(b *strings.Builder, fn *FuncProto, path string) {
 			slot := readU16(code, pc+1)
 			imm := readI32(code, pc+3)
 			fmt.Fprintf(b, " local=%d imm=%d", slot, imm)
+		case FmtU16Rel32:
+			slot := readU16(code, pc+1)
+			rel := readI32(code, pc+3)
+			target := pc + size + int(rel)
+			fmt.Fprintf(b, " local=%d -> %04x (rel=%+d)", slot, target, rel)
 		case FmtU16I32Rel32:
 			slot := readU16(code, pc+1)
 			imm := readI32(code, pc+3)

@@ -270,18 +270,30 @@ func (l *Lexer) advance() byte {
 
 func (l *Lexer) skipWhitespaceAndComments() (bool, error) {
 	lineTerm := false
-	for l.state.pos < len(l.src) {
-		ch := l.src[l.state.pos]
+	src := l.src
+	for l.state.pos < len(src) {
+		ch := src[l.state.pos]
+		if ch == ' ' || ch == '\t' {
+			p := l.state.pos + 1
+			for p < len(src) && (src[p] == ' ' || src[p] == '\t') {
+				p++
+			}
+			l.state.col += uint32(p - l.state.pos)
+			l.state.pos = p
+			continue
+		}
 		switch ch {
-		case ' ', '\t', '\v', '\f':
+		case '\v', '\f':
 			l.advance()
 		case '\n':
 			lineTerm = true
-			l.advance()
+			l.state.pos++
+			l.state.line++
+			l.state.col = 1
 		case '\r':
 			lineTerm = true
 			l.state.pos++
-			if l.state.pos < len(l.src) && l.src[l.state.pos] == '\n' {
+			if l.state.pos < len(src) && src[l.state.pos] == '\n' {
 				l.state.pos++
 			}
 			l.state.line++
@@ -289,22 +301,22 @@ func (l *Lexer) skipWhitespaceAndComments() (bool, error) {
 		case '/':
 			next := l.peekAt(1)
 			if next == '/' {
-				l.state.pos += 2
-				l.state.col += 2
-				for l.state.pos < len(l.src) {
-					c := l.src[l.state.pos]
+				p := l.state.pos + 2
+				for p < len(src) {
+					c := src[p]
 					if c == '\n' || c == '\r' {
 						break
 					}
 					if c >= 0x80 {
-						r, _ := utf8.DecodeRuneInString(l.src[l.state.pos:])
+						r, _ := utf8.DecodeRuneInString(src[p:])
 						if r == '\u2028' || r == '\u2029' {
 							break
 						}
 					}
-					l.state.pos++
-					l.state.col++
+					p++
 				}
+				l.state.col += uint32(p - l.state.pos)
+				l.state.pos = p
 			} else if next == '*' {
 				startLine := l.state.line
 				l.state.pos += 2
@@ -456,7 +468,36 @@ func (l *Lexer) Next() (Token, error) {
 }
 
 func (l *Lexer) scanIdent(tokPos int, line, col uint32, lineTerm bool) (Token, error) {
+	src := l.src
 	start := l.state.pos
+	if start < len(src) && asciiIdentStart[src[start]] {
+		p := start + 1
+		for p < len(src) && asciiIdentPart[src[p]] {
+			p++
+		}
+		if p >= len(src) || (src[p] < 0x80 && src[p] != '\\') {
+			lit := src[start:p]
+			l.state.col += uint32(p - start)
+			l.state.pos = p
+			kind := TokIdent
+			if len(lit) >= 2 && len(lit) <= 10 {
+				if kw, ok := keywords[lit]; ok {
+					kind = kw
+				}
+			}
+			return Token{
+				Kind:                 kind,
+				Lit:                  lit,
+				Pos:                  tokPos,
+				Line:                 line,
+				Col:                  col,
+				LineTerminatorBefore: lineTerm,
+			}, nil
+		}
+		l.state.col += uint32(p - start)
+		l.state.pos = p
+	}
+
 	hasEscape := false
 	var sb strings.Builder
 	for l.state.pos < len(l.src) {
@@ -1316,12 +1357,29 @@ func hexVal(b byte) (uint32, bool) {
 	}
 }
 
+var asciiIdentStart = [256]bool{
+	'$': true, '_': true,
+	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true, 'H': true, 'I': true, 'J': true, 'K': true, 'L': true, 'M': true,
+	'N': true, 'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true, 'U': true, 'V': true, 'W': true, 'X': true, 'Y': true, 'Z': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true, 'g': true, 'h': true, 'i': true, 'j': true, 'k': true, 'l': true, 'm': true,
+	'n': true, 'o': true, 'p': true, 'q': true, 'r': true, 's': true, 't': true, 'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
+}
+
+var asciiIdentPart = [256]bool{
+	'$': true, '_': true,
+	'0': true, '1': true, '2': true, '3': true, '4': true, '5': true, '6': true, '7': true, '8': true, '9': true,
+	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true, 'H': true, 'I': true, 'J': true, 'K': true, 'L': true, 'M': true,
+	'N': true, 'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true, 'U': true, 'V': true, 'W': true, 'X': true, 'Y': true, 'Z': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true, 'g': true, 'h': true, 'i': true, 'j': true, 'k': true, 'l': true, 'm': true,
+	'n': true, 'o': true, 'p': true, 'q': true, 'r': true, 's': true, 't': true, 'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
+}
+
 func isIdentStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+	return asciiIdentStart[b]
 }
 
 func isIdentPart(b byte) bool {
-	return isIdentStart(b) || isDigit(b)
+	return asciiIdentPart[b]
 }
 
 func isUnicodeIdentStart(s string) bool {

@@ -9,6 +9,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -358,6 +359,7 @@ type callFrame struct {
 	proto       *compiler.FuncProto
 	protoBaseID uint32 // base offset in vm.protos for this unit (childID = protoBaseID + child.ProtoID)
 	closureOff  uint32 // KindClosure arena offset (NullOffset for top-level script)
+	uvOff       uint32 // cached KindValueArray of upvalues (NullOffset if none)
 	constsOff   uint32 // KindValueArray of materialized constants for proto
 	pc          int
 	baseSP      int           // operand stack height on frame entry
@@ -461,6 +463,27 @@ type jsThrowSignal struct {
 
 func (s jsThrowSignal) Error() string { return "js throw" }
 
+type tmplCacheEntry struct {
+	id        uint16
+	epoch     uint32
+	tmplOff   uint32
+	constsOff uint32
+}
+
+type nativeIDCacheEntry struct {
+	off     uint32
+	epoch   uint32
+	nid     int32
+	special bool
+}
+
+type vmHotCaches struct {
+	fnProtoCache uint32
+	fnProtoEpoch uint32
+	tmplCache    [64]tmplCacheEntry
+	nativeCache  [64]nativeIDCacheEntry
+}
+
 // VM is a stackless, arena-bounded JavaScript/TypeScript virtual machine.
 type VM struct {
 	arena     *arena.Arena
@@ -475,8 +498,9 @@ type VM struct {
 	tryStack  []tryHandler
 	pending  []pendingCompletion
 
-	natives []nativeEntry
-	protos  []*compiler.FuncProto
+	baseNatives []nativeEntry // immutable stdlib native table shared with BaseImage (nil when created via New)
+	natives     []nativeEntry // VM-local natives (all entries when baseNatives==nil, or post-base entries at id >= len(baseNatives))
+	protos      []*compiler.FuncProto
 	atoms   hotAtoms
 
 	unitCache  map[unitCacheKey]cachedUnit
@@ -487,14 +511,18 @@ type VM struct {
 	pinnedVals []*value.Value
 	pinnedOffs []*uint32
 	// Value-slice GC root pin stack (zero-escape, zero-closure, remapped in-place by collectGC).
-	pinVals []value.Value
-	pinOffs []uint32
+	pinVals      []value.Value
+	pinOffs      []uint32
+	nativeArgBuf [128]value.Value
+	nativeArgTop int
 
 	// Reusable GC root scratch buffer.
 	gcRootsBuf []uint32
 
 	// Instruction counter for periodic safepoint GC checks.
 	stepCount            uint32
+	gcEpoch              uint32
+	hot                  *vmHotCaches
 	arrayProtoIndexDirty bool
 
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
@@ -522,6 +550,8 @@ type VM struct {
 	// Phase 5: Idle-point snapshot metadata & static internal native IDs.
 	status              Status
 	stdlibNativeCount   uint32
+	baseABIFP           [3][32]byte
+	hasBaseABIFP        bool
 	boundNativeID       int32
 	resolveNativeID     int32
 	rejectNativeID      int32
@@ -548,31 +578,94 @@ type VM struct {
 	nextAsyncEvalOrder uint64          // monotonic counter for ES2022 [[AsyncEvaluation]] ordering
 }
 
+var (
+	defaultStdlibOnce sync.Once
+	defaultStdlibTmpl *BaseImage
+	defaultStdlibErr  error
+)
+
+func getDefaultStdlibTemplate() (*BaseImage, error) {
+	defaultStdlibOnce.Do(func() {
+		def := libcm.DefaultConfig()
+		def.MemoryLimitBytes = 16 * 1024 * 1024
+		def.FuelLimit = math.MaxUint64
+		v, err := newRawVM(def)
+		if err != nil {
+			defaultStdlibErr = err
+			return
+		}
+		v.collectGC()
+		v.arena.ResetGCCount()
+		nativesCopy := make([]nativeEntry, len(v.natives))
+		copy(nativesCopy, v.natives)
+		var abiFPs [3][32]byte
+		for m := compiler.CompileMode(0); int(m) < len(abiFPs); m++ {
+			abiFPs[m] = v.computeABIFingerprint(m, 0)
+		}
+		defaultStdlibTmpl = &BaseImage{
+			arena:                  v.arena,
+			atoms:                  v.atoms,
+			natives:                nativesCopy,
+			abiFingerprints:        abiFPs,
+			stdlibNativeCount:      v.stdlibNativeCount,
+			boundNativeID:          v.boundNativeID,
+			resolveNativeID:        v.resolveNativeID,
+			rejectNativeID:         v.rejectNativeID,
+			finallyPassNativeID:    v.finallyPassNativeID,
+			revokeProxyNativeID:    v.revokeProxyNativeID,
+			capExecNativeID:        v.capExecNativeID,
+			combElemNativeID:       v.combElemNativeID,
+			promiseThenNativeID:    v.promiseThenNativeID,
+			promiseResolveNativeID: v.promiseResolveNativeID,
+			promiseSpeciesNativeID: v.promiseSpeciesNativeID,
+		}
+	})
+	return defaultStdlibTmpl, defaultStdlibErr
+}
+
 // New creates a new VM instance with the given Config and initializes the core JS stdlib.
 func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	a, err := arena.New(cfg.MemoryLimitBytes)
+	if (cfg.MemoryLimitBytes &^ 7) >= 256*1024 {
+		tmpl, err := getDefaultStdlibTemplate()
+		if err == nil && (cfg.MemoryLimitBytes&^7) >= tmpl.arena.UsedBytes() {
+			cloned, cerr := tmpl.arena.CloneWithLimit(cfg.MemoryLimitBytes)
+			if cerr != nil {
+				return nil, cerr
+			}
+			v := &VM{
+				arena:   cloned,
+				gcEpoch: 1,
+			}
+			v.applyBaseImageFields(tmpl, cfg)
+			for _, opt := range opts {
+				if opt != nil {
+					opt(v)
+				}
+			}
+			return v, nil
+		}
+	}
+	return newRawVM(cfg, opts...)
+}
+
+func newRawVM(cfg libcm.Config, opts ...Option) (*VM, error) {
+	a, err := arena.NewWithInitialCap(cfg.MemoryLimitBytes, 144*1024)
 	if err != nil {
 		return nil, err
 	}
 	v := &VM{
-		arena:        a,
-		cfg:          cfg,
-		fuelLimit:    math.MaxUint64,
-		nowFn:        func() time.Time { return time.Unix(0, 0).UTC() },
-		frames:       make([]callFrame, 0, 16),
-		stack:        make([]value.Value, 0, 128),
-		localsBuf:    make([]value.Value, 0, 256),
-		pinVals:      make([]value.Value, 0, 32),
-		pinOffs:      make([]uint32, 0, 32),
-		tryStack:     make([]tryHandler, 0, 8),
-		pending:      make([]pendingCompletion, 0, 4),
-		unitCache:      make(map[unitCacheKey]cachedUnit),
-		regexCache:     make(map[string]*regexp.Regexp),
-		moduleResolver: cfg.ModuleResolver,
-		modules:        make(map[string]*moduleRecord),
+		arena:                  a,
+		cfg:                    cfg,
+		gcEpoch:                1,
+		fuelLimit:              math.MaxUint64,
+		nowFn:                  defaultNowFn,
+		natives:                make([]nativeEntry, 0, 448),
+		pinVals:                make([]value.Value, 0, 8),
+		pinOffs:                make([]uint32, 0, 8),
+		moduleResolver:         cfg.ModuleResolver,
 		topPromiseID:           -1,
 		promiseSpeciesNativeID: -1,
 		lastResult:             value.Undefined(),
@@ -592,64 +685,39 @@ func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 	return v, nil
 }
 
+func (vm *VM) nativeCount() int {
+	return len(vm.baseNatives) + len(vm.natives)
+}
+
+func (vm *VM) nativeAt(id int) (nativeEntry, bool) {
+	if id < 0 {
+		return nativeEntry{}, false
+	}
+	nBase := len(vm.baseNatives)
+	if id < nBase {
+		return vm.baseNatives[id], true
+	}
+	idx := id - nBase
+	if idx < len(vm.natives) {
+		return vm.natives[idx], true
+	}
+	return nativeEntry{}, false
+}
+
+func (vm *VM) appendNative(entry nativeEntry) int32 {
+	id := int32(len(vm.baseNatives) + len(vm.natives))
+	vm.natives = append(vm.natives, entry)
+	return id
+}
+
 func (vm *VM) initHotAtoms() error {
-	intern := func(dst *uint32, s string) error {
-		off, err := vm.internString(s)
+	ptrs := vm.hotAtomPtrs()
+	for i, p := range ptrs {
+		off, err := vm.internString(hotAtomNames[i])
 		if err != nil {
 			return err
 		}
-		*dst = off
-		return nil
-	}
-	pairs := []struct {
-		dst *uint32
-		s   string
-	}{
-		{&vm.atoms.empty, ""},
-		{&vm.atoms.length, "length"},
-		{&vm.atoms.size, "size"},
-		{&vm.atoms.source, "source"},
-		{&vm.atoms.flags, "flags"},
-		{&vm.atoms.global, "global"},
-		{&vm.atoms.ignoreCase, "ignoreCase"},
-		{&vm.atoms.multiline, "multiline"},
-		{&vm.atoms.sticky, "sticky"},
-		{&vm.atoms.lastIndex, "lastIndex"},
-		{&vm.atoms.name, "name"},
-		{&vm.atoms.message, "message"},
-		{&vm.atoms.stack, "stack"},
-		{&vm.atoms.prototype, "prototype"},
-		{&vm.atoms.constructor, "constructor"},
-		{&vm.atoms.slotNativeID, slotNativeID},
-		{&vm.atoms.slotBoundTarget, slotBoundTarget},
-		{&vm.atoms.slotBoundThis, slotBoundThis},
-		{&vm.atoms.slotBoundArgs, slotBoundArgs},
-		{&vm.atoms.slotRegexSource, slotRegexSource},
-		{&vm.atoms.slotRegexFlags, slotRegexFlags},
-		{&vm.atoms.slotMapEntries, slotMapEntries},
-		{&vm.atoms.slotSetEntries, slotSetEntries},
-		{&vm.atoms.slotDateMs, slotDateMs},
-		{&vm.atoms.slotIterKind, slotIterKind},
-		{&vm.atoms.slotIterTarget, slotIterTarget},
-		{&vm.atoms.slotIterIndex, slotIterIndex},
-		{&vm.atoms.slotPromiseID, slotPromiseID},
-		{&vm.atoms.slotAlreadyResolved, slotAlreadyResolved},
-		{&vm.atoms.slotGenID, slotGenID},
-		{&vm.atoms.slotAsyncGenQueue, slotAsyncGenQueue},
-		{&vm.atoms.slotBufData, slotBufData},
-		{&vm.atoms.slotViewBuf, slotViewBuf},
-		{&vm.atoms.slotViewOff, slotViewOff},
-		{&vm.atoms.slotViewLen, slotViewLen},
-		{&vm.atoms.slotViewKind, slotViewKind},
-		{&vm.atoms.slotURLHref, slotURLHref},
-		{&vm.atoms.slotURLParams, slotURLParams},
-		{&vm.atoms.slotURLParamsOwner, slotURLParamsOwner},
-		{&vm.atoms.this, "this"},
-	}
-	for _, p := range pairs {
-		if err := intern(p.dst, p.s); err != nil {
-			return err
-		}
+		*p = off
 	}
 	return nil
 }
@@ -1124,6 +1192,7 @@ func (vm *VM) collectGC() {
 	for i := range vm.frames {
 		f := &vm.frames[i]
 		addOff(f.closureOff)
+		addOff(f.uvOff)
 		addOff(f.constsOff)
 		addVal(f.thisVal)
 		addVal(f.newObj)
@@ -1145,6 +1214,9 @@ func (vm *VM) collectGC() {
 	}
 	for _, v := range vm.pinVals {
 		addVal(v)
+	}
+	for i := 0; i < vm.nativeArgTop; i++ {
+		addVal(vm.nativeArgBuf[i])
 	}
 	for _, off := range vm.pinOffs {
 		addOff(off)
@@ -1269,6 +1341,9 @@ func (vm *VM) collectGC() {
 			if f.closureOff != arena.NullOffset {
 				f.closureOff = remap(f.closureOff)
 			}
+			if f.uvOff != arena.NullOffset {
+				f.uvOff = remap(f.uvOff)
+			}
 			if f.constsOff != arena.NullOffset {
 				f.constsOff = remap(f.constsOff)
 			}
@@ -1309,6 +1384,9 @@ func (vm *VM) collectGC() {
 		}
 		for i := range vm.pinVals {
 			vm.pinVals[i] = remapVal(vm.pinVals[i])
+		}
+		for i := 0; i < vm.nativeArgTop; i++ {
+			vm.nativeArgBuf[i] = remapVal(vm.nativeArgBuf[i])
 		}
 		for i := range vm.pinOffs {
 			if vm.pinOffs[i] != arena.NullOffset {
@@ -1433,6 +1511,14 @@ func (vm *VM) collectGC() {
 	})
 	if drained := vm.arena.DrainFinalizers(); len(drained) > 0 {
 		vm.pendingFinalizers = append(vm.pendingFinalizers, drained...)
+	}
+	vm.bumpGCEpoch()
+}
+
+func (vm *VM) bumpGCEpoch() {
+	vm.gcEpoch++
+	if vm.gcEpoch == 0 {
+		vm.gcEpoch = 1
 	}
 }
 

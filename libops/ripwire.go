@@ -31,12 +31,13 @@ func (rw *execRipwireRunner) RunRipwire(ctx context.Context, dir string, args []
 }
 
 func (r *Runtime) bindRipwireHelpers(v *vm.VM, libObj value.Value) error {
-	rwObj, err := v.NewObject()
+	poLib := v.PushPinOff(libObj.RefOffset())
+	rwObj, err := v.NewObjectWithCap(12)
 	if err != nil {
+		v.PopPinOff(poLib)
 		return err
 	}
-	uRW := v.PinVal(&rwObj)
-	defer uRW()
+	poRW := v.PushPinOff(rwObj.RefOffset())
 
 	methods := []struct {
 		name string
@@ -53,11 +54,15 @@ func (r *Runtime) bindRipwireHelpers(v *vm.VM, libObj value.Value) error {
 		{"multiCheck", r.opRWMultiCheck},
 	}
 	for _, m := range methods {
-		if err := setHostMethod(v, rwObj, m.name, m.fn); err != nil {
+		if err := setHostMethod(v, value.ObjectRef(v.GetPinOff(poRW)), m.name, m.fn); err != nil {
+			v.PopPinOff(poRW)
+			v.PopPinOff(poLib)
 			return err
 		}
 	}
-	return v.ObjectSet(libObj, "rw", rwObj)
+	rwVal := value.ObjectRef(v.PopPinOff(poRW))
+	libVal := value.ObjectRef(v.PopPinOff(poLib))
+	return v.ObjectSet(libVal, "rw", rwVal)
 }
 
 func (r *Runtime) requireRipwire() (RipwireRunner, error) {

@@ -52,7 +52,8 @@ func (vm *VM) isConstructor(v value.Value) bool {
 			return false
 		}
 		nid := int(nidVal.AsInt32())
-		return nid >= 0 && nid < len(vm.natives) && vm.natives[nid].isCtor
+		entry, ok := vm.nativeAt(nid)
+		return ok && entry.isCtor
 	case arena.KindProxy:
 		return (vm.arena.CellFlagsOf(off) & proxyFlagConstructor) != 0
 	default:

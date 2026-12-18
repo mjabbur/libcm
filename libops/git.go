@@ -81,12 +81,13 @@ func validateReadOnlyGitArgs(args []string) error {
 }
 
 func (r *Runtime) bindGitHelpers(v *vm.VM, libObj value.Value) error {
-	gitObj, err := v.NewObject()
+	poLib := v.PushPinOff(libObj.RefOffset())
+	gitObj, err := v.NewObjectWithCap(8)
 	if err != nil {
+		v.PopPinOff(poLib)
 		return err
 	}
-	uGit := v.PinVal(&gitObj)
-	defer uGit()
+	poGit := v.PushPinOff(gitObj.RefOffset())
 
 	methods := []struct {
 		name string
@@ -101,11 +102,15 @@ func (r *Runtime) bindGitHelpers(v *vm.VM, libObj value.Value) error {
 		{"changedFiles", r.opGitChangedFiles},
 	}
 	for _, m := range methods {
-		if err := setHostMethod(v, gitObj, m.name, m.fn); err != nil {
+		if err := setHostMethod(v, value.ObjectRef(v.GetPinOff(poGit)), m.name, m.fn); err != nil {
+			v.PopPinOff(poGit)
+			v.PopPinOff(poLib)
 			return err
 		}
 	}
-	return v.ObjectSet(libObj, "git", gitObj)
+	gitVal := value.ObjectRef(v.PopPinOff(poGit))
+	libVal := value.ObjectRef(v.PopPinOff(poLib))
+	return v.ObjectSet(libVal, "git", gitVal)
 }
 
 func (r *Runtime) requireGit() (GitRunner, error) {

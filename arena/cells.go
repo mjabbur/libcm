@@ -2,9 +2,11 @@ package arena
 
 import (
 	"bytes"
+	"cmp"
+	"encoding/binary"
 	"math"
 	"math/bits"
-	"sort"
+	"slices"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/value"
@@ -139,7 +141,20 @@ func fnv1aString(s string) uint32 {
 		prime32  = 16777619
 	)
 	var h uint32 = offset32
-	for i := 0; i < len(s); i++ {
+	i := 0
+	n := len(s)
+	for i+4 <= n {
+		h ^= uint32(s[i])
+		h *= prime32
+		h ^= uint32(s[i+1])
+		h *= prime32
+		h ^= uint32(s[i+2])
+		h *= prime32
+		h ^= uint32(s[i+3])
+		h *= prime32
+		i += 4
+	}
+	for ; i < n; i++ {
 		h ^= uint32(s[i])
 		h *= prime32
 	}
@@ -150,6 +165,10 @@ func fnv1aString(s string) uint32 {
 
 // AllocString allocates a KindString cell storing the UTF-8 bytes of s.
 func (a *Arena) AllocString(s string) (uint32, error) {
+	return a.allocStringWithHash(s, fnv1aString(s))
+}
+
+func (a *Arena) allocStringWithHash(s string, h uint32) (uint32, error) {
 	if uint64(len(s)) > uint64(math.MaxUint32-strBaseSize-7) {
 		return NullOffset, libcm.ErrOutOfMemory
 	}
@@ -158,9 +177,10 @@ func (a *Arena) AllocString(s string) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+strLenOff, byteLen)
-	a.putU32(off+strHashOff, fnv1aString(s))
-	copy(a.buf[off+strDataOff:off+strDataOff+byteLen], s)
+	buf := a.buf
+	binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], byteLen)
+	binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+	copy(buf[off+strDataOff:off+strDataOff+byteLen], s)
 	return off, nil
 }
 
@@ -233,17 +253,12 @@ func (a *Arena) StringsEqual(offA, offB uint32) bool {
 }
 
 func (a *Arena) stringEqualsGo(off uint32, s string) bool {
-	n := a.getU32(off + strLenOff)
+	buf := a.buf
+	n := binary.LittleEndian.Uint32(buf[off+strLenOff : off+strLenOff+4])
 	if int(n) != len(s) {
 		return false
 	}
-	b := a.buf[off+strDataOff : off+strDataOff+n]
-	for i := 0; i < len(s); i++ {
-		if b[i] != s[i] {
-			return false
-		}
-	}
-	return true
+	return string(buf[off+strDataOff:off+strDataOff+n]) == s
 }
 
 // FindInternedString looks up an already-interned string without allocating.
@@ -271,23 +286,42 @@ func (a *Arena) FindInternedString(s string) (uint32, bool) {
 // InternString returns the deduplicated KindString arena offset for s, inserting
 // it into the arena-resident atom table (rooted at RootAtomTable) if absent.
 func (a *Arena) InternString(s string) (uint32, error) {
-	if strOff, ok := a.FindInternedString(s); ok {
-		return strOff, nil
-	}
 	h := fnv1aString(s)
 	tableOff := a.GetRoot(RootAtomTable)
+	var capVal uint32
+	var insertIdx uint32
+	hasInsertSlot := false
+	if tableOff != NullOffset {
+		buf := a.buf
+		capVal = binary.LittleEndian.Uint32(buf[tableOff+vaLenOff : tableOff+vaLenOff+4])
+		mask := capVal - 1
+		tableBase := tableOff + vaDataOff
+		for i := uint32(0); i < capVal; i++ {
+			idx := (h + i) & mask
+			slotOff := tableBase + idx*8
+			slot := value.Value(binary.LittleEndian.Uint64(buf[slotOff : slotOff+8]))
+			if !slot.IsString() {
+				insertIdx = idx
+				hasInsertSlot = true
+				break
+			}
+			strOff := slot.RefOffset()
+			if binary.LittleEndian.Uint32(buf[strOff+strHashOff:strOff+strHashOff+4]) == h {
+				n := binary.LittleEndian.Uint32(buf[strOff+strLenOff : strOff+strLenOff+4])
+				if int(n) == len(s) && string(buf[strOff+strDataOff:strOff+strDataOff+n]) == s {
+					return strOff, nil
+				}
+			}
+		}
+	}
 
 	// Allocate the string first so OOM never leaves a mutated atom table.
-	strOff, err := a.AllocString(s)
+	strOff, err := a.allocStringWithHash(s, h)
 	if err != nil {
 		return NullOffset, err
 	}
 
 	atomCount := a.getU32(rootsAtomCountOff)
-	var capVal uint32
-	if tableOff != NullOffset {
-		capVal = a.ValueArrayLen(tableOff)
-	}
 	if tableOff == NullOffset || (atomCount+1)*4 > capVal*3 {
 		newCap := initialAtomTableCap
 		if capVal > 0 {
@@ -322,6 +356,13 @@ func (a *Arena) InternString(s string) (uint32, error) {
 		a.SetRoot(RootAtomTable, newTable)
 		tableOff = newTable
 		capVal = newCap
+		hasInsertSlot = false
+	}
+
+	if hasInsertSlot {
+		a.ValueArraySet(tableOff, insertIdx, value.StringRef(strOff))
+		a.putU32(rootsAtomCountOff, atomCount+1)
+		return strOff, nil
 	}
 
 	mask := capVal - 1
@@ -361,8 +402,11 @@ func (a *Arena) AllocValueArrayCap(length, capacity uint32) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+vaLenOff, length)
-	a.putU32(off+vaCapOff, capacity)
+	buf := a.buf
+	if length != 0 {
+		binary.LittleEndian.PutUint32(buf[off+vaLenOff:off+vaLenOff+4], length)
+	}
+	binary.LittleEndian.PutUint32(buf[off+vaCapOff:off+vaCapOff+4], capacity)
 	return off, nil
 }
 
@@ -509,9 +553,13 @@ func (a *Arena) AllocArray(initialCap uint32) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+arrProtoOff, a.GetRoot(RootArrayProto))
-	a.putU32(off+arrElemsOff, elems)
-	a.putU32(off+arrLenOff, 0)
+	buf := a.buf
+	if proto := a.GetRoot(RootArrayProto); proto != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+arrProtoOff:off+arrProtoOff+4], proto)
+	}
+	if elems != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+arrElemsOff:off+arrElemsOff+4], elems)
+	}
 	return off, nil
 }
 
@@ -678,8 +726,9 @@ func (a *Arena) AllocObject(proto uint32) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+objProtoOff, proto)
-	a.putU32(off+objPropTableOff, NullOffset)
+	if proto != NullOffset {
+		binary.LittleEndian.PutUint32(a.buf[off+objProtoOff:off+objProtoOff+4], proto)
+	}
 	return off, nil
 }
 
@@ -713,8 +762,37 @@ func (a *Arena) AllocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+objProtoOff, proto)
-	a.putU32(off+objPropTableOff, ptOff)
+	buf := a.buf
+	if proto != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+objProtoOff:off+objProtoOff+4], proto)
+	}
+	binary.LittleEndian.PutUint32(buf[off+objPropTableOff:off+objPropTableOff+4], ptOff)
+	return off, nil
+}
+
+// AllocObjectWithSingleProp allocates a KindObject cell with a pre-sized KindPropTable
+// (power-of-two propCap >= 2) and inserts its initial property in one pass.
+func (a *Arena) AllocObjectWithSingleProp(proto, propCap, keyAtom uint32, val value.Value, flags uint32) (uint32, error) {
+	ptOff, err := a.allocPropTable(propCap)
+	if err != nil {
+		return NullOffset, err
+	}
+	off, err := a.allocRaw(KindObject, objCellSize)
+	if err != nil {
+		return NullOffset, err
+	}
+	buf := a.buf
+	if proto != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+objProtoOff:off+objProtoOff+4], proto)
+	}
+	binary.LittleEndian.PutUint32(buf[off+objPropTableOff:off+objPropTableOff+4], ptOff)
+	h := a.propKeyHash(keyAtom)
+	eOff := ptOff + ptEntriesOff + (h&(propCap-1))*ptEntrySize
+	binary.LittleEndian.PutUint32(buf[ptOff+ptNextOrderOff:ptOff+ptNextOrderOff+4], 1)
+	binary.LittleEndian.PutUint32(buf[eOff+ptEntryKeyOff:eOff+ptEntryKeyOff+4], keyAtom)
+	binary.LittleEndian.PutUint32(buf[eOff+ptEntryFlgOff:eOff+ptEntryFlgOff+4], (flags&0xFF)|propFlagLive|(1<<propOrderShift))
+	binary.LittleEndian.PutUint64(buf[eOff+ptEntryValOff:eOff+ptEntryValOff+8], uint64(val))
+	binary.LittleEndian.PutUint32(buf[ptOff+ptCountOff:ptOff+ptCountOff+4], 1)
 	return off, nil
 }
 
@@ -736,8 +814,7 @@ func (a *Arena) allocPropTable(capacity uint32) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+ptCountOff, 0)
-	a.putU32(off+ptCapOff, capacity)
+	binary.LittleEndian.PutUint32(a.buf[off+ptCapOff:off+ptCapOff+4], capacity)
 	return off, nil
 }
 
@@ -794,17 +871,37 @@ func (a *Arena) propKeysEqual(keyA, keyB uint32) bool {
 }
 
 func (a *Arena) propTableFind(tableOff, keyAtom uint32) (slot uint32, found bool) {
-	capVal := a.getU32(tableOff + ptCapOff)
+	buf := a.buf
+	capVal := binary.LittleEndian.Uint32(buf[tableOff+ptCapOff : tableOff+ptCapOff+4])
 	mask := capVal - 1
-	h := a.propKeyHash(keyAtom)
+	isSym := CellKind(buf[keyAtom]) == KindSymbol
+	var h uint32
+	if isSym {
+		h = binary.LittleEndian.Uint32(buf[keyAtom+symIDOff:keyAtom+symIDOff+4]) * 2654435761
+	} else {
+		h = binary.LittleEndian.Uint32(buf[keyAtom+strHashOff : keyAtom+strHashOff+4])
+	}
+	base := tableOff + ptEntriesOff
 	for i := uint32(0); i < capVal; i++ {
 		idx := (h + i) & mask
-		eOff := tableOff + ptEntriesOff + idx*ptEntrySize
-		k := a.getU32(eOff + ptEntryKeyOff)
+		eOff := base + idx*ptEntrySize
+		k := binary.LittleEndian.Uint32(buf[eOff+ptEntryKeyOff : eOff+ptEntryKeyOff+4])
 		if k == NullOffset {
 			return idx, false
 		}
-		if a.propKeysEqual(k, keyAtom) {
+		if k == keyAtom {
+			return idx, true
+		}
+		if !isSym && CellKind(buf[k]) == KindString {
+			if binary.LittleEndian.Uint32(buf[k+strHashOff:k+strHashOff+4]) != h {
+				continue
+			}
+			lenA := binary.LittleEndian.Uint32(buf[k+strLenOff : k+strLenOff+4])
+			lenB := binary.LittleEndian.Uint32(buf[keyAtom+strLenOff : keyAtom+strLenOff+4])
+			if lenA == lenB && bytes.Equal(buf[k+strDataOff:k+strDataOff+lenA], buf[keyAtom+strDataOff:keyAtom+strDataOff+lenB]) {
+				return idx, true
+			}
+		} else if a.propKeysEqual(k, keyAtom) {
 			return idx, true
 		}
 	}
@@ -827,7 +924,7 @@ func (a *Arena) compactPropOrders(tableOff uint32) uint32 {
 		fl := a.getU32(eOff + ptEntryFlgOff)
 		items = append(items, orderSlot{order: fl >> propOrderShift, eOff: eOff})
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].order < items[j].order })
+	slices.SortFunc(items, func(a, b orderSlot) int { return cmp.Compare(a.order, b.order) })
 	for i, it := range items {
 		newOrd := uint32(i + 1)
 		fl := (a.getU32(it.eOff+ptEntryFlgOff) & 0xFF) | (newOrd << propOrderShift)
@@ -870,8 +967,23 @@ func (a *Arena) ObjectGet(objOff, keyAtom uint32) (value.Value, bool) {
 // ObjectGetEntry looks up own property keyAtom on objOff and returns its value,
 // low-8-bit property descriptor flags, and whether it was found.
 func (a *Arena) ObjectGetEntry(objOff, keyAtom uint32) (value.Value, uint32, bool) {
-	tableOff := a.propTableOff(objOff)
-	if tableOff == NullOffset {
+	if objOff == NullOffset {
+		return value.Undefined(), 0, false
+	}
+	buf := a.buf
+	var ptField uint32
+	switch CellKind(buf[objOff]) {
+	case KindObject:
+		ptField = objOff + objPropTableOff
+	case KindArray:
+		ptField = objOff + arrPropTableOff
+	case KindClosure:
+		ptField = objOff + clPropTableOff
+	default:
+		return value.Undefined(), 0, false
+	}
+	tableOff := binary.LittleEndian.Uint32(buf[ptField : ptField+4])
+	if tableOff == NullOffset || CellKind(buf[tableOff]) != KindPropTable {
 		return value.Undefined(), 0, false
 	}
 	slot, found := a.propTableFind(tableOff, keyAtom)
@@ -879,13 +991,29 @@ func (a *Arena) ObjectGetEntry(objOff, keyAtom uint32) (value.Value, uint32, boo
 		return value.Undefined(), 0, false
 	}
 	eOff := tableOff + ptEntriesOff + slot*ptEntrySize
-	return a.getVal(eOff + ptEntryValOff), a.getU32(eOff+ptEntryFlgOff) & 0xFF, true
+	return value.Value(binary.LittleEndian.Uint64(buf[eOff+ptEntryValOff : eOff+ptEntryValOff+8])),
+		binary.LittleEndian.Uint32(buf[eOff+ptEntryFlgOff : eOff+ptEntryFlgOff+4]) & 0xFF, true
 }
 
 // ObjectHas reports whether objOff has an own property matching keyAtom.
 func (a *Arena) ObjectHas(objOff, keyAtom uint32) bool {
-	tableOff := a.propTableOff(objOff)
-	if tableOff == NullOffset {
+	if objOff == NullOffset {
+		return false
+	}
+	buf := a.buf
+	var ptField uint32
+	switch CellKind(buf[objOff]) {
+	case KindObject:
+		ptField = objOff + objPropTableOff
+	case KindArray:
+		ptField = objOff + arrPropTableOff
+	case KindClosure:
+		ptField = objOff + clPropTableOff
+	default:
+		return false
+	}
+	tableOff := binary.LittleEndian.Uint32(buf[ptField : ptField+4])
+	if tableOff == NullOffset || CellKind(buf[tableOff]) != KindPropTable {
 		return false
 	}
 	_, found := a.propTableFind(tableOff, keyAtom)
@@ -919,9 +1047,19 @@ func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags
 			return err
 		}
 		a.putU32(ptField, tableOff)
+		buf := a.buf
+		h := a.propKeyHash(keyAtom)
+		eOff := tableOff + ptEntriesOff + (h&(initialPropTableCap-1))*ptEntrySize
+		binary.LittleEndian.PutUint32(buf[tableOff+ptNextOrderOff:tableOff+ptNextOrderOff+4], 1)
+		binary.LittleEndian.PutUint32(buf[eOff+ptEntryKeyOff:eOff+ptEntryKeyOff+4], keyAtom)
+		binary.LittleEndian.PutUint32(buf[eOff+ptEntryFlgOff:eOff+ptEntryFlgOff+4], (flags&0xFF)|propFlagLive|(1<<propOrderShift))
+		binary.LittleEndian.PutUint64(buf[eOff+ptEntryValOff:eOff+ptEntryValOff+8], uint64(val))
+		binary.LittleEndian.PutUint32(buf[tableOff+ptCountOff:tableOff+ptCountOff+4], 1)
+		return nil
 	}
 
-	if slot, found := a.propTableFind(tableOff, keyAtom); found {
+	slot, found := a.propTableFind(tableOff, keyAtom)
+	if found {
 		eOff := tableOff + ptEntriesOff + slot*ptEntrySize
 		a.putVal(eOff+ptEntryValOff, val)
 		if updateFlags {
@@ -931,8 +1069,31 @@ func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags
 		return nil
 	}
 
-	count := a.getU32(tableOff + ptCountOff)
-	capVal := a.getU32(tableOff + ptCapOff)
+	buf := a.buf
+	count := binary.LittleEndian.Uint32(buf[tableOff+ptCountOff : tableOff+ptCountOff+4])
+	capVal := binary.LittleEndian.Uint32(buf[tableOff+ptCapOff : tableOff+ptCapOff+4])
+	if (count+1)*4 <= capVal*3 {
+		eOff := tableOff + ptEntriesOff + slot*ptEntrySize
+		if binary.LittleEndian.Uint32(buf[eOff+ptEntryKeyOff:eOff+ptEntryKeyOff+4]) == NullOffset {
+			order, err := a.nextPropOrder(tableOff)
+			if err != nil {
+				return err
+			}
+			binary.LittleEndian.PutUint32(buf[eOff+ptEntryKeyOff:eOff+ptEntryKeyOff+4], keyAtom)
+			binary.LittleEndian.PutUint32(buf[eOff+ptEntryFlgOff:eOff+ptEntryFlgOff+4], (flags&0xFF)|propFlagLive|(order<<propOrderShift))
+			binary.LittleEndian.PutUint64(buf[eOff+ptEntryValOff:eOff+ptEntryValOff+8], uint64(val))
+			binary.LittleEndian.PutUint32(buf[tableOff+ptCountOff:tableOff+ptCountOff+4], count+1)
+			if tableOff < a.baseEnd {
+				if keyAtom >= a.baseEnd {
+					a.markBaseDirty(eOff + ptEntryKeyOff)
+				}
+				if val.IsRef() && val.RefOffset() >= a.baseEnd {
+					a.markBaseDirty(eOff + ptEntryValOff)
+				}
+			}
+			return nil
+		}
+	}
 	if (count+1)*4 > capVal*3 {
 		if capVal > math.MaxUint32/2 {
 			return libcm.ErrOutOfMemory
@@ -1084,13 +1245,19 @@ func pushBoundedOrderedKey(entries []orderedPropKey, item orderedPropKey, maxKey
 	return entries
 }
 
-func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bool, skipPrivate bool, skipInternal bool, maxKeys int) []uint32 {
+func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bool, skipPrivate bool, skipInternal bool, maxKeys int, dst []uint32) []uint32 {
 	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
+		if dst != nil {
+			return dst[:0]
+		}
 		return nil
 	}
 	count := a.getU32(tableOff + ptCountOff)
 	if count == 0 {
+		if dst != nil {
+			return dst[:0]
+		}
 		return nil
 	}
 	capHint := int(count)
@@ -1098,7 +1265,13 @@ func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bo
 		capHint = maxKeys
 	}
 	capVal := a.getU32(tableOff + ptCapOff)
-	entries := make([]orderedPropKey, 0, capHint)
+	var stackEntries [16]orderedPropKey
+	var entries []orderedPropKey
+	if capHint <= len(stackEntries) {
+		entries = stackEntries[:0]
+	} else {
+		entries = make([]orderedPropKey, 0, capHint)
+	}
 	for i := uint32(0); i < capVal; i++ {
 		eOff := tableOff + ptEntriesOff + i*ptEntrySize
 		k := a.getU32(eOff + ptEntryKeyOff)
@@ -1128,8 +1301,27 @@ func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bo
 			entries = append(entries, item)
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].order < entries[j].order })
-	keys := make([]uint32, len(entries))
+	n := len(entries)
+	if n <= 1 {
+	} else if n <= 16 {
+		for i := 1; i < n; i++ {
+			cur := entries[i]
+			j := i - 1
+			for j >= 0 && entries[j].order > cur.order {
+				entries[j+1] = entries[j]
+				j--
+			}
+			entries[j+1] = cur
+		}
+	} else {
+		slices.SortFunc(entries, func(a, b orderedPropKey) int { return cmp.Compare(a.order, b.order) })
+	}
+	var keys []uint32
+	if cap(dst) >= n {
+		keys = dst[:n]
+	} else {
+		keys = make([]uint32, n)
+	}
 	for i, e := range entries {
 		keys[i] = e.key
 	}
@@ -1138,14 +1330,14 @@ func (a *Arena) objectKeysFiltered(objOff uint32, wantKind CellKind, onlyEnum bo
 
 // ObjectKeys returns the own string property keyAtom offsets of objOff in insertion order.
 func (a *Arena) ObjectKeys(objOff uint32) []uint32 {
-	return a.objectKeysFiltered(objOff, KindString, false, true, false, 0)
+	return a.objectKeysFiltered(objOff, KindString, false, true, false, 0, nil)
 }
 
 // ObjectKeysLimited returns up to limit+1 own string property keyAtom offsets of
 // objOff in insertion order (or all when limit < 0). When skipInternal is true,
 // keys starting with NUL (0x00) are excluded before applying the limit.
 func (a *Arena) ObjectKeysLimited(objOff uint32, limit int, skipInternal bool) []uint32 {
-	return a.objectKeysFiltered(objOff, KindString, false, true, skipInternal, limitedMaxKeys(limit))
+	return a.objectKeysFiltered(objOff, KindString, false, true, skipInternal, limitedMaxKeys(limit), nil)
 }
 
 // ObjectForEachStringKey invokes fn for every own string keyAtom stored in objOff's property table
@@ -1171,24 +1363,30 @@ func (a *Arena) ObjectForEachStringKey(objOff uint32, fn func(keyAtom uint32)) {
 
 // ObjectKeysEnumerable returns the own enumerable string property keyAtom offsets of objOff in insertion order.
 func (a *Arena) ObjectKeysEnumerable(objOff uint32) []uint32 {
-	return a.objectKeysFiltered(objOff, KindString, true, true, false, 0)
+	return a.objectKeysFiltered(objOff, KindString, true, true, false, 0, nil)
+}
+
+// ObjectKeysEnumerableInto appends the own enumerable string property keyAtom offsets of objOff
+// in insertion order into dst[:0], reusing dst's backing capacity when sufficient.
+func (a *Arena) ObjectKeysEnumerableInto(objOff uint32, dst []uint32) []uint32 {
+	return a.objectKeysFiltered(objOff, KindString, true, true, false, 0, dst)
 }
 
 // ObjectKeysEnumerableLimited returns up to limit+1 own enumerable string property
 // keyAtom offsets of objOff in insertion order (or all when limit < 0). When
 // skipInternal is true, keys starting with NUL (0x00) are excluded before applying the limit.
 func (a *Arena) ObjectKeysEnumerableLimited(objOff uint32, limit int, skipInternal bool) []uint32 {
-	return a.objectKeysFiltered(objOff, KindString, true, true, skipInternal, limitedMaxKeys(limit))
+	return a.objectKeysFiltered(objOff, KindString, true, true, skipInternal, limitedMaxKeys(limit), nil)
 }
 
 // ObjectSymbolKeys returns the own non-private KindSymbol property key offsets of objOff in insertion order.
 func (a *Arena) ObjectSymbolKeys(objOff uint32) []uint32 {
-	return a.objectKeysFiltered(objOff, KindSymbol, false, true, false, 0)
+	return a.objectKeysFiltered(objOff, KindSymbol, false, true, false, 0, nil)
 }
 
 // ObjectSymbolKeysEnumerable returns the own enumerable non-private KindSymbol property key offsets of objOff in insertion order.
 func (a *Arena) ObjectSymbolKeysEnumerable(objOff uint32) []uint32 {
-	return a.objectKeysFiltered(objOff, KindSymbol, true, true, false, 0)
+	return a.objectKeysFiltered(objOff, KindSymbol, true, true, false, 0, nil)
 }
 
 // ---- BoxCell (Captured Closure Upvalue) ----
@@ -1199,7 +1397,7 @@ func (a *Arena) AllocBoxCell(val value.Value) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putVal(off+boxValOff, val)
+	binary.LittleEndian.PutUint64(a.buf[off+boxValOff:off+boxValOff+8], uint64(val))
 	return off, nil
 }
 
@@ -1224,14 +1422,15 @@ func (a *Arena) AllocFuncTemplate(
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+ftNameOff, nameAtom)
-	a.putU32(off+ftBytecodeOff, bytecode)
-	a.putU32(off+ftConstsOff, constants)
-	a.putU32(off+ftLinesOff, lineTable)
-	a.putU16(off+ftParamsOff, paramCount)
-	a.putU16(off+ftLocalsOff, localCount)
-	a.putU16(off+ftUpvalsOff, upvalueCount)
-	a.putU16(off+ftFlagsOff, funcFlags)
+	buf := a.buf
+	binary.LittleEndian.PutUint32(buf[off+ftNameOff:off+ftNameOff+4], nameAtom)
+	binary.LittleEndian.PutUint32(buf[off+ftBytecodeOff:off+ftBytecodeOff+4], bytecode)
+	binary.LittleEndian.PutUint32(buf[off+ftConstsOff:off+ftConstsOff+4], constants)
+	binary.LittleEndian.PutUint32(buf[off+ftLinesOff:off+ftLinesOff+4], lineTable)
+	binary.LittleEndian.PutUint16(buf[off+ftParamsOff:off+ftParamsOff+2], paramCount)
+	binary.LittleEndian.PutUint16(buf[off+ftLocalsOff:off+ftLocalsOff+2], localCount)
+	binary.LittleEndian.PutUint16(buf[off+ftUpvalsOff:off+ftUpvalsOff+2], upvalueCount)
+	binary.LittleEndian.PutUint16(buf[off+ftFlagsOff:off+ftFlagsOff+2], funcFlags)
 	return off, nil
 }
 
@@ -1249,9 +1448,14 @@ func (a *Arena) AllocClosure(template, upvalues, proto uint32) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+clTemplateOff, template)
-	a.putU32(off+clUpvaluesOff, upvalues)
-	a.putU32(off+clProtoOff, proto)
+	buf := a.buf
+	binary.LittleEndian.PutUint32(buf[off+clTemplateOff:off+clTemplateOff+4], template)
+	if upvalues != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+clUpvaluesOff:off+clUpvaluesOff+4], upvalues)
+	}
+	if proto != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+clProtoOff:off+clProtoOff+4], proto)
+	}
 	return off, nil
 }
 
@@ -1276,7 +1480,9 @@ func (a *Arena) AllocFrameSlice(count uint32) (uint32, error) {
 	if err != nil {
 		return NullOffset, err
 	}
-	a.putU32(off+fsCountOff, count)
+	if count != 0 {
+		binary.LittleEndian.PutUint32(a.buf[off+fsCountOff:off+fsCountOff+4], count)
+	}
 	return off, nil
 }
 

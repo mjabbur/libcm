@@ -6,6 +6,7 @@ import (
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
+	"github.com/mjabbur/libcm/compiler"
 	"github.com/mjabbur/libcm/value"
 )
 
@@ -19,6 +20,7 @@ type BaseImage struct {
 	arena               *arena.Arena
 	atoms               hotAtoms
 	natives             []nativeEntry
+	abiFingerprints     [3][32]byte
 	stdlibNativeCount   uint32
 	boundNativeID       int32
 	resolveNativeID     int32
@@ -51,13 +53,22 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 	v.collectGC()
 	v.arena.SealBaseImage()
 
-	nativesCopy := make([]nativeEntry, len(v.natives))
-	copy(nativesCopy, v.natives)
+	nCount := v.nativeCount()
+	nativesCopy := make([]nativeEntry, nCount)
+	for i := 0; i < nCount; i++ {
+		nativesCopy[i], _ = v.nativeAt(i)
+	}
+
+	var abiFPs [3][32]byte
+	for m := compiler.CompileMode(0); int(m) < len(abiFPs); m++ {
+		abiFPs[m] = v.computeABIFingerprint(m, 0)
+	}
 
 	return &BaseImage{
 		arena:               v.arena,
 		atoms:               v.atoms,
 		natives:             nativesCopy,
+		abiFingerprints:     abiFPs,
 		stdlibNativeCount:   v.stdlibNativeCount,
 		boundNativeID:       v.boundNativeID,
 		resolveNativeID:     v.resolveNativeID,
@@ -97,18 +108,14 @@ func (vm *VM) applyBaseImageFields(img *BaseImage, cfg libcm.Config) {
 	vm.fuelUsed = 0
 	vm.fuelLimit = cfg.FuelLimit
 	vm.nowFn = defaultNowFn
-	nBase := len(img.natives)
-	needCap := nBase + 32
-	if cap(vm.natives) < needCap {
-		vm.natives = make([]nativeEntry, nBase, needCap)
-	} else {
-		if len(vm.natives) > nBase {
-			clear(vm.natives[nBase:])
-		}
-		vm.natives = vm.natives[:nBase]
+	vm.baseNatives = img.natives
+	if len(vm.natives) > 0 {
+		clear(vm.natives)
+		vm.natives = vm.natives[:0]
 	}
-	copy(vm.natives, img.natives)
 	vm.atoms = img.atoms
+	vm.baseABIFP = img.abiFingerprints
+	vm.hasBaseABIFP = true
 	vm.moduleResolver = cfg.ModuleResolver
 	vm.topPromiseID = -1
 	vm.lastResult = value.Undefined()
@@ -133,19 +140,14 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 		return nil, err
 	}
 
-	cloned := img.arena.Clone()
-	if targetLimit != cloned.LimitBytes() {
-		if err := cloned.SetLimit(targetLimit); err != nil {
-			return nil, err
-		}
+	cloned, err := img.arena.CloneWithLimit(targetLimit)
+	if err != nil {
+		return nil, err
 	}
 
 	v := &VM{
-		arena:    cloned,
-		frames:   make([]callFrame, 0, 16),
-		stack:    make([]value.Value, 0, 128),
-		tryStack: make([]tryHandler, 0, 8),
-		pending:  make([]pendingCompletion, 0, 4),
+		arena:   cloned,
+		gcEpoch: 1,
 	}
 	v.applyBaseImageFields(img, cfg)
 	for _, opt := range opts {
@@ -201,9 +203,11 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.pinnedOffs = vm.pinnedOffs[:0]
 	vm.pinVals = vm.pinVals[:0]
 	vm.pinOffs = vm.pinOffs[:0]
+	vm.nativeArgTop = 0
 	vm.gcRootsBuf = vm.gcRootsBuf[:0]
 
 	vm.stepCount = 0
+	vm.bumpGCEpoch()
 	vm.arrayProtoIndexDirty = false
 
 	clear(vm.promises)
