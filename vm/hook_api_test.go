@@ -123,17 +123,26 @@ func TestHookAPI_StartCall_SyncAsyncAndHostAsync(t *testing.T) {
 	if !ok {
 		t.Fatal("missing syncHook")
 	}
+	poSync := v.PushPinOff(syncFn.RefOffset())
 	thisObj, err := v.NewObject()
 	if err != nil {
+		v.PopPinOff(poSync)
 		t.Fatalf("NewObject: %v", err)
 	}
+	poThis := v.PushPinOff(thisObj.RefOffset())
 	prefStr, err := v.NewString("pre")
 	if err != nil {
+		v.PopPinOff(poThis)
+		v.PopPinOff(poSync)
 		t.Fatalf("NewString: %v", err)
 	}
-	if err := v.ObjectSet(thisObj, "prefix", prefStr); err != nil {
+	if err := v.ObjectSet(value.ObjectRef(v.GetPinOff(poThis)), "prefix", prefStr); err != nil {
+		v.PopPinOff(poThis)
+		v.PopPinOff(poSync)
 		t.Fatalf("ObjectSet: %v", err)
 	}
+	thisObj = value.ObjectRef(v.PopPinOff(poThis))
+	syncFn = value.ObjectRef(v.PopPinOff(poSync))
 	if err := v.StartCall(syncFn, thisObj, value.Int32(20), value.Int32(22)); err != nil {
 		t.Fatalf("StartCall(syncHook): %v", err)
 	}
@@ -460,30 +469,45 @@ func TestHookAPI_ObjectFreezeGlobalAndPromiseHelpers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewArray: %v", err)
 	}
-	if err := v.ArrayPush(arr, value.Int32(10)); err != nil {
+	poArr := v.PushPinOff(arr.RefOffset())
+	if err := v.ArrayPush(value.ObjectRef(v.GetPinOff(poArr)), value.Int32(10)); err != nil {
+		v.PopPinOff(poArr)
 		t.Fatalf("ArrayPush: %v", err)
 	}
-	if err := v.ArrayPush(arr, value.Int32(20)); err != nil {
+	if err := v.ArrayPush(value.ObjectRef(v.GetPinOff(poArr)), value.Int32(20)); err != nil {
+		v.PopPinOff(poArr)
 		t.Fatalf("ArrayPush: %v", err)
 	}
 	obj, err := v.NewObject()
 	if err != nil {
+		v.PopPinOff(poArr)
 		t.Fatalf("NewObject: %v", err)
 	}
-	if !v.IsArray(arr) {
+	poObj := v.PushPinOff(obj.RefOffset())
+	if !v.IsArray(value.ObjectRef(v.GetPinOff(poArr))) {
+		v.PopPinOff(poObj)
+		v.PopPinOff(poArr)
 		t.Fatal("IsArray(arr) = false, want true")
 	}
-	if v.IsArray(obj) || v.IsArray(value.Int32(1)) || v.IsArray(value.Undefined()) {
+	if v.IsArray(value.ObjectRef(v.GetPinOff(poObj))) || v.IsArray(value.Int32(1)) || v.IsArray(value.Undefined()) {
+		v.PopPinOff(poObj)
+		v.PopPinOff(poArr)
 		t.Fatal("IsArray returned true for non-array")
 	}
 
 	// ObjectDefineProp, ObjectKeys, ObjectOwnKeys, ObjectHasOwn.
-	if err := v.ObjectDefineProp(obj, "visible", value.Int32(1), true, true, true); err != nil {
+	if err := v.ObjectDefineProp(value.ObjectRef(v.GetPinOff(poObj)), "visible", value.Int32(1), true, true, true); err != nil {
+		v.PopPinOff(poObj)
+		v.PopPinOff(poArr)
 		t.Fatalf("ObjectDefineProp visible: %v", err)
 	}
-	if err := v.ObjectDefineProp(obj, "locked", value.Int32(99), false, false, false); err != nil {
+	if err := v.ObjectDefineProp(value.ObjectRef(v.GetPinOff(poObj)), "locked", value.Int32(99), false, false, false); err != nil {
+		v.PopPinOff(poObj)
+		v.PopPinOff(poArr)
 		t.Fatalf("ObjectDefineProp locked: %v", err)
 	}
+	obj = value.ObjectRef(v.PopPinOff(poObj))
+	v.PopPinOff(poArr)
 	if got := v.ObjectKeys(obj); !reflect.DeepEqual(got, []string{"visible"}) {
 		t.Fatalf("ObjectKeys(obj) = %v, want [visible]", got)
 	}
@@ -559,9 +583,12 @@ func TestHookAPI_ObjectFreezeGlobalAndPromiseHelpers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewObject: %v", err)
 	}
-	if err := v.ObjectSet(fObj, "k", value.Int32(7)); err != nil {
+	poF := v.PushPinOff(fObj.RefOffset())
+	if err := v.ObjectSet(value.ObjectRef(v.GetPinOff(poF)), "k", value.Int32(7)); err != nil {
+		v.PopPinOff(poF)
 		t.Fatalf("ObjectSet: %v", err)
 	}
+	fObj = value.ObjectRef(v.PopPinOff(poF))
 	v.FreezeObject(fObj)
 	if err := v.SetGlobal("frozenObj", fObj); err != nil {
 		t.Fatalf("SetGlobal: %v", err)
@@ -780,17 +807,22 @@ func TestHookAPI_ObjectKeysLimited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewObject: %v", err)
 	}
-	if keys, exceeded := v.ObjectKeysLimited(obj, 0); len(keys) != 0 || exceeded {
+	poObj := v.PushPinOff(obj.RefOffset())
+	if keys, exceeded := v.ObjectKeysLimited(value.ObjectRef(v.GetPinOff(poObj)), 0); len(keys) != 0 || exceeded {
+		v.PopPinOff(poObj)
 		t.Fatalf("empty obj limit 0 = (%v, %v), want ([], false)", keys, exceeded)
 	}
 	for _, k := range []string{"a", "b", "c", "d"} {
-		if err := v.ObjectSet(obj, k, value.Int32(1)); err != nil {
+		if err := v.ObjectSet(value.ObjectRef(v.GetPinOff(poObj)), k, value.Int32(1)); err != nil {
+			v.PopPinOff(poObj)
 			t.Fatalf("ObjectSet(%s): %v", k, err)
 		}
 	}
-	if err := v.ObjectDefineProp(obj, "hidden", value.Int32(9), false, false, false); err != nil {
+	if err := v.ObjectDefineProp(value.ObjectRef(v.GetPinOff(poObj)), "hidden", value.Int32(9), false, false, false); err != nil {
+		v.PopPinOff(poObj)
 		t.Fatalf("ObjectDefineProp: %v", err)
 	}
+	obj = value.ObjectRef(v.PopPinOff(poObj))
 
 	if keys, exceeded := v.ObjectKeysLimited(obj, 4); exceeded || !reflect.DeepEqual(keys, []string{"a", "b", "c", "d"}) {
 		t.Fatalf("limit 4 = (%v, %v), want ([a b c d], false)", keys, exceeded)
@@ -817,11 +849,14 @@ func TestHookAPI_ObjectKeysLimited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewObject: %v", err)
 	}
+	poInt := v.PushPinOff(objWithInternal.RefOffset())
 	for _, k := range []string{"\x00slot0", "\x00slot1", "x", "y", "z"} {
-		if err := v.ObjectSet(objWithInternal, k, value.Int32(1)); err != nil {
+		if err := v.ObjectSet(value.ObjectRef(v.GetPinOff(poInt)), k, value.Int32(1)); err != nil {
+			v.PopPinOff(poInt)
 			t.Fatalf("ObjectSet(%q): %v", k, err)
 		}
 	}
+	objWithInternal = value.ObjectRef(v.PopPinOff(poInt))
 	if keys, exceeded := v.ObjectKeysLimited(objWithInternal, 1); !exceeded || !reflect.DeepEqual(keys, []string{"x", "y"}) {
 		t.Fatalf("internal keys limit 1 = (%v, %v), want ([x y], true)", keys, exceeded)
 	}

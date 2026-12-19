@@ -132,22 +132,26 @@ func TestWave2B_GCCompactionWithQueuedMicrotasks(t *testing.T) {
 	if len(calls) != 3 {
 		t.Fatalf("expected 3 pending calls, got %d", len(calls))
 	}
-	for i, c := range calls {
+	for i := 0; i < 3; i++ {
+		c := v.PendingHostCalls()[0]
+		argStr := v.ToString(c.Args[0])
 		objOff, err := v.allocObject(v.arena.GetRoot(0))
 		if err != nil {
 			t.Fatalf("allocObject: %v", err)
 		}
 		po := len(v.pinOffs)
 		v.pinOffs = append(v.pinOffs, objOff)
-		sOff, err := v.internString(fmt.Sprintf("v%d-%s", i, v.ToString(c.Args[0])))
-		objOff = v.pinOffs[po]
-		v.pinOffs = v.pinOffs[:po]
+		sOff, err := v.internString(fmt.Sprintf("v%d-%s", i, argStr))
 		if err != nil {
+			v.pinOffs = v.pinOffs[:po]
 			t.Fatalf("internString: %v", err)
 		}
-		if err := v.objectSetName(objOff, "val", value.StringRef(sOff)); err != nil {
+		if err := v.objectSetName(v.pinOffs[po], "val", value.StringRef(sOff)); err != nil {
+			v.pinOffs = v.pinOffs[:po]
 			t.Fatalf("objectSetName: %v", err)
 		}
+		objOff = v.pinOffs[po]
+		v.pinOffs = v.pinOffs[:po]
 		if err := v.ResolveHostCall(c.ID, value.ObjectRef(objOff)); err != nil {
 			t.Fatalf("ResolveHostCall(%d): %v", i, err)
 		}

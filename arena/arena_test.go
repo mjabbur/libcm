@@ -674,3 +674,73 @@ func TestObjectKeysLimited(t *testing.T) {
 		t.Fatalf("ObjectKeysEnumerableLimited(-1, true) len = %d, want %d", len(got), total)
 	}
 }
+
+func TestGCZealMovesLiveCellsAndRespectsLimit(t *testing.T) {
+	a, err := New(8192)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	base, err := a.AllocString("sealed-base")
+	if err != nil {
+		t.Fatalf("AllocString(base): %v", err)
+	}
+	a.SealBaseImage()
+
+	// Disabled (zeal=0) must not trigger spurious OOMs or move cells when no garbage exists.
+	s1, err := a.AllocString("alpha")
+	if err != nil {
+		t.Fatalf("AllocString(alpha): %v", err)
+	}
+	a.SetRoot(RootUser0, s1)
+	beforeOff := a.GetRoot(RootUser0)
+	a.Collect(nil, nil)
+	if got := a.GetRoot(RootUser0); got != beforeOff {
+		t.Fatalf("zeal=0 moved live cell without garbage: before=%d after=%d", beforeOff, got)
+	}
+
+	// Enable zeal=1: allocation triggers OOM, Collect shifts live cells by +16 then -16.
+	a.SetGCZeal(1)
+	if _, err := a.AllocString("beta"); !errors.Is(err, libcm.ErrOutOfMemory) {
+		t.Fatalf("expected zeal ErrOutOfMemory, got %v", err)
+	}
+	a.Collect(nil, nil)
+	afterOdd := a.GetRoot(RootUser0)
+	if afterOdd != beforeOff+16 {
+		t.Fatalf("odd zeal GC did not shift live cell by +16: before=%d after=%d", beforeOff, afterOdd)
+	}
+	if a.ReadString(afterOdd) != "alpha" {
+		t.Fatalf("ReadString after +16 shift = %q, want %q", a.ReadString(afterOdd), "alpha")
+	}
+	if a.ReadString(base) != "sealed-base" {
+		t.Fatalf("base string corrupted: %q", a.ReadString(base))
+	}
+	// Retry after Collect must succeed (including multi-alloc methods).
+	obj, err := a.AllocObjectWithPropCap(NullOffset, 4)
+	if err != nil {
+		t.Fatalf("post-Collect AllocObjectWithPropCap retry failed: %v", err)
+	}
+	a.SetRoot(RootUser1, obj)
+
+	// Next allocation triggers zeal OOM again, and even zeal GC shifts back down by -16.
+	if _, err := a.AllocString("gamma"); !errors.Is(err, libcm.ErrOutOfMemory) {
+		t.Fatalf("expected second zeal ErrOutOfMemory, got %v", err)
+	}
+	a.Collect(nil, nil)
+	afterEven := a.GetRoot(RootUser0)
+	if afterEven != beforeOff {
+		t.Fatalf("even zeal GC did not shift live cell back by -16: before=%d after=%d", afterOdd, afterEven)
+	}
+	if a.ReadString(afterEven) != "alpha" {
+		t.Fatalf("ReadString after -16 shift = %q, want %q", a.ReadString(afterEven), "alpha")
+	}
+	if a.CellKindOf(a.GetRoot(RootUser1)) != KindObject {
+		t.Fatalf("RootUser1 kind = %v, want KindObject", a.CellKindOf(a.GetRoot(RootUser1)))
+	}
+
+	// Verify snapshot validation accepts an arena with a KindFree zeal pad cell.
+	a.Collect(nil, nil) // inserts 16-byte KindFree pad at baseEnd
+	snap := a.ExportSnapshot()
+	if _, err := RestoreSnapshot(snap); err != nil {
+		t.Fatalf("RestoreSnapshot with KindFree pad failed: %v", err)
+	}
+}

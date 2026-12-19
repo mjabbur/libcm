@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/value"
 )
@@ -87,18 +88,31 @@ func (vm *VM) setURLParamsPairs(pOff uint32, pairs []string) error {
 	return nil
 }
 
-func parseURLSearchParamsString(raw string) []string {
+func (vm *VM) parseURLSearchParamsString(raw string) ([]string, error) {
 	if strings.HasPrefix(raw, "?") {
 		raw = raw[1:]
 	}
 	if raw == "" {
-		return nil
+		return nil, nil
 	}
-	parts := strings.Split(raw, "&")
-	pairs := make([]string, 0, len(parts)*2)
-	for _, part := range parts {
+	maxBytes := vm.maxGoAllocBytes()
+	var pairs []string
+	estBytes := 0
+	rem := raw
+	for len(rem) > 0 {
+		var part string
+		if sep := strings.IndexByte(rem, '&'); sep >= 0 {
+			part = rem[:sep]
+			rem = rem[sep+1:]
+		} else {
+			part = rem
+			rem = ""
+		}
 		if part == "" {
 			continue
+		}
+		if err := vm.chargeFuel(1 + uint64(len(part))/32); err != nil {
+			return nil, err
 		}
 		var k, v string
 		if idx := strings.IndexByte(part, '='); idx >= 0 {
@@ -112,9 +126,13 @@ func parseURLSearchParamsString(raw string) []string {
 		if dv, err := url.QueryUnescape(v); err == nil {
 			v = dv
 		}
+		estBytes += 32 + len(k) + len(v)
+		if estBytes > maxBytes {
+			return nil, libcm.ErrOutOfMemory
+		}
 		pairs = append(pairs, k, v)
 	}
-	return pairs
+	return pairs, nil
 }
 
 func encodeURLSearchParams(pairs []string) string {
@@ -437,11 +455,20 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 			uInit := vm.pinVal(&init)
 			defer uInit()
 			if init.IsString() {
-				pairs = parseURLSearchParamsString(vm.arena.ReadString(init.RefOffset()))
+				var err error
+				pairs, err = vm.parseURLSearchParamsString(vm.arena.ReadString(init.RefOffset()))
+				if err != nil {
+					return value.Undefined(), err
+				}
 			} else if vm.isURLSearchParams(init) {
 				pairs = vm.urlParamsPairs(init.RefOffset())
 			} else if init.IsObject() && vm.arena.CellKindOf(init.RefOffset()) == arena.KindArray {
 				n := vm.arena.ArrayLen(init.RefOffset())
+				if err := vm.checkArrayAllocLimit(uint64(n), 32); err != nil {
+					return value.Undefined(), err
+				}
+				maxBytes := vm.maxGoAllocBytes()
+				estBytes := 0
 				for i := uint32(0); i < n; i++ {
 					entry := vm.arena.ArrayGet(init.RefOffset(), i)
 					if !entry.IsObject() || vm.arena.CellKindOf(entry.RefOffset()) != arena.KindArray || vm.arena.ArrayLen(entry.RefOffset()) != 2 {
@@ -449,6 +476,10 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 					}
 					k := vm.toStringNoAlloc(vm.arena.ArrayGet(entry.RefOffset(), 0))
 					v := vm.toStringNoAlloc(vm.arena.ArrayGet(entry.RefOffset(), 1))
+					estBytes += 32 + len(k) + len(v)
+					if estBytes > maxBytes {
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
 					pairs = append(pairs, k, v)
 				}
 			} else if init.IsObject() {
@@ -460,15 +491,29 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 					}
 					keyNames = append(keyNames, vm.arena.ReadString(kAtom))
 				}
+				maxBytes := vm.maxGoAllocBytes()
+				estBytes := 0
 				for _, key := range keyNames {
+					if err := vm.chargeFuel(1); err != nil {
+						return value.Undefined(), err
+					}
 					v, err := vm.getProp(init, key)
 					if err != nil {
 						return value.Undefined(), err
 					}
-					pairs = append(pairs, key, vm.toStringNoAlloc(v))
+					vs := vm.toStringNoAlloc(v)
+					estBytes += 32 + len(key) + len(vs)
+					if estBytes > maxBytes {
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
+					pairs = append(pairs, key, vs)
 				}
 			} else {
-				pairs = parseURLSearchParamsString(vm.toStringNoAlloc(init))
+				var err error
+				pairs, err = vm.parseURLSearchParamsString(vm.toStringNoAlloc(init))
+				if err != nil {
+					return value.Undefined(), err
+				}
 			}
 		}
 		objOff, err := vm.newURLSearchParams(pairs, value.Undefined())
@@ -770,7 +815,10 @@ func (vm *VM) initURLStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		pairs := parseURLSearchParamsString(u.RawQuery)
+		pairs, err := vm.parseURLSearchParamsString(u.RawQuery)
+		if err != nil {
+			return value.Undefined(), err
+		}
 		pOff, err := vm.newURLSearchParams(pairs, thisVal)
 		if err != nil {
 			return value.Undefined(), err

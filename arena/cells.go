@@ -265,10 +265,13 @@ func (a *Arena) stringEqualsGo(off uint32, s string) bool {
 func (a *Arena) FindInternedString(s string) (uint32, bool) {
 	h := fnv1aString(s)
 	tableOff := a.GetRoot(RootAtomTable)
-	if tableOff == NullOffset {
+	if tableOff == NullOffset || a.CellKindOf(tableOff) != KindValueArray {
 		return NullOffset, false
 	}
 	capVal := a.ValueArrayLen(tableOff)
+	if capVal == 0 || (capVal&(capVal-1)) != 0 {
+		return NullOffset, false
+	}
 	mask := capVal - 1
 	for i := uint32(0); i < capVal; i++ {
 		slot := a.ValueArrayGet(tableOff, (h+i)&mask)
@@ -316,6 +319,7 @@ func (a *Arena) InternString(s string) (uint32, error) {
 	}
 
 	// Allocate the string first so OOM never leaves a mutated atom table.
+	zealRetry := a.gcZealSkip > 0
 	strOff, err := a.allocStringWithHash(s, h)
 	if err != nil {
 		return NullOffset, err
@@ -329,6 +333,9 @@ func (a *Arena) InternString(s string) (uint32, error) {
 				return NullOffset, libcm.ErrOutOfMemory
 			}
 			newCap = capVal * 2
+		}
+		if zealRetry {
+			a.gcZealSkip = 1
 		}
 		newTable, err := a.AllocValueArray(newCap)
 		if err != nil {
@@ -435,12 +442,36 @@ func (a *Arena) SetValueArrayLen(off, newLen uint32) {
 }
 
 // ValueArrayGet reads element idx from a KindValueArray cell.
+// Returns value.Undefined() if off is invalid or idx is out of bounds.
 func (a *Arena) ValueArrayGet(off, idx uint32) value.Value {
+	bufLen := uint64(len(a.buf))
+	if off == NullOffset || uint64(off)+uint64(vaBaseSize) > bufLen {
+		return value.Undefined()
+	}
+	capVal := a.getU32(off + vaCapOff)
+	if idx >= capVal {
+		return value.Undefined()
+	}
+	if uint64(off)+uint64(vaDataOff)+uint64(idx)*8+8 > bufLen {
+		return value.Undefined()
+	}
 	return a.getVal(off + vaDataOff + idx*8)
 }
 
 // ValueArraySet writes element idx in a KindValueArray cell.
+// Out-of-bounds indices are ignored rather than panicking.
 func (a *Arena) ValueArraySet(off, idx uint32, v value.Value) {
+	bufLen := uint64(len(a.buf))
+	if off == NullOffset || uint64(off)+uint64(vaBaseSize) > bufLen {
+		return
+	}
+	capVal := a.getU32(off + vaCapOff)
+	if idx >= capVal {
+		return
+	}
+	if uint64(off)+uint64(vaDataOff)+uint64(idx)*8+8 > bufLen {
+		return
+	}
 	a.putVal(off+vaDataOff+idx*8, v)
 }
 
@@ -541,12 +572,16 @@ func (a *Arena) BigIntBytes(off uint32) []byte {
 
 // AllocArray allocates a KindArray cell with an optional initial backing capacity.
 func (a *Arena) AllocArray(initialCap uint32) (uint32, error) {
+	zealRetry := a.gcZealSkip > 0
 	var elems uint32
 	if initialCap > 0 {
 		var err error
 		elems, err = a.AllocValueArrayCap(0, initialCap)
 		if err != nil {
 			return NullOffset, err
+		}
+		if zealRetry {
+			a.gcZealSkip = 1
 		}
 	}
 	off, err := a.allocRaw(KindArray, arrCellSize)
@@ -754,9 +789,13 @@ func PropTableCapForCount(count uint32) uint32 {
 // AllocObjectWithPropCap allocates a KindObject cell with a pre-sized KindPropTable
 // (e.g. capacity 2 for single-slot native function objects).
 func (a *Arena) AllocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
+	zealRetry := a.gcZealSkip > 0
 	ptOff, err := a.allocPropTable(propCap)
 	if err != nil {
 		return NullOffset, err
+	}
+	if zealRetry {
+		a.gcZealSkip = 1
 	}
 	off, err := a.allocRaw(KindObject, objCellSize)
 	if err != nil {
@@ -773,9 +812,13 @@ func (a *Arena) AllocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
 // AllocObjectWithSingleProp allocates a KindObject cell with a pre-sized KindPropTable
 // (power-of-two propCap >= 2) and inserts its initial property in one pass.
 func (a *Arena) AllocObjectWithSingleProp(proto, propCap, keyAtom uint32, val value.Value, flags uint32) (uint32, error) {
+	zealRetry := a.gcZealSkip > 0
 	ptOff, err := a.allocPropTable(propCap)
 	if err != nil {
 		return NullOffset, err
+	}
+	if zealRetry {
+		a.gcZealSkip = 1
 	}
 	off, err := a.allocRaw(KindObject, objCellSize)
 	if err != nil {
@@ -1527,6 +1570,9 @@ func (a *Arena) HostCallHandles(off uint32) (nameAtom, args, promise uint32) {
 // AllocSymbol allocates a unique KindSymbol cell with an optional KindString
 // description offset (NullOffset when absent) and header flags (SymFlag*).
 func (a *Arena) AllocSymbol(descAtom uint32, flags uint16) (uint32, error) {
+	if a.getU32(rootsSymbolCounterOff) == math.MaxUint32 {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
 	off, err := a.allocRaw(KindSymbol, symCellSize)
 	if err != nil {
 		return NullOffset, err

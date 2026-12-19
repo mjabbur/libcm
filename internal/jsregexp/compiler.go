@@ -29,6 +29,8 @@ const (
 	opLoopEnd
 	opRepeatAtomGreedy
 	opRepeatAtomLazy
+	opRepeatSeqGreedy
+	opRepeatSeqLazy
 	opLookaheadStart
 	opLookaheadEnd
 )
@@ -182,6 +184,24 @@ type Program struct {
 	hasPureLiteral  bool
 }
 
+// ApproxBytes estimates the Go-heap memory footprint of this compiled Program
+// for bounded regex cache eviction.
+func (p *Program) ApproxBytes() int {
+	if p == nil {
+		return 0
+	}
+	n := 256 + len(p.Flags) + len(p.Instructions)*48 + len(p.pureLiteral)*4
+	for i := range p.classes {
+		cc := &p.classes[i]
+		n += 96 + len(cc.ranges)*8 + len(cc.builtins)*4 + len(cc.props)*24
+	}
+	for _, name := range p.GroupNames {
+		n += 16 + len(name)
+	}
+	n += len(p.GroupIndex) * 48
+	return n
+}
+
 // Compile parses and compiles an ECMAScript RegExp pattern and flags into a Program.
 func Compile(pattern, flags string) (*Program, error) {
 	pat, err := Parse(pattern, flags)
@@ -197,6 +217,9 @@ func Compile(pattern, flags string) (*Program, error) {
 	}
 	c.emit(inst{op: opSaveEnd, arg: 0})
 	c.emit(inst{op: opMatch})
+	if len(c.insts) > maxCompiledInsts {
+		return nil, fmt.Errorf("%w: RegExp bytecode size exceeds limit", libcm.ErrSyntax)
+	}
 
 	prog := &Program{
 		NumCaptures:   pat.NumCaptures,
@@ -235,6 +258,9 @@ func (c *compiler) emit(in inst) int {
 func (c *compiler) compileNode(n Node, depth int) error {
 	if depth > maxPatternDepth*4 {
 		return fmt.Errorf("%w: RegExp compile depth exceeded", libcm.ErrSyntax)
+	}
+	if len(c.insts) > maxCompiledInsts {
+		return fmt.Errorf("%w: RegExp bytecode size exceeds limit", libcm.ErrSyntax)
 	}
 	switch v := n.(type) {
 	case *EmptyNode:
@@ -341,6 +367,24 @@ func (c *compiler) compileQuantifier(q *QuantifierNode, depth int) error {
 		c.emit(atomInst)
 		return nil
 	}
+	// Fast O(1)-stack repeat for fixed-length deterministic non-capturing atom sequences
+	// (e.g. /(?:,x)*/, /(?:[a-z]\d)+/), preventing unnecessary backtrack-stack exhaustion.
+	if seqInsts, ok := c.atomSeqInsts(q.Body); ok {
+		op := opRepeatSeqGreedy
+		if !q.Greedy {
+			op = opRepeatSeqLazy
+		}
+		c.emit(inst{
+			op:   op,
+			arg:  len(seqInsts),
+			minQ: q.Min,
+			maxQ: q.Max,
+		})
+		for _, ai := range seqInsts {
+			c.emit(ai)
+		}
+		return nil
+	}
 
 	loopID := c.numLoops
 	c.numLoops++
@@ -418,6 +462,62 @@ func (c *compiler) singleAtomInst(n Node) (inst, bool) {
 		}
 	}
 	return inst{}, false
+}
+
+const maxFastRepeatSeqAtoms = 32
+
+func canCollectAtomSeq(n Node, count *int) bool {
+	switch v := n.(type) {
+	case *LiteralNode, *DotNode, *ClassNode:
+		*count++
+		return *count <= maxFastRepeatSeqAtoms
+	case *GroupNode:
+		if v.CaptureIndex != 0 {
+			return false
+		}
+		return canCollectAtomSeq(v.Body, count)
+	case *SeqNode:
+		if len(v.Items) == 0 {
+			return false
+		}
+		for _, el := range v.Items {
+			if !canCollectAtomSeq(el, count) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *compiler) appendAtomSeq(n Node, out *[]inst) {
+	switch v := n.(type) {
+	case *LiteralNode:
+		*out = append(*out, inst{op: opChar, cp: v.CP, mods: v.Mods})
+	case *DotNode:
+		*out = append(*out, inst{op: opDot, mods: v.Mods})
+	case *ClassNode:
+		clsIdx := len(c.classes)
+		c.classes = append(c.classes, newCompiledClass(v, c.unicode))
+		*out = append(*out, inst{op: opClass, arg: clsIdx, mods: v.Mods})
+	case *GroupNode:
+		c.appendAtomSeq(v.Body, out)
+	case *SeqNode:
+		for _, el := range v.Items {
+			c.appendAtomSeq(el, out)
+		}
+	}
+}
+
+func (c *compiler) atomSeqInsts(n Node) ([]inst, bool) {
+	count := 0
+	if !canCollectAtomSeq(n, &count) || count < 2 {
+		return nil, false
+	}
+	out := make([]inst, 0, count)
+	c.appendAtomSeq(n, &out)
+	return out, true
 }
 
 func captureRange(n Node) (first, last int) {

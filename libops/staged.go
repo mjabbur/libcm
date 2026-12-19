@@ -45,26 +45,50 @@ func (r *Runtime) initStaged() {
 	r.stageMu.Unlock()
 }
 
-// stageWriteLocked publishes one entry. stageMu must be held.
-func (r *Runtime) stageWriteLocked(relPath string, original, content []byte, mode os.FileMode) {
+func stagedEntryBytes(e *stagedEntry) int {
+	if e == nil {
+		return 0
+	}
+	return len(e.original) + len(e.content)
+}
+
+// stageWriteLocked publishes one entry, enforcing MaxStagedFiles and MaxStagedBytes.
+// stageMu must be held.
+func (r *Runtime) stageWriteLocked(relPath string, original, content []byte, mode os.FileMode) error {
 	relPath = filepath.ToSlash(relPath)
 	if r.staged == nil {
 		r.staged = make(map[string]*stagedEntry)
 	}
-	origCopy := cloneBytes(original)
-	if prev, ok := r.staged[relPath]; ok {
-		origCopy = cloneBytes(prev.original)
+	prev, exists := r.staged[relPath]
+	origSlice := original
+	if exists {
+		origSlice = prev.original
 		if mode == 0 {
 			mode = prev.mode
 		}
 	}
-	r.staged[relPath] = &stagedEntry{relPath: relPath, original: origCopy, content: cloneBytes(content), mode: mode}
+	newFiles := len(r.staged)
+	if !exists {
+		newFiles++
+	}
+	if r.cfg.MaxStagedFiles > 0 && newFiles > r.cfg.MaxStagedFiles {
+		return fmt.Errorf("%w: staged files %d exceeds MaxStagedFiles (%d)", ErrLimitExceeded, newFiles, r.cfg.MaxStagedFiles)
+	}
+	oldBytes := stagedEntryBytes(prev)
+	entryBytes := len(origSlice) + len(content)
+	newTotalBytes := r.stagedBytes - oldBytes + entryBytes
+	if r.cfg.MaxStagedBytes > 0 && newTotalBytes > r.cfg.MaxStagedBytes {
+		return fmt.Errorf("%w: staged bytes %d exceeds MaxStagedBytes (%d)", ErrLimitExceeded, newTotalBytes, r.cfg.MaxStagedBytes)
+	}
+	r.staged[relPath] = &stagedEntry{relPath: relPath, original: cloneBytes(origSlice), content: cloneBytes(content), mode: mode}
+	r.stagedBytes = newTotalBytes
+	return nil
 }
 
-func (r *Runtime) stageWrite(relPath string, original, content []byte, mode os.FileMode) {
+func (r *Runtime) stageWrite(relPath string, original, content []byte, mode os.FileMode) error {
 	r.stageMu.Lock()
 	defer r.stageMu.Unlock()
-	r.stageWriteLocked(relPath, original, content, mode)
+	return r.stageWriteLocked(relPath, original, content, mode)
 }
 
 // StagedPaths returns an independent, sorted snapshot.
@@ -105,6 +129,7 @@ func (r *Runtime) StagedDiff() string {
 func (r *Runtime) DiscardStaged() {
 	r.stageMu.Lock()
 	r.staged = make(map[string]*stagedEntry)
+	r.stagedBytes = 0
 	r.stageMu.Unlock()
 }
 
@@ -162,6 +187,12 @@ func (r *Runtime) commitPathsLocked(paths []string) error {
 	}
 	cleanupCommitPlan(plan)
 	for _, p := range targets {
+		if prev := r.staged[p]; prev != nil {
+			r.stagedBytes -= stagedEntryBytes(prev)
+			if r.stagedBytes < 0 {
+				r.stagedBytes = 0
+			}
+		}
 		delete(r.staged, p)
 	}
 	return nil

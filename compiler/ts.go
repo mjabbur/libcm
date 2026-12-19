@@ -197,6 +197,10 @@ func (p *parser) skipTypeArgList() error {
 
 // skipType skips a full TypeScript type expression without producing an AST.
 func (p *parser) skipType() error {
+	if err := p.enterNesting(); err != nil {
+		return err
+	}
+	defer p.leaveNesting()
 	return p.skipConditionalType()
 }
 

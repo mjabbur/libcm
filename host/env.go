@@ -337,6 +337,9 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 		if env.outputBytes+len(b64)+len(mime) > env.maxOutputBytes {
 			return value.Undefined(), v.ThrowRangeError(fmt.Sprintf("image() output exceeds MaxOutputBytes (%d)", env.maxOutputBytes))
 		}
+		if _, decErr := base64.StdEncoding.DecodeString(b64); decErr != nil {
+			return value.Undefined(), v.ThrowTypeError(fmt.Sprintf("image() invalid base64 payload: %v", decErr))
+		}
 		env.outputItems++
 		env.outputBytes += len(b64) + len(mime)
 		env.outputs = append(env.outputs, OutputItem{
@@ -579,9 +582,6 @@ func parseImageInput(v *vm.VM, input value.Value) (mime string, b64 string, err 
 		if b64 == "" {
 			return "", "", fmt.Errorf("image() empty base64 payload")
 		}
-		if _, decErr := base64.StdEncoding.DecodeString(b64); decErr != nil {
-			return "", "", fmt.Errorf("image() invalid base64 payload: %v", decErr)
-		}
 		return mime, b64, nil
 	}
 
@@ -602,9 +602,6 @@ func parseImageInput(v *vm.VM, input value.Value) (mime string, b64 string, err 
 		}
 		if b64 == "" {
 			return "", "", fmt.Errorf("image() empty base64 payload")
-		}
-		if _, decErr := base64.StdEncoding.DecodeString(b64); decErr != nil {
-			return "", "", fmt.Errorf("image() invalid base64 payload: %v", decErr)
 		}
 		return mime, b64, nil
 	}

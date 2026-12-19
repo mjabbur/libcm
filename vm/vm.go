@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -275,6 +277,7 @@ const (
 	slotBoundThis       = "\x00bthis"
 	slotBoundArgs       = "\x00bargs"
 	slotPromiseID       = "\x00pid"
+	slotPromiseObj      = "\x00pobj"
 	slotAlreadyResolved = "\x00ares"
 	slotGenID           = "\x00gid"
 	slotAsyncGenQueue   = "\x00agq"
@@ -334,8 +337,15 @@ const (
 
 const (
 	maxRegexCacheEntries = 256
+	maxRegexPatternBytes = 64 * 1024
+	maxRegexCacheBytes   = 4 * 1024 * 1024
 	maxRepeatBytes       = 64 * 1024
 )
+
+type regexCacheEntry struct {
+	prog  *jsregexp.Program
+	bytes int
+}
 
 // NativeKind classifies a registered native function for snapshot binding verification.
 type NativeKind uint8
@@ -505,9 +515,10 @@ type VM struct {
 	protos      []*compiler.FuncProto
 	atoms       hotAtoms
 
-	unitCache  map[unitCacheKey]cachedUnit
-	regexCache map[string]*jsregexp.Program
-	regexOrder []string
+	unitCache       map[unitCacheKey]cachedUnit
+	regexCache      map[string]regexCacheEntry
+	regexOrder      []string
+	regexCacheBytes int
 
 	// Temporary GC root pins held by Go native helpers across multi-step allocations.
 	pinnedVals []*value.Value
@@ -526,9 +537,13 @@ type VM struct {
 	gcEpoch              uint32
 	hot                  *vmHotCaches
 	arrayProtoIndexDirty bool
+	restoredFromSnapshot bool
 
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
 	promises             []*promiseRecord
+	freePromiseIDs       []int32
+	livePromises         int
+	inPromiseSweepGC     bool
 	promiseSlab          []promiseRecord
 	promiseSlabPos       int
 	microtasks           []microtask
@@ -584,7 +599,16 @@ var (
 	defaultStdlibOnce sync.Once
 	defaultStdlibTmpl *BaseImage
 	defaultStdlibErr  error
+	defaultGCZeal     uint32
 )
+
+func init() {
+	if raw := os.Getenv("LIBCM_GC_ZEAL"); raw != "" {
+		if n, err := strconv.ParseUint(raw, 10, 32); err == nil && n > 0 {
+			defaultGCZeal = uint32(n)
+		}
+	}
+}
 
 func getDefaultStdlibTemplate() (*BaseImage, error) {
 	defaultStdlibOnce.Do(func() {
@@ -642,6 +666,9 @@ func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 				gcEpoch: 1,
 			}
 			v.applyBaseImageFields(tmpl, cfg)
+			if defaultGCZeal > 0 {
+				v.SetGCZeal(defaultGCZeal)
+			}
 			for _, opt := range opts {
 				if opt != nil {
 					opt(v)
@@ -650,7 +677,22 @@ func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 			return v, nil
 		}
 	}
-	return newRawVM(cfg, opts...)
+	v, err := newRawVM(cfg, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if defaultGCZeal > 0 && v.arena.GCZeal() == 0 {
+		v.SetGCZeal(defaultGCZeal)
+	}
+	return v, nil
+}
+
+// SetGCZeal configures the underlying arena's GCZeal debug/test cadence (0 = disabled).
+func (vm *VM) SetGCZeal(every uint32) {
+	if vm == nil || vm.arena == nil {
+		return
+	}
+	vm.arena.SetGCZeal(every)
 }
 
 func newRawVM(cfg libcm.Config, opts ...Option) (*VM, error) {
@@ -914,6 +956,20 @@ func (vm *VM) ResetFuel(limit uint64) {
 	}
 }
 
+// ChargeFuel consumes cost fuel units from the VM budget, returning ErrOutOfFuel
+// or ErrInterrupted if the budget is exhausted or the VM was interrupted.
+func (vm *VM) ChargeFuel(cost uint64) error {
+	return vm.chargeFuel(cost)
+}
+
+func (vm *VM) maxGoAllocBytes() int {
+	limit := int(vm.cfg.MemoryLimitBytes)
+	if limit <= 0 {
+		limit = 16 * 1024 * 1024
+	}
+	return limit
+}
+
 // Eval compiles and executes src under opts and returns the resulting arena Value.
 func (vm *VM) Eval(src string, opts compiler.CompileOptions) (value.Value, error) {
 	if err := vm.Start(src, opts); err != nil {
@@ -982,7 +1038,7 @@ func (vm *VM) execUnit(unit *compiler.CompiledUnit) (value.Value, error) {
 
 func (vm *VM) getWellKnown(idx uint32) uint32 {
 	arr := vm.arena.GetRoot(arena.RootUser0)
-	if arr == arena.NullOffset {
+	if arr == arena.NullOffset || idx >= vm.arena.ValueArrayLen(arr) {
 		return arena.NullOffset
 	}
 	v := vm.arena.ValueArrayGet(arr, idx)
@@ -998,7 +1054,7 @@ func (vm *VM) setWellKnown(idx uint32, off uint32) {
 
 func (vm *VM) setWellKnownVal(idx uint32, v value.Value) {
 	arr := vm.arena.GetRoot(arena.RootUser0)
-	if arr == arena.NullOffset {
+	if arr == arena.NullOffset || idx >= vm.arena.ValueArrayLen(arr) {
 		return
 	}
 	vm.arena.ValueArraySet(arr, idx, v)
@@ -1006,7 +1062,7 @@ func (vm *VM) setWellKnownVal(idx uint32, v value.Value) {
 
 func (vm *VM) getTemplateOff(protoID uint16) uint32 {
 	arr := vm.arena.GetRoot(arena.RootUser1)
-	if arr == arena.NullOffset {
+	if arr == arena.NullOffset || uint32(protoID) >= vm.arena.ValueArrayLen(arr) {
 		return arena.NullOffset
 	}
 	v := vm.arena.ValueArrayGet(arr, uint32(protoID))
@@ -1016,7 +1072,16 @@ func (vm *VM) getTemplateOff(protoID uint16) uint32 {
 	return v.RefOffset()
 }
 
+const maxProtoTreeDepth = 512
+
 func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
+	return vm.registerProtoTreeDepth(fn, 0)
+}
+
+func (vm *VM) registerProtoTreeDepth(fn *compiler.FuncProto, depth int) (uint16, error) {
+	if depth > maxProtoTreeDepth {
+		return 0, fmt.Errorf("%w: maximum function nesting depth exceeded", libcm.ErrSyntax)
+	}
 	if len(vm.protos) >= 65535 {
 		return 0, libcm.ErrOutOfMemory
 	}
@@ -1087,7 +1152,7 @@ func (vm *VM) registerProtoTree(fn *compiler.FuncProto) (uint16, error) {
 		}
 		vm.pinOffs[po+2] = childIDsOff
 		for i, child := range fn.ChildFuncs {
-			cid, err := vm.registerProtoTree(child)
+			cid, err := vm.registerProtoTreeDepth(child, depth+1)
 			if err != nil {
 				return 0, err
 			}
@@ -1233,10 +1298,13 @@ func (vm *VM) collectGC() {
 		if pr == nil {
 			continue
 		}
-		if pr.state == promisePending || pr.id == vm.topPromiseID || (pr.state == promiseRejected && !pr.handled && !pr.reported) {
+		needsRoot := pr.state == promisePending || pr.id == vm.topPromiseID || (pr.state == promiseRejected && !pr.handled && !pr.reported)
+		if needsRoot {
 			addOff(pr.objOff)
 		}
-		addVal(pr.result)
+		if needsRoot || pr.objOff != arena.NullOffset || pr.hasFirstReaction || len(pr.reactions) > 0 {
+			addVal(pr.result)
+		}
 		if pr.hasFirstReaction {
 			r := &pr.firstReaction
 			addVal(r.onFulfilled)
@@ -1326,6 +1394,7 @@ func (vm *VM) collectGC() {
 		addOff(bOff)
 	}
 	vm.gcRootsBuf = roots
+	reclaimedRefResult := false
 
 	vm.arena.Collect(roots, func(remap func(uint32) uint32) {
 		remapVal := func(v value.Value) value.Value {
@@ -1334,37 +1403,12 @@ func (vm *VM) collectGC() {
 			}
 			return v.WithRefOffset(remap(v.RefOffset()))
 		}
-		for i := range vm.stack {
-			vm.stack[i] = remapVal(vm.stack[i])
-		}
-		for i := range vm.localsBuf {
-			vm.localsBuf[i] = remapVal(vm.localsBuf[i])
-		}
-		for i := range vm.frames {
-			f := &vm.frames[i]
-			if f.closureOff != arena.NullOffset {
-				f.closureOff = remap(f.closureOff)
-			}
-			if f.uvOff != arena.NullOffset {
-				f.uvOff = remap(f.uvOff)
-			}
-			if f.constsOff != arena.NullOffset {
-				f.constsOff = remap(f.constsOff)
-			}
-			f.thisVal = remapVal(f.thisVal)
-			f.newObj = remapVal(f.newObj)
-			f.newTarget = remapVal(f.newTarget)
-			if f.baseLP < 0 {
-				for j := range f.locals {
-					f.locals[j] = remapVal(f.locals[j])
-				}
-			}
-		}
-		for i := range vm.pending {
-			vm.pending[i].val = remapVal(vm.pending[i].val)
-		}
+		// Remap pointer-pinned slots first and track their addresses so any
+		// slot aliasing vm.stack, vm.localsBuf, vm.pinVals, vm.nativeArgBuf,
+		// or other VM containers is never remapped twice.
+		var remappedValPtrs map[*value.Value]struct{}
 		if len(vm.pinnedVals) > 0 {
-			remappedValPtrs := make(map[*value.Value]struct{}, len(vm.pinnedVals))
+			remappedValPtrs = make(map[*value.Value]struct{}, len(vm.pinnedVals))
 			for _, p := range vm.pinnedVals {
 				if _, done := remappedValPtrs[p]; done {
 					continue
@@ -1386,56 +1430,178 @@ func (vm *VM) collectGC() {
 				}
 			}
 		}
-		for i := range vm.pinVals {
-			vm.pinVals[i] = remapVal(vm.pinVals[i])
-		}
-		for i := 0; i < vm.nativeArgTop; i++ {
-			vm.nativeArgBuf[i] = remapVal(vm.nativeArgBuf[i])
-		}
-		for i := range vm.pinOffs {
-			if vm.pinOffs[i] != arena.NullOffset {
-				vm.pinOffs[i] = remap(vm.pinOffs[i])
+		remapValSlot := func(p *value.Value) {
+			if remappedValPtrs != nil {
+				if _, done := remappedValPtrs[p]; done {
+					return
+				}
 			}
+			*p = remapVal(*p)
 		}
-		for _, p := range atomPtrs {
+		remapOffSlot := func(p *uint32) {
+			if remappedOffPtrs != nil {
+				if _, done := remappedOffPtrs[p]; done {
+					return
+				}
+			}
 			if *p != arena.NullOffset {
 				*p = remap(*p)
 			}
 		}
-		// Remap Phase 4A roots.
-		vm.lastResult = remapVal(vm.lastResult)
-		remappedCombinators := make(map[*promiseCombinator]bool)
-		remapReaction := func(r *promiseReaction) {
-			r.onFulfilled = remapVal(r.onFulfilled)
-			r.onRejected = remapVal(r.onRejected)
-			r.onFinally = remapVal(r.onFinally)
-			if r.combinator != nil && !remappedCombinators[r.combinator] {
-				remappedCombinators[r.combinator] = true
-				if _, already := remappedOffPtrs[&r.combinator.resultsArrOff]; !already && r.combinator.resultsArrOff != arena.NullOffset {
-					r.combinator.resultsArrOff = remap(r.combinator.resultsArrOff)
+		for i := range vm.stack {
+			remapValSlot(&vm.stack[i])
+		}
+		for i := range vm.localsBuf {
+			remapValSlot(&vm.localsBuf[i])
+		}
+		for i := range vm.frames {
+			f := &vm.frames[i]
+			remapOffSlot(&f.closureOff)
+			remapOffSlot(&f.uvOff)
+			remapOffSlot(&f.constsOff)
+			remapValSlot(&f.thisVal)
+			remapValSlot(&f.newObj)
+			remapValSlot(&f.newTarget)
+			if f.baseLP < 0 {
+				for j := range f.locals {
+					remapValSlot(&f.locals[j])
 				}
 			}
+		}
+		for i := range vm.pending {
+			remapValSlot(&vm.pending[i].val)
+		}
+		for i := range vm.pinVals {
+			remapValSlot(&vm.pinVals[i])
+		}
+		for i := 0; i < vm.nativeArgTop; i++ {
+			remapValSlot(&vm.nativeArgBuf[i])
+		}
+		for i := range vm.pinOffs {
+			remapOffSlot(&vm.pinOffs[i])
+		}
+		for _, p := range atomPtrs {
+			remapOffSlot(p)
+		}
+		// Remap Phase 4A roots.
+		remapValSlot(&vm.lastResult)
+		remappedCombinators := make(map[*promiseCombinator]bool)
+		remapReaction := func(r *promiseReaction) {
+			remapValSlot(&r.onFulfilled)
+			remapValSlot(&r.onRejected)
+			remapValSlot(&r.onFinally)
+			if r.combinator != nil && !remappedCombinators[r.combinator] {
+				remappedCombinators[r.combinator] = true
+				remapOffSlot(&r.combinator.resultsArrOff)
+			}
+		}
+		reclaimedAny := false
+		// Collect all promise IDs still referenced by internal VM state (combinators,
+		// reactions, microtasks, modules, suspended frames, pending host calls) so
+		// GC never reclaims a promise record that is still referenced by ID.
+		var pinnedPIDs map[int32]struct{}
+		markPID := func(pid int32) {
+			if pid < 0 {
+				return
+			}
+			if pinnedPIDs == nil {
+				pinnedPIDs = make(map[int32]struct{}, 8)
+			}
+			pinnedPIDs[pid] = struct{}{}
+		}
+		markReactionPIDs := func(r *promiseReaction) {
+			markPID(r.childPID)
+			if r.combinator != nil {
+				markPID(r.combinator.targetPID)
+			}
+		}
+		markPID(vm.topPromiseID)
+		for _, m := range vm.modules {
+			if m != nil {
+				markPID(m.topLevelPromiseID)
+			}
+		}
+		for i := range vm.pendingHostCalls {
+			markPID(vm.pendingHostCalls[i].PromiseID)
+		}
+		for _, sf := range vm.suspended {
+			if sf != nil && sf.State != SuspendCompleted {
+				markPID(sf.PromiseID)
+			}
+		}
+		for i := vm.microtaskHead; i < len(vm.microtasks); i++ {
+			mt := &vm.microtasks[i]
+			markPID(mt.promiseID)
+			markReactionPIDs(&mt.reaction)
 		}
 		for _, pr := range vm.promises {
 			if pr == nil {
 				continue
 			}
-			if pr.objOff != arena.NullOffset {
-				pr.objOff = remap(pr.objOff)
+			if pr.hasFirstReaction {
+				markReactionPIDs(&pr.firstReaction)
 			}
-			pr.result = remapVal(pr.result)
+			for j := range pr.reactions {
+				markReactionPIDs(&pr.reactions[j])
+			}
+		}
+
+		for i, pr := range vm.promises {
+			if pr == nil {
+				continue
+			}
+			remapOffSlot(&pr.objOff)
+			_, pidReferenced := pinnedPIDs[pr.id]
+			if !pidReferenced && vm.isPromiseReclaimable(pr) {
+				if pr.result.IsRef() {
+					reclaimedRefResult = true
+				}
+				*pr = promiseRecord{}
+				vm.promises[i] = nil
+				if vm.livePromises > 0 {
+					vm.livePromises--
+				}
+				reclaimedAny = true
+				continue
+			}
+			remapValSlot(&pr.result)
 			if pr.hasFirstReaction {
 				remapReaction(&pr.firstReaction)
 			}
-			for i := range pr.reactions {
-				remapReaction(&pr.reactions[i])
+			for j := range pr.reactions {
+				remapReaction(&pr.reactions[j])
+			}
+		}
+		if reclaimedAny {
+			for len(vm.promises) > 0 && vm.promises[len(vm.promises)-1] == nil {
+				vm.promises = vm.promises[:len(vm.promises)-1]
+			}
+			vm.freePromiseIDs = vm.freePromiseIDs[:0]
+			for i, pr := range vm.promises {
+				if pr == nil {
+					vm.freePromiseIDs = append(vm.freePromiseIDs, int32(i))
+				}
+			}
+			if len(vm.promises) == 0 && vm.promiseSlabPos > 0 {
+				clear(vm.promiseSlab[:vm.promiseSlabPos])
+				vm.promiseSlabPos = 0
+			}
+			if len(vm.pendingRejectCheck) > 0 {
+				w := 0
+				for _, pid := range vm.pendingRejectCheck {
+					if pid >= 0 && int(pid) < len(vm.promises) && vm.promises[pid] != nil {
+						vm.pendingRejectCheck[w] = pid
+						w++
+					}
+				}
+				vm.pendingRejectCheck = vm.pendingRejectCheck[:w]
 			}
 		}
 		for i := vm.microtaskHead; i < len(vm.microtasks); i++ {
 			mt := &vm.microtasks[i]
-			mt.val = remapVal(mt.val)
-			mt.thenable = remapVal(mt.thenable)
-			mt.thenFn = remapVal(mt.thenFn)
+			remapValSlot(&mt.val)
+			remapValSlot(&mt.thenable)
+			remapValSlot(&mt.thenFn)
 			remapReaction(&mt.reaction)
 		}
 		for _, sf := range vm.suspended {
@@ -1444,85 +1610,70 @@ func (vm *VM) collectGC() {
 			}
 			if sf.State == SuspendRunning {
 				if sf.Kind == SuspendAsyncGenerator || sf.DelegatedIter.IsRef() {
-					sf.DelegatedIter = remapVal(sf.DelegatedIter)
+					remapValSlot(&sf.DelegatedIter)
 				}
-				sf.DelegatedAsyncIter = remapVal(sf.DelegatedAsyncIter)
+				remapValSlot(&sf.DelegatedAsyncIter)
 				continue
 			}
-			if sf.ClosureOff != arena.NullOffset {
-				sf.ClosureOff = remap(sf.ClosureOff)
-			}
-			if sf.ConstsOff != arena.NullOffset {
-				sf.ConstsOff = remap(sf.ConstsOff)
-			}
-			sf.ThisVal = remapVal(sf.ThisVal)
-			sf.DelegatedIter = remapVal(sf.DelegatedIter)
-			sf.DelegatedAsyncIter = remapVal(sf.DelegatedAsyncIter)
+			remapOffSlot(&sf.ClosureOff)
+			remapOffSlot(&sf.ConstsOff)
+			remapValSlot(&sf.ThisVal)
+			remapValSlot(&sf.DelegatedIter)
+			remapValSlot(&sf.DelegatedAsyncIter)
 			for j := range sf.Locals {
-				sf.Locals[j] = remapVal(sf.Locals[j])
+				remapValSlot(&sf.Locals[j])
 			}
 			for j := range sf.OperandStack {
-				sf.OperandStack[j] = remapVal(sf.OperandStack[j])
+				remapValSlot(&sf.OperandStack[j])
 			}
 			for j := range sf.Pending {
-				sf.Pending[j].val = remapVal(sf.Pending[j].val)
+				remapValSlot(&sf.Pending[j].val)
 			}
 		}
 		for i := range vm.pendingHostCalls {
 			for j := range vm.pendingHostCalls[i].Args {
-				vm.pendingHostCalls[i].Args[j] = remapVal(vm.pendingHostCalls[i].Args[j])
+				remapValSlot(&vm.pendingHostCalls[i].Args[j])
 			}
 		}
 		for i := range vm.pendingFinalizers {
-			vm.pendingFinalizers[i].Callback = remapVal(vm.pendingFinalizers[i].Callback)
-			vm.pendingFinalizers[i].HeldValue = remapVal(vm.pendingFinalizers[i].HeldValue)
+			remapValSlot(&vm.pendingFinalizers[i].Callback)
+			remapValSlot(&vm.pendingFinalizers[i].HeldValue)
 		}
 		for _, m := range vm.modList {
 			if m == nil {
 				continue
 			}
-			if m.nsObjOff != arena.NullOffset {
-				m.nsObjOff = remap(m.nsObjOff)
-			}
-			if m.nsBoxOff != arena.NullOffset {
-				m.nsBoxOff = remap(m.nsBoxOff)
-			}
-			if m.deferredNsObjOff != arena.NullOffset {
-				m.deferredNsObjOff = remap(m.deferredNsObjOff)
-			}
-			if m.deferredNsBoxOff != arena.NullOffset {
-				m.deferredNsBoxOff = remap(m.deferredNsBoxOff)
-			}
-			if m.metaObjOff != arena.NullOffset {
-				m.metaObjOff = remap(m.metaObjOff)
-			}
-			if m.constsOff != arena.NullOffset {
-				m.constsOff = remap(m.constsOff)
-			}
-			m.evalErrVal = remapVal(m.evalErrVal)
-			m.evalResult = remapVal(m.evalResult)
+			remapOffSlot(&m.nsObjOff)
+			remapOffSlot(&m.nsBoxOff)
+			remapOffSlot(&m.deferredNsObjOff)
+			remapOffSlot(&m.deferredNsBoxOff)
+			remapOffSlot(&m.metaObjOff)
+			remapOffSlot(&m.constsOff)
+			remapValSlot(&m.evalErrVal)
+			remapValSlot(&m.evalResult)
 			for j := range m.locals {
-				m.locals[j] = remapVal(m.locals[j])
+				remapValSlot(&m.locals[j])
 			}
-			for j, bOff := range m.exportBoxList {
-				if bOff != arena.NullOffset {
-					m.exportBoxList[j] = remap(bOff)
-				}
+			for j := range m.exportBoxList {
+				remapOffSlot(&m.exportBoxList[j])
 			}
 			for k, idx := range m.exportBoxIdx {
 				m.exportBoxes[k] = m.exportBoxList[idx]
 			}
 		}
-		for i, bOff := range vm.modBoxGetters {
-			if bOff != arena.NullOffset {
-				vm.modBoxGetters[i] = remap(bOff)
-			}
+		for i := range vm.modBoxGetters {
+			remapOffSlot(&vm.modBoxGetters[i])
 		}
 	})
 	if drained := vm.arena.DrainFinalizers(); len(drained) > 0 {
 		vm.pendingFinalizers = append(vm.pendingFinalizers, drained...)
 	}
 	vm.bumpGCEpoch()
+	if reclaimedRefResult && !vm.inPromiseSweepGC {
+		vm.inPromiseSweepGC = true
+		vm.collectGC()
+		vm.inPromiseSweepGC = false
+	}
 }
 
 func (vm *VM) bumpGCEpoch() {

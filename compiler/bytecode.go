@@ -40,6 +40,10 @@ type CompileOptions struct {
 
 	// Filename is an optional logical source name included in diagnostics.
 	Filename string
+
+	// MaxSourceBytes caps the maximum source length in bytes.
+	// Zero defaults to libcm.DefaultMaxSourceBytes (4 MiB).
+	MaxSourceBytes int
 }
 
 // Opcode identifies a single stack-VM bytecode instruction.
@@ -569,6 +573,7 @@ type FuncProto struct {
 	constBigIntMap   map[string]uint16
 	scopes           []*lexScope
 	nameRefs         []nameRef
+	varCrossedMax    map[string]int
 	hoistedFuncs     []hoistedFunc
 	reboxSites       []reboxSite
 	parent           *FuncProto

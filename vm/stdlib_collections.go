@@ -371,36 +371,69 @@ func (vm *VM) requireMap(v value.Value, method string) (uint32, error) {
 	return v.RefOffset(), nil
 }
 
-func (vm *VM) mapSize(mapOff uint32) int32 {
+func (vm *VM) mapSize(mapOff uint32) (int32, error) {
 	ev, ok := vm.objectGetName(mapOff, slotMapEntries)
 	if !ok || !ev.IsInternal() {
-		return 0
+		return 0, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
 	var count int32
 	for i := uint32(0); i < n; i += 2 {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return 0, err
+			}
+		}
 		if !vm.arena.ValueArrayGet(va, i).IsHole() {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }
 
-func (vm *VM) mapGetEntry(mapOff uint32, key value.Value) (value.Value, bool) {
+func (vm *VM) mapGetEntry(mapOff uint32, key value.Value) (value.Value, bool, error) {
 	ev, ok := vm.objectGetName(mapOff, slotMapEntries)
 	if !ok || !ev.IsInternal() {
-		return value.Undefined(), false
+		return value.Undefined(), false, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
 	for i := uint32(0); i < n; i += 2 {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), false, err
+			}
+		}
 		k := vm.arena.ValueArrayGet(va, i)
 		if !k.IsHole() && vm.sameValueZero(k, key) {
-			return vm.arena.ValueArrayGet(va, i+1), true
+			return vm.arena.ValueArrayGet(va, i+1), true, nil
 		}
 	}
-	return value.Undefined(), false
+	return value.Undefined(), false, nil
+}
+
+func (vm *VM) mapDeleteEntry(mapOff uint32, key value.Value) (bool, error) {
+	ev, ok := vm.objectGetName(mapOff, slotMapEntries)
+	if !ok || !ev.IsInternal() {
+		return false, nil
+	}
+	va := ev.RefOffset()
+	n := vm.arena.ValueArrayLen(va)
+	for i := uint32(0); i < n; i += 2 {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return false, err
+			}
+		}
+		k := vm.arena.ValueArrayGet(va, i)
+		if !k.IsHole() && vm.sameValueZero(k, key) {
+			vm.arena.ValueArraySet(va, i, value.Hole())
+			vm.arena.ValueArraySet(va, i+1, value.Hole())
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (vm *VM) mapSetEntry(mapVal *value.Value, key, val value.Value) error {
@@ -419,10 +452,16 @@ func (vm *VM) mapSetEntry(mapVal *value.Value, key, val value.Value) error {
 		if err := vm.objectSetName(mapVal.RefOffset(), slotMapEntries, ev); err != nil {
 			return err
 		}
+		ev, _ = vm.objectGetName(mapVal.RefOffset(), slotMapEntries)
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
 	for i := uint32(0); i < n; i += 2 {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return err
+			}
+		}
 		k := vm.arena.ValueArrayGet(va, i)
 		if !k.IsHole() && vm.sameValueZero(k, key) {
 			vm.arena.ValueArraySet(va, i+1, val)
@@ -434,6 +473,9 @@ func (vm *VM) mapSetEntry(mapVal *value.Value, key, val value.Value) error {
 		newCap := capVal * 2
 		if newCap < 8 {
 			newCap = 8
+		}
+		if err := vm.chargeFuel(1 + uint64(n)/64); err != nil {
+			return err
 		}
 		newVA, err := vm.allocValueArrayCap(n+2, newCap)
 		if err != nil {
@@ -463,7 +505,11 @@ func (vm *VM) initMapStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		return value.Int32(vm.mapSize(off)), nil
+		sz, err := vm.mapSize(off)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.Int32(sz), nil
 	}); err != nil {
 		return err
 	}
@@ -476,19 +522,11 @@ func (vm *VM) initMapStdlib() error {
 		if len(args) > 0 {
 			key = args[0]
 		}
-		ev, ok := vm.objectGetName(off, slotMapEntries)
-		if !ok || !ev.IsInternal() {
-			return value.Undefined(), nil
+		v, _, err := vm.mapGetEntry(off, key)
+		if err != nil {
+			return value.Undefined(), err
 		}
-		va := ev.RefOffset()
-		n := vm.arena.ValueArrayLen(va)
-		for i := uint32(0); i < n; i += 2 {
-			k := vm.arena.ValueArrayGet(va, i)
-			if !k.IsHole() && vm.sameValueZero(k, key) {
-				return vm.arena.ValueArrayGet(va, i+1), nil
-			}
-		}
-		return value.Undefined(), nil
+		return v, nil
 	})
 	_ = vm.setMethodLen(mp, "set", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireMap(thisVal, "set"); err != nil {
@@ -517,19 +555,11 @@ func (vm *VM) initMapStdlib() error {
 		if len(args) > 0 {
 			key = args[0]
 		}
-		ev, ok := vm.objectGetName(off, slotMapEntries)
-		if !ok || !ev.IsInternal() {
-			return value.Bool(false), nil
+		_, ok, err := vm.mapGetEntry(off, key)
+		if err != nil {
+			return value.Undefined(), err
 		}
-		va := ev.RefOffset()
-		n := vm.arena.ValueArrayLen(va)
-		for i := uint32(0); i < n; i += 2 {
-			k := vm.arena.ValueArrayGet(va, i)
-			if !k.IsHole() && vm.sameValueZero(k, key) {
-				return value.Bool(true), nil
-			}
-		}
-		return value.Bool(false), nil
+		return value.Bool(ok), nil
 	})
 	_ = vm.setMethodLen(mp, "delete", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireMap(thisVal, "delete")
@@ -540,21 +570,11 @@ func (vm *VM) initMapStdlib() error {
 		if len(args) > 0 {
 			key = args[0]
 		}
-		ev, ok := vm.objectGetName(off, slotMapEntries)
-		if !ok || !ev.IsInternal() {
-			return value.Bool(false), nil
+		deleted, err := vm.mapDeleteEntry(off, key)
+		if err != nil {
+			return value.Undefined(), err
 		}
-		va := ev.RefOffset()
-		n := vm.arena.ValueArrayLen(va)
-		for i := uint32(0); i < n; i += 2 {
-			k := vm.arena.ValueArrayGet(va, i)
-			if !k.IsHole() && vm.sameValueZero(k, key) {
-				vm.arena.ValueArraySet(va, i, value.Hole())
-				vm.arena.ValueArraySet(va, i+1, value.Hole())
-				return value.Bool(true), nil
-			}
-		}
-		return value.Bool(false), nil
+		return value.Bool(deleted), nil
 	})
 	_ = vm.setMethod(mp, "clear", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireMap(thisVal, "clear")
@@ -597,7 +617,11 @@ func (vm *VM) initMapStdlib() error {
 			val = args[1]
 		}
 		key = vm.normalizeSetKey(key)
-		if existing, ok := vm.mapGetEntry(off, key); ok {
+		existing, ok, err := vm.mapGetEntry(off, key)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if ok {
 			return existing, nil
 		}
 		uT := vm.pinVal(&thisVal)
@@ -620,7 +644,11 @@ func (vm *VM) initMapStdlib() error {
 			return value.Undefined(), vm.throwNewError("TypeError", "Map.prototype.getOrInsertComputed requires a callable callbackfn")
 		}
 		key := vm.normalizeSetKey(args[0])
-		if existing, ok := vm.mapGetEntry(off, key); ok {
+		existing, ok, err := vm.mapGetEntry(off, key)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if ok {
 			return existing, nil
 		}
 		cb := args[1]
@@ -660,6 +688,11 @@ func (vm *VM) initMapStdlib() error {
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
 		for idx := uint32(0); ; idx += 2 {
+			if (idx & 63) == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+			}
 			ev, ok := vm.objectGetName(thisVal.RefOffset(), slotMapEntries)
 			if !ok || !ev.IsInternal() {
 				break
@@ -816,7 +849,12 @@ func (vm *VM) initMapStdlib() error {
 				key = value.Int32(0) // normalize -0 to +0 per AddValueToKeyedGroup
 			}
 			uKey := vm.pinVal(&key)
-			existing, ok := vm.mapGetEntry(mapVal.RefOffset(), key)
+			existing, ok, err := vm.mapGetEntry(mapVal.RefOffset(), key)
+			if err != nil {
+				uKey()
+				uItem()
+				return value.Undefined(), err
+			}
 			var groupArr uint32
 			if ok && existing.IsObject() {
 				groupArr = existing.RefOffset()
@@ -876,20 +914,25 @@ func (vm *VM) requireSet(v value.Value, method string) (uint32, error) {
 	return v.RefOffset(), nil
 }
 
-func (vm *VM) setSize(setOff uint32) int32 {
+func (vm *VM) setSize(setOff uint32) (int32, error) {
 	ev, ok := vm.objectGetName(setOff, slotSetEntries)
 	if !ok || !ev.IsInternal() {
-		return 0
+		return 0, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
 	var count int32
 	for i := uint32(0); i < n; i++ {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return 0, err
+			}
+		}
 		if !vm.arena.ValueArrayGet(va, i).IsHole() {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }
 
 func (vm *VM) normalizeSetKey(val value.Value) value.Value {
@@ -908,46 +951,63 @@ func (vm *VM) newEmptySet() (value.Value, error) {
 	return value.ObjectRef(objOff), nil
 }
 
-func (vm *VM) setHasValue(setOff uint32, val value.Value) bool {
+func (vm *VM) setHasValue(setOff uint32, val value.Value) (bool, error) {
 	ev, ok := vm.objectGetName(setOff, slotSetEntries)
 	if !ok || !ev.IsInternal() {
-		return false
+		return false, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
 	for i := uint32(0); i < n; i++ {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return false, err
+			}
+		}
 		existing := vm.arena.ValueArrayGet(va, i)
 		if !existing.IsHole() && vm.sameValueZero(existing, val) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-func (vm *VM) setRemoveValue(setOff uint32, val value.Value) bool {
+func (vm *VM) setRemoveValue(setOff uint32, val value.Value) (bool, error) {
 	ev, ok := vm.objectGetName(setOff, slotSetEntries)
 	if !ok || !ev.IsInternal() {
-		return false
+		return false, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
 	for i := uint32(0); i < n; i++ {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return false, err
+			}
+		}
 		existing := vm.arena.ValueArrayGet(va, i)
 		if !existing.IsHole() && vm.sameValueZero(existing, val) {
 			vm.arena.ValueArraySet(va, i, value.Hole())
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (vm *VM) copySetEntriesTo(srcOff uint32, dst *value.Value) error {
+	uSrc := vm.pinOff(&srcOff)
+	defer uSrc()
 	ev, ok := vm.objectGetName(srcOff, slotSetEntries)
 	if !ok || !ev.IsInternal() {
 		return nil
 	}
 	n := vm.arena.ValueArrayLen(ev.RefOffset())
 	for i := uint32(0); i < n; i++ {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return err
+			}
+		}
 		ev, ok = vm.objectGetName(srcOff, slotSetEntries)
 		if !ok || !ev.IsInternal() || i >= vm.arena.ValueArrayLen(ev.RefOffset()) {
 			break
@@ -1078,10 +1138,16 @@ func (vm *VM) setAddEntry(setVal *value.Value, val value.Value) error {
 		if err := vm.objectSetName(setVal.RefOffset(), slotSetEntries, ev); err != nil {
 			return err
 		}
+		ev, _ = vm.objectGetName(setVal.RefOffset(), slotSetEntries)
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
 	for i := uint32(0); i < n; i++ {
+		if (i & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return err
+			}
+		}
 		existing := vm.arena.ValueArrayGet(va, i)
 		if !existing.IsHole() && vm.sameValueZero(existing, val) {
 			return nil
@@ -1092,6 +1158,9 @@ func (vm *VM) setAddEntry(setVal *value.Value, val value.Value) error {
 		newCap := capVal * 2
 		if newCap < 8 {
 			newCap = 8
+		}
+		if err := vm.chargeFuel(1 + uint64(n)/64); err != nil {
+			return err
 		}
 		newVA, err := vm.allocValueArrayCap(n+1, newCap)
 		if err != nil {
@@ -1112,6 +1181,11 @@ func (vm *VM) setAddEntry(setVal *value.Value, val value.Value) error {
 
 func (vm *VM) forEachSetLive(thisSet *value.Value, fn func(v value.Value) (bool, error)) error {
 	for idx := uint32(0); ; idx++ {
+		if (idx & 63) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return err
+			}
+		}
 		ev, ok := vm.objectGetName(thisSet.RefOffset(), slotSetEntries)
 		if !ok || !ev.IsInternal() {
 			return nil
@@ -1143,7 +1217,11 @@ func (vm *VM) initSetStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		return value.Int32(vm.setSize(off)), nil
+		sz, err := vm.setSize(off)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.Int32(sz), nil
 	}); err != nil {
 		return err
 	}
@@ -1171,19 +1249,11 @@ func (vm *VM) initSetStdlib() error {
 		if len(args) > 0 {
 			val = args[0]
 		}
-		ev, ok := vm.objectGetName(off, slotSetEntries)
-		if !ok || !ev.IsInternal() {
-			return value.Bool(false), nil
+		has, err := vm.setHasValue(off, val)
+		if err != nil {
+			return value.Undefined(), err
 		}
-		va := ev.RefOffset()
-		n := vm.arena.ValueArrayLen(va)
-		for i := uint32(0); i < n; i++ {
-			existing := vm.arena.ValueArrayGet(va, i)
-			if !existing.IsHole() && vm.sameValueZero(existing, val) {
-				return value.Bool(true), nil
-			}
-		}
-		return value.Bool(false), nil
+		return value.Bool(has), nil
 	})
 	_ = vm.setMethodLen(sp, "delete", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireSet(thisVal, "delete")
@@ -1194,20 +1264,11 @@ func (vm *VM) initSetStdlib() error {
 		if len(args) > 0 {
 			val = args[0]
 		}
-		ev, ok := vm.objectGetName(off, slotSetEntries)
-		if !ok || !ev.IsInternal() {
-			return value.Bool(false), nil
+		removed, err := vm.setRemoveValue(off, val)
+		if err != nil {
+			return value.Undefined(), err
 		}
-		va := ev.RefOffset()
-		n := vm.arena.ValueArrayLen(va)
-		for i := uint32(0); i < n; i++ {
-			existing := vm.arena.ValueArrayGet(va, i)
-			if !existing.IsHole() && vm.sameValueZero(existing, val) {
-				vm.arena.ValueArraySet(va, i, value.Hole())
-				return value.Bool(true), nil
-			}
-		}
-		return value.Bool(false), nil
+		return value.Bool(removed), nil
 	})
 	_ = vm.setMethod(sp, "clear", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireSet(thisVal, "clear")
@@ -1353,7 +1414,11 @@ func (vm *VM) initSetStdlib() error {
 		}
 		uRes := vm.pinVal(&resSet)
 		defer uRes()
-		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		thisSz, err := vm.setSize(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thisSize := float64(thisSz)
 		if thisSize <= rec.size {
 			if err := vm.forEachSetLive(&thisVal, func(e value.Value) (bool, error) {
 				uE := vm.pinVal(&e)
@@ -1389,7 +1454,11 @@ func (vm *VM) initSetStdlib() error {
 					break
 				}
 				nextVal = vm.normalizeSetKey(nextVal)
-				if vm.setHasValue(thisVal.RefOffset(), nextVal) {
+				has, err := vm.setHasValue(thisVal.RefOffset(), nextVal)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if has {
 					if err := vm.setAddEntry(&resSet, nextVal); err != nil {
 						return value.Undefined(), err
 					}
@@ -1424,7 +1493,11 @@ func (vm *VM) initSetStdlib() error {
 		if err := vm.copySetEntriesTo(thisVal.RefOffset(), &resSet); err != nil {
 			return value.Undefined(), err
 		}
-		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		thisSz, err := vm.setSize(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thisSize := float64(thisSz)
 		if thisSize <= rec.size {
 			if err := vm.forEachSetLive(&resSet, func(e value.Value) (bool, error) {
 				uE := vm.pinVal(&e)
@@ -1434,7 +1507,9 @@ func (vm *VM) initSetStdlib() error {
 					return false, err
 				}
 				if vm.isTruthy(inOther) {
-					vm.setRemoveValue(resSet.RefOffset(), e)
+					if _, err := vm.setRemoveValue(resSet.RefOffset(), e); err != nil {
+						return false, err
+					}
 				}
 				return false, nil
 			}); err != nil {
@@ -1457,7 +1532,9 @@ func (vm *VM) initSetStdlib() error {
 				if done {
 					break
 				}
-				vm.setRemoveValue(resSet.RefOffset(), vm.normalizeSetKey(nextVal))
+				if _, err := vm.setRemoveValue(resSet.RefOffset(), vm.normalizeSetKey(nextVal)); err != nil {
+					return value.Undefined(), err
+				}
 			}
 		}
 		return resSet, nil
@@ -1503,10 +1580,19 @@ func (vm *VM) initSetStdlib() error {
 				break
 			}
 			nextVal = vm.normalizeSetKey(nextVal)
-			inResult := vm.setHasValue(resSet.RefOffset(), nextVal)
-			if vm.setHasValue(thisVal.RefOffset(), nextVal) {
+			inResult, err := vm.setHasValue(resSet.RefOffset(), nextVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			inThis, err := vm.setHasValue(thisVal.RefOffset(), nextVal)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if inThis {
 				if inResult {
-					vm.setRemoveValue(resSet.RefOffset(), nextVal)
+					if _, err := vm.setRemoveValue(resSet.RefOffset(), nextVal); err != nil {
+						return value.Undefined(), err
+					}
 				}
 			} else if !inResult {
 				if err := vm.setAddEntry(&resSet, nextVal); err != nil {
@@ -1531,7 +1617,11 @@ func (vm *VM) initSetStdlib() error {
 		defer uRecObj()
 		uRecHas := vm.pinVal(&rec.has)
 		defer uRecHas()
-		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		thisSz, err := vm.setSize(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thisSize := float64(thisSz)
 		if thisSize > rec.size {
 			return value.Bool(false), nil
 		}
@@ -1566,7 +1656,11 @@ func (vm *VM) initSetStdlib() error {
 		defer uRecObj()
 		uRecKeys := vm.pinVal(&rec.keys)
 		defer uRecKeys()
-		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		thisSz, err := vm.setSize(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thisSize := float64(thisSz)
 		if thisSize < rec.size {
 			return value.Bool(false), nil
 		}
@@ -1586,7 +1680,11 @@ func (vm *VM) initSetStdlib() error {
 			if done {
 				break
 			}
-			if !vm.setHasValue(thisVal.RefOffset(), vm.normalizeSetKey(nextVal)) {
+			has, err := vm.setHasValue(thisVal.RefOffset(), vm.normalizeSetKey(nextVal))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !has {
 				if closeErr := vm.iteratorCloseNormal(keysIter); closeErr != nil {
 					return value.Undefined(), closeErr
 				}
@@ -1612,7 +1710,11 @@ func (vm *VM) initSetStdlib() error {
 		defer uRecHas()
 		uRecKeys := vm.pinVal(&rec.keys)
 		defer uRecKeys()
-		thisSize := float64(vm.setSize(thisVal.RefOffset()))
+		thisSz, err := vm.setSize(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thisSize := float64(thisSz)
 		if thisSize <= rec.size {
 			disjoint := true
 			if err := vm.forEachSetLive(&thisVal, func(e value.Value) (bool, error) {
@@ -1646,7 +1748,11 @@ func (vm *VM) initSetStdlib() error {
 			if done {
 				break
 			}
-			if vm.setHasValue(thisVal.RefOffset(), vm.normalizeSetKey(nextVal)) {
+			has, err := vm.setHasValue(thisVal.RefOffset(), vm.normalizeSetKey(nextVal))
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if has {
 				if closeErr := vm.iteratorCloseNormal(keysIter); closeErr != nil {
 					return value.Undefined(), closeErr
 				}
@@ -1750,27 +1856,61 @@ func (vm *VM) initSetStdlib() error {
 
 // ---- RegExp (Pure-Go jsregexp, bounded cache, fuel-metered) ----
 
+func (vm *VM) regexCacheByteLimit() int {
+	limit := maxRegexCacheBytes
+	if mem := vm.maxGoAllocBytes() / 4; mem > 0 && mem < limit {
+		limit = mem
+	}
+	if limit < 64*1024 {
+		limit = 64 * 1024
+	}
+	return limit
+}
+
 func (vm *VM) compileJSRegExp(pattern, flags string) (*jsregexp.Program, error) {
+	if len(pattern) > maxRegexPatternBytes {
+		return nil, vm.throwNewError("SyntaxError", "Regular expression pattern exceeds maximum length")
+	}
+	if err := vm.chargeFuel(1 + uint64(len(pattern))/64); err != nil {
+		return nil, err
+	}
 	cacheKey := flags + "\x00" + pattern
-	if prog, ok := vm.regexCache[cacheKey]; ok {
-		return prog, nil
+	if entry, ok := vm.regexCache[cacheKey]; ok {
+		return entry.prog, nil
+	}
+	if err := vm.chargeFuel(1 + uint64(len(pattern))/8); err != nil {
+		return nil, err
 	}
 
 	prog, err := jsregexp.Compile(pattern, flags)
 	if err != nil {
 		return nil, vm.throwNewError("SyntaxError", err.Error())
 	}
+	if err := vm.chargeFuel(uint64(len(prog.Instructions)) / 8); err != nil {
+		return nil, err
+	}
 
-	if len(vm.regexOrder) >= maxRegexCacheEntries {
-		evict := vm.regexOrder[0]
-		vm.regexOrder = vm.regexOrder[1:]
-		delete(vm.regexCache, evict)
+	entryBytes := len(cacheKey) + prog.ApproxBytes()
+	byteLimit := vm.regexCacheByteLimit()
+	if entryBytes <= byteLimit {
+		for len(vm.regexOrder) > 0 && (len(vm.regexOrder) >= maxRegexCacheEntries || vm.regexCacheBytes+entryBytes > byteLimit) {
+			evict := vm.regexOrder[0]
+			vm.regexOrder = vm.regexOrder[1:]
+			if old, ok := vm.regexCache[evict]; ok {
+				vm.regexCacheBytes -= old.bytes
+				delete(vm.regexCache, evict)
+			}
+		}
+		if vm.regexCacheBytes < 0 {
+			vm.regexCacheBytes = 0
+		}
+		if vm.regexCache == nil {
+			vm.regexCache = make(map[string]regexCacheEntry)
+		}
+		vm.regexCache[cacheKey] = regexCacheEntry{prog: prog, bytes: entryBytes}
+		vm.regexCacheBytes += entryBytes
+		vm.regexOrder = append(vm.regexOrder, cacheKey)
 	}
-	if vm.regexCache == nil {
-		vm.regexCache = make(map[string]*jsregexp.Program)
-	}
-	vm.regexCache[cacheKey] = prog
-	vm.regexOrder = append(vm.regexOrder, cacheKey)
 	return prog, nil
 }
 
@@ -1994,6 +2134,9 @@ func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value,
 	if !useLastIndex {
 		lastIndex = 0
 	}
+	if err := vm.chargeFuel(1 + uint64(len(input))/32); err != nil {
+		return value.Undefined(), err
+	}
 	var u16Buf [64]uint16
 	u16, _ := jsregexp.DecodeWTF8ToUTF16Into(input, u16Buf[:0])
 	if lastIndex > int64(len(u16)) {
@@ -2006,8 +2149,11 @@ func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value,
 	}
 	caps, matched, err := prog.FindIndex(u16, int(lastIndex), isSticky, vm.chargeFuel)
 	if err != nil {
-		if errors.Is(err, jsregexp.ErrOutOfFuel) {
+		if errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
 			return value.Undefined(), libcm.ErrOutOfFuel
+		}
+		if errors.Is(err, jsregexp.ErrBacktrackLimit) {
+			return value.Undefined(), vm.throwNewError("RangeError", "Regular expression backtrack limit exceeded")
 		}
 		return value.Undefined(), err
 	}
@@ -2059,38 +2205,110 @@ func (vm *VM) regExpExecVal(rx, inputVal value.Value) (value.Value, error) {
 }
 
 func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []string, hasCaptures []bool, namedCaptures value.Value, repl string) (string, error) {
+	return vm.getSubstitutionUTF16Bounded(matched, str, utf16Len(str), posU16, captures, hasCaptures, namedCaptures, repl, vm.maxGoAllocBytes())
+}
+
+func sliceWTF8ByUTF16Fast(s string, sLenU16, startU16, endU16 int) string {
+	if len(s) == sLenU16 {
+		if startU16 < 0 {
+			startU16 = 0
+		}
+		if endU16 > len(s) {
+			endU16 = len(s)
+		}
+		if startU16 >= endU16 {
+			return ""
+		}
+		return s[startU16:endU16]
+	}
+	return SliceWTF8ByUTF16(s, startU16, endU16)
+}
+
+func (vm *VM) getSubstitutionUTF16Bounded(matched, str string, strLenU16, posU16 int, captures []string, hasCaptures []bool, namedCaptures value.Value, repl string, maxBytes int) (string, error) {
 	uNamed := vm.pinVal(&namedCaptures)
 	defer uNamed()
-	out := make([]byte, 0, len(repl))
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	out := make([]byte, 0, min(len(repl), maxBytes))
 	nCaps := len(captures)
-	strLenU16 := utf16Len(str)
-	matchedLenU16 := utf16Len(matched)
+	matchedLenU16 := -1
+	appendChunk := func(chunk string) error {
+		if len(chunk) > maxBytes-len(out) {
+			return libcm.ErrOutOfMemory
+		}
+		if len(chunk) >= 32 {
+			if err := vm.chargeFuel(uint64(len(chunk)) / 32); err != nil {
+				return err
+			}
+		}
+		out = appendWTF8(out, chunk)
+		return nil
+	}
+	appendByte := func(c byte) error {
+		if 1 > maxBytes-len(out) {
+			return libcm.ErrOutOfMemory
+		}
+		out = append(out, c)
+		return nil
+	}
 	for i := 0; i < len(repl); i++ {
 		if repl[i] != '$' || i+1 >= len(repl) {
 			j := strings.IndexByte(repl[i+1:], '$')
 			if j < 0 {
-				out = appendWTF8(out, repl[i:])
+				if err := appendChunk(repl[i:]); err != nil {
+					return "", err
+				}
 				break
 			}
-			out = appendWTF8(out, repl[i:i+1+j])
+			if err := appendChunk(repl[i : i+1+j]); err != nil {
+				return "", err
+			}
 			i += j
 			continue
 		}
 		next := repl[i+1]
 		switch {
 		case next == '$':
-			out = append(out, '$')
+			if err := appendByte('$'); err != nil {
+				return "", err
+			}
 			i++
 		case next == '&':
-			out = appendWTF8(out, matched)
+			if err := appendChunk(matched); err != nil {
+				return "", err
+			}
 			i++
 		case next == '`':
-			out = appendWTF8(out, SliceWTF8ByUTF16(str, 0, posU16))
+			if posU16 > maxBytes-len(out) {
+				return "", libcm.ErrOutOfMemory
+			}
+			if len(str) != strLenU16 && posU16 > 0 {
+				if err := vm.chargeFuel(1 + uint64(posU16)/64); err != nil {
+					return "", err
+				}
+			}
+			if err := appendChunk(sliceWTF8ByUTF16Fast(str, strLenU16, 0, posU16)); err != nil {
+				return "", err
+			}
 			i++
 		case next == '\'':
+			if matchedLenU16 < 0 {
+				matchedLenU16 = utf16Len(matched)
+			}
 			tailU16 := posU16 + matchedLenU16
 			if tailU16 < strLenU16 {
-				out = appendWTF8(out, SliceWTF8ByUTF16(str, tailU16, strLenU16))
+				if strLenU16-tailU16 > maxBytes-len(out) {
+					return "", libcm.ErrOutOfMemory
+				}
+				if len(str) != strLenU16 {
+					if err := vm.chargeFuel(1 + uint64(strLenU16)/64); err != nil {
+						return "", err
+					}
+				}
+				if err := appendChunk(sliceWTF8ByUTF16Fast(str, strLenU16, tailU16, strLenU16)); err != nil {
+					return "", err
+				}
 			}
 			i++
 		case next >= '0' && next <= '9':
@@ -2098,7 +2316,9 @@ func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []s
 				nn := int(next-'0')*10 + int(repl[i+2]-'0')
 				if nn >= 1 && nn <= nCaps {
 					if hasCaptures[nn-1] {
-						out = appendWTF8(out, captures[nn-1])
+						if err := appendChunk(captures[nn-1]); err != nil {
+							return "", err
+						}
 					}
 					i += 2
 					continue
@@ -2107,21 +2327,29 @@ func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []s
 			n := int(next - '0')
 			if n >= 1 && n <= nCaps {
 				if hasCaptures[n-1] {
-					out = appendWTF8(out, captures[n-1])
+					if err := appendChunk(captures[n-1]); err != nil {
+						return "", err
+					}
 				}
 				i++
 			} else {
-				out = append(out, '$')
+				if err := appendByte('$'); err != nil {
+					return "", err
+				}
 			}
 		case next == '<':
 			if !namedCaptures.IsObject() {
-				out = append(out, "$<"...)
+				if err := appendChunk("$<"); err != nil {
+					return "", err
+				}
 				i++
 				continue
 			}
 			end := strings.IndexByte(repl[i+2:], '>')
 			if end < 0 {
-				out = append(out, "$<"...)
+				if err := appendChunk("$<"); err != nil {
+					return "", err
+				}
 				i++
 				continue
 			}
@@ -2135,11 +2363,15 @@ func (vm *VM) getSubstitutionUTF16(matched, str string, posU16 int, captures []s
 				if err != nil {
 					return "", err
 				}
-				out = appendWTF8(out, gs)
+				if err := appendChunk(gs); err != nil {
+					return "", err
+				}
 			}
 			i += 2 + end
 		default:
-			out = append(out, '$')
+			if err := appendByte('$'); err != nil {
+				return "", err
+			}
 		}
 	}
 	return string(out), nil
@@ -2888,7 +3120,11 @@ func (vm *VM) initRegExpStdlib() error {
 							hasCaps[ci] = true
 						}
 					}
-					replacement, err = vm.getSubstitutionUTF16(matched, srcStr, pos, caps, hasCaps, namedCaps, replStr)
+					subMax := vm.maxGoAllocBytes()
+					if pos >= nextSrcPos {
+						subMax -= len(out)
+					}
+					replacement, err = vm.getSubstitutionUTF16Bounded(matched, srcStr, srcLenU16, pos, caps, hasCaps, namedCaps, replStr, subMax)
 					if err != nil {
 						uNamed()
 						uCapArr()
@@ -2901,13 +3137,43 @@ func (vm *VM) initRegExpStdlib() error {
 				uRes()
 
 				if pos >= nextSrcPos {
-					out = appendWTF8(out, SliceWTF8ByUTF16(srcStr, nextSrcPos, pos))
+					maxBytes := vm.maxGoAllocBytes()
+					if pos-nextSrcPos > maxBytes-len(out) {
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
+					if len(srcStr) != srcLenU16 && pos > nextSrcPos {
+						if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
+							return value.Undefined(), err
+						}
+					}
+					prefix := sliceWTF8ByUTF16Fast(srcStr, srcLenU16, nextSrcPos, pos)
+					if len(prefix) > maxBytes-len(out) {
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
+					out = appendWTF8(out, prefix)
+					if len(replacement) > maxBytes-len(out) {
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
+					if err := vm.chargeFuel(1 + uint64(len(prefix)+len(replacement))/32); err != nil {
+						return value.Undefined(), err
+					}
 					out = appendWTF8(out, replacement)
 					nextSrcPos = pos + matchLenU16
 				}
 			}
 			if nextSrcPos < srcLenU16 {
-				out = appendWTF8(out, SliceWTF8ByUTF16(srcStr, nextSrcPos, srcLenU16))
+				maxBytes := vm.maxGoAllocBytes()
+				if srcLenU16-nextSrcPos > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				tail := sliceWTF8ByUTF16Fast(srcStr, srcLenU16, nextSrcPos, srcLenU16)
+				if len(tail) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(tail))/32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, tail)
 			}
 			outOff, err := vm.allocString(string(out))
 			if err != nil {

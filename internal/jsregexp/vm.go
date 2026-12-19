@@ -1,11 +1,15 @@
 package jsregexp
 
+import "errors"
+
 type backtrackKind uint8
 
 const (
 	btBranch backtrackKind = iota
 	btRepeatGreedy
 	btRepeatLazy
+	btRepeatSeqGreedy
+	btRepeatSeqLazy
 )
 
 type backtrackFrame struct {
@@ -14,6 +18,7 @@ type backtrackFrame struct {
 	afterPC int
 	pos     int
 	minPos  int
+	seqLen  int
 	count   uint64
 	maxQ    int64
 	undoLen int
@@ -54,14 +59,17 @@ func (p *Program) FindIndex(u16 []uint16, startPos int, sticky bool, consumeFuel
 	if startPos < 0 {
 		startPos = 0
 	}
-	if startPos > len(u16) {
-		return nil, false, nil
-	}
-	if p.mustStartZero && startPos > 0 {
+	if startPos > len(u16) || (p.mustStartZero && startPos > 0) {
+		if consumeFuel != nil {
+			if fErr := consumeFuel(1); fErr != nil {
+				return nil, false, fErr
+			}
+		}
 		return nil, false, nil
 	}
 
 	var fuelPending uint64
+	var charged bool
 	charge := func(n uint64) error {
 		if consumeFuel == nil {
 			return nil
@@ -70,12 +78,23 @@ func (p *Program) FindIndex(u16 []uint16, startPos int, sticky bool, consumeFuel
 		if fuelPending >= 16 {
 			ticks := fuelPending >> 4
 			fuelPending &= 15
+			charged = true
 			return consumeFuel(ticks)
 		}
 		return nil
 	}
 
-	return p.findVM(u16, startPos, sticky, charge)
+	caps, matched, err = p.findVM(u16, startPos, sticky, charge)
+	if consumeFuel != nil && (fuelPending > 0 || !charged) {
+		if err == nil || errors.Is(err, ErrBacktrackLimit) {
+			fuelPending = 0
+			charged = true
+			if fErr := consumeFuel(1); fErr != nil {
+				return nil, false, fErr
+			}
+		}
+	}
+	return caps, matched, err
 }
 
 func (p *Program) findPureLiteralRange(u16 []uint16, startPos int, sticky bool, charge func(uint64) error) (s, e int, ok bool, err error) {
@@ -167,6 +186,13 @@ func (p *Program) findVM(u16 []uint16, startPos int, sticky bool, charge func(ui
 		}
 	}
 
+	if err := charge(1 + uint64(len(caps)+len(loops))); err != nil {
+		return nil, false, err
+	}
+	for i := range caps {
+		caps[i] = -1
+	}
+
 	var stackBT [32]backtrackFrame
 	backtrack := stackBT[:0]
 	var stackUndo [32]undoEntry
@@ -180,12 +206,6 @@ func (p *Program) findVM(u16 []uint16, startPos int, sticky bool, charge func(ui
 		if err := charge(1); err != nil {
 			return nil, false, err
 		}
-		for i := range caps {
-			caps[i] = -1
-		}
-		for i := range loops {
-			loops[i] = loopState{}
-		}
 		backtrack = backtrack[:0]
 		undo = undo[:0]
 		laStack = laStack[:0]
@@ -198,6 +218,15 @@ func (p *Program) findVM(u16 []uint16, startPos int, sticky bool, charge func(ui
 			out := make([]int, numSlots)
 			copy(out, caps)
 			return out, true, nil
+		}
+		// Defensive cleanup in case any undo entry remained on non-match.
+		for i := len(undo) - 1; i >= 0; i-- {
+			e := undo[i]
+			if e.kind == undoCap {
+				caps[e.idx] = e.oldVal
+			} else {
+				loops[e.idx] = loopState{iter: e.oldIter, startPos: e.oldStart}
+			}
 		}
 		if sticky || p.mustStartZero || tryStart >= len(u16) {
 			break
@@ -225,7 +254,7 @@ func (p *Program) runAt(
 
 	pushCapUndo := func(slot, oldVal int) error {
 		if len(*undo) >= maxCaptureUndoEntries {
-			return ErrOutOfFuel
+			return ErrBacktrackLimit
 		}
 		*undo = append(*undo, undoEntry{
 			kind:   undoCap,
@@ -237,7 +266,7 @@ func (p *Program) runAt(
 
 	pushLoopUndo := func(id int, st loopState) error {
 		if len(*undo) >= maxCaptureUndoEntries {
-			return ErrOutOfFuel
+			return ErrBacktrackLimit
 		}
 		*undo = append(*undo, undoEntry{
 			kind:     undoLoop,
@@ -263,7 +292,7 @@ func (p *Program) runAt(
 
 	pushBranch := func(frame backtrackFrame) error {
 		if len(*backtrack) >= maxBacktrackFrames {
-			return ErrOutOfFuel
+			return ErrBacktrackLimit
 		}
 		*backtrack = append(*backtrack, frame)
 		return nil
@@ -301,6 +330,30 @@ func (p *Program) runAt(
 		return 0, false
 	}
 
+	matchSeqAt := func(firstPC, seqLen, at int) (width int, ok bool) {
+		p := at
+		for i := 0; i < seqLen; i++ {
+			w, matched := matchAtomAt(insts[firstPC+i], p)
+			if !matched {
+				return 0, false
+			}
+			p += w
+		}
+		return p - at, true
+	}
+
+	stepBackSeq := func(at, seqLen int) int {
+		if !unicodeMode {
+			return at - seqLen
+		}
+		p := at
+		for i := 0; i < seqLen && p > 0; i++ {
+			_, prevW := DecodeCodePointBefore(u16, p, true)
+			p -= prevW
+		}
+		return p
+	}
+
 	doBacktrack := func() (cont bool, err error) {
 		for {
 			// Check if we hit the boundary of an active lookahead assertion.
@@ -320,6 +373,7 @@ func (p *Program) runAt(
 				}
 			}
 			if len(*backtrack) == 0 {
+				rollbackUndo(0)
 				return false, nil
 			}
 			bt := *backtrack
@@ -376,6 +430,54 @@ func (p *Program) runAt(
 						pc:      f.pc,
 						afterPC: f.afterPC,
 						pos:     newPos,
+						count:   newCount,
+						maxQ:    f.maxQ,
+						undoLen: f.undoLen,
+					}); err != nil {
+						return false, err
+					}
+				}
+				pc = f.afterPC
+				pos = newPos
+				return true, nil
+
+			case btRepeatSeqGreedy:
+				if f.pos > f.minPos {
+					nextTry := stepBackSeq(f.pos, f.seqLen)
+					if nextTry >= f.minPos {
+						if err := pushBranch(backtrackFrame{
+							kind:    btRepeatSeqGreedy,
+							pc:      f.pc,
+							minPos:  f.minPos,
+							pos:     nextTry,
+							seqLen:  f.seqLen,
+							undoLen: f.undoLen,
+						}); err != nil {
+							return false, err
+						}
+					}
+				}
+				pc = f.pc
+				pos = f.pos
+				return true, nil
+
+			case btRepeatSeqLazy:
+				if err := charge(uint64(f.seqLen)); err != nil {
+					return false, err
+				}
+				w, ok := matchSeqAt(f.pc+1, f.seqLen, f.pos)
+				if !ok {
+					continue
+				}
+				newPos := f.pos + w
+				newCount := f.count + 1
+				if f.maxQ < 0 || int64(newCount) < f.maxQ {
+					if err := pushBranch(backtrackFrame{
+						kind:    btRepeatSeqLazy,
+						pc:      f.pc,
+						afterPC: f.afterPC,
+						pos:     newPos,
+						seqLen:  f.seqLen,
 						count:   newCount,
 						maxQ:    f.maxQ,
 						undoLen: f.undoLen,
@@ -587,7 +689,10 @@ func (p *Program) runAt(
 			}
 			firstCap := int(in.cp)
 			lastCap := int(int32(in.minWidth))
-			if firstCap > 0 {
+			if firstCap > 0 && lastCap >= firstCap {
+				if err := charge(uint64(lastCap - firstCap + 1)); err != nil {
+					return false, err
+				}
 				for g := firstCap; g <= lastCap; g++ {
 					sIdx := 2 * g
 					if caps[sIdx] != -1 {
@@ -634,7 +739,10 @@ func (p *Program) runAt(
 			}
 			firstCap := int(in.cp)
 			lastCap := int(int32(in.minWidth))
-			if firstCap > 0 {
+			if firstCap > 0 && lastCap >= firstCap {
+				if err := charge(uint64(lastCap - firstCap + 1)); err != nil {
+					return false, err
+				}
 				for g := firstCap; g <= lastCap; g++ {
 					sIdx := 2 * g
 					if caps[sIdx] != -1 {
@@ -787,9 +895,120 @@ func (p *Program) runAt(
 			pos = curPos
 			pc += 2
 
+		case opRepeatSeqGreedy:
+			seqLen := in.arg
+			rem := uint64(len(u16) - pos)
+			if in.minQ > 0 && in.minQ > rem/uint64(seqLen) {
+				cont, err := doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			var count uint64
+			curPos := pos
+			minPos := pos
+			for in.maxQ < 0 || int64(count) < in.maxQ {
+				if err := charge(uint64(seqLen)); err != nil {
+					return false, err
+				}
+				w, ok := matchSeqAt(pc+1, seqLen, curPos)
+				if !ok {
+					break
+				}
+				curPos += w
+				count++
+				if count == in.minQ {
+					minPos = curPos
+				}
+			}
+			if count < in.minQ {
+				cont, err := doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if curPos > minPos {
+				nextTry := stepBackSeq(curPos, seqLen)
+				if nextTry >= minPos {
+					if err := pushBranch(backtrackFrame{
+						kind:    btRepeatSeqGreedy,
+						pc:      pc + 1 + seqLen,
+						minPos:  minPos,
+						pos:     nextTry,
+						seqLen:  seqLen,
+						undoLen: len(*undo),
+					}); err != nil {
+						return false, err
+					}
+				}
+			}
+			pos = curPos
+			pc += 1 + seqLen
+
+		case opRepeatSeqLazy:
+			seqLen := in.arg
+			rem := uint64(len(u16) - pos)
+			if in.minQ > 0 && in.minQ > rem/uint64(seqLen) {
+				cont, err := doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			var count uint64
+			curPos := pos
+			for count < in.minQ {
+				if err := charge(uint64(seqLen)); err != nil {
+					return false, err
+				}
+				w, ok := matchSeqAt(pc+1, seqLen, curPos)
+				if !ok {
+					break
+				}
+				curPos += w
+				count++
+			}
+			if count < in.minQ {
+				cont, err := doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if in.maxQ < 0 || int64(count) < in.maxQ {
+				if err := pushBranch(backtrackFrame{
+					kind:    btRepeatSeqLazy,
+					pc:      pc,
+					afterPC: pc + 1 + seqLen,
+					pos:     curPos,
+					seqLen:  seqLen,
+					count:   count,
+					maxQ:    in.maxQ,
+					undoLen: len(*undo),
+				}); err != nil {
+					return false, err
+				}
+			}
+			pos = curPos
+			pc += 1 + seqLen
+
 		case opLookaheadStart:
 			if len(*laStack) >= maxBacktrackFrames {
-				return false, ErrOutOfFuel
+				return false, ErrBacktrackLimit
 			}
 			*laStack = append(*laStack, lookaheadFrame{
 				negative:     in.arg != 0,

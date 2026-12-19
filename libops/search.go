@@ -2,11 +2,13 @@ package libops
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"os"
 	"strings"
 	"unsafe"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/host"
 	"github.com/mjabbur/libcm/value"
@@ -27,8 +29,10 @@ func (r *Runtime) bindSearchHelpers(v *vm.VM, libObj value.Value) error {
 		{"__scanFileText", r.opScanFileText},
 		{"batchReplace", r.opBatchReplace},
 	}
+	poLib := v.PushPinOff(libObj.RefOffset())
+	defer v.PopPinOff(poLib)
 	for _, m := range methods {
-		if err := setHostMethod(v, libObj, m.name, m.fn); err != nil {
+		if err := setHostMethod(v, value.ObjectRef(v.GetPinOff(poLib)), m.name, m.fn); err != nil {
 			return err
 		}
 	}
@@ -605,7 +609,13 @@ func (r *Runtime) opMultiGrep(v *vm.VM, args []value.Value) (value.Value, error)
 	if len(args) < 1 {
 		return value.Undefined(), v.ThrowTypeError("lib.multiGrep requires an array of queries")
 	}
-	elems, ok := jsArrayElems(v, args[0])
+	elems, ok, err := jsArrayElems(v, args[0], max(r.cfg.MaxFiles, 1024))
+	if err != nil {
+		if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrInterrupted) {
+			return value.Undefined(), err
+		}
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
 	if !ok {
 		return value.Undefined(), v.ThrowTypeError("lib.multiGrep expects an array of queries")
 	}

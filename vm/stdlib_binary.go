@@ -679,6 +679,120 @@ func readTypedElem(b []byte, kind int32) value.Value {
 	}
 }
 
+// floatLessES implements ES262 CompareTypedArrayElements total order for IEEE 754
+// floats: -Inf < negative < -0 < +0 < positive < +Inf < NaN.
+func floatLessES(x, y float64) bool {
+	if math.IsNaN(x) {
+		return false
+	}
+	if math.IsNaN(y) {
+		return true
+	}
+	if x < y {
+		return true
+	}
+	if x > y {
+		return false
+	}
+	return x == 0 && math.Signbit(x) && !math.Signbit(y)
+}
+
+func typedElemLess(a, b []byte, kind int32) bool {
+	switch kind {
+	case taUint8, taUint8Clamped:
+		return a[0] < b[0]
+	case taInt8:
+		return int8(a[0]) < int8(b[0])
+	case taInt16:
+		return int16(binary.LittleEndian.Uint16(a)) < int16(binary.LittleEndian.Uint16(b))
+	case taUint16:
+		return binary.LittleEndian.Uint16(a) < binary.LittleEndian.Uint16(b)
+	case taInt32:
+		return int32(binary.LittleEndian.Uint32(a)) < int32(binary.LittleEndian.Uint32(b))
+	case taUint32:
+		return binary.LittleEndian.Uint32(a) < binary.LittleEndian.Uint32(b)
+	case taBigInt64:
+		return int64(binary.LittleEndian.Uint64(a)) < int64(binary.LittleEndian.Uint64(b))
+	case taBigUint64:
+		return binary.LittleEndian.Uint64(a) < binary.LittleEndian.Uint64(b)
+	case taFloat16:
+		return floatLessES(float16BitsToFloat64(binary.LittleEndian.Uint16(a)), float16BitsToFloat64(binary.LittleEndian.Uint16(b)))
+	case taFloat32:
+		return floatLessES(float64(math.Float32frombits(binary.LittleEndian.Uint32(a))), float64(math.Float32frombits(binary.LittleEndian.Uint32(b))))
+	case taFloat64:
+		return floatLessES(math.Float64frombits(binary.LittleEndian.Uint64(a)), math.Float64frombits(binary.LittleEndian.Uint64(b)))
+	default:
+		return false
+	}
+}
+
+// sortTypedArrayBytesInPlace sorts raw little-endian TypedArray element bytes
+// in-place using O(1) extra space (heapsort) with O(n log n) fuel metering.
+func sortTypedArrayBytesInPlace(vm *VM, data []byte, kind int32, n uint32) error {
+	if n <= 1 {
+		return vm.chargeFuel(1)
+	}
+	es := int(taSpecByKind(kind).elemSize)
+	count := int(n)
+	var ops uint64
+	chargeStep := func() error {
+		ops++
+		if ops >= 16 {
+			ticks := ops >> 4
+			ops &= 15
+			return vm.chargeFuel(ticks)
+		}
+		return nil
+	}
+	var tmp [8]byte
+	swapElem := func(i, j int) {
+		oi := i * es
+		oj := j * es
+		copy(tmp[:es], data[oi:oi+es])
+		copy(data[oi:oi+es], data[oj:oj+es])
+		copy(data[oj:oj+es], tmp[:es])
+	}
+	lessElem := func(i, j int) bool {
+		oi := i * es
+		oj := j * es
+		return typedElemLess(data[oi:oi+es], data[oj:oj+es], kind)
+	}
+	siftDown := func(root, end int) error {
+		for {
+			if err := chargeStep(); err != nil {
+				return err
+			}
+			child := root*2 + 1
+			if child >= end {
+				return nil
+			}
+			if child+1 < end && lessElem(child, child+1) {
+				child++
+			}
+			if !lessElem(root, child) {
+				return nil
+			}
+			swapElem(root, child)
+			root = child
+		}
+	}
+	for start := count/2 - 1; start >= 0; start-- {
+		if err := siftDown(start, count); err != nil {
+			return err
+		}
+	}
+	for end := count - 1; end > 0; end-- {
+		swapElem(0, end)
+		if err := siftDown(0, end); err != nil {
+			return err
+		}
+	}
+	if ops > 0 {
+		return vm.chargeFuel(1)
+	}
+	return nil
+}
+
 func float64ToFloat16Bits(f float64) uint16 {
 	bits := math.Float64bits(f)
 	sign := uint16((bits >> 48) & 0x8000)
@@ -2181,20 +2295,38 @@ func (vm *VM) initTypedArrayStdlib() error {
 				return value.Undefined(), err
 			}
 		}
-		parts := make([]string, n)
+		maxBytes := vm.maxGoAllocBytes()
+		if n > 1 && len(sep) > 0 && uint64(n-1) > uint64(maxBytes)/uint64(len(sep)) {
+			return value.Undefined(), libcm.ErrOutOfMemory
+		}
+		var b strings.Builder
 		_, _, _, curLen, oob := vm.typedArrayOutOfBounds(thisVal.RefOffset())
 		for i := uint32(0); i < n; i++ {
+			if i&15 == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			if i > 0 {
+				if len(sep) > maxBytes-b.Len() {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				b.WriteString(sep)
+			}
 			if oob || i >= curLen {
-				parts[i] = ""
 				continue
 			}
 			el, err := vm.typedArrayGetElem(thisVal.RefOffset(), i)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			parts[i] = vm.toStringNoAlloc(el)
+			s := vm.toStringNoAlloc(el)
+			if len(s) > maxBytes-b.Len() {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			b.WriteString(s)
 		}
-		off, err := vm.allocString(strings.Join(parts, sep))
+		off, err := vm.allocString(b.String())
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -2224,8 +2356,21 @@ func (vm *VM) initTypedArrayStdlib() error {
 			defer uA()
 		}
 		n := uint32(vm.typedArrayLen(thisVal.RefOffset()))
-		parts := make([]string, n)
+		maxBytes := vm.maxGoAllocBytes()
+		if n > 1 && uint64(n-1) > uint64(maxBytes) {
+			return value.Undefined(), libcm.ErrOutOfMemory
+		}
+		var b strings.Builder
 		for i := uint32(0); i < n; i++ {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
+			if i > 0 {
+				if 1 > maxBytes-b.Len() {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				b.WriteByte(',')
+			}
 			el, err := vm.typedArrayGetElem(thisVal.RefOffset(), i)
 			if err != nil {
 				return value.Undefined(), err
@@ -2249,9 +2394,12 @@ func (vm *VM) initTypedArrayStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			parts[i] = s
+			if len(s) > maxBytes-b.Len() {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			b.WriteString(s)
 		}
-		off, err := vm.allocString(strings.Join(parts, ","))
+		off, err := vm.allocString(b.String())
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -2605,64 +2753,47 @@ func (vm *VM) initTypedArrayStdlib() error {
 		return err
 	}
 
-	sortTypedArrayVals := func(vm *VM, vals []value.Value, cmp value.Value, hasCmp bool) error {
-		if hasCmp && !vm.isCallable(cmp) {
-			return vm.throwNewError("TypeError", "The comparison function must be either a function or undefined")
-		}
+	sortTypedArrayCustom := func(vm *VM, vals []value.Value, cmp value.Value) ([]int, error) {
 		uCmp := vm.pinVal(&cmp)
 		defer uCmp()
-		// Insertion/merge-friendly stable sort using JS numeric order by default.
-		var sortErr error
 		n := len(vals)
-		less := func(a, b value.Value) bool {
+		order := make([]int, n)
+		for i := range order {
+			order[i] = i
+		}
+		if n <= 1 {
+			return order, vm.chargeFuel(1)
+		}
+		var sortErr error
+		less := func(idxA, idxB int) bool {
 			if sortErr != nil {
 				return false
 			}
-			if hasCmp {
-				r, err := vm.callValue(cmp, value.Undefined(), []value.Value{a, b})
-				if err != nil {
-					sortErr = err
-					return false
-				}
-				f, err := vm.toNumberVal(r)
-				if err != nil {
-					sortErr = err
-					return false
-				}
-				if math.IsNaN(f) {
-					return false
-				}
-				return f < 0
-			}
-			if a.IsBigInt() && b.IsBigInt() {
-				return vm.valueToBigInt(a).Cmp(vm.valueToBigInt(b)) < 0
-			}
-			x := a.AsFloat64()
-			y := b.AsFloat64()
-			if math.IsNaN(x) && math.IsNaN(y) {
+			if err := vm.chargeFuel(1); err != nil {
+				sortErr = err
 				return false
 			}
-			if math.IsNaN(x) {
+			r, err := vm.callValue(cmp, value.Undefined(), []value.Value{vals[idxA], vals[idxB]})
+			if err != nil {
+				sortErr = err
 				return false
 			}
-			if math.IsNaN(y) {
-				return true
-			}
-			if x < y {
-				return true
-			}
-			if x > y {
+			uR := vm.pinVal(&r)
+			f, err := vm.toNumberVal(r)
+			uR()
+			if err != nil {
+				sortErr = err
 				return false
 			}
-			if x == 0 {
-				return math.Signbit(x) && !math.Signbit(y)
+			if math.IsNaN(f) {
+				return false
 			}
-			return false
+			return f < 0
 		}
-		// Simple stable merge sort so callbacks run deterministically and errors short-circuit cleanly.
-		var msort func(s []value.Value)
-		buf := make([]value.Value, n)
-		msort = func(s []value.Value) {
+		// Index-based stable merge sort: vals stays pinned in-place while indices move in tmp.
+		tmp := make([]int, n)
+		var msort func(s []int)
+		msort = func(s []int) {
 			if len(s) <= 1 || sortErr != nil {
 				return
 			}
@@ -2675,10 +2806,10 @@ func (vm *VM) initTypedArrayStdlib() error {
 			l, r, k := 0, mid, 0
 			for l < mid && r < len(s) {
 				if less(s[r], s[l]) {
-					buf[k] = s[r]
+					tmp[k] = s[r]
 					r++
 				} else {
-					buf[k] = s[l]
+					tmp[k] = s[l]
 					l++
 				}
 				k++
@@ -2687,19 +2818,19 @@ func (vm *VM) initTypedArrayStdlib() error {
 				}
 			}
 			for l < mid {
-				buf[k] = s[l]
+				tmp[k] = s[l]
 				l++
 				k++
 			}
 			for r < len(s) {
-				buf[k] = s[r]
+				tmp[k] = s[r]
 				r++
 				k++
 			}
-			copy(s, buf[:len(s)])
+			copy(s, tmp[:len(s)])
 		}
-		msort(vals)
-		return sortErr
+		msort(order)
+		return order, sortErr
 	}
 
 	if err := vm.setMethodLen(tap, "sort", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
@@ -2716,10 +2847,28 @@ func (vm *VM) initTypedArrayStdlib() error {
 		if hasCmp {
 			cmp = args[0]
 		}
-		n := uint32(vm.typedArrayLen(thisVal.RefOffset()))
+		kind, bufOff, byteOff, n := vm.typedArrayInfo(thisVal.RefOffset())
+		if !hasCmp {
+			spec := taSpecByKind(kind)
+			byteLen := uint64(n) * uint64(spec.elemSize)
+			raw := vm.arrayBufferSlice(bufOff)[byteOff : uint64(byteOff)+byteLen]
+			if err := sortTypedArrayBytesInPlace(vm, raw, kind, n); err != nil {
+				return value.Undefined(), err
+			}
+			return thisVal, nil
+		}
+		if err := vm.checkArrayAllocLimit(uint64(n), 32); err != nil {
+			return value.Undefined(), err
+		}
 		vals := make([]value.Value, n)
 		savedPins := len(vm.pinnedVals)
 		for i := uint32(0); i < n; i++ {
+			if (i & 31) == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					vm.pinnedVals = vm.pinnedVals[:savedPins]
+					return value.Undefined(), err
+				}
+			}
 			v, err := vm.typedArrayGetElem(thisVal.RefOffset(), i)
 			if err != nil {
 				vm.pinnedVals = vm.pinnedVals[:savedPins]
@@ -2729,11 +2878,17 @@ func (vm *VM) initTypedArrayStdlib() error {
 			vm.pinnedVals = append(vm.pinnedVals, &vals[i])
 		}
 		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-		if err := sortTypedArrayVals(vm, vals, cmp, hasCmp); err != nil {
+		order, err := sortTypedArrayCustom(vm, vals, cmp)
+		if err != nil {
 			return value.Undefined(), err
 		}
-		for i, v := range vals {
-			if err := vm.typedArraySetElem(thisVal.RefOffset(), uint32(i), v); err != nil {
+		for i, srcIdx := range order {
+			if (i & 31) == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			if err := vm.typedArraySetElem(thisVal.RefOffset(), uint32(i), vals[srcIdx]); err != nil {
 				return value.Undefined(), err
 			}
 		}
@@ -2743,6 +2898,9 @@ func (vm *VM) initTypedArrayStdlib() error {
 	}
 
 	if err := vm.setMethodLen(tap, "toSorted", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+		if len(args) > 0 && !args[0].IsUndefined() && !vm.isCallable(args[0]) {
+			return value.Undefined(), vm.throwNewError("TypeError", "The comparison function must be either a function or undefined")
+		}
 		if _, err := vm.validateTypedArray(thisVal, "%TypedArray%.prototype.toSorted"); err != nil {
 			return value.Undefined(), err
 		}
@@ -2754,9 +2912,44 @@ func (vm *VM) initTypedArrayStdlib() error {
 			cmp = args[0]
 		}
 		kind, _, _, n := vm.typedArrayInfo(thisVal.RefOffset())
+		spec := taSpecByKind(kind)
+		if !hasCmp {
+			newBuf, err := vm.newArrayBuffer(n * spec.elemSize)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			uNewBuf := vm.pinOff(&newBuf)
+			outOff, err := vm.newTypedArrayView(kind, newBuf, 0, n)
+			uNewBuf()
+			if err != nil {
+				return value.Undefined(), err
+			}
+			_, srcBuf, srcByteOff, srcN := vm.typedArrayInfo(thisVal.RefOffset())
+			_, dstBuf, dstByteOff, _ := vm.typedArrayInfo(outOff)
+			byteLen := uint64(srcN) * uint64(spec.elemSize)
+			if err := vm.chargeFuel(1 + byteLen/32); err != nil {
+				return value.Undefined(), err
+			}
+			srcRaw := vm.arrayBufferSlice(srcBuf)[srcByteOff : uint64(srcByteOff)+byteLen]
+			dstRaw := vm.arrayBufferSlice(dstBuf)[dstByteOff : uint64(dstByteOff)+byteLen]
+			copy(dstRaw, srcRaw)
+			if err := sortTypedArrayBytesInPlace(vm, dstRaw, kind, srcN); err != nil {
+				return value.Undefined(), err
+			}
+			return value.ObjectRef(outOff), nil
+		}
+		if err := vm.checkArrayAllocLimit(uint64(n), 32); err != nil {
+			return value.Undefined(), err
+		}
 		vals := make([]value.Value, n)
 		savedPins := len(vm.pinnedVals)
 		for i := uint32(0); i < n; i++ {
+			if (i & 31) == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					vm.pinnedVals = vm.pinnedVals[:savedPins]
+					return value.Undefined(), err
+				}
+			}
 			v, err := vm.typedArrayGetElem(thisVal.RefOffset(), i)
 			if err != nil {
 				vm.pinnedVals = vm.pinnedVals[:savedPins]
@@ -2766,22 +2959,29 @@ func (vm *VM) initTypedArrayStdlib() error {
 			vm.pinnedVals = append(vm.pinnedVals, &vals[i])
 		}
 		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-		if err := sortTypedArrayVals(vm, vals, cmp, hasCmp); err != nil {
+		order, err := sortTypedArrayCustom(vm, vals, cmp)
+		if err != nil {
 			return value.Undefined(), err
 		}
-		spec := taSpecByKind(kind)
 		newBuf, err := vm.newArrayBuffer(n * spec.elemSize)
 		if err != nil {
 			return value.Undefined(), err
 		}
+		uNewBuf := vm.pinOff(&newBuf)
 		outOff, err := vm.newTypedArrayView(kind, newBuf, 0, n)
+		uNewBuf()
 		if err != nil {
 			return value.Undefined(), err
 		}
 		uOut := vm.pinOff(&outOff)
 		defer uOut()
-		for i, v := range vals {
-			if err := vm.typedArraySetElem(outOff, uint32(i), v); err != nil {
+		for i, srcIdx := range order {
+			if (i & 31) == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			if err := vm.typedArraySetElem(outOff, uint32(i), vals[srcIdx]); err != nil {
 				return value.Undefined(), err
 			}
 		}
@@ -3094,6 +3294,8 @@ func (vm *VM) initTypedArrayStdlib() error {
 			if !vm.isCallable(iterMethod) {
 				return value.Undefined(), vm.throwNewError("TypeError", "Symbol.iterator is not a function")
 			}
+			uIM := vm.pinVal(&iterMethod)
+			defer uIM()
 			elemsArr, err = vm.allocArray(4)
 			if err != nil {
 				return value.Undefined(), err
@@ -4156,6 +4358,7 @@ func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (valu
 					return value.Undefined(), err
 				}
 				uNF := vm.pinVal(&nextFn)
+				memLim := uint64(vm.maxGoAllocBytes())
 				for {
 					v, done, err := vm.iterStepWithNext(itObj, nextFn)
 					if err != nil {
@@ -4165,6 +4368,17 @@ func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (valu
 					}
 					if done {
 						break
+					}
+					nextLen := uint64(len(elems) + 1)
+					if nextLen*uint64(spec.elemSize) > memLim || nextLen > memLim/8 {
+						uNF()
+						uIt()
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
+					if err := vm.chargeFuel(1); err != nil {
+						uNF()
+						uIt()
+						return value.Undefined(), err
 					}
 					elems = append(elems, v)
 				}
@@ -4186,9 +4400,16 @@ func (vm *VM) constructTypedArray(spec typedArraySpec, args []value.Value) (valu
 					}
 					n = uint32(math.Trunc(lf))
 				}
+				memLim := uint64(vm.maxGoAllocBytes())
+				if uint64(n)*uint64(spec.elemSize) > memLim || uint64(n) > memLim/8 {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
 				elems = make([]value.Value, n)
 				for i := uint32(0); i < n; i++ {
-					el, err := vm.getElem(first, value.Int32(int32(i)))
+					if err := vm.chargeFuel(1); err != nil {
+						return value.Undefined(), err
+					}
+					el, err := vm.getElem(first, value.NumberOrInt32(float64(i)))
 					if err != nil {
 						return value.Undefined(), err
 					}
@@ -4765,6 +4986,9 @@ func (vm *VM) initTextCodecStdlib() error {
 		s := ""
 		if !args[0].IsUndefined() {
 			s = vm.toStringNoAlloc(args[0])
+		}
+		if bufOff != arena.NullOffset && vm.isArrayBufferImmutable(bufOff) {
+			return value.Undefined(), vm.throwNewError("TypeError", "TextEncoder.prototype.encodeInto called on immutable ArrayBuffer")
 		}
 		raw := vm.arrayBufferSlice(bufOff)
 		if uint64(byteOff)+uint64(elemLen) > uint64(len(raw)) {

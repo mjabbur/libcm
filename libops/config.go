@@ -23,6 +23,8 @@ const (
 	defaultMaxFiles       = 500
 	defaultMaxMatches     = 200
 	defaultMaxOutputBytes = 64 * 1024 // 64 KiB
+	defaultMaxStagedFiles = 500
+	defaultMaxStagedBytes = 32 * 1024 * 1024 // 32 MiB
 	defaultCommandTimeout = 10 * time.Second
 )
 
@@ -65,6 +67,12 @@ type Config struct {
 	// MaxOutputBytes caps formatted string outputs and subprocess stdout/stderr (default 64 KiB).
 	MaxOutputBytes int
 
+	// MaxStagedFiles caps concurrently staged in-memory files (default 500).
+	MaxStagedFiles int
+
+	// MaxStagedBytes caps total in-memory bytes retained across staged files (default 32 MiB).
+	MaxStagedBytes int
+
 	// CommandTimeout caps execution time for read-only git/ripwire subprocesses (default 10s).
 	CommandTimeout time.Duration
 
@@ -97,6 +105,8 @@ func DefaultConfig(workspaceRoot string) Config {
 		MaxFiles:       defaultMaxFiles,
 		MaxMatches:     defaultMaxMatches,
 		MaxOutputBytes: defaultMaxOutputBytes,
+		MaxStagedFiles: defaultMaxStagedFiles,
+		MaxStagedBytes: defaultMaxStagedBytes,
 		CommandTimeout: defaultCommandTimeout,
 		Limits:         host.DefaultConvertLimits(),
 	}
@@ -112,6 +122,7 @@ type Runtime struct {
 	// Stage state for in-memory staged writes (guarded by stageMu).
 	stageMu     sync.Mutex
 	staged      map[string]*stagedEntry
+	stagedBytes int
 	stageRename func(oldPath, newPath string) error
 }
 
@@ -243,6 +254,12 @@ func normalizeConfig(cfg Config) Config {
 	}
 	if cfg.MaxOutputBytes <= 0 {
 		cfg.MaxOutputBytes = defaultMaxOutputBytes
+	}
+	if cfg.MaxStagedFiles <= 0 {
+		cfg.MaxStagedFiles = defaultMaxStagedFiles
+	}
+	if cfg.MaxStagedBytes <= 0 {
+		cfg.MaxStagedBytes = defaultMaxStagedBytes
 	}
 	if cfg.CommandTimeout <= 0 {
 		cfg.CommandTimeout = defaultCommandTimeout

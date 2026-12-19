@@ -92,7 +92,8 @@ func TestWave2B_SnapshotWithPendingMicrotasks(t *testing.T) {
 	if len(v2Calls) != 2 {
 		t.Fatalf("expected 2 pending calls on v2, got %d", len(v2Calls))
 	}
-	for i, c := range v2Calls {
+	for i := 0; i < 2; i++ {
+		c := v2.PendingHostCalls()[0]
 		s, err := v2.NewString(fmt.Sprintf("%s_%d", v2.ToString(c.Args[0]), i))
 		if err != nil {
 			t.Fatalf("NewString: %v", err)

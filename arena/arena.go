@@ -130,6 +130,14 @@ type Arena struct {
 	gcPending   bool
 	gcCount     uint64
 
+	// GCZeal test/debug mode (0 = disabled, zero runtime overhead).
+	// When gcZeal > 0, every gcZeal-th dynamic allocation returns ErrOutOfMemory
+	// to force a moving GC cycle, and Collect alternates a 16-byte KindFree pad
+	// at baseEnd so live dynamic cells shift offsets on every zeal collection.
+	gcZeal        uint32
+	gcZealCounter uint32
+	gcZealSkip    uint8
+
 	// Sealed-base remembered set: baseCardFirstCell maps each 512-byte card in
 	// [0, baseEnd) to the start offset of the first cell overlapping that card
 	// (immutable after SealBaseImage, shared read-only across Clone()).
@@ -224,6 +232,7 @@ func (a *Arena) Clone() *Arena {
 		gcThreshold:       a.gcThreshold,
 		gcPending:         a.gcPending,
 		gcCount:           a.gcCount,
+		gcZeal:            a.gcZeal,
 		baseCardFirstCell: a.baseCardFirstCell,
 	}
 	if nWords := len(a.dirtyBase); nWords > 0 {
@@ -260,6 +269,7 @@ func (a *Arena) CloneWithLimit(limit uint32) (*Arena, error) {
 		gcThreshold:       threshold,
 		gcPending:         a.top >= threshold,
 		gcCount:           a.gcCount,
+		gcZeal:            a.gcZeal,
 		baseCardFirstCell: a.baseCardFirstCell,
 	}
 	if nWords := len(a.dirtyBase); nWords > 0 {
@@ -276,6 +286,20 @@ func (a *Arena) CloneWithLimit(limit uint32) (*Arena, error) {
 // ResetGCCount resets the completed GC cycle counter to zero.
 func (a *Arena) ResetGCCount() {
 	a.gcCount = 0
+}
+
+// SetGCZeal configures the GCZeal debug/test mode (0 disables it).
+// When every > 0, every N-th dynamic allocation triggers ErrOutOfMemory so the
+// VM's normal OOM-retry path invokes a moving mark-compact collection.
+func (a *Arena) SetGCZeal(every uint32) {
+	a.gcZeal = every
+	a.gcZealCounter = 0
+	a.gcZealSkip = 0
+}
+
+// GCZeal returns the currently configured GCZeal cadence (0 = disabled).
+func (a *Arena) GCZeal() uint32 {
+	return a.gcZeal
 }
 
 // ResetFrom resets a to match src, reusing a's backing buffer and GC scratch
@@ -375,6 +399,8 @@ func (a *Arena) ResetFromBase(src *Arena, newLimit uint32) error {
 		a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
 		a.gcPending = a.top >= a.gcThreshold
 	}
+	a.gcZealCounter = 0
+	a.gcZealSkip = 0
 	a.clearGCScratch()
 	return nil
 }
@@ -556,6 +582,17 @@ func (a *Arena) putVal(off uint32, v value.Value) {
 func (a *Arena) allocRaw(kind CellKind, rawSize uint32) (uint32, error) {
 	if rawSize < CellHeaderSize || rawSize > math.MaxUint32-7 {
 		return NullOffset, libcm.ErrOutOfMemory
+	}
+	if a.gcZeal != 0 {
+		if a.gcZealSkip > 0 {
+			a.gcZealSkip--
+		} else {
+			a.gcZealCounter++
+			if a.gcZealCounter >= a.gcZeal {
+				a.gcZealCounter = 0
+				return NullOffset, libcm.ErrOutOfMemory
+			}
+		}
 	}
 	size := Align8(rawSize)
 	if a.top > a.limit || size > a.limit-a.top {

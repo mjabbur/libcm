@@ -1275,10 +1275,7 @@ func (vm *VM) initIteratorStdlib() error {
 			var err error
 			sep, err = vm.toStringVal(args[0])
 			if err != nil {
-				if !isFatalVMError(err) {
-					vm.iterCloseBestEffort(thisVal)
-				}
-				return value.Undefined(), err
+				return value.Undefined(), vm.iterClosePreservingErr(thisVal, err)
 			}
 		}
 		nextFn, err := vm.getIteratorDirect(thisVal)
@@ -1310,10 +1307,7 @@ func (vm *VM) initIteratorStdlib() error {
 				s, err := vm.toStringVal(v)
 				uV()
 				if err != nil {
-					if !isFatalVMError(err) {
-						vm.iterCloseBestEffort(thisVal)
-					}
-					return value.Undefined(), err
+					return value.Undefined(), vm.iterClosePreservingErr(thisVal, err)
 				}
 				sb.WriteString(s)
 			}
@@ -1939,17 +1933,11 @@ func (vm *VM) iteratorZipImpl(args []value.Value, keyed bool) (value.Value, erro
 		if err != nil {
 			return value.Undefined(), err
 		}
-		allKeysArr, err := vm.allocArray(uint32(len(allKeys)))
+		allKeysArr, err := vm.valueSliceToArray(allKeys)
 		if err != nil {
 			return value.Undefined(), err
 		}
 		uAKA := vm.pinOff(&allKeysArr)
-		for i := range allKeys {
-			if _, err := vm.arrayPush(allKeysArr, allKeys[i]); err != nil {
-				uAKA()
-				return value.Undefined(), err
-			}
-		}
 		nKeys := vm.arena.ArrayLen(allKeysArr)
 		for i := uint32(0); i < nKeys; i++ {
 			if err := vm.chargeFuel(1); err != nil {
@@ -2145,18 +2133,26 @@ func (vm *VM) iteratorZipImpl(args []value.Value, keyed bool) (value.Value, erro
 	}
 	uSA := vm.pinOff(&stateArr)
 	defer uSA()
-	for _, sv := range []value.Value{
-		value.Int32(mode),
-		value.Int32(int32(iterCount)),
-		value.Int32(int32(iterCount)),
-		value.ObjectRef(itersArr),
-		value.ObjectRef(nextsArr),
-		padVal,
-		keysVal,
-	} {
-		if _, err := vm.arrayPush(stateArr, sv); err != nil {
-			return value.Undefined(), err
-		}
+	if _, err := vm.arrayPush(stateArr, value.Int32(mode)); err != nil {
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateArr, value.Int32(int32(iterCount))); err != nil {
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateArr, value.Int32(int32(iterCount))); err != nil {
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateArr, value.ObjectRef(itersArr)); err != nil {
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateArr, value.ObjectRef(nextsArr)); err != nil {
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateArr, padVal); err != nil {
+		return value.Undefined(), err
+	}
+	if _, err := vm.arrayPush(stateArr, keysVal); err != nil {
+		return value.Undefined(), err
 	}
 
 	kind := iterKindIterZip
@@ -2179,6 +2175,8 @@ func (vm *VM) zipIterOpenIters(itersArrOff uint32) []value.Value {
 }
 
 func (vm *VM) zipIterNext(itVal value.Value, keyed bool) (value.Value, error) {
+	uIt := vm.pinVal(&itVal)
+	defer uIt()
 	extra, ok := vm.objectGetName(itVal.RefOffset(), slotIterExtra)
 	if !ok || !extra.IsObject() || vm.arena.CellKindOf(extra.RefOffset()) != arena.KindArray {
 		_ = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(-1))
@@ -2226,6 +2224,7 @@ func (vm *VM) zipIterNext(itVal value.Value, keyed bool) (value.Value, error) {
 		}
 		itersArr = vm.arena.ArrayGet(extra.RefOffset(), 3).RefOffset()
 		nextsArr = vm.arena.ArrayGet(extra.RefOffset(), 4).RefOffset()
+		padArrVal = vm.arena.ArrayGet(extra.RefOffset(), 5)
 		it := vm.arena.ArrayGet(itersArr, uint32(i))
 		if !it.IsObject() {
 			if padArrVal.IsObject() {
@@ -2329,6 +2328,7 @@ func (vm *VM) zipIterNext(itVal value.Value, keyed bool) (value.Value, error) {
 	uOut := vm.pinOff(&outOff)
 	defer uOut()
 	for i := 0; i < iterCount; i++ {
+		keysArrVal = vm.arena.ArrayGet(extra.RefOffset(), 6)
 		keysArr := keysArrVal.RefOffset()
 		k := vm.arena.ArrayGet(keysArr, uint32(i))
 		ka, err := vm.propKeyAtom(k)
@@ -2338,7 +2338,6 @@ func (vm *VM) zipIterNext(itVal value.Value, keyed bool) (value.Value, error) {
 		if err := vm.objectDefineProp(outOff, ka, results[i], arena.PropFlagDefault); err != nil {
 			return value.Undefined(), err
 		}
-		keysArrVal = vm.arena.ArrayGet(extra.RefOffset(), 6)
 	}
 	return vm.makeIterResult(value.ObjectRef(outOff), false)
 }

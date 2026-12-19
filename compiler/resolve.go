@@ -38,7 +38,6 @@ type lexScope struct {
 	hasHoisted      bool
 	decls           map[string]*varDecl
 	declOrder       []*varDecl
-	varCrossed      map[string]struct{} // var names hoisted through this block scope
 	inlineDeclOrder [4]*varDecl
 	inlineDecls     [4]varDecl
 	inlineDeclUsed  uint8
@@ -158,7 +157,7 @@ func resolveUnitWithScratch(unit *CompiledUnit, scratch *resolveScratch) error {
 		return nil
 	}
 	var nextProtoID uint32
-	if err := assignSlotsTree(unit.Main, &nextProtoID); err != nil {
+	if err := assignSlotsTree(unit.Main, &nextProtoID, 0); err != nil {
 		return err
 	}
 	if unit.Module != nil {
@@ -166,7 +165,7 @@ func resolveUnitWithScratch(unit *CompiledUnit, scratch *resolveScratch) error {
 			return err
 		}
 	}
-	return resolveFuncTree(unit.Main, scratch)
+	return resolveFuncTree(unit.Main, scratch, 0)
 }
 
 func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
@@ -238,7 +237,10 @@ func resolveModuleMeta(mainFn *FuncProto, mod *ModuleMeta) error {
 	return nil
 }
 
-func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
+func assignSlotsTree(fn *FuncProto, nextProtoID *uint32, depth int) error {
+	if depth > maxNestingDepth {
+		return fmt.Errorf("%w: maximum function nesting depth exceeded", libcm.ErrSyntax)
+	}
 	fn.ProtoID = *nextProtoID
 	*nextProtoID++
 	// Parameters first (always in scope 0 with kind == varParam and !paramTDZ).
@@ -306,21 +308,24 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32) error {
 		}
 	}
 	for _, child := range fn.ChildFuncs {
-		if err := assignSlotsTree(child, nextProtoID); err != nil {
+		if err := assignSlotsTree(child, nextProtoID, depth+1); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func resolveFuncTree(fn *FuncProto, s *resolveScratch) error {
+func resolveFuncTree(fn *FuncProto, s *resolveScratch, depth int) error {
+	if depth > maxNestingDepth {
+		return fmt.Errorf("%w: maximum function nesting depth exceeded", libcm.ErrSyntax)
+	}
 	// Resolve children before parent so parent's CapturedLocals and upvalue
 	// chains are finalized before parent's bytecode is rewritten.
 	if fn.IsAsync || fn.IsGenerator {
 		fn.NeedsArrowEnv = true
 	}
 	for _, child := range fn.ChildFuncs {
-		if err := resolveFuncTree(child, s); err != nil {
+		if err := resolveFuncTree(child, s, depth+1); err != nil {
 			return err
 		}
 		if child.NeedsArrowEnv {
@@ -427,6 +432,7 @@ func clearPhase1State(fn *FuncProto) {
 	fn.inlineScopes[0] = nil
 	fn.rootScope = lexScope{}
 	fn.nameRefs = nil
+	fn.varCrossedMax = nil
 	fn.hoistedFuncs = nil
 	fn.reboxSites = nil
 	fn.parent = nil

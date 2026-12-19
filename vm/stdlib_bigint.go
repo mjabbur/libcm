@@ -333,7 +333,8 @@ func (vm *VM) opBigIntExp(a, b value.Value) (value.Value, error) {
 		}
 		exp := y.Int64()
 		maxBits := vm.maxBigIntBits()
-		if exp > maxBits || int64(x.BitLen()-1)*exp > maxBits {
+		baseBits := int64(x.BitLen() - 1)
+		if exp < 0 || exp > maxBits || (baseBits > 0 && exp > maxBits/baseBits) {
 			return nil, libcm.ErrOutOfMemory
 		}
 		return new(big.Int).Exp(x, y, nil), nil
@@ -387,7 +388,7 @@ func (vm *VM) opBigIntShl(a, b value.Value) (value.Value, error) {
 			return nil, libcm.ErrOutOfMemory
 		}
 		shift := y.Int64()
-		if int64(x.BitLen())+shift > vm.maxBigIntBits() {
+		if shift < 0 || shift > vm.maxBigIntBits()-int64(x.BitLen()) {
 			return nil, libcm.ErrOutOfMemory
 		}
 		return new(big.Int).Lsh(x, uint(shift)), nil
@@ -405,7 +406,7 @@ func (vm *VM) opBigIntShr(a, b value.Value) (value.Value, error) {
 				return nil, libcm.ErrOutOfMemory
 			}
 			shift := negY.Int64()
-			if int64(x.BitLen())+shift > vm.maxBigIntBits() {
+			if shift < 0 || shift > vm.maxBigIntBits()-int64(x.BitLen()) {
 				return nil, libcm.ErrOutOfMemory
 			}
 			return new(big.Int).Lsh(x, uint(shift)), nil

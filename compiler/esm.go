@@ -764,7 +764,9 @@ func (p *parser) parseExportDefault() error {
 			p.pendingClassName = ""
 			return err
 		}
-		p.emitInitName("*default*", 0, decl, line)
+		if err := p.emitInitName("*default*", 0, decl, line); err != nil {
+			return err
+		}
 		m.Exports = append(m.Exports, ExportEntry{
 			Kind:       ExportLocal,
 			ExportName: "default",
@@ -792,7 +794,9 @@ func (p *parser) parseExportDefault() error {
 			p.fn.ChildFuncs[childIdx].Name = "default"
 		}
 	}
-	p.emitInitName("*default*", 0, decl, line)
+	if err := p.emitInitName("*default*", 0, decl, line); err != nil {
+		return err
+	}
 	m.Exports = append(m.Exports, ExportEntry{
 		Kind:       ExportLocal,
 		ExportName: "default",

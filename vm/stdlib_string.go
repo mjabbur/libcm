@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/value"
 )
@@ -300,22 +301,41 @@ func (vm *VM) initStringStdlib() error {
 			return value.ObjectRef(arrOff), nil
 		}
 
-		var parts []string
+		arrOff, err := vm.allocArray(0)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		uA := vm.pinOff(&arrOff)
+		defer uA()
+		pushPart := func(p string) error {
+			if err := vm.chargeFuel(1 + uint64(len(p))/32); err != nil {
+				return err
+			}
+			sOff, err := vm.allocString(p)
+			if err != nil {
+				return err
+			}
+			_, err = vm.arrayPush(arrOff, value.StringRef(sOff))
+			return err
+		}
+
+		count := 0
 		if sep == "" {
 			if isASCIIWTF8(s) {
 				n := len(s)
 				if limit >= 0 && limit < n {
 					n = limit
 				}
-				parts = make([]string, n)
 				for i := 0; i < n; i++ {
-					parts[i] = s[i : i+1]
+					if err := pushPart(s[i : i+1]); err != nil {
+						return value.Undefined(), err
+					}
 				}
 			} else {
 				pos := 0
 				var pending uint16
 				for {
-					if limit >= 0 && len(parts) >= limit {
+					if limit >= 0 && count >= limit {
 						break
 					}
 					unit, newPos, newPending, ok := nextUTF16CodeUnit(s, pos, pending)
@@ -323,48 +343,63 @@ func (vm *VM) initStringStdlib() error {
 						break
 					}
 					pos, pending = newPos, newPending
+					var part string
 					if unit < 0x80 {
-						parts = append(parts, string(byte(unit)))
+						part = string(byte(unit))
 					} else {
-						parts = append(parts, string(appendUTF16UnitWTF8(nil, unit)))
+						part = string(appendUTF16UnitWTF8(nil, unit))
 					}
+					if err := pushPart(part); err != nil {
+						return value.Undefined(), err
+					}
+					count++
 				}
 			}
 		} else if isASCIIWTF8(s) && isASCIIWTF8(sep) {
-			parts = strings.Split(s, sep)
-			if limit >= 0 && len(parts) > limit {
-				parts = parts[:limit]
+			pos := 0
+			for {
+				if limit >= 0 && count >= limit {
+					break
+				}
+				idx := strings.Index(s[pos:], sep)
+				if idx < 0 {
+					if err := pushPart(s[pos:]); err != nil {
+						return value.Undefined(), err
+					}
+					break
+				}
+				if err := pushPart(s[pos : pos+idx]); err != nil {
+					return value.Undefined(), err
+				}
+				count++
+				pos += idx + len(sep)
 			}
 		} else {
-			sepLen := utf16Len(sep)
+			if err := vm.chargeFuel(1 + uint64(len(s)+len(sep))/32); err != nil {
+				return value.Undefined(), err
+			}
+			u16S := decodeWTF8ToUTF16(s)
+			u16Sep := decodeWTF8ToUTF16(sep)
 			cur := 0
 			for {
-				if limit >= 0 && len(parts) >= limit {
+				if limit >= 0 && count >= limit {
 					break
 				}
-				idx := wtf8IndexUTF16(s, sep, cur)
+				idx, err := indexUTF16Slice(u16S, u16Sep, cur, vm.chargeFuel)
+				if err != nil {
+					return value.Undefined(), err
+				}
 				if idx < 0 {
-					parts = append(parts, SliceWTF8ByUTF16(s, cur, utf16Len(s)))
+					if err := pushPart(EncodeUTF16ToWTF8(u16S[cur:])); err != nil {
+						return value.Undefined(), err
+					}
 					break
 				}
-				parts = append(parts, SliceWTF8ByUTF16(s, cur, idx))
-				cur = idx + sepLen
-			}
-		}
-
-		arrOff, err := vm.allocArray(uint32(len(parts)))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uA := vm.pinOff(&arrOff)
-		defer uA()
-		for _, p := range parts {
-			sOff, err := vm.allocString(p)
-			if err != nil {
-				return value.Undefined(), err
-			}
-			if _, err := vm.arrayPush(arrOff, value.StringRef(sOff)); err != nil {
-				return value.Undefined(), err
+				if err := pushPart(EncodeUTF16ToWTF8(u16S[cur:idx])); err != nil {
+					return value.Undefined(), err
+				}
+				count++
+				cur = idx + len(u16Sep)
 			}
 		}
 		return value.ObjectRef(arrOff), nil
@@ -916,6 +951,9 @@ func (vm *VM) initStringStdlib() error {
 		if len(s) > maxRepeatBytes || count > maxRepeatBytes/len(s) {
 			return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.repeat exceeds 64 KiB cap")
 		}
+		if err := vm.chargeFuel(1 + uint64(len(s)*count)/32); err != nil {
+			return value.Undefined(), err
+		}
 		var out string
 		if count == 1 {
 			out = s
@@ -931,7 +969,7 @@ func (vm *VM) initStringStdlib() error {
 						sb.WriteString(s[3 : len(s)-3])
 					}
 				}
-				sb.WriteString(s[3:])
+				sb.WriteString(s[len(s)-3:])
 				out = sb.String()
 			} else {
 				out = strings.Repeat(s, count)
@@ -1155,8 +1193,22 @@ func (vm *VM) initStringStdlib() error {
 			return value.Undefined(), err
 		}
 		if !isASCIIWTF8(a) || !isASCIIWTF8(b) {
-			a = unicodeNormalizeWTF8(a, "NFD")
-			b = unicodeNormalizeWTF8(b, "NFD")
+			maxOut := vm.maxGoAllocBytes()
+			if vm.cfg.MaxOutputBytes > 0 && vm.cfg.MaxOutputBytes < maxOut {
+				maxOut = vm.cfg.MaxOutputBytes
+			}
+			var ok bool
+			a, ok = unicodeNormalizeWTF8Bounded(a, "NFD", maxOut)
+			if !ok {
+				return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.localeCompare normalization exceeds output limit")
+			}
+			b, ok = unicodeNormalizeWTF8Bounded(b, "NFD", maxOut)
+			if !ok {
+				return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.localeCompare normalization exceeds output limit")
+			}
+			if err := vm.chargeFuel(uint64(len(a)+len(b)) / 32); err != nil {
+				return value.Undefined(), err
+			}
 		}
 		return value.Int32(int32(compareStringUTF16(a, b))), nil
 	}); err != nil {
@@ -1222,7 +1274,11 @@ func (vm *VM) initStringStdlib() error {
 		if err := vm.chargeFuel(1 + uint64(len(s))/32); err != nil {
 			return value.Undefined(), err
 		}
-		normStr, ok := unicodeNormalizeWTF8Bounded(s, form, vm.cfg.MaxOutputBytes)
+		maxOut := vm.maxGoAllocBytes()
+		if vm.cfg.MaxOutputBytes > 0 && vm.cfg.MaxOutputBytes < maxOut {
+			maxOut = vm.cfg.MaxOutputBytes
+		}
+		normStr, ok := unicodeNormalizeWTF8Bounded(s, form, maxOut)
 		if !ok {
 			return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.normalize output exceeds MaxOutputBytes")
 		}
@@ -1376,8 +1432,12 @@ func (vm *VM) initStringStdlib() error {
 		if len(args) > 1 {
 			numSubs = int64(len(args) - 1)
 		}
-		out := ""
+		maxBytes := vm.maxGoAllocBytes()
+		out := make([]byte, 0, 64)
 		for nextIndex := int64(0); nextIndex < literalSegments; nextIndex++ {
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), err
+			}
 			segVal, err := vm.getElem(rawObj, value.NumberOrInt32(float64(nextIndex)))
 			if err != nil {
 				return value.Undefined(), err
@@ -1386,7 +1446,13 @@ func (vm *VM) initStringStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			out = concatWTF8(out, segStr)
+			if len(segStr) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(uint64(len(segStr)) / 32); err != nil {
+				return value.Undefined(), err
+			}
+			out = appendWTF8(out, segStr)
 			if nextIndex+1 == literalSegments {
 				break
 			}
@@ -1395,10 +1461,16 @@ func (vm *VM) initStringStdlib() error {
 				if err != nil {
 					return value.Undefined(), err
 				}
-				out = concatWTF8(out, subStr)
+				if len(subStr) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(subStr))/32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, subStr)
 			}
 		}
-		off, err := vm.allocString(out)
+		off, err := vm.allocString(string(out))
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1709,29 +1781,78 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 			return value.Undefined(), err
 		}
 	}
+	maxBytes := vm.maxGoAllocBytes()
 	if !isFnRepl {
 		if !all {
-			idx := strings.Index(s, searchStr)
-			if idx < 0 {
+			if isASCIIWTF8(s) && isASCIIWTF8(searchStr) {
+				if err := vm.chargeFuel(1 + uint64(len(s))/32); err != nil {
+					return value.Undefined(), err
+				}
+				idx := strings.Index(s, searchStr)
+				if idx < 0 {
+					off, err := vm.allocString(s)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					return value.StringRef(off), nil
+				}
+				sub, err := vm.getSubstitutionUTF16Bounded(searchStr, s, len(s), idx, nil, nil, value.Undefined(), replStr, maxBytes)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				prefix := s[:idx]
+				suffix := s[idx+len(searchStr):]
+				if len(prefix) > maxBytes || len(sub) > maxBytes-len(prefix) || len(suffix) > maxBytes-len(prefix)-len(sub) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				out := make([]byte, 0, len(prefix)+len(sub)+len(suffix))
+				out = appendWTF8(out, prefix)
+				out = appendWTF8(out, sub)
+				out = appendWTF8(out, suffix)
+				off, err := vm.allocString(string(out))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				return value.StringRef(off), nil
+			}
+			if err := vm.chargeFuel(1 + uint64(len(s)+len(searchStr))/32); err != nil {
+				return value.Undefined(), err
+			}
+			u16S := decodeWTF8ToUTF16(s)
+			u16Search := decodeWTF8ToUTF16(searchStr)
+			posU16, err := indexUTF16Slice(u16S, u16Search, 0, vm.chargeFuel)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if posU16 < 0 {
 				off, err := vm.allocString(s)
 				if err != nil {
 					return value.Undefined(), err
 				}
 				return value.StringRef(off), nil
 			}
-			posU16 := byteOffsetToUTF16(s, idx)
-			sub, err := vm.getSubstitutionUTF16(searchStr, s, posU16, nil, nil, value.Undefined(), replStr)
+			sub, err := vm.getSubstitutionUTF16Bounded(searchStr, s, len(u16S), posU16, nil, nil, value.Undefined(), replStr, maxBytes)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			off, err := vm.allocString(concatWTF8(concatWTF8(s[:idx], sub), s[idx+len(searchStr):]))
+			prefix := EncodeUTF16ToWTF8(u16S[:posU16])
+			suffix := EncodeUTF16ToWTF8(u16S[posU16+len(u16Search):])
+			if len(prefix) > maxBytes || len(sub) > maxBytes-len(prefix) || len(suffix) > maxBytes-len(prefix)-len(sub) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			out := make([]byte, 0, len(prefix)+len(sub)+len(suffix))
+			out = appendWTF8(out, prefix)
+			out = appendWTF8(out, sub)
+			out = appendWTF8(out, suffix)
+			off, err := vm.allocString(string(out))
 			if err != nil {
 				return value.Undefined(), err
 			}
 			return value.StringRef(off), nil
 		}
+		strLenU16 := utf16Len(s)
 		if searchStr == "" {
-			out := make([]byte, 0, len(s))
+			out := make([]byte, 0, min(len(s), maxBytes))
 			posByte := 0
 			var pending uint16
 			u16Pos := 0
@@ -1740,17 +1861,32 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 				if !ok {
 					break
 				}
-				sub, err := vm.getSubstitutionUTF16("", s, u16Pos, nil, nil, value.Undefined(), replStr)
+				sub, err := vm.getSubstitutionUTF16Bounded("", s, strLenU16, u16Pos, nil, nil, value.Undefined(), replStr, maxBytes-len(out))
 				if err != nil {
+					return value.Undefined(), err
+				}
+				if len(sub) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(sub))/32); err != nil {
 					return value.Undefined(), err
 				}
 				out = appendWTF8(out, sub)
 				out = appendUTF16UnitWTF8(out, unit)
+				if len(out) > maxBytes {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
 				posByte, pending = newPos, newPending
 				u16Pos++
 			}
-			sub, err := vm.getSubstitutionUTF16("", s, utf16Len(s), nil, nil, value.Undefined(), replStr)
+			sub, err := vm.getSubstitutionUTF16Bounded("", s, strLenU16, strLenU16, nil, nil, value.Undefined(), replStr, maxBytes-len(out))
 			if err != nil {
+				return value.Undefined(), err
+			}
+			if len(sub) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(1 + uint64(len(sub))/32); err != nil {
 				return value.Undefined(), err
 			}
 			out = appendWTF8(out, sub)
@@ -1760,22 +1896,92 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 			}
 			return value.StringRef(off), nil
 		}
-		out := make([]byte, 0, len(s))
-		pos := 0
-		for {
-			idx := strings.Index(s[pos:], searchStr)
-			if idx < 0 {
-				out = appendWTF8(out, s[pos:])
-				break
+		out := make([]byte, 0, min(len(s), maxBytes))
+		if isASCIIWTF8(s) && isASCIIWTF8(searchStr) {
+			pos := 0
+			u16Pos := 0
+			searchLenU16 := len(searchStr)
+			for {
+				idx := strings.Index(s[pos:], searchStr)
+				if idx < 0 {
+					tail := s[pos:]
+					if len(tail) > maxBytes-len(out) {
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
+					if err := vm.chargeFuel(1 + uint64(len(tail))/32); err != nil {
+						return value.Undefined(), err
+					}
+					out = appendWTF8(out, tail)
+					break
+				}
+				absIdx := pos + idx
+				gap := s[pos:absIdx]
+				if len(gap) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(gap))/32); err != nil {
+					return value.Undefined(), err
+				}
+				u16Pos += len(gap)
+				out = appendWTF8(out, gap)
+				sub, err := vm.getSubstitutionUTF16Bounded(searchStr, s, strLenU16, u16Pos, nil, nil, value.Undefined(), replStr, maxBytes-len(out))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if len(sub) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(sub))/32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, sub)
+				pos = absIdx + len(searchStr)
+				u16Pos += searchLenU16
 			}
-			absIdx := pos + idx
-			out = appendWTF8(out, s[pos:absIdx])
-			sub, err := vm.getSubstitutionUTF16(searchStr, s, byteOffsetToUTF16(s, absIdx), nil, nil, value.Undefined(), replStr)
-			if err != nil {
+		} else {
+			if err := vm.chargeFuel(1 + uint64(len(s)+len(searchStr))/32); err != nil {
 				return value.Undefined(), err
 			}
-			out = appendWTF8(out, sub)
-			pos = absIdx + len(searchStr)
+			u16S := decodeWTF8ToUTF16(s)
+			u16Search := decodeWTF8ToUTF16(searchStr)
+			u16Pos := 0
+			for {
+				idx, err := indexUTF16Slice(u16S, u16Search, u16Pos, vm.chargeFuel)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if idx < 0 {
+					tail := EncodeUTF16ToWTF8(u16S[u16Pos:])
+					if len(tail) > maxBytes-len(out) {
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
+					if err := vm.chargeFuel(1 + uint64(len(tail))/32); err != nil {
+						return value.Undefined(), err
+					}
+					out = appendWTF8(out, tail)
+					break
+				}
+				gap := EncodeUTF16ToWTF8(u16S[u16Pos:idx])
+				if len(gap) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(gap))/32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, gap)
+				sub, err := vm.getSubstitutionUTF16Bounded(searchStr, s, len(u16S), idx, nil, nil, value.Undefined(), replStr, maxBytes-len(out))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if len(sub) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(sub))/32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, sub)
+				u16Pos = idx + len(u16Search)
+			}
 		}
 		off, err := vm.allocString(string(out))
 		if err != nil {
@@ -1785,57 +1991,200 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 	}
 
 	// String search with callback replacer.
-	out := make([]byte, 0, len(s))
-	pos := 0
-	for {
-		idx := strings.Index(s[pos:], searchStr)
-		if idx < 0 {
-			out = appendWTF8(out, s[pos:])
-			break
-		}
-		absIdx := pos + idx
-		out = appendWTF8(out, s[pos:absIdx])
-		mOff, err := vm.allocString(searchStr)
+	callRepl := func(matchStr string, posU16 int) (string, error) {
+		mOff, err := vm.allocString(matchStr)
 		if err != nil {
-			return value.Undefined(), err
+			return "", err
 		}
 		uM := vm.pinOff(&mOff)
 		sOff, err := vm.allocString(s)
 		if err != nil {
 			uM()
-			return value.Undefined(), err
+			return "", err
 		}
 		uS := vm.pinOff(&sOff)
 		res, err := vm.callValue(replVal, value.Undefined(), []value.Value{
 			value.StringRef(mOff),
-			value.Int32(int32(byteOffsetToUTF16(s, absIdx))),
+			value.Int32(int32(posU16)),
 			value.StringRef(sOff),
 		})
 		uS()
 		uM()
 		if err != nil {
-			return value.Undefined(), err
+			return "", err
 		}
 		uRes := vm.pinVal(&res)
 		resStr, err := vm.toStringVal(res)
 		uRes()
-		if err != nil {
-			return value.Undefined(), err
+		return resStr, err
+	}
+
+	out := make([]byte, 0, min(len(s), maxBytes))
+	if searchStr == "" {
+		if !all {
+			resStr, err := callRepl("", 0)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if len(resStr) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(1 + uint64(len(resStr))/32); err != nil {
+				return value.Undefined(), err
+			}
+			out = appendWTF8(out, resStr)
+			if len(s) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(uint64(len(s)) / 32); err != nil {
+				return value.Undefined(), err
+			}
+			out = appendWTF8(out, s)
+		} else {
+			posByte := 0
+			var pending uint16
+			u16Pos := 0
+			for {
+				unit, newPos, newPending, ok := nextUTF16CodeUnit(s, posByte, pending)
+				if !ok {
+					break
+				}
+				resStr, err := callRepl("", u16Pos)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if len(resStr) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(resStr))/32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, resStr)
+				out = appendUTF16UnitWTF8(out, unit)
+				if len(out) > maxBytes {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				posByte, pending = newPos, newPending
+				u16Pos++
+			}
+			resStr, err := callRepl("", u16Pos)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if len(resStr) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(1 + uint64(len(resStr))/32); err != nil {
+				return value.Undefined(), err
+			}
+			out = appendWTF8(out, resStr)
 		}
-		out = appendWTF8(out, resStr)
-		if searchStr == "" {
-			if absIdx >= len(s) {
+	} else if isASCIIWTF8(s) && isASCIIWTF8(searchStr) {
+		pos := 0
+		u16Pos := 0
+		searchLenU16 := len(searchStr)
+		for {
+			idx := strings.Index(s[pos:], searchStr)
+			if idx < 0 {
+				tail := s[pos:]
+				if len(tail) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(tail))/32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, tail)
 				break
 			}
-			_, w := decodeWTF8Unit(s, absIdx)
-			out = appendWTF8(out, s[absIdx:absIdx+w])
-			pos = absIdx + w
-		} else {
+			absIdx := pos + idx
+			gap := s[pos:absIdx]
+			if len(gap) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(1 + uint64(len(gap))/32); err != nil {
+				return value.Undefined(), err
+			}
+			u16Pos += len(gap)
+			out = appendWTF8(out, gap)
+			resStr, err := callRepl(searchStr, u16Pos)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if len(resStr) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(1 + uint64(len(resStr))/32); err != nil {
+				return value.Undefined(), err
+			}
+			out = appendWTF8(out, resStr)
 			pos = absIdx + len(searchStr)
+			u16Pos += searchLenU16
+			if !all {
+				tail := s[pos:]
+				if len(tail) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(uint64(len(tail)) / 32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, tail)
+				break
+			}
 		}
-		if !all {
-			out = appendWTF8(out, s[pos:])
-			break
+	} else {
+		if err := vm.chargeFuel(1 + uint64(len(s)+len(searchStr))/32); err != nil {
+			return value.Undefined(), err
+		}
+		u16S := decodeWTF8ToUTF16(s)
+		u16Search := decodeWTF8ToUTF16(searchStr)
+		u16Pos := 0
+		for {
+			idx, err := indexUTF16Slice(u16S, u16Search, u16Pos, vm.chargeFuel)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if idx < 0 {
+				tail := EncodeUTF16ToWTF8(u16S[u16Pos:])
+				if len(tail) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(tail))/32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, tail)
+				break
+			}
+			gap := EncodeUTF16ToWTF8(u16S[u16Pos:idx])
+			if len(gap) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(1 + uint64(len(gap))/32); err != nil {
+				return value.Undefined(), err
+			}
+			out = appendWTF8(out, gap)
+			resStr, err := callRepl(searchStr, idx)
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if len(resStr) > maxBytes-len(out) {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(1 + uint64(len(resStr))/32); err != nil {
+				return value.Undefined(), err
+			}
+			out = appendWTF8(out, resStr)
+			u16Pos = idx + len(u16Search)
+			if !all {
+				tail := EncodeUTF16ToWTF8(u16S[u16Pos:])
+				if len(tail) > maxBytes-len(out) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(uint64(len(tail)) / 32); err != nil {
+					return value.Undefined(), err
+				}
+				out = appendWTF8(out, tail)
+				break
+			}
 		}
 	}
 	off, err := vm.allocString(string(out))

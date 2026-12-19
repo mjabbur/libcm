@@ -46,7 +46,6 @@ func (vm *VM) initObjectStdlib() error {
 		cur := args[0]
 		uC := vm.pinVal(&cur)
 		defer uC()
-		targetOff := thisVal.RefOffset()
 		for steps := 0; steps < 64; steps++ {
 			p, err := vm.getPrototypeOfVal(cur)
 			if err != nil {
@@ -55,7 +54,7 @@ func (vm *VM) initObjectStdlib() error {
 			if !p.IsObject() {
 				return value.Bool(false), nil
 			}
-			if p.RefOffset() == targetOff {
+			if p.RefOffset() == thisVal.RefOffset() {
 				return value.Bool(true), nil
 			}
 			cur = p
@@ -239,6 +238,8 @@ func (vm *VM) initObjectStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
+			uKa := vm.pinOff(&ka)
+			defer uKa()
 			curVal := obj
 			uCur := vm.pinVal(&curVal)
 			defer uCur()
@@ -480,7 +481,9 @@ func (vm *VM) initObjectStdlib() error {
 				return value.Undefined(), err
 			}
 			uKA := vm.pinOff(&keyAtom)
-			err = vm.objectDefineProp(resOff, keyAtom, v, arena.PropFlagDefault)
+			if !vm.isInternalKeyAtom(keyAtom) {
+				err = vm.objectDefineProp(resOff, keyAtom, v, arena.PropFlagDefault)
+			}
 			uKA()
 			uV()
 			uK()
@@ -806,16 +809,17 @@ func (vm *VM) initObjectStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		keysArr, err := vm.allocArray(uint32(len(rawKeys)))
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uKA := vm.pinOff(&keysArr)
-		defer uKA()
 		savedPins := len(vm.pinnedVals)
 		for i := range rawKeys {
 			vm.pinnedVals = append(vm.pinnedVals, &rawKeys[i])
 		}
+		keysArr, err := vm.allocArray(uint32(len(rawKeys)))
+		if err != nil {
+			vm.pinnedVals = vm.pinnedVals[:savedPins]
+			return value.Undefined(), err
+		}
+		uKA := vm.pinOff(&keysArr)
+		defer uKA()
 		for i := range rawKeys {
 			if _, err := vm.arrayPush(keysArr, rawKeys[i]); err != nil {
 				vm.pinnedVals = vm.pinnedVals[:savedPins]
@@ -841,7 +845,9 @@ func (vm *VM) initObjectStdlib() error {
 					uK()
 					return value.Undefined(), err
 				}
-				err = vm.objectDefineProp(resOff, ka, desc, arena.PropFlagLive|arena.PropFlagWritable|arena.PropFlagEnumerable|arena.PropFlagConfigurable)
+				if !vm.isInternalKeyAtom(ka) {
+					err = vm.objectDefineProp(resOff, ka, desc, arena.PropFlagLive|arena.PropFlagWritable|arena.PropFlagEnumerable|arena.PropFlagConfigurable)
+				}
 				uD()
 				if err != nil {
 					uK()
@@ -897,6 +903,11 @@ func (vm *VM) initObjectStdlib() error {
 			if err != nil {
 				uItem()
 				return value.Undefined(), err
+			}
+			if vm.isInternalKeyAtom(ka) {
+				uItem()
+				idx++
+				continue
 			}
 			uKa := vm.pinOff(&ka)
 			existing, ok := vm.arena.ObjectGet(resOff, ka)
@@ -2134,7 +2145,7 @@ func (vm *VM) getOwnPropertyDescriptorObj(obj, key value.Value) (value.Value, er
 					fl := vm.arena.CellFlagsOf(obj.RefOffset())
 					frozen := (fl & objFlagFrozen) != 0
 					lenRO := (fl & arrFlagLengthNonWritable) != 0
-					return vm.buildDataDescriptorObj(value.Int32(int32(vm.arena.ArrayLen(obj.RefOffset()))), !frozen && !lenRO, false, false)
+					return vm.buildDataDescriptorObj(value.NumberOrInt32(float64(vm.arena.ArrayLen(obj.RefOffset()))), !frozen && !lenRO, false, false)
 				}
 				if vm.arena.ArrayPropTable(off) != arena.NullOffset {
 					if val, fl, found := vm.arena.ObjectGetEntry(off, keyAtom); found {

@@ -66,7 +66,9 @@ func (p *parser) parseClassDecl() error {
 	if err := p.parseClassTail(name, false, classStart, line); err != nil {
 		return err
 	}
-	p.emitInitName(name, p.curScopeID, decl, line)
+	if err := p.emitInitName(name, p.curScopeID, decl, line); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -370,6 +372,10 @@ func (p *parser) parseClassTail(name string, isExpr bool, classStart int, line u
 }
 
 func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string, classStart int, line uint32) error {
+	if err := p.enterNesting(); err != nil {
+		return err
+	}
+	defer p.leaveNesting()
 	// Optional TS generic type parameters `class Box<T>`
 	p.trySkipTypeParams()
 
@@ -406,7 +412,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		if err != nil {
 			return err
 		}
-		p.emitInitName(superVar, classScopeID, superDecl, line)
+		if err := p.emitInitName(superVar, classScopeID, superDecl, line); err != nil {
+			return err
+		}
 	}
 
 	// Optional TS `implements I1, I2<T>`
@@ -474,7 +482,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			return err
 		}
 		p.fn.emitU16(OpNewPrivateSym, cidx, line)
-		p.emitInitName(vName, classScopeID, pDecl, line)
+		if err := p.emitInitName(vName, classScopeID, pDecl, line); err != nil {
+			return err
+		}
 		ctx.privNames[pn] = vName
 	}
 
@@ -615,7 +625,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			p.fn = staticInitFn
 			p.curScopeID = 0
 			p.fn.emitU16(OpNewClosure, blockIdx, mLine)
-			p.emitGetName("this", 0, mLine)
+			if err := p.emitGetName("this", 0, mLine); err != nil {
+				return err
+			}
 			p.fn.emitU16(OpCallWithThis, 0, mLine)
 			p.fn.emitOp(OpPop, mLine)
 
@@ -700,7 +712,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			if err != nil {
 				return err
 			}
-			p.emitInitName(compKeyVar, classScopeID, ckDecl, mLine)
+			if err := p.emitInitName(compKeyVar, classScopeID, ckDecl, mLine); err != nil {
+				return err
+			}
 		case p.cur.Kind == TokNumber:
 			var err error
 			propName, err = propNameFromNumber(p.cur.Lit)
@@ -842,7 +856,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 					return err
 				}
 				p.fn.emitU16(OpNewClosure, fnIdx, mLine)
-				p.emitInitName(pmVar, classScopeID, pmDecl, mLine)
+				if err := p.emitInitName(pmVar, classScopeID, pmDecl, mLine); err != nil {
+					return err
+				}
 
 				rec := privMethodInitRec{
 					privVar: privVar,
@@ -921,11 +937,17 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		p.cfStack = nil
 
 		p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
-		p.emitGetName("this", 0, mLine)
+		if err := p.emitGetName("this", 0, mLine); err != nil {
+			return err
+		}
 		if isPrivate {
-			p.emitGetName(ctx.privNames[propName], 0, mLine)
+			if err := p.emitGetName(ctx.privNames[propName], 0, mLine); err != nil {
+				return err
+			}
 		} else if isComputed {
-			p.emitGetName(compKeyVar, 0, mLine)
+			if err := p.emitGetName(compKeyVar, 0, mLine); err != nil {
+				return err
+			}
 		} else {
 			cidx, err := p.fn.addStringConst(propName)
 			if err != nil {
@@ -1012,7 +1034,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 				return err
 			}
 			p.fn.emitU16(OpNewClosure, instInitIdx, line)
-			p.emitInitName(instFieldVar, classScopeID, instFieldDecl, line)
+			if err := p.emitInitName(instFieldVar, classScopeID, instFieldDecl, line); err != nil {
+				return err
+			}
 
 			wrapFn := p.newFuncProto("<initInstance>", p.fn)
 			wrapFn.parentScopeID = classScopeID
@@ -1024,9 +1048,15 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			p.fn = wrapFn
 			p.curScopeID = 0
 			for _, pm := range instPrivMethods {
-				p.emitGetName("this", 0, pm.line)
-				p.emitGetName(pm.privVar, 0, pm.line)
-				p.emitGetName(pm.pmVar, 0, pm.line)
+				if err := p.emitGetName("this", 0, pm.line); err != nil {
+					return err
+				}
+				if err := p.emitGetName(pm.privVar, 0, pm.line); err != nil {
+					return err
+				}
+				if err := p.emitGetName(pm.pmVar, 0, pm.line); err != nil {
+					return err
+				}
 				if pm.isGet || pm.isSet {
 					var fl uint16
 					if pm.isSet {
@@ -1038,8 +1068,12 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 					p.fn.emitU16(OpDefinePrivateField, 0, pm.line)
 				}
 			}
-			p.emitGetName(instFieldVar, 0, line)
-			p.emitGetName("this", 0, line)
+			if err := p.emitGetName(instFieldVar, 0, line); err != nil {
+				return err
+			}
+			if err := p.emitGetName("this", 0, line); err != nil {
+				return err
+			}
 			p.fn.emitU16(OpCallWithThis, 0, line)
 			p.fn.emitOp(OpPop, line)
 			p.fn.emitOp(OpReturnUndef, line)
@@ -1047,10 +1081,14 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			p.curScopeID = savedScope
 
 			p.fn.emitU16(OpNewClosure, wrapIdx, line)
-			p.emitInitName(instInitVar, classScopeID, instInitDecl, line)
+			if err := p.emitInitName(instInitVar, classScopeID, instInitDecl, line); err != nil {
+				return err
+			}
 		} else {
 			p.fn.emitU16(OpNewClosure, instInitIdx, line)
-			p.emitInitName(instInitVar, classScopeID, instInitDecl, line)
+			if err := p.emitInitName(instInitVar, classScopeID, instInitDecl, line); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1069,30 +1107,44 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	var setupFlags uint16
 	if hasSuper {
 		setupFlags = 1
-		p.emitGetName(superVar, classScopeID, line)
+		if err := p.emitGetName(superVar, classScopeID, line); err != nil {
+			return err
+		}
 	}
 	p.fn.emitU16(OpSetupClass, setupFlags, line) // stack: [ctor, protoObj]
 
 	// Bind $proto and $cls (and inner class name binding).
 	p.fn.emitOp(OpDup, line)
-	p.emitInitName(protoVar, classScopeID, protoDecl, line)
+	if err := p.emitInitName(protoVar, classScopeID, protoDecl, line); err != nil {
+		return err
+	}
 	p.fn.emitOp(OpSwap, line) // stack: [protoObj, ctor]
 	p.fn.emitOp(OpDup, line)
-	p.emitInitName(clsVar, classScopeID, clsDecl, line)
+	if err := p.emitInitName(clsVar, classScopeID, clsDecl, line); err != nil {
+		return err
+	}
 	if name != "" {
 		p.fn.emitOp(OpDup, line)
-		p.emitInitName(name, classScopeID, exprNameDecl, line)
+		if err := p.emitInitName(name, classScopeID, exprNameDecl, line); err != nil {
+			return err
+		}
 	}
 
 	// Install non-private methods & accessors on protoObj / ctor (non-enumerable per ES2023).
 	for _, m := range members {
 		if m.isStatic {
-			p.emitGetName(clsVar, classScopeID, m.line)
+			if err := p.emitGetName(clsVar, classScopeID, m.line); err != nil {
+				return err
+			}
 		} else {
-			p.emitGetName(protoVar, classScopeID, m.line)
+			if err := p.emitGetName(protoVar, classScopeID, m.line); err != nil {
+				return err
+			}
 		}
 		if m.isComputed {
-			p.emitGetName(m.keyVar, classScopeID, m.line)
+			if err := p.emitGetName(m.keyVar, classScopeID, m.line); err != nil {
+				return err
+			}
 		} else {
 			p.fn.emitU16(OpPushConst, m.keyConst, m.line)
 		}
@@ -1115,7 +1167,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 
 	// Apply inferred name on anonymous class expression before static initializers run.
 	if isExpr && name == "" && inferredName != "" {
-		p.emitGetName(clsVar, classScopeID, line)
+		if err := p.emitGetName(clsVar, classScopeID, line); err != nil {
+			return err
+		}
 		if err := p.emitSetFuncName(inferredName, line); err != nil {
 			return err
 		}
@@ -1124,9 +1178,15 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 
 	// Install static private methods & accessors on ctor before static field initializers / static blocks run.
 	for _, pm := range staticPrivMethods {
-		p.emitGetName(clsVar, classScopeID, pm.line)
-		p.emitGetName(pm.privVar, classScopeID, pm.line)
-		p.emitGetName(pm.pmVar, classScopeID, pm.line)
+		if err := p.emitGetName(clsVar, classScopeID, pm.line); err != nil {
+			return err
+		}
+		if err := p.emitGetName(pm.privVar, classScopeID, pm.line); err != nil {
+			return err
+		}
+		if err := p.emitGetName(pm.pmVar, classScopeID, pm.line); err != nil {
+			return err
+		}
 		if pm.isGet || pm.isSet {
 			var fl uint16
 			if pm.isSet {
@@ -1143,7 +1203,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	if staticInitFn != nil {
 		staticInitFn.emitOp(OpReturnUndef, line)
 		p.fn.emitU16(OpNewClosure, staticInitIdx, line)
-		p.emitGetName(clsVar, classScopeID, line)
+		if err := p.emitGetName(clsVar, classScopeID, line); err != nil {
+			return err
+		}
 		p.fn.emitU16(OpCallWithThis, 0, line)
 		p.fn.emitOp(OpPop, line)
 	}
@@ -1209,8 +1271,12 @@ func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstIn
 
 	// For base classes with instance fields, initialize fields before constructor body runs.
 	if !hasSuper && hasInstInit {
-		p.emitGetName(instInitVar, 0, line)
-		p.emitGetName("this", 0, line)
+		if err := p.emitGetName(instInitVar, 0, line); err != nil {
+			return 0, err
+		}
+		if err := p.emitGetName("this", 0, line); err != nil {
+			return 0, err
+		}
 		child.emitU16(OpCallWithThis, 0, line)
 		child.emitOp(OpPop, line)
 	}
@@ -1282,13 +1348,19 @@ func (p *parser) synthesizeDefaultCtor(className string, hasSuper, hasInstInit b
 		if _, err := p.declareVar("$args", varParam, 0); err != nil {
 			return 0, err
 		}
-		p.emitGetName("$args", 0, line)
+		if err := p.emitGetName("$args", 0, line); err != nil {
+			return 0, err
+		}
 		child.emitOp(OpSuperCallSpread, line)
 		child.emitOp(OpPop, line)
 	}
 	if hasInstInit {
-		p.emitGetName(instInitVar, 0, line)
-		p.emitGetName("this", 0, line)
+		if err := p.emitGetName(instInitVar, 0, line); err != nil {
+			return 0, err
+		}
+		if err := p.emitGetName("this", 0, line); err != nil {
+			return 0, err
+		}
 		child.emitU16(OpCallWithThis, 0, line)
 		child.emitOp(OpPop, line)
 	}
@@ -1341,12 +1413,15 @@ func (p *parser) parseSuperPrimary(line uint32) (lhsInfo, error) {
 			}
 			p.fn.emitOp(OpSuperCallSpread, line)
 		} else {
-			var argc uint16
+			argc := 0
 			for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
 				if err := p.parseAssignExpr(true); err != nil {
 					return lhsInfo{}, err
 				}
 				argc++
+				if argc > math.MaxUint16 {
+					return lhsInfo{}, p.syntaxErr("too many arguments")
+				}
 				if p.cur.Kind == TokComma {
 					if err := p.advance(); err != nil {
 						return lhsInfo{}, err
@@ -1358,12 +1433,14 @@ func (p *parser) parseSuperPrimary(line uint32) (lhsInfo, error) {
 			if err := p.expect(TokRParen); err != nil {
 				return lhsInfo{}, err
 			}
-			p.fn.emitU16(OpSuperCall, argc, line)
+			p.fn.emitU16(OpSuperCall, uint16(argc), line)
 		}
 		// Run derived class instance field initializers immediately after super() initializes `this`.
 		if sCtx.instInitVar != "" {
 			p.fn.emitOp(OpDup, line) // [newThis, newThis]
-			p.emitGetName(sCtx.instInitVar, p.curScopeID, line)
+			if err := p.emitGetName(sCtx.instInitVar, p.curScopeID, line); err != nil {
+				return lhsInfo{}, err
+			}
 			p.fn.emitOp(OpSwap, line) // [newThis, initFn, newThis]
 			p.fn.emitU16(OpCallWithThis, 0, line)
 			p.fn.emitOp(OpPop, line) // [newThis]
@@ -1388,8 +1465,12 @@ func (p *parser) parseSuperPrimary(line uint32) (lhsInfo, error) {
 		if err != nil {
 			return lhsInfo{}, err
 		}
-		p.emitGetName(sCtx.homeVar, p.curScopeID, line)
-		p.emitGetName("this", p.curScopeID, line)
+		if err := p.emitGetName(sCtx.homeVar, p.curScopeID, line); err != nil {
+			return lhsInfo{}, err
+		}
+		if err := p.emitGetName("this", p.curScopeID, line); err != nil {
+			return lhsInfo{}, err
+		}
 		codePos := len(p.fn.Code)
 		p.fn.emitU16(OpSuperGetProp, cidx, line)
 		return lhsInfo{kind: lhsSuperProp, codePos: codePos, propIdx: cidx, name: propName, line: line}, nil
@@ -1401,8 +1482,12 @@ func (p *parser) parseSuperPrimary(line uint32) (lhsInfo, error) {
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
 		}
-		p.emitGetName(sCtx.homeVar, p.curScopeID, line)
-		p.emitGetName("this", p.curScopeID, line)
+		if err := p.emitGetName(sCtx.homeVar, p.curScopeID, line); err != nil {
+			return lhsInfo{}, err
+		}
+		if err := p.emitGetName("this", p.curScopeID, line); err != nil {
+			return lhsInfo{}, err
+		}
 		if err := p.parseExpr(); err != nil {
 			return lhsInfo{}, err
 		}

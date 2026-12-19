@@ -21,6 +21,7 @@ func TestPerfWave2_JSONPreallocReducesGCCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFromBase: %v", err)
 	}
+	v.SetGCZeal(0)
 	if v.Arena().GCCount() != 0 {
 		t.Fatalf("fresh NewFromBase GCCount = %d, want 0", v.Arena().GCCount())
 	}

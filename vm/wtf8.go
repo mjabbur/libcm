@@ -310,6 +310,57 @@ func toWellFormedWTF8(s string) string {
 	return string(buf)
 }
 
+// indexUTF16Slice searches for needle in haystack starting at UTF-16 code-unit
+// index start, charging fuel via charge (if non-nil) proportional to scanned units.
+func indexUTF16Slice(haystack, needle []uint16, start int, charge func(uint64) error) (int, error) {
+	if start < 0 {
+		start = 0
+	}
+	if start > len(haystack) {
+		return -1, nil
+	}
+	if len(needle) == 0 {
+		return start, nil
+	}
+	limit := len(haystack) - len(needle)
+	first := needle[0]
+	var pending uint64
+	for i := start; i <= limit; i++ {
+		pending++
+		if haystack[i] == first {
+			match := true
+			for j := 1; j < len(needle); j++ {
+				pending++
+				if haystack[i+j] != needle[j] {
+					match = false
+					break
+				}
+			}
+			if match {
+				if charge != nil && pending > 0 {
+					if err := charge(1 + pending/32); err != nil {
+						return -1, err
+					}
+				}
+				return i, nil
+			}
+		}
+		if charge != nil && pending >= 64 {
+			ticks := pending >> 5
+			pending &= 31
+			if err := charge(ticks); err != nil {
+				return -1, err
+			}
+		}
+	}
+	if charge != nil && pending > 0 {
+		if err := charge(1 + pending/32); err != nil {
+			return -1, err
+		}
+	}
+	return -1, nil
+}
+
 func wtf8IndexUTF16(s, search string, startU16 int) int {
 	if startU16 < 0 {
 		startU16 = 0
@@ -332,25 +383,8 @@ func wtf8IndexUTF16(s, search string, startU16 int) int {
 		return -1
 	}
 	u16Sub := decodeWTF8ToUTF16(search)
-	if len(u16Sub) == 0 {
-		return startU16
-	}
-	limit := len(u16S) - len(u16Sub)
-	for i := startU16; i <= limit; i++ {
-		if u16S[i] == u16Sub[0] {
-			match := true
-			for j := 1; j < len(u16Sub); j++ {
-				if u16S[i+j] != u16Sub[j] {
-					match = false
-					break
-				}
-			}
-			if match {
-				return i
-			}
-		}
-	}
-	return -1
+	idx, _ := indexUTF16Slice(u16S, u16Sub, startU16, nil)
+	return idx
 }
 
 func wtf8LastIndexUTF16(s, search string, maxPosU16 int) int {

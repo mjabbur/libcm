@@ -288,7 +288,7 @@ func TestSemanticsBackrefsLookaheadsModifiers(t *testing.T) {
 		t.Fatalf("forward named backref mismatch: %v ok=%v", caps, ok)
 	}
 
-	// Short 1-char \S+ match uses 0 extra regex fuel ticks.
+	// Short 1-char \S+ match flushes pending regex fuel (1 tick; SEC-47).
 	progNS, err := Compile(`\S+`, "g")
 	if err != nil {
 		t.Fatal(err)
@@ -300,7 +300,7 @@ func TestSemanticsBackrefsLookaheadsModifiers(t *testing.T) {
 		ticks += n
 		return nil
 	})
-	if err != nil || !ok || idxCaps[0] != 0 || idxCaps[1] != 1 || ticks != 0 {
+	if err != nil || !ok || idxCaps[0] != 0 || idxCaps[1] != 1 || ticks != 1 {
 		t.Fatalf("short \\S+ match unexpected: ok=%v caps=%v ticks=%d err=%v", ok, idxCaps, ticks, err)
 	}
 

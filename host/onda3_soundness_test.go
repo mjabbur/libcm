@@ -9,6 +9,7 @@ import (
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/compiler"
 	"github.com/mjabbur/libcm/host"
+	"github.com/mjabbur/libcm/value"
 	"github.com/mjabbur/libcm/vm"
 )
 
@@ -68,6 +69,8 @@ func TestOnda3_SparseArrayMaxDepth(t *testing.T) {
 	}
 	aVal, _ := v.ObjectGet(sparseVal, "a")
 	eVal, _ := v.ObjectGet(sparseVal, "empty")
+	poE := v.PushPinOff(eVal.RefOffset())
+	defer v.PopPinOff(poE)
 
 	// At MaxDepth=1: root (depth 0) -> elements (depth 1) succeeds.
 	if _, err := host.ValueToGo(v, aVal, host.ConvertLimits{MaxDepth: 1}); err != nil {
@@ -89,7 +92,7 @@ func TestOnda3_SparseArrayMaxDepth(t *testing.T) {
 		t.Fatalf("ValueToGo empty array at MaxDepth=1 failed: %v", err)
 	}
 	// Empty array directly at MaxDepth=0 should also succeed if MaxDepth normalized, or check eVal directly.
-	if _, err := host.ValueToGo(v, eVal, host.ConvertLimits{MaxDepth: 1}); err != nil {
+	if _, err := host.ValueToGo(v, value.ObjectRef(v.GetPinOff(poE)), host.ConvertLimits{MaxDepth: 1}); err != nil {
 		t.Fatalf("ValueToGo direct empty array failed: %v", err)
 	}
 }

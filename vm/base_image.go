@@ -150,6 +150,9 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 		gcEpoch: 1,
 	}
 	v.applyBaseImageFields(img, cfg)
+	if defaultGCZeal > 0 {
+		v.SetGCZeal(defaultGCZeal)
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(v)
@@ -196,6 +199,7 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	clear(vm.regexCache)
 	clear(vm.regexOrder)
 	vm.regexOrder = vm.regexOrder[:0]
+	vm.regexCacheBytes = 0
 
 	clear(vm.pinnedVals)
 	vm.pinnedVals = vm.pinnedVals[:0]
@@ -209,9 +213,12 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.stepCount = 0
 	vm.bumpGCEpoch()
 	vm.arrayProtoIndexDirty = false
+	vm.restoredFromSnapshot = false
 
 	clear(vm.promises)
 	vm.promises = vm.promises[:0]
+	vm.freePromiseIDs = vm.freePromiseIDs[:0]
+	vm.livePromises = 0
 	if vm.promiseSlabPos > 0 {
 		clear(vm.promiseSlab[:vm.promiseSlabPos])
 		vm.promiseSlabPos = 0

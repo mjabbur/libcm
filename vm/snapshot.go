@@ -503,6 +503,26 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		return fmt.Errorf("%w: scriptProtoBase %d > protoCount %d",
 			libcm.ErrSnapshotCorrupt, state.ScriptProtoBase, state.ProtoCount)
 	}
+	if state.FuelLimit == 0 {
+		return fmt.Errorf("%w: invalid zero fuel limit", libcm.ErrSnapshotCorrupt)
+	}
+	if state.FuelUsed > state.FuelLimit {
+		return fmt.Errorf("%w: fuelUsed %d > snapshot fuelLimit %d",
+			libcm.ErrSnapshotCorrupt, state.FuelUsed, state.FuelLimit)
+	}
+	effectiveFuelLimit := vm.cfg.FuelLimit
+	if effectiveFuelLimit == 0 {
+		defFuel := libcm.DefaultConfig().FuelLimit
+		if state.FuelLimit < defFuel {
+			effectiveFuelLimit = state.FuelLimit
+		} else {
+			effectiveFuelLimit = defFuel
+		}
+	}
+	if state.FuelUsed > effectiveFuelLimit {
+		return fmt.Errorf("%w: fuelUsed %d > effective fuelLimit %d",
+			libcm.ErrSnapshotCorrupt, state.FuelUsed, effectiveFuelLimit)
+	}
 
 	// 1. Verify script source SHA-256 hash.
 	gotHash := sha256.Sum256([]byte(scriptSource))
@@ -690,34 +710,37 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		}
 	}
 
-	// 5. Restore & structurally validate arena, then apply caller memory limit if configured.
+	// 5. Restore & structurally validate arena, enforcing host/default memory limits.
+	targetLimit := vm.cfg.MemoryLimitBytes &^ 7
+	if targetLimit == 0 {
+		defMem := libcm.DefaultConfig().MemoryLimitBytes &^ 7
+		if state.Arena.Limit >= arena.MinMemoryLimit && state.Arena.Limit < defMem {
+			targetLimit = state.Arena.Limit &^ 7
+		} else {
+			targetLimit = defMem
+		}
+	}
+	if state.Arena.Top >= 64 && state.Arena.Top <= state.Arena.Limit &&
+		(targetLimit < arena.MinMemoryLimit || state.Arena.Top > targetLimit) {
+		return fmt.Errorf("%w: configured memory limit %d < snapshot arena top %d",
+			libcm.ErrOutOfMemory, targetLimit, state.Arena.Top)
+	}
 	var stackValidBits [512]uint64
 	newArena, validBits, err := arena.RestoreSnapshotWithStarts(state.Arena, stackValidBits[:])
 	if err != nil {
 		return err
 	}
-	if vm.cfg.MemoryLimitBytes != 0 {
-		targetLimit := vm.cfg.MemoryLimitBytes &^ 7
-		if targetLimit < arena.MinMemoryLimit || targetLimit < newArena.UsedBytes() {
-			return fmt.Errorf("%w: configured memory limit %d < snapshot arena top %d",
-				libcm.ErrOutOfMemory, vm.cfg.MemoryLimitBytes, newArena.UsedBytes())
-		}
-		if targetLimit != newArena.LimitBytes() {
-			if err := newArena.SetLimit(targetLimit); err != nil {
-				return err
-			}
+	if targetLimit < arena.MinMemoryLimit || targetLimit < newArena.UsedBytes() {
+		return fmt.Errorf("%w: configured memory limit %d < snapshot arena top %d",
+			libcm.ErrOutOfMemory, targetLimit, newArena.UsedBytes())
+	}
+	if targetLimit != newArena.LimitBytes() {
+		if err := newArena.SetLimit(targetLimit); err != nil {
+			return err
 		}
 	}
 
 	usedBytes := newArena.UsedBytes()
-	bufMaxLenAtom, okMax := newArena.FindInternedString(slotBufMaxLen)
-	if !okMax {
-		bufMaxLenAtom = arena.NullOffset
-	}
-	bufImmutableAtom, okImm := newArena.FindInternedString(slotBufImmutable)
-	if !okImm {
-		bufImmutableAtom = arena.NullOffset
-	}
 
 	validCell := func(off uint32, expectedKind arena.CellKind) bool {
 		if expectedKind != arena.KindRoots && off == arena.NullOffset {
@@ -737,6 +760,21 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			return false
 		}
 		return true
+	}
+
+	// Validate all VM root-slot kinds and required well-known/template array invariants
+	// BEFORE any atom-table or arena lookup.
+	if err := validateVMRoots(newArena, allProtos, validCell); err != nil {
+		return err
+	}
+
+	bufMaxLenAtom, okMax := newArena.FindInternedString(slotBufMaxLen)
+	if !okMax {
+		bufMaxLenAtom = arena.NullOffset
+	}
+	bufImmutableAtom, okImm := newArena.FindInternedString(slotBufImmutable)
+	if !okImm {
+		bufImmutableAtom = arena.NullOffset
 	}
 	validValRef := func(v value.Value) bool {
 		if !v.IsRef() {
@@ -916,9 +954,29 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 
 	// 9. Reconstruct suspended frames.
 	suspended := make([]*SuspendedFrame, len(state.Suspended))
+	var codeMaps map[uint16]*protoCodeMap
+	getCodeMap := func(protoID uint16, proto *compiler.FuncProto) (*protoCodeMap, error) {
+		if codeMaps != nil {
+			if cm, ok := codeMaps[protoID]; ok {
+				return cm, nil
+			}
+		}
+		cm, err := buildProtoCodeMap(proto.Code)
+		if err != nil {
+			return nil, err
+		}
+		if codeMaps == nil {
+			codeMaps = make(map[uint16]*protoCodeMap, 4)
+		}
+		codeMaps[protoID] = cm
+		return cm, nil
+	}
 	for i, sfs := range state.Suspended {
 		if !sfs.Present {
 			continue
+		}
+		if sfs.ID != int32(i) {
+			return fmt.Errorf("%w: suspended[%d] ID %d != index", libcm.ErrSnapshotCorrupt, i, sfs.ID)
 		}
 		if sfs.Kind > uint8(SuspendAsyncGenerator) || sfs.State > uint8(SuspendDelegating) {
 			return fmt.Errorf("%w: suspended[%d] invalid kind/state (%d/%d)", libcm.ErrSnapshotCorrupt, i, sfs.Kind, sfs.State)
@@ -935,25 +993,91 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			return fmt.Errorf("%w: suspended[%d] protoBaseID %d inconsistent with protoID %d",
 				libcm.ErrSnapshotCorrupt, i, sfs.ProtoBaseID, sfs.ProtoID)
 		}
+		switch SuspendKind(sfs.Kind) {
+		case SuspendAsync:
+			if !proto.IsAsync || proto.IsGenerator {
+				return fmt.Errorf("%w: suspended[%d] async kind mismatches proto %d", libcm.ErrSnapshotCorrupt, i, sfs.ProtoID)
+			}
+		case SuspendGenerator:
+			if !proto.IsGenerator || proto.IsAsync {
+				return fmt.Errorf("%w: suspended[%d] generator kind mismatches proto %d", libcm.ErrSnapshotCorrupt, i, sfs.ProtoID)
+			}
+		case SuspendAsyncGenerator:
+			if !proto.IsAsync || !proto.IsGenerator {
+				return fmt.Errorf("%w: suspended[%d] async generator kind mismatches proto %d", libcm.ErrSnapshotCorrupt, i, sfs.ProtoID)
+			}
+		}
 		if !validValRef(sfs.ThisVal) || !validValRef(sfs.DelegatedIter) || !validValRef(sfs.DelegatedAsyncIter) {
 			return fmt.Errorf("%w: suspended[%d] invalid ThisVal/DelegatedIter reference", libcm.ErrSnapshotCorrupt, i)
 		}
 		if sfs.DelegateReqMode > uint8(genResumeThrow) {
 			return fmt.Errorf("%w: suspended[%d] invalid delegate request mode %d", libcm.ErrSnapshotCorrupt, i, sfs.DelegateReqMode)
 		}
-		if sfs.State != uint8(SuspendCompleted) {
-			if sfs.PC < 0 || int(sfs.PC) > len(proto.Code) {
-				return fmt.Errorf("%w: suspended[%d] PC %d out of range", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+		cm, err := getCodeMap(sfs.ProtoID, proto)
+		if err != nil {
+			return fmt.Errorf("%w: suspended[%d] proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, err)
+		}
+		if sfs.State == uint8(SuspendCompleted) {
+			if len(sfs.TryStack) > 0 || len(sfs.Pending) > 0 || len(sfs.OperandStack) > 0 {
+				return fmt.Errorf("%w: suspended[%d] completed frame cannot retain active stack/handlers", libcm.ErrSnapshotCorrupt, i)
 			}
-			if len(sfs.Locals) < int(proto.LocalCount) {
-				return fmt.Errorf("%w: suspended[%d] locals length %d < required %d",
+		} else {
+			if sfs.PC < 0 || int(sfs.PC) >= len(proto.Code) || !cm.validBoundary[sfs.PC] {
+				return fmt.Errorf("%w: suspended[%d] PC %d is not a valid instruction boundary", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+			}
+			if sfs.State == uint8(SuspendStart) {
+				validStartPC := sfs.PC == 0 || (proto.HasParamInit && cm.hasPrevOp[sfs.PC] && cm.prevOp[sfs.PC] == compiler.OpGenStart)
+				if !validStartPC {
+					return fmt.Errorf("%w: suspended[%d] SuspendStart invalid PC %d", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+				}
+				if len(sfs.OperandStack) != 0 || len(sfs.TryStack) != 0 || len(sfs.Pending) != 0 {
+					return fmt.Errorf("%w: suspended[%d] SuspendStart cannot have non-empty stack/handlers", libcm.ErrSnapshotCorrupt, i)
+				}
+			} else if sfs.State == uint8(SuspendSuspended) {
+				if !cm.hasPrevOp[sfs.PC] {
+					return fmt.Errorf("%w: suspended[%d] SuspendSuspended PC %d has no preceding suspend opcode", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+				}
+				prevOp := cm.prevOp[sfs.PC]
+				switch SuspendKind(sfs.Kind) {
+				case SuspendAsync:
+					if prevOp != compiler.OpAwait {
+						return fmt.Errorf("%w: suspended[%d] async PC %d not preceded by OpAwait", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+					}
+				case SuspendGenerator:
+					if prevOp != compiler.OpYield && prevOp != compiler.OpYieldStar {
+						return fmt.Errorf("%w: suspended[%d] generator PC %d not preceded by OpYield/OpYieldStar", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+					}
+				case SuspendAsyncGenerator:
+					if prevOp != compiler.OpAwait && prevOp != compiler.OpYield && prevOp != compiler.OpYieldStar {
+						return fmt.Errorf("%w: suspended[%d] async generator PC %d not preceded by suspend opcode", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+					}
+				}
+			}
+			if len(sfs.Locals) != int(proto.LocalCount) {
+				return fmt.Errorf("%w: suspended[%d] locals length %d != required %d",
 					libcm.ErrSnapshotCorrupt, i, len(sfs.Locals), proto.LocalCount)
 			}
-			if sfs.ClosureOff != arena.NullOffset && !validCell(sfs.ClosureOff, arena.KindClosure) {
-				return fmt.Errorf("%w: suspended[%d] invalid closureOff %d", libcm.ErrSnapshotCorrupt, i, sfs.ClosureOff)
+			if len(sfs.OperandStack) > 65536 {
+				return fmt.Errorf("%w: suspended[%d] operand stack length %d exceeds limit",
+					libcm.ErrSnapshotCorrupt, i, len(sfs.OperandStack))
 			}
-			if sfs.ConstsOff != arena.NullOffset && !validCell(sfs.ConstsOff, arena.KindValueArray) {
-				return fmt.Errorf("%w: suspended[%d] invalid constsOff %d", libcm.ErrSnapshotCorrupt, i, sfs.ConstsOff)
+			if sfs.ClosureOff != arena.NullOffset {
+				if !validCell(sfs.ClosureOff, arena.KindClosure) {
+					return fmt.Errorf("%w: suspended[%d] invalid closureOff %d", libcm.ErrSnapshotCorrupt, i, sfs.ClosureOff)
+				}
+				clTmpl, _, _ := newArena.ClosureHandles(sfs.ClosureOff)
+				if newArena.CellFlagsOf(clTmpl) != sfs.ProtoID {
+					return fmt.Errorf("%w: suspended[%d] closure template protoID %d != frame protoID %d",
+						libcm.ErrSnapshotCorrupt, i, newArena.CellFlagsOf(clTmpl), sfs.ProtoID)
+				}
+			}
+			if sfs.ConstsOff != arena.NullOffset {
+				if !validCell(sfs.ConstsOff, arena.KindValueArray) {
+					return fmt.Errorf("%w: suspended[%d] invalid constsOff %d", libcm.ErrSnapshotCorrupt, i, sfs.ConstsOff)
+				}
+				if err := validateConstsArray(newArena, sfs.ConstsOff, proto); err != nil {
+					return fmt.Errorf("%w: suspended[%d] constsOff: %v", libcm.ErrSnapshotCorrupt, i, err)
+				}
 			}
 			if sfs.Kind == uint8(SuspendAsync) {
 				if sfs.PromiseID < 0 || int(sfs.PromiseID) >= len(promises) || promises[sfs.PromiseID] == nil {
@@ -1006,16 +1130,20 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		if len(sfs.TryStack) > 0 {
 			sf.TryStack = make([]tryHandler, len(sfs.TryStack))
 			for j, th := range sfs.TryStack {
+				if th.FrameIdx != 0 {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] non-zero FrameIdx %d",
+						libcm.ErrSnapshotCorrupt, i, j, th.FrameIdx)
+				}
 				if th.SP < 0 || int(th.SP) > len(sfs.OperandStack) {
 					return fmt.Errorf("%w: suspended[%d].tryStack[%d] SP %d out of range [0,%d]",
 						libcm.ErrSnapshotCorrupt, i, j, th.SP, len(sfs.OperandStack))
 				}
-				if th.CatchPC < -1 || int(th.CatchPC) > len(proto.Code) {
-					return fmt.Errorf("%w: suspended[%d].tryStack[%d] CatchPC %d out of range",
+				if th.CatchPC != -1 && (th.CatchPC < 0 || int(th.CatchPC) >= len(proto.Code) || !cm.validBoundary[th.CatchPC]) {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] CatchPC %d is not a valid instruction boundary",
 						libcm.ErrSnapshotCorrupt, i, j, th.CatchPC)
 				}
-				if th.FinallyPC < -1 || int(th.FinallyPC) > len(proto.Code) {
-					return fmt.Errorf("%w: suspended[%d].tryStack[%d] FinallyPC %d out of range",
+				if th.FinallyPC != -1 && (th.FinallyPC < 0 || int(th.FinallyPC) >= len(proto.Code) || !cm.validBoundary[th.FinallyPC]) {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] FinallyPC %d is not a valid instruction boundary",
 						libcm.ErrSnapshotCorrupt, i, j, th.FinallyPC)
 				}
 				sf.TryStack[j] = tryHandler{
@@ -1029,22 +1157,26 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		if len(sfs.Pending) > 0 {
 			sf.Pending = make([]pendingCompletion, len(sfs.Pending))
 			for j, pc := range sfs.Pending {
+				if pc.FrameIdx != 0 {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] non-zero FrameIdx %d",
+						libcm.ErrSnapshotCorrupt, i, j, pc.FrameIdx)
+				}
 				if pc.Kind > uint8(compJump) {
 					return fmt.Errorf("%w: suspended[%d].pending[%d] invalid kind %d", libcm.ErrSnapshotCorrupt, i, j, pc.Kind)
 				}
 				if !validValRef(pc.Val) {
 					return fmt.Errorf("%w: suspended[%d].pending[%d] invalid Val reference", libcm.ErrSnapshotCorrupt, i, j)
 				}
-				if pc.FinallyPC < 0 || int(pc.FinallyPC) > len(proto.Code) {
-					return fmt.Errorf("%w: suspended[%d].pending[%d] FinallyPC %d out of range",
+				if pc.FinallyPC < 0 || int(pc.FinallyPC) >= len(proto.Code) || !cm.validBoundary[pc.FinallyPC] {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] FinallyPC %d is not a valid instruction boundary",
 						libcm.ErrSnapshotCorrupt, i, j, pc.FinallyPC)
 				}
-				if pc.TargetPC < 0 || int(pc.TargetPC) > len(proto.Code) {
-					return fmt.Errorf("%w: suspended[%d].pending[%d] TargetPC %d out of range",
+				if pc.TargetPC < 0 || int(pc.TargetPC) >= len(proto.Code) || !cm.validBoundary[pc.TargetPC] {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] TargetPC %d is not a valid instruction boundary",
 						libcm.ErrSnapshotCorrupt, i, j, pc.TargetPC)
 				}
-				if pc.RemainingTries < 0 || pc.StackPops < 0 {
-					return fmt.Errorf("%w: suspended[%d].pending[%d] negative unwind counts", libcm.ErrSnapshotCorrupt, i, j)
+				if pc.RemainingTries < 0 || int(pc.RemainingTries) > len(sfs.TryStack) || pc.StackPops < 0 || int(pc.StackPops) > len(sfs.OperandStack) {
+					return fmt.Errorf("%w: suspended[%d].pending[%d] unwind counts out of range", libcm.ErrSnapshotCorrupt, i, j)
 				}
 				sf.Pending[j] = pendingCompletion{
 					frameIdx:       int(pc.FrameIdx),
@@ -1089,6 +1221,11 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 
 	// 11. Commit validated state atomically onto vm.
+	if vm.arena != nil {
+		if zeal := vm.arena.GCZeal(); zeal > 0 {
+			newArena.SetGCZeal(zeal)
+		}
+	}
 	vm.arena = newArena
 	vm.natives = newNatives
 	vm.protos = allProtos
@@ -1139,7 +1276,18 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	checkIndexKeys(newArena.GetRoot(arena.RootObjectProto))
 	vm.arrayProtoIndexDirty = arrayProtoDirty
 
+	livePromises := 0
+	var freePromiseIDs []int32
+	for i, pr := range promises {
+		if pr != nil {
+			livePromises++
+		} else {
+			freePromiseIDs = append(freePromiseIDs, int32(i))
+		}
+	}
 	vm.promises = promises
+	vm.livePromises = livePromises
+	vm.freePromiseIDs = freePromiseIDs
 	vm.promiseSlab = nil
 	vm.promiseSlabPos = 0
 	vm.suspended = suspended
@@ -1151,12 +1299,9 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.exited = state.Exited
 	vm.exitCode = int(state.ExitCode)
 	vm.fuelUsed = state.FuelUsed
-	if vm.cfg.FuelLimit > 0 {
-		vm.fuelLimit = vm.cfg.FuelLimit
-	} else {
-		vm.fuelLimit = state.FuelLimit
-	}
+	vm.fuelLimit = effectiveFuelLimit
 	vm.stepCount = state.StepCount
+	vm.restoredFromSnapshot = true
 
 	if len(vm.unitCache) > 0 {
 		clear(vm.unitCache)
@@ -1165,6 +1310,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		clear(vm.regexCache)
 	}
 	vm.regexOrder = vm.regexOrder[:0]
+	vm.regexCacheBytes = 0
 
 	vm.status = StatusIdle
 	return vm.assertIdleInvariant()
@@ -1220,12 +1366,55 @@ func validateRestoredObjects(
 				return fmt.Errorf("%w: FuncTemplate at %d protoID %d out of range (%d)",
 					libcm.ErrSnapshotCorrupt, off, pid, len(allProtos))
 			}
+			proto := allProtos[pid]
 			nameAtom, bytecode, constsOff, linesOff := newArena.FuncTemplateHandles(off)
 			if (nameAtom != arena.NullOffset && !validCell(nameAtom, arena.KindString)) ||
 				(bytecode != arena.NullOffset && !validCell(bytecode, arena.KindByteArray)) ||
 				(constsOff != arena.NullOffset && !validCell(constsOff, arena.KindValueArray)) ||
 				(linesOff != arena.NullOffset && !validCell(linesOff, arena.KindValueArray) && !validCell(linesOff, arena.KindByteArray)) {
 				return fmt.Errorf("%w: FuncTemplate at %d has invalid handle", libcm.ErrSnapshotCorrupt, off)
+			}
+			if len(proto.Consts) > 0 {
+				if constsOff == arena.NullOffset {
+					return fmt.Errorf("%w: FuncTemplate at %d missing constsOff for proto %d", libcm.ErrSnapshotCorrupt, off, pid)
+				}
+				if err := validateConstsArray(newArena, constsOff, proto); err != nil {
+					return fmt.Errorf("%w: FuncTemplate at %d consts: %v", libcm.ErrSnapshotCorrupt, off, err)
+				}
+			}
+			if len(proto.ChildFuncs) > 0 {
+				if linesOff == arena.NullOffset || !validCell(linesOff, arena.KindValueArray) ||
+					newArena.ValueArrayLen(linesOff) < uint32(len(proto.ChildFuncs)) {
+					return fmt.Errorf("%w: FuncTemplate at %d invalid childIDs array for proto %d", libcm.ErrSnapshotCorrupt, off, pid)
+				}
+				for ci := uint32(0); ci < uint32(len(proto.ChildFuncs)); ci++ {
+					cv := newArena.ValueArrayGet(linesOff, ci)
+					if !cv.IsInt32() || cv.AsInt32() < 0 || int(cv.AsInt32()) >= len(allProtos) {
+						return fmt.Errorf("%w: FuncTemplate at %d invalid childID[%d]", libcm.ErrSnapshotCorrupt, off, ci)
+					}
+				}
+			}
+		} else if kind == arena.KindClosure {
+			tmplOff, uvOff, _ := newArena.ClosureHandles(off)
+			if !validCell(tmplOff, arena.KindFuncTemplate) {
+				return fmt.Errorf("%w: Closure at %d has invalid template %d", libcm.ErrSnapshotCorrupt, off, tmplOff)
+			}
+			pid := newArena.CellFlagsOf(tmplOff)
+			if int(pid) >= len(allProtos) {
+				return fmt.Errorf("%w: Closure at %d template protoID %d out of range (%d)", libcm.ErrSnapshotCorrupt, off, pid, len(allProtos))
+			}
+			proto := allProtos[pid]
+			if len(proto.Upvalues) > 0 {
+				if uvOff == arena.NullOffset || !validCell(uvOff, arena.KindValueArray) ||
+					newArena.ValueArrayLen(uvOff) < uint32(len(proto.Upvalues)) {
+					return fmt.Errorf("%w: Closure at %d has invalid upvalues array for proto %d", libcm.ErrSnapshotCorrupt, off, pid)
+				}
+			}
+			if proto.IsArrow && uvOff != arena.NullOffset && newArena.ValueArrayLen(uvOff) >= uint32(len(proto.Upvalues))+3 {
+				thisBoxVal := newArena.ValueArrayGet(uvOff, uint32(len(proto.Upvalues)))
+				if thisBoxVal.IsInternal() && !validCell(thisBoxVal.RefOffset(), arena.KindBoxCell) {
+					return fmt.Errorf("%w: Arrow Closure at %d has non-BoxCell thisBox slot", libcm.ErrSnapshotCorrupt, off)
+				}
 			}
 		} else if kind == arena.KindObject {
 			flags := newArena.CellFlagsOf(off)
@@ -1338,4 +1527,123 @@ func flattenProtos(fn *compiler.FuncProto, dst *[]*compiler.FuncProto) {
 	for _, child := range fn.ChildFuncs {
 		flattenProtos(child, dst)
 	}
+}
+
+type protoCodeMap struct {
+	validBoundary []bool
+	prevOp        []compiler.Opcode
+	hasPrevOp     []bool
+}
+
+func buildProtoCodeMap(code []byte) (*protoCodeMap, error) {
+	n := len(code)
+	cm := &protoCodeMap{
+		validBoundary: make([]bool, n),
+		prevOp:        make([]compiler.Opcode, n),
+		hasPrevOp:     make([]bool, n),
+	}
+	for pos := 0; pos < n; {
+		cm.validBoundary[pos] = true
+		op := compiler.Opcode(code[pos])
+		sz := op.InstSize()
+		if sz <= 0 || pos+sz > n {
+			return nil, fmt.Errorf("truncated instruction at PC %d (op=%s sz=%d len=%d)", pos, op, sz, n)
+		}
+		next := pos + sz
+		if next < n {
+			cm.prevOp[next] = op
+			cm.hasPrevOp[next] = true
+		}
+		pos = next
+	}
+	return cm, nil
+}
+
+func validateConstsArray(a *arena.Arena, constsOff uint32, proto *compiler.FuncProto) error {
+	want := uint32(len(proto.Consts))
+	got := a.ValueArrayLen(constsOff)
+	if got < want {
+		return fmt.Errorf("consts length %d < required %d", got, want)
+	}
+	for i, c := range proto.Consts {
+		v := a.ValueArrayGet(constsOff, uint32(i))
+		switch c.Kind {
+		case compiler.ConstString:
+			if !v.IsString() {
+				return fmt.Errorf("const[%d] expected string", i)
+			}
+		case compiler.ConstFloat64:
+			if !v.IsNumber() {
+				return fmt.Errorf("const[%d] expected number", i)
+			}
+		case compiler.ConstBigInt:
+			if !v.IsBigInt() {
+				return fmt.Errorf("const[%d] expected bigint", i)
+			}
+		case compiler.ConstTemplate:
+			if !v.IsUndefined() && !v.IsObject() {
+				return fmt.Errorf("const[%d] expected undefined or template object", i)
+			}
+		}
+	}
+	return nil
+}
+
+func validateVMRoots(newArena *arena.Arena, allProtos []*compiler.FuncProto, validCell func(uint32, arena.CellKind) bool) error {
+	requiredRoots := [...]struct {
+		slot arena.RootSlot
+		kind arena.CellKind
+		name string
+	}{
+		{arena.RootAtomTable, arena.KindValueArray, "RootAtomTable"},
+		{arena.RootGlobalObject, arena.KindObject, "RootGlobalObject"},
+		{arena.RootObjectProto, arena.KindObject, "RootObjectProto"},
+		{arena.RootArrayProto, arena.KindArray, "RootArrayProto"},
+		{arena.RootFunctionProto, arena.KindObject, "RootFunctionProto"},
+		{arena.RootStringProto, arena.KindObject, "RootStringProto"},
+		{arena.RootErrorProto, arena.KindObject, "RootErrorProto"},
+		{arena.RootUser0, arena.KindValueArray, "RootUser0"},
+		{arena.RootUser1, arena.KindValueArray, "RootUser1"},
+	}
+	for _, r := range requiredRoots {
+		off := newArena.GetRoot(r.slot)
+		if !validCell(off, r.kind) {
+			return fmt.Errorf("%w: invalid or missing %s root (off=%d)", libcm.ErrSnapshotCorrupt, r.name, off)
+		}
+	}
+	optionalRoots := [...]struct {
+		slot arena.RootSlot
+		kind arena.CellKind
+		name string
+	}{
+		{arena.RootPromiseProto, arena.KindObject, "RootPromiseProto"},
+		{arena.RootMicrotaskQueue, arena.KindValueArray, "RootMicrotaskQueue"},
+		{arena.RootPendingHostCalls, arena.KindValueArray, "RootPendingHostCalls"},
+	}
+	for _, r := range optionalRoots {
+		off := newArena.GetRoot(r.slot)
+		if off != arena.NullOffset && !validCell(off, r.kind) {
+			return fmt.Errorf("%w: invalid %s root (off=%d)", libcm.ErrSnapshotCorrupt, r.name, off)
+		}
+	}
+
+	wkArr := newArena.GetRoot(arena.RootUser0)
+	if newArena.ValueArrayLen(wkArr) < wkCount {
+		return fmt.Errorf("%w: RootUser0 length %d < wkCount %d", libcm.ErrSnapshotCorrupt, newArena.ValueArrayLen(wkArr), wkCount)
+	}
+
+	tmplTbl := newArena.GetRoot(arena.RootUser1)
+	if newArena.ValueArrayLen(tmplTbl) < uint32(len(allProtos)) {
+		return fmt.Errorf("%w: RootUser1 length %d < proto count %d", libcm.ErrSnapshotCorrupt, newArena.ValueArrayLen(tmplTbl), len(allProtos))
+	}
+	for pid := 0; pid < len(allProtos); pid++ {
+		tv := newArena.ValueArrayGet(tmplTbl, uint32(pid))
+		if !tv.IsInternal() || !validCell(tv.RefOffset(), arena.KindFuncTemplate) {
+			return fmt.Errorf("%w: RootUser1[%d] is not a valid FuncTemplate", libcm.ErrSnapshotCorrupt, pid)
+		}
+		if newArena.CellFlagsOf(tv.RefOffset()) != uint16(pid) {
+			return fmt.Errorf("%w: RootUser1[%d] template protoID %d != %d", libcm.ErrSnapshotCorrupt, pid, newArena.CellFlagsOf(tv.RefOffset()), pid)
+		}
+	}
+	return nil
 }

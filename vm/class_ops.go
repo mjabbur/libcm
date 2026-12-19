@@ -19,6 +19,9 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 	if err != nil {
 		return err
 	}
+	if vm.isInternalKeyAtom(keyAtom) {
+		return nil
+	}
 	uKey := vm.pinOff(&keyAtom)
 	defer uKey()
 	if vm.arena.CellKindOf(obj.RefOffset()) == arena.KindProxy {
@@ -110,6 +113,9 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 	isSetter := (flBits & 1) != 0
 	isEnum := (flBits & 2) != 0
 	isPrivate := vm.arena.CellKindOf(keyAtom) == arena.KindSymbol && (vm.arena.CellFlagsOf(keyAtom)&arena.SymFlagPrivate) != 0
+	if !isPrivate && vm.isInternalKeyAtom(keyAtom) {
+		return nil
+	}
 	isProxy := vm.arena.CellKindOf(obj.RefOffset()) == arena.KindProxy
 	if !isPrivate && isProxy {
 		descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
@@ -329,6 +335,17 @@ func (vm *VM) execSuperCall(frameIdx int, args []value.Value) (value.Value, erro
 }
 
 func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) (value.Value, error) {
+	if !callee.IsObject() {
+		return value.Undefined(), vm.throwNewError("TypeError", fmt.Sprintf("%s is not a constructor", vm.toStringNoAlloc(callee)))
+	}
+	var err error
+	callee, _, newTarget, args, _, err = vm.unwrapBoundFunc(callee, value.Undefined(), newTarget, args, true)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if !callee.IsObject() {
+		return value.Undefined(), vm.throwNewError("TypeError", fmt.Sprintf("%s is not a constructor", vm.toStringNoAlloc(callee)))
+	}
 	savedVals := len(vm.pinnedVals)
 	vm.pinnedVals = append(vm.pinnedVals, &callee, &newTarget)
 	for i := range args {
@@ -344,26 +361,6 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 	}
 
 	if kind == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
-		// Unwrap bound function wrapper before constructing.
-		if target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); hasBound {
-			if !vm.isConstructor(target) {
-				return value.Undefined(), vm.throwNewError("TypeError", "function is not a constructor")
-			}
-			bArgsVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundArgs)
-			var combined []value.Value
-			if bArgsVal.IsObject() && vm.arena.CellKindOf(bArgsVal.RefOffset()) == arena.KindArray {
-				bn := vm.arena.ArrayLen(bArgsVal.RefOffset())
-				combined = make([]value.Value, 0, int(bn)+len(args))
-				for i := uint32(0); i < bn; i++ {
-					combined = append(combined, vm.arena.ArrayGet(bArgsVal.RefOffset(), i))
-				}
-			}
-			combined = append(combined, args...)
-			if newTarget == callee {
-				newTarget = target
-			}
-			return vm.constructValue(target, newTarget, combined)
-		}
 		// Native super constructor (e.g. `class MyError extends Error` or `class MyArray extends Array`).
 		nidVal, ok := vm.arena.ObjectGet(off, vm.atoms.slotNativeID)
 		if !ok || !nidVal.IsInt32() {

@@ -36,8 +36,10 @@ func (r *Runtime) bindFSDocsHelpers(v *vm.VM, libObj value.Value) error {
 		{"toc", r.opTOC},
 		{"sections", r.opSections},
 	}
+	poLib := v.PushPinOff(libObj.RefOffset())
+	defer v.PopPinOff(poLib)
 	for _, m := range methods {
-		if err := setHostMethod(v, libObj, m.name, m.fn); err != nil {
+		if err := setHostMethod(v, value.ObjectRef(v.GetPinOff(poLib)), m.name, m.fn); err != nil {
 			return err
 		}
 	}

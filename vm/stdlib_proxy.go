@@ -32,34 +32,39 @@ func (vm *VM) isProxy(v value.Value) bool {
 }
 
 func (vm *VM) isConstructor(v value.Value) bool {
-	if !v.IsObject() {
-		return false
-	}
-	off := v.RefOffset()
-	switch vm.arena.CellKindOf(off) {
-	case arena.KindClosure:
-		tmplOff, _, _ := vm.arena.ClosureHandles(off)
-		proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
-		return !proto.IsArrow && !proto.IsAsync && !proto.IsGenerator && !proto.IsMethod
-	case arena.KindObject:
-		if (vm.arena.CellFlagsOf(off) & objFlagNativeFn) == 0 {
+	const maxBoundInspectHops = 65536
+	for hops := 0; hops <= maxBoundInspectHops; hops++ {
+		if !v.IsObject() {
 			return false
 		}
-		if target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); hasBound {
-			return vm.isConstructor(target)
-		}
-		nidVal, ok := vm.arena.ObjectGet(off, vm.atoms.slotNativeID)
-		if !ok || !nidVal.IsInt32() {
+		off := v.RefOffset()
+		switch vm.arena.CellKindOf(off) {
+		case arena.KindClosure:
+			tmplOff, _, _ := vm.arena.ClosureHandles(off)
+			proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+			return !proto.IsArrow && !proto.IsAsync && !proto.IsGenerator && !proto.IsMethod
+		case arena.KindObject:
+			if (vm.arena.CellFlagsOf(off) & objFlagNativeFn) == 0 {
+				return false
+			}
+			if target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); hasBound {
+				v = target
+				continue
+			}
+			nidVal, ok := vm.arena.ObjectGet(off, vm.atoms.slotNativeID)
+			if !ok || !nidVal.IsInt32() {
+				return false
+			}
+			nid := int(nidVal.AsInt32())
+			entry, ok := vm.nativeAt(nid)
+			return ok && entry.isCtor
+		case arena.KindProxy:
+			return (vm.arena.CellFlagsOf(off) & proxyFlagConstructor) != 0
+		default:
 			return false
 		}
-		nid := int(nidVal.AsInt32())
-		entry, ok := vm.nativeAt(nid)
-		return ok && entry.isCtor
-	case arena.KindProxy:
-		return (vm.arena.CellFlagsOf(off) & proxyFlagConstructor) != 0
-	default:
-		return false
 	}
+	return false
 }
 
 func (vm *VM) enterProxyOp() (func(), error) {
@@ -1241,6 +1246,8 @@ func (vm *VM) pinPropDesc(d *propDescFields) func() {
 
 func (vm *VM) readPropDescFields(desc value.Value) (propDescFields, error) {
 	var out propDescFields
+	uOut := vm.pinPropDesc(&out)
+	defer uOut()
 	uD := vm.pinVal(&desc)
 	defer uD()
 	hasField := func(name string) (bool, value.Value, error) {
@@ -1837,6 +1844,10 @@ func (vm *VM) setPrototypeOfBool(obj, proto value.Value) (bool, error) {
 	if !obj.IsObject() {
 		return false, nil
 	}
+	uObj := vm.pinVal(&obj)
+	defer uObj()
+	uProto := vm.pinVal(&proto)
+	defer uProto()
 	off := obj.RefOffset()
 	if vm.arena.CellKindOf(off) == arena.KindProxy {
 		return vm.proxySetPrototypeOf(off, proto)
@@ -1859,17 +1870,64 @@ func (vm *VM) setPrototypeOfBool(obj, proto value.Value) (bool, error) {
 	if !ext {
 		return false, nil
 	}
-	if newProto != arena.NullOffset {
-		// Cycle check.
-		for cur := newProto; cur != arena.NullOffset; {
-			if cur == off {
+	if proto.IsObject() {
+		// Cycle check across both ordinary objects and Proxies under strict
+		// step and fuel bounds (SEC-37).
+		const maxProtoCycleDepth = 256
+		curVal := proto
+		uCur := vm.pinVal(&curVal)
+		defer uCur()
+		reachedNull := false
+		for steps := 0; steps < maxProtoCycleDepth; steps++ {
+			if err := vm.chargeFuel(1); err != nil {
+				return false, err
+			}
+			curOff := curVal.RefOffset()
+			if curOff == obj.RefOffset() {
 				return false, nil
 			}
-			if vm.arena.CellKindOf(cur) == arena.KindProxy {
+			var nextVal value.Value
+			if vm.arena.CellKindOf(curOff) == arena.KindProxy {
+				// Reject direct/nested transparent proxy wrapping obj itself.
+				target := curOff
+				for unwrap := 0; unwrap < maxProtoCycleDepth && target != arena.NullOffset && vm.arena.CellKindOf(target) == arena.KindProxy; unwrap++ {
+					t, _ := vm.arena.ProxyHandles(target)
+					if t == obj.RefOffset() {
+						return false, nil
+					}
+					target = t
+				}
+				var err error
+				nextVal, err = vm.proxyGetPrototypeOf(curOff)
+				if err != nil {
+					return false, err
+				}
+			} else {
+				np := vm.protoOf(curOff)
+				if np == arena.NullOffset {
+					nextVal = value.Null()
+				} else {
+					nextVal = value.ObjectRef(np)
+				}
+			}
+			if !nextVal.IsObject() {
+				reachedNull = true
 				break
 			}
-			cur = vm.protoOf(cur)
+			curVal = nextVal
 		}
+		if !reachedNull {
+			return false, nil
+		}
+	}
+	off = obj.RefOffset()
+	newProto = arena.NullOffset
+	if proto.IsObject() {
+		newProto = proto.RefOffset()
+	}
+	// Re-check extensibility after any Proxy traps may have run.
+	if (vm.arena.CellFlagsOf(off)&objFlagFrozen) != 0 || (vm.arena.CellFlagsOf(off)&arrFlagNonExtensible) != 0 {
+		return false, nil
 	}
 	switch vm.arena.CellKindOf(off) {
 	case arena.KindObject:

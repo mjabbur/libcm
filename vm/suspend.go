@@ -656,6 +656,15 @@ func (vm *VM) resumeGeneratorStep(sfID int32, mode genResumeMode, arg value.Valu
 // when yield* delegates to an incomplete custom iterator result object so
 // Generator.prototype.{next,return,throw} return it without reading `.value`.
 func (vm *VM) resumeGeneratorStepRaw(sfID int32, mode genResumeMode, arg value.Value) (value.Value, value.Value, bool, error) {
+	if err := vm.chargeFuel(1); err != nil {
+		return value.Undefined(), value.Undefined(), true, err
+	}
+	if vm.nestingDepth >= int(vm.cfg.MaxCallDepth) {
+		return value.Undefined(), value.Undefined(), true, vm.throwNewError("RangeError", "Maximum call stack size exceeded")
+	}
+	vm.nestingDepth++
+	defer func() { vm.nestingDepth-- }()
+
 	sf := vm.suspended[sfID]
 	uArg := vm.pinVal(&arg)
 	defer uArg()
@@ -1340,7 +1349,7 @@ func (vm *VM) startAsyncGenAwaitReturn(genObj value.Value, sf *SuspendedFrame, a
 	sf.DelegatedIter = genObj
 	sf.State = SuspendRunning
 
-	valPID, _, err := vm.promiseResolveBuiltin(arg)
+	valPID, valPVal, err := vm.promiseResolveBuiltin(arg)
 	if err != nil {
 		if isFatalVMError(err) {
 			return err
@@ -1354,6 +1363,8 @@ func (vm *VM) startAsyncGenAwaitReturn(genObj value.Value, sf *SuspendedFrame, a
 		vm.rejectPromise(reqPID, errVal)
 		return vm.drainAsyncGenQueueObj(genObj, sf)
 	}
+	uValP := vm.pinVal(&valPVal)
+	defer uValP()
 
 	onFulOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s := vm.suspended[sfID]
@@ -1415,7 +1426,7 @@ func (vm *VM) unwrapAsyncGenReturn(sf *SuspendedFrame, arg value.Value) error {
 	defer uArg()
 
 	sfID := sf.ID
-	valPID, _, err := vm.promiseResolveBuiltin(arg)
+	valPID, valPVal, err := vm.promiseResolveBuiltin(arg)
 	if err != nil {
 		if isFatalVMError(err) {
 			return err
@@ -1429,6 +1440,8 @@ func (vm *VM) unwrapAsyncGenReturn(sf *SuspendedFrame, arg value.Value) error {
 		}
 		return vm.resumeAsyncGenFrame(sf, genResumeThrow, errVal)
 	}
+	uValP := vm.pinVal(&valPVal)
+	defer uValP()
 
 	onFulOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		s := vm.suspended[sfID]
@@ -1655,10 +1668,12 @@ func (vm *VM) asyncDelegateStep(sf *SuspendedFrame, mode genResumeMode, arg valu
 		// Per ES262 YieldExpression : yield* step 7.c.iii:
 		// If return is undefined, await received.[[Value]] then return Completion(received).
 		sfID := sf.ID
-		valPID, _, err := vm.promiseResolveBuiltin(arg)
+		valPID, valPVal, err := vm.promiseResolveBuiltin(arg)
 		if err != nil {
 			return value.Undefined(), err
 		}
+		uValP := vm.pinVal(&valPVal)
+		defer uValP()
 		onFulOff, err := vm.registerNative("", func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 			s := vm.suspended[sfID]
 			v := value.Undefined()

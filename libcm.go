@@ -10,7 +10,11 @@ const (
 	defaultFuelLimit        uint64 = 10_000_000       // 10M VM instructions
 	defaultMaxCallDepth     uint32 = 256
 	defaultMaxJSONDepth     int    = 64
-	defaultMaxOutputBytes   int    = 256 * 1024 // 256 KiB
+	defaultMaxOutputBytes   int    = 256 * 1024      // 256 KiB
+	defaultMaxSourceBytes   int    = 4 * 1024 * 1024 // 4 MiB
+
+	// DefaultMaxSourceBytes is the default maximum script/module source size in bytes.
+	DefaultMaxSourceBytes int = defaultMaxSourceBytes
 )
 
 // ModuleResolver resolves an ES module specifier relative to a referrer ID
@@ -36,6 +40,10 @@ type Config struct {
 	// MaxOutputBytes caps accumulated guest output payloads (text/image/return JSON).
 	MaxOutputBytes int
 
+	// MaxSourceBytes caps the maximum script/module source size in bytes.
+	// Zero defaults to DefaultMaxSourceBytes (4 MiB).
+	MaxSourceBytes int
+
 	// ModuleResolver is an optional host-injected resolver for static ES
 	// import/export declarations and dynamic import() calls. When nil, any
 	// runtime ES module usage fails closed without ambient filesystem/network access.
@@ -50,7 +58,16 @@ func DefaultConfig() Config {
 		MaxCallDepth:     defaultMaxCallDepth,
 		MaxJSONDepth:     defaultMaxJSONDepth,
 		MaxOutputBytes:   defaultMaxOutputBytes,
+		MaxSourceBytes:   defaultMaxSourceBytes,
 	}
+}
+
+// EffectiveMaxSourceBytes returns MaxSourceBytes if positive, or DefaultMaxSourceBytes otherwise.
+func (c Config) EffectiveMaxSourceBytes() int {
+	if c.MaxSourceBytes > 0 {
+		return c.MaxSourceBytes
+	}
+	return defaultMaxSourceBytes
 }
 
 // Validate checks that all configured bounds are strictly positive.
@@ -69,6 +86,9 @@ func (c Config) Validate() error {
 	}
 	if c.MaxOutputBytes <= 0 {
 		return errors.New("libcm: MaxOutputBytes must be > 0")
+	}
+	if c.MaxSourceBytes < 0 {
+		return errors.New("libcm: MaxSourceBytes must be >= 0")
 	}
 	return nil
 }

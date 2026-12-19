@@ -2,12 +2,15 @@ package jsregexp
 
 import "errors"
 
-// ErrOutOfFuel is returned when matching exhausts the caller-provided fuel budget
-// or exceeds internal safety caps (maxBacktrackFrames / maxCaptureUndoEntries).
+// ErrOutOfFuel is returned when matching exhausts the caller-provided fuel budget.
 var ErrOutOfFuel = errors.New("regexp out of fuel")
+
+// ErrBacktrackLimit is returned when matching exceeds internal backtrack or undo safety caps.
+var ErrBacktrackLimit = errors.New("regexp backtrack limit exceeded")
 
 const (
 	maxPatternDepth       = 512
+	maxCompiledInsts      = 131072
 	maxBacktrackFrames    = 16384
 	maxCaptureUndoEntries = 65536
 )

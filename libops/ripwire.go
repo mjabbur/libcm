@@ -3,6 +3,7 @@ package libops
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/host"
 	"github.com/mjabbur/libcm/value"
 	"github.com/mjabbur/libcm/vm"
@@ -627,7 +629,14 @@ func (r *Runtime) opRWConnect(v *vm.VM, args []value.Value) (value.Value, error)
 }
 
 func parseConnectArgs(v *vm.VM, args []value.Value) ([]string, string, error) {
-	if elems, ok := jsArrayElems(v, args[0]); ok {
+	elems, ok, err := jsArrayElems(v, args[0], 1024)
+	if err != nil {
+		if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrInterrupted) {
+			return nil, "", err
+		}
+		return nil, "", v.ThrowError(err.Error())
+	}
+	if ok {
 		return parseConnectArrayArgs(v, elems, args[1:])
 	}
 	if len(args) < 2 || !args[0].IsString() || !args[1].IsString() {
@@ -687,7 +696,13 @@ func (r *Runtime) opRWMultiCheck(v *vm.VM, args []value.Value) (value.Value, err
 	if len(args) < 1 {
 		return value.Undefined(), v.ThrowTypeError("lib.rw.multiCheck(dirs[], opts?) requires an array of directories")
 	}
-	elems, ok := jsArrayElems(v, args[0])
+	elems, ok, err := jsArrayElems(v, args[0], max(r.cfg.MaxFiles, 1024))
+	if err != nil {
+		if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrInterrupted) {
+			return value.Undefined(), err
+		}
+		return value.Undefined(), v.ThrowError(err.Error())
+	}
 	if !ok {
 		return value.Undefined(), v.ThrowTypeError("lib.rw.multiCheck(dirs[], opts?) requires an array of directories")
 	}

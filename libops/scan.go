@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/host"
 	"github.com/mjabbur/libcm/value"
@@ -19,22 +20,38 @@ import (
 
 // jsArrayElems returns the raw arena Values of a JS array, preserving element
 // identity (needed to keep RegExp values intact). Returns ok=false when val is
-// not an array.
-func jsArrayElems(v *vm.VM, val value.Value) ([]value.Value, bool) {
+// not an array, or ErrLimitExceeded / ErrOutOfFuel if the array is sparse or
+// exceeds maxElems.
+func jsArrayElems(v *vm.VM, val value.Value, maxElems int) ([]value.Value, bool, error) {
 	if !val.IsObject() {
-		return nil, false
+		return nil, false, nil
 	}
 	a := v.Arena()
 	off := val.RefOffset()
 	if a.CellKindOf(off) != arena.KindArray {
-		return nil, false
+		return nil, false, nil
+	}
+	if maxElems <= 0 {
+		maxElems = 1024
 	}
 	n := a.ArrayLen(off)
+	if uint64(n) > uint64(maxElems) {
+		return nil, true, fmt.Errorf("%w: array length %d exceeds limit %d", ErrLimitExceeded, n, maxElems)
+	}
+	denseLen := a.ArrayDenseLen(off)
+	if n > denseLen {
+		return nil, true, fmt.Errorf("%w: sparse array length %d exceeds dense backing %d", ErrLimitExceeded, n, denseLen)
+	}
+	if n > 0 {
+		if err := v.ChargeFuel(uint64(n)); err != nil {
+			return nil, true, err
+		}
+	}
 	out := make([]value.Value, 0, n)
 	for i := uint32(0); i < n; i++ {
 		out = append(out, a.ArrayGet(off, i))
 	}
-	return out, true
+	return out, true, nil
 }
 
 // optsMap converts an optional opts object argument into a Go map.
@@ -334,7 +351,14 @@ func (r *Runtime) parseScanOpts(v *vm.VM, args []value.Value, idx int) (scanOpts
 }
 
 func (r *Runtime) resolveScanTargets(v *vm.VM, targetVal value.Value, cwd string, maxFiles int, fnName string) ([]string, bool, error) {
-	if elems, ok := jsArrayElems(v, targetVal); ok {
+	elems, ok, err := jsArrayElems(v, targetVal, max(maxFiles, 1024))
+	if err != nil {
+		if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrInterrupted) {
+			return nil, false, err
+		}
+		return nil, false, v.ThrowError(err.Error())
+	}
+	if ok {
 		relPaths, truncated, err := r.collectPathInputs(v, elems, cwd, maxFiles)
 		if err != nil {
 			return nil, false, v.ThrowError(err.Error())
@@ -649,9 +673,43 @@ func (r *Runtime) applyBatchPlanLocked(plan []plannedWrite, apply bool) ([]any, 
 	totalReplacements := 0
 	var diffBuilder strings.Builder
 	diffTruncated := false
+	// Pre-check staged file/byte limits atomically before mutating r.staged.
+	if len(plan) > 0 {
+		projectedFiles := len(r.staged)
+		projectedBytes := r.stagedBytes
+		seenNew := make(map[string]int, len(plan))
+		for _, p := range plan {
+			rel := filepath.ToSlash(p.rel)
+			prev := r.staged[rel]
+			origLen := len(p.original)
+			if prev != nil {
+				origLen = len(prev.original)
+			}
+			entryBytes := origLen + len(p.content)
+			if prevBytes, ok := seenNew[rel]; ok {
+				projectedBytes += entryBytes - prevBytes
+			} else {
+				if prev == nil {
+					projectedFiles++
+				} else {
+					projectedBytes -= stagedEntryBytes(prev)
+				}
+				projectedBytes += entryBytes
+			}
+			seenNew[rel] = entryBytes
+			if r.cfg.MaxStagedFiles > 0 && projectedFiles > r.cfg.MaxStagedFiles {
+				return nil, 0, "", false, fmt.Errorf("%w: staged files %d exceeds MaxStagedFiles (%d)", ErrLimitExceeded, projectedFiles, r.cfg.MaxStagedFiles)
+			}
+			if r.cfg.MaxStagedBytes > 0 && projectedBytes > r.cfg.MaxStagedBytes {
+				return nil, 0, "", false, fmt.Errorf("%w: staged bytes %d exceeds MaxStagedBytes (%d)", ErrLimitExceeded, projectedBytes, r.cfg.MaxStagedBytes)
+			}
+		}
+	}
 	// No staged state changes occur until every selected file has been checked.
 	for _, p := range plan {
-		r.stageWriteLocked(p.rel, p.original, p.content, p.mode)
+		if err := r.stageWriteLocked(p.rel, p.original, p.content, p.mode); err != nil {
+			return nil, 0, "", false, err
+		}
 		batchPaths = append(batchPaths, filepath.ToSlash(p.rel))
 		filesOut = append(filesOut, host.OrderedObject{{Key: "path", Value: p.rel}, {Key: "replacements", Value: p.count}})
 		totalReplacements += p.count

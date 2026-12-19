@@ -2,10 +2,8 @@ package vm
 
 import (
 	"math"
-	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf16"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -110,50 +108,68 @@ func parseCanonicalIndex(s string) (int64, bool) {
 	return v, true
 }
 
-func compareUTF16(a, b string) int {
-	if a == b {
-		return 0
-	}
-	// Fast path: check first differing byte; if both strings are ASCII up to and including it, byte order == UTF-16 order.
+// compareStringUTF16Metered compares two WTF-8 strings lexicographically by
+// UTF-16 code units with zero heap allocations and fuel metering proportional
+// to compared code units.
+func (vm *VM) compareStringUTF16Metered(a, b string) (int, error) {
 	minLen := len(a)
 	if len(b) < minLen {
 		minLen = len(b)
 	}
-	for i := 0; i < minLen; i++ {
-		if a[i] != b[i] {
-			if a[i] < 0x80 && b[i] < 0x80 {
-				if a[i] < b[i] {
-					return -1
-				}
-				return 1
+	i := 0
+	for i < minLen && a[i] < 0x80 && b[i] < 0x80 {
+		if (i & 31) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return 0, err
 			}
-			break
 		}
-		if a[i] >= 0x80 {
-			break
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1, nil
+			}
+			return 1, nil
 		}
+		i++
 	}
-	ua := utf16.Encode([]rune(a))
-	ub := utf16.Encode([]rune(b))
-	n := len(ua)
-	if len(ub) < n {
-		n = len(ub)
+	if i == len(a) && i == len(b) {
+		return 0, nil
 	}
-	for i := 0; i < n; i++ {
-		if ua[i] < ub[i] {
-			return -1
+	if i == len(a) {
+		return -1, nil
+	}
+	if i == len(b) {
+		return 1, nil
+	}
+	ia, ib := i, i
+	var pendA, pendB uint16
+	steps := 0
+	for {
+		if (steps & 31) == 0 {
+			if err := vm.chargeFuel(1); err != nil {
+				return 0, err
+			}
 		}
-		if ua[i] > ub[i] {
-			return 1
+		steps++
+		ua, nextA, nextPendA, okA := nextUTF16CodeUnit(a, ia, pendA)
+		ub, nextB, nextPendB, okB := nextUTF16CodeUnit(b, ib, pendB)
+		if !okA && !okB {
+			return 0, nil
 		}
+		if !okA {
+			return -1, nil
+		}
+		if !okB {
+			return 1, nil
+		}
+		if ua < ub {
+			return -1, nil
+		}
+		if ua > ub {
+			return 1, nil
+		}
+		ia, pendA = nextA, nextPendA
+		ib, pendB = nextB, nextPendB
 	}
-	if len(ua) < len(ub) {
-		return -1
-	}
-	if len(ua) > len(ub) {
-		return 1
-	}
-	return 0
 }
 
 func (vm *VM) isArrayValue(v value.Value) (bool, error) {
@@ -862,6 +878,9 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 }
 
 func (vm *VM) compareArrayElements(x, y, cmp value.Value, hasCmp bool) (float64, error) {
+	if err := vm.chargeFuel(1); err != nil {
+		return 0, err
+	}
 	if x.IsUndefined() && y.IsUndefined() {
 		return 0, nil
 	}
@@ -899,7 +918,11 @@ func (vm *VM) compareArrayElements(x, y, cmp value.Value, hasCmp bool) (float64,
 	if err != nil {
 		return 0, err
 	}
-	return float64(compareUTF16(xs, ys)), nil
+	c, err := vm.compareStringUTF16Metered(xs, ys)
+	if err != nil {
+		return 0, err
+	}
+	return float64(c), nil
 }
 
 // sortIndexedProperties implements ES2023 SortIndexedProperties(obj, len, SortCompare, holes).
@@ -959,7 +982,7 @@ func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, c
 	if itemCount == 0 {
 		return nil, nil
 	}
-	if err := vm.checkArrayAllocLimit(uint64(itemCount), 8); err != nil {
+	if err := vm.checkArrayAllocLimit(uint64(itemCount), 24); err != nil {
 		return nil, err
 	}
 	items := make([]value.Value, itemCount)
@@ -975,20 +998,75 @@ func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, c
 	}
 	defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
 
+	order := make([]int, itemCount)
+	for i := range order {
+		order[i] = i
+	}
+	tmp := make([]int, itemCount)
 	var sortErr error
-	sort.SliceStable(items, func(i, j int) bool {
+	var msort func(s []int)
+	msort = func(s []int) {
+		if len(s) <= 1 || sortErr != nil {
+			return
+		}
+		mid := len(s) / 2
+		msort(s[:mid])
+		msort(s[mid:])
 		if sortErr != nil {
-			return false
+			return
 		}
-		v, err := vm.compareArrayElements(items[i], items[j], *cmp, hasCmp)
-		if err != nil {
-			sortErr = err
-			return false
+		l, r, k := 0, mid, 0
+		for l < mid && r < len(s) {
+			v, err := vm.compareArrayElements(items[s[r]], items[s[l]], *cmp, hasCmp)
+			if err != nil {
+				sortErr = err
+				return
+			}
+			if v < 0 {
+				tmp[k] = s[r]
+				r++
+			} else {
+				tmp[k] = s[l]
+				l++
+			}
+			k++
 		}
-		return v < 0
-	})
+		for l < mid {
+			tmp[k] = s[l]
+			l++
+			k++
+		}
+		for r < len(s) {
+			tmp[k] = s[r]
+			r++
+			k++
+		}
+		copy(s, tmp[:len(s)])
+	}
+	msort(order)
 	if sortErr != nil {
 		return nil, sortErr
+	}
+	// Permute items in-place according to order (no JS/GC calls can occur here).
+	for i := range tmp {
+		tmp[i] = 0
+	}
+	for i := 0; i < itemCount; i++ {
+		if tmp[i] != 0 || order[i] == i {
+			continue
+		}
+		saved := items[i]
+		cur := i
+		for {
+			tmp[cur] = 1
+			next := order[cur]
+			if next == i {
+				items[cur] = saved
+				break
+			}
+			items[cur] = items[next]
+			cur = next
+		}
 	}
 	return items, nil
 }
@@ -1676,23 +1754,44 @@ func (vm *VM) initArrayStdlib() error {
 		if err := vm.checkArrayAllocLimit(uint64(n), 16); err != nil {
 			return value.Undefined(), err
 		}
-		parts := make([]string, n)
+		maxBytes := vm.maxGoAllocBytes()
+		if n > 1 && len(sep) > 0 && uint64(n-1) > uint64(maxBytes)/uint64(len(sep)) {
+			return value.Undefined(), libcm.ErrOutOfMemory
+		}
+		var b strings.Builder
 		for i := int64(0); i < n; i++ {
+			if i > 0 {
+				if len(sep) > maxBytes-b.Len() {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if len(sep) >= 32 {
+					if err := vm.chargeFuel(uint64(len(sep)) / 32); err != nil {
+						return value.Undefined(), err
+					}
+				}
+				b.WriteString(sep)
+			}
 			el, err := vm.arrayLikeGet(&thisVal, isArr, i)
 			if err != nil {
 				return value.Undefined(), err
 			}
-			if el.IsUndefined() || el.IsNull() || el.IsHole() {
-				parts[i] = ""
-			} else {
+			if !el.IsUndefined() && !el.IsNull() && !el.IsHole() {
 				s, err := vm.toStringVal(el)
 				if err != nil {
 					return value.Undefined(), err
 				}
-				parts[i] = s
+				if len(s) > maxBytes-b.Len() {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if len(s) >= 32 {
+					if err := vm.chargeFuel(uint64(len(s)) / 32); err != nil {
+						return value.Undefined(), err
+					}
+				}
+				b.WriteString(s)
 			}
 		}
-		sOff, err := vm.allocString(strings.Join(parts, sep))
+		sOff, err := vm.allocString(b.String())
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -1715,14 +1814,23 @@ func (vm *VM) initArrayStdlib() error {
 		if err := vm.checkArrayAllocLimit(uint64(n), 16); err != nil {
 			return value.Undefined(), err
 		}
-		parts := make([]string, n)
+		maxBytes := vm.maxGoAllocBytes()
+		if n > 1 && uint64(n-1) > uint64(maxBytes) {
+			return value.Undefined(), libcm.ErrOutOfMemory
+		}
+		var b strings.Builder
 		for i := int64(0); i < n; i++ {
+			if i > 0 {
+				if 1 > maxBytes-b.Len() {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				b.WriteByte(',')
+			}
 			el, err := vm.arrayLikeGet(&thisVal, isArr, i)
 			if err != nil {
 				return value.Undefined(), err
 			}
 			if el.IsUndefined() || el.IsNull() || el.IsHole() {
-				parts[i] = ""
 				continue
 			}
 			uEl := vm.pinVal(&el)
@@ -1744,9 +1852,17 @@ func (vm *VM) initArrayStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			parts[i] = s
+			if len(s) > maxBytes-b.Len() {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if len(s) >= 32 {
+				if err := vm.chargeFuel(uint64(len(s)) / 32); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			b.WriteString(s)
 		}
-		sOff, err := vm.allocString(strings.Join(parts, ","))
+		sOff, err := vm.allocString(b.String())
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -3176,7 +3292,7 @@ func (vm *VM) initArrayStdlib() error {
 				}
 				defaultIter, _ := vm.arena.ObjectGet(vm.getWellKnown(wkTypedArrayProto), symIter)
 				if iterMethod.IsObject() && defaultIter.IsObject() && iterMethod.RefOffset() == defaultIter.RefOffset() {
-					kind, bufOff, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(src.RefOffset())
+					kind, _, byteOff, elemLen, oob := vm.typedArrayOutOfBounds(src.RefOffset())
 					if oob {
 						return value.Undefined(), vm.throwNewError("TypeError", "Cannot iterate over a detached or out-of-bounds TypedArray")
 					}
@@ -3203,7 +3319,8 @@ func (vm *VM) initArrayStdlib() error {
 							}
 						}
 					} else {
-						raw := vm.arrayBufferSlice(bufOff)
+						_, curBuf, _, _ := vm.typedArrayRawInfo(src.RefOffset())
+						raw := vm.arrayBufferSlice(curBuf)
 						for i := uint32(0); i < elemLen; i++ {
 							el, _ := vm.typedArrayGetElemRaw(kind, raw, byteOff, spec.elemSize, i)
 							gcBefore := vm.arena.GCCount()
@@ -3288,15 +3405,14 @@ func (vm *VM) initArrayStdlib() error {
 
 		if !iterMethod.IsUndefined() {
 			uIM := vm.pinVal(&iterMethod)
+			defer uIM()
 			resVal, isPlainArr, err := allocTarget(false, 0)
 			if err != nil {
-				uIM()
 				return value.Undefined(), err
 			}
 			uR := vm.pinVal(&resVal)
 			defer uR()
 			it, err := vm.callValue(iterMethod, src, nil)
-			uIM()
 			if err != nil {
 				return value.Undefined(), err
 			}

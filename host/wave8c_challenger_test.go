@@ -108,30 +108,41 @@ func TestChallenger_HostDepthOver16AndCyclesAndDAG(t *testing.T) {
 
 	// 5. Arena-side cycle at depth > 16 and DAG at depth > 16.
 	aRoot, _ := v.NewObject()
-	aCur := aRoot
-	var a18 = aRoot
+	pins := []int{v.PushPinOff(aRoot.RefOffset())}
+	defer func() {
+		for i := len(pins) - 1; i >= 0; i-- {
+			v.PopPinOff(pins[i])
+		}
+	}()
+	poRoot := pins[0]
+	poCur := poRoot
+	po18 := poRoot
 	for i := 1; i <= 20; i++ {
 		nxt, _ := v.NewObject()
-		_ = v.ObjectSet(aCur, "n", nxt)
-		aCur = nxt
+		poNxt := v.PushPinOff(nxt.RefOffset())
+		pins = append(pins, poNxt)
+		_ = v.ObjectSet(value.ObjectRef(v.GetPinOff(poCur)), "n", value.ObjectRef(v.GetPinOff(poNxt)))
+		poCur = poNxt
 		if i == 18 {
-			a18 = nxt
+			po18 = poNxt
 		}
 	}
-	_ = v.ObjectSet(aCur, "loop", a18)
-	if _, err := host.ValueToGo(v, aRoot, lim); !errors.Is(err, host.ErrType) {
+	_ = v.ObjectSet(value.ObjectRef(v.GetPinOff(poCur)), "loop", value.ObjectRef(v.GetPinOff(po18)))
+	if _, err := host.ValueToGo(v, value.ObjectRef(v.GetPinOff(poRoot)), lim); !errors.Is(err, host.ErrType) {
 		t.Fatalf("ValueToGo(deep arena cycle >16) = %v, want ErrType", err)
 	}
-	if _, err := host.ValueToOrderedGo(v, aRoot, lim); !errors.Is(err, host.ErrType) {
+	if _, err := host.ValueToOrderedGo(v, value.ObjectRef(v.GetPinOff(poRoot)), lim); !errors.Is(err, host.ErrType) {
 		t.Fatalf("ValueToOrderedGo(deep arena cycle >16) = %v, want ErrType", err)
 	}
 
 	// Fix cycle into DAG: aCur.loop = sharedArenaLeaf
 	aLeaf, _ := v.NewObject()
-	_ = v.ObjectSet(aLeaf, "v", value.Int32(7))
-	_ = v.ObjectSet(aCur, "loop", aLeaf)
-	_ = v.ObjectSet(a18, "dup", aLeaf)
-	if _, err := host.ValueToGo(v, aRoot, lim); err != nil {
+	poLeaf := v.PushPinOff(aLeaf.RefOffset())
+	pins = append(pins, poLeaf)
+	_ = v.ObjectSet(value.ObjectRef(v.GetPinOff(poLeaf)), "v", value.Int32(7))
+	_ = v.ObjectSet(value.ObjectRef(v.GetPinOff(poCur)), "loop", value.ObjectRef(v.GetPinOff(poLeaf)))
+	_ = v.ObjectSet(value.ObjectRef(v.GetPinOff(po18)), "dup", value.ObjectRef(v.GetPinOff(poLeaf)))
+	if _, err := host.ValueToGo(v, value.ObjectRef(v.GetPinOff(poRoot)), lim); err != nil {
 		t.Fatalf("ValueToGo(deep arena DAG) failed: %v", err)
 	}
 }

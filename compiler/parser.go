@@ -66,9 +66,18 @@ var tempNames = [16]string{
 	"$tmp12", "$tmp13", "$tmp14", "$tmp15",
 }
 
+const maxNestingDepth = 512
+
 // Compile parses, erases TypeScript types, emits stack bytecode, and resolves
 // all variables and closure upvalues for src in a single pass plus deferred resolution.
 func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
+	maxSrc := opts.MaxSourceBytes
+	if maxSrc <= 0 {
+		maxSrc = libcm.DefaultMaxSourceBytes
+	}
+	if len(src) > maxSrc {
+		return nil, fmt.Errorf("%w: source size %d exceeds maximum %d bytes", libcm.ErrSyntax, len(src), maxSrc)
+	}
 	cs := compileScratchPool.Get().(*compileScratch)
 	defer func() {
 		cs.reset()
@@ -112,7 +121,9 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 			return nil, err
 		}
 		p.fn.emitOp(OpPushUndef, 1)
-		p.emitInitName("$result", 0, decl, 1)
+		if err := p.emitInitName("$result", 0, decl, 1); err != nil {
+			return nil, err
+		}
 	}
 	mainFn.scopes[0].entryPC = len(mainFn.Code)
 
@@ -123,7 +134,9 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 	}
 
 	if opts.Mode == ModeScript {
-		p.emitGetName("$result", 0, p.cur.Line)
+		if err := p.emitGetName("$result", 0, p.cur.Line); err != nil {
+			return nil, err
+		}
 		p.fn.emitOp(OpReturn, p.cur.Line)
 	} else {
 		p.fn.emitOp(OpReturnUndef, p.cur.Line)
@@ -148,12 +161,16 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 
 // SetModuleIDTree assigns id to fn and all nested child functions when id is non-empty.
 func SetModuleIDTree(fn *FuncProto, id string) {
-	if fn == nil || id == "" {
+	setModuleIDTreeDepth(fn, id, 0)
+}
+
+func setModuleIDTreeDepth(fn *FuncProto, id string, depth int) {
+	if fn == nil || id == "" || depth > maxNestingDepth {
 		return
 	}
 	fn.ModuleID = id
 	for _, child := range fn.ChildFuncs {
-		SetModuleIDTree(child, id)
+		setModuleIDTreeDepth(child, id, depth+1)
 	}
 }
 
@@ -204,6 +221,7 @@ type parser struct {
 	inArrowAwaitParams bool
 	pendingClassName   string
 	stmtDepth          int
+	nestDepth          int
 	speculative        int
 	prevEnd            int
 	cs                 *compileScratch
@@ -245,12 +263,28 @@ func (p *parser) popCF() {
 	}
 }
 
-func (p *parser) emitUnwindTo(targetIdx int, line uint32) (tryCount uint16, outerStackPops uint16) {
+func (p *parser) enterNesting() error {
+	if p.nestDepth >= maxNestingDepth {
+		return p.syntaxErr("maximum nesting depth exceeded")
+	}
+	p.nestDepth++
+	return nil
+}
+
+func (p *parser) leaveNesting() {
+	p.nestDepth--
+}
+
+func (p *parser) emitUnwindTo(targetIdx int, line uint32) (uint16, uint16, error) {
 	// First check whether any intervening control-flow entry is a try block.
 	outermostTryIdx := -1
+	tryCount := 0
 	for i := len(p.cfStack) - 1; i > targetIdx; i-- {
 		if p.cfStack[i].kind == cfTry {
 			tryCount++
+			if tryCount > math.MaxUint16 {
+				return 0, 0, p.syntaxErr("too many nested try blocks")
+			}
 			outermostTryIdx = i
 		}
 	}
@@ -267,7 +301,7 @@ func (p *parser) emitUnwindTo(targetIdx int, line uint32) (tryCount uint16, oute
 				p.fn.patchJumpTo(j, entry.finallyPC)
 			}
 		}
-		return 0, 0
+		return 0, 0, nil
 	}
 	// Slow path: at least one intervening try block.
 	// Discard pending completions for any finally blocks we are exiting.
@@ -280,10 +314,14 @@ func (p *parser) emitUnwindTo(targetIdx int, line uint32) (tryCount uint16, oute
 	}
 	// Stack slots strictly below the outermost intervening try handler must be
 	// popped after all intervening try/finally handlers have unwound.
+	outerStackPops := 0
 	for i := outermostTryIdx - 1; i > targetIdx; i-- {
-		outerStackPops += uint16(p.cfStack[i].stackSlots)
+		outerStackPops += p.cfStack[i].stackSlots
+		if outerStackPops > math.MaxUint16 {
+			return 0, 0, p.syntaxErr("too many stacked control-flow entries")
+		}
 	}
-	return tryCount, outerStackPops
+	return uint16(tryCount), uint16(outerStackPops), nil
 }
 
 func (p *parser) advance() error {
@@ -489,10 +527,14 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 					return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
 				}
 			}
-			if s.varCrossed == nil {
-				s.varCrossed = make(map[string]struct{})
+		}
+		if scopeID > targetScopeID {
+			if p.fn.varCrossedMax == nil {
+				p.fn.varCrossedMax = make(map[string]int)
 			}
-			s.varCrossed[name] = struct{}{}
+			if scopeID > p.fn.varCrossedMax[name] {
+				p.fn.varCrossedMax[name] = scopeID
+			}
 		}
 	}
 	sc := p.fn.scopes[targetScopeID]
@@ -501,8 +543,8 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 			return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
 		}
 	}
-	if targetScopeID > 0 && (kind == varLet || kind == varConst || kind == varFunc) {
-		if _, crossed := sc.varCrossed[name]; crossed {
+	if targetScopeID > 0 && !sc.isFuncScope && (kind == varLet || kind == varConst || kind == varFunc) {
+		if maxSID, ok := p.fn.varCrossedMax[name]; ok && maxSID >= targetScopeID {
 			return nil, p.syntaxErr(fmt.Sprintf("identifier %q has already been declared", name))
 		}
 	}
@@ -532,33 +574,48 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 	return d, nil
 }
 
-func (p *parser) addNameRef(name string, scopeID int, line uint32) uint16 {
+func (p *parser) addNameRef(name string, scopeID int, line uint32) (uint16, error) {
+	if len(p.fn.nameRefs) >= math.MaxUint16 {
+		return 0, p.syntaxErr("too many identifier references in function")
+	}
 	idx := uint16(len(p.fn.nameRefs))
 	p.fn.nameRefs = append(p.fn.nameRefs, nameRef{
 		name:    name,
 		scopeID: int32(scopeID),
 		line:    line,
 	})
-	return idx
+	return idx, nil
 }
 
-func (p *parser) emitGetName(name string, scopeID int, line uint32) {
-	refIdx := p.addNameRef(name, scopeID, line)
+func (p *parser) emitGetName(name string, scopeID int, line uint32) error {
+	refIdx, err := p.addNameRef(name, scopeID, line)
+	if err != nil {
+		return err
+	}
 	p.fn.emitU16(OpGetName, refIdx, line)
+	return nil
 }
 
-func (p *parser) emitSetName(name string, scopeID int, line uint32) {
-	refIdx := p.addNameRef(name, scopeID, line)
+func (p *parser) emitSetName(name string, scopeID int, line uint32) error {
+	refIdx, err := p.addNameRef(name, scopeID, line)
+	if err != nil {
+		return err
+	}
 	p.fn.emitU16(OpSetName, refIdx, line)
+	return nil
 }
 
-func (p *parser) emitInitName(name string, scopeID int, decl *varDecl, line uint32) {
+func (p *parser) emitInitName(name string, scopeID int, decl *varDecl, line uint32) error {
 	pc := len(p.fn.Code)
-	refIdx := p.addNameRef(name, scopeID, line)
+	refIdx, err := p.addNameRef(name, scopeID, line)
+	if err != nil {
+		return err
+	}
 	p.fn.emitU16(OpInitName, refIdx, line)
 	if decl != nil && decl.initPC < 0 {
 		decl.initPC = pc
 	}
+	return nil
 }
 
 // parseStmt parses a single statement or declaration (StatementListItem).
@@ -572,6 +629,10 @@ func (p *parser) parseStmt(captureResult bool) error {
 // positions such as if/else/while/do/for/label), lexical, class, and function
 // declarations are rejected as ECMAScript compile-time Early Errors.
 func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
+	if err := p.enterNesting(); err != nil {
+		return err
+	}
+	defer p.leaveNesting()
 	p.stmtDepth++
 	defer func() { p.stmtDepth-- }()
 	switch p.cur.Kind {
@@ -763,7 +824,9 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 		return err
 	}
 	if captureResult {
-		p.emitSetName("$result", 0, line)
+		if err := p.emitSetName("$result", 0, line); err != nil {
+			return err
+		}
 		p.fn.emitOp(OpPop, line)
 	} else {
 		p.fn.emitOp(OpPop, line)
@@ -848,6 +911,10 @@ func (p *parser) tryParseLabeledStmt(captureResult bool) (bool, error) {
 }
 
 func (p *parser) parseBlockStmt() error {
+	if err := p.enterNesting(); err != nil {
+		return err
+	}
+	defer p.leaveNesting()
 	if err := p.expect(TokLBrace); err != nil {
 		return err
 	}
@@ -940,10 +1007,14 @@ func (p *parser) parseVarDeclList(kind varKind, allowIn bool) error {
 				if kind == varVar {
 					// var bindings are hoisted to undefined at frame entry; assign to the
 					// existing slot/box rather than reinitializing so redeclarations preserve boxes.
-					p.emitSetName(name, p.curScopeID, line)
+					if err := p.emitSetName(name, p.curScopeID, line); err != nil {
+						return err
+					}
 					p.fn.emitOp(OpPop, line)
 				} else {
-					p.emitInitName(name, p.curScopeID, decl, line)
+					if err := p.emitInitName(name, p.curScopeID, decl, line); err != nil {
+						return err
+					}
 				}
 			} else {
 				if kind == varConst {
@@ -953,7 +1024,9 @@ func (p *parser) parseVarDeclList(kind varKind, allowIn bool) error {
 					// Bare `var x;` is a no-op at runtime: it is already hoisted to undefined
 					// at frame entry, and redeclarations must preserve any existing value.
 					p.fn.emitOp(OpPushUndef, line)
-					p.emitInitName(name, p.curScopeID, decl, line)
+					if err := p.emitInitName(name, p.curScopeID, decl, line); err != nil {
+						return err
+					}
 				}
 			}
 		default:
@@ -1182,6 +1255,10 @@ func (p *parser) objectPatternHasRest() bool {
 // When isDecl is true, variables are declared with kind and initialized via OpInitName;
 // when isDecl is false, variables are assigned via OpSetName.
 func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
+	if err := p.enterNesting(); err != nil {
+		return err
+	}
+	defer p.leaveNesting()
 	switch p.cur.Kind {
 	case TokIdent, TokAwait:
 		if err := p.requireValidIdent(); err != nil {
@@ -1198,16 +1275,22 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				return err
 			}
 			if kind == varVar {
-				p.emitSetName(name, p.curScopeID, tokLine)
+				if err := p.emitSetName(name, p.curScopeID, tokLine); err != nil {
+					return err
+				}
 				p.fn.emitOp(OpPop, tokLine)
 			} else {
-				p.emitInitName(name, p.curScopeID, decl, tokLine)
+				if err := p.emitInitName(name, p.curScopeID, decl, tokLine); err != nil {
+					return err
+				}
 			}
 		} else {
 			if isStrictBindingForbidden(name) {
 				return p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", name))
 			}
-			p.emitSetName(name, p.curScopeID, tokLine)
+			if err := p.emitSetName(name, p.curScopeID, tokLine); err != nil {
+				return err
+			}
 			p.fn.emitOp(OpPop, tokLine)
 		}
 		return nil
@@ -1224,35 +1307,49 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 		if err != nil {
 			return err
 		}
-		p.emitInitName(iterTmp, p.curScopeID, iterDecl, line) // []
+		if err := p.emitInitName(iterTmp, p.curScopeID, iterDecl, line); err != nil { // []
+			return err
+		}
 		doneTmp := p.newTempName()
 		doneDecl, err := p.declareVar(doneTmp, varLet, p.curScopeID)
 		if err != nil {
 			return err
 		}
 		p.fn.emitOp(OpPushFalse, line)
-		p.emitInitName(doneTmp, p.curScopeID, doneDecl, line) // []
+		if err := p.emitInitName(doneTmp, p.curScopeID, doneDecl, line); err != nil { // []
+			return err
+		}
 		isThrowTmp := p.newTempName()
 		isThrowDecl, err := p.declareVar(isThrowTmp, varLet, p.curScopeID)
 		if err != nil {
 			return err
 		}
 		p.fn.emitOp(OpPushFalse, line)
-		p.emitInitName(isThrowTmp, p.curScopeID, isThrowDecl, line) // []
+		if err := p.emitInitName(isThrowTmp, p.curScopeID, isThrowDecl, line); err != nil { // []
+			return err
+		}
 
 		tryPatch := p.fn.emitPushTry(line)
 		for p.cur.Kind != TokRBracket && p.cur.Kind != TokEOF {
 			if p.cur.Kind == TokComma {
 				elLine := p.cur.Line
 				// Elision: advance iterator only if !done
-				p.emitGetName(doneTmp, p.curScopeID, elLine)
+				if err := p.emitGetName(doneTmp, p.curScopeID, elLine); err != nil {
+					return err
+				}
 				skipEl := p.fn.emitJump(OpJumpIfTrue, elLine)
 				p.fn.emitOp(OpPushTrue, elLine)
-				p.emitSetName(doneTmp, p.curScopeID, elLine)
+				if err := p.emitSetName(doneTmp, p.curScopeID, elLine); err != nil {
+					return err
+				}
 				p.fn.emitOp(OpPop, elLine)
-				p.emitGetName(iterTmp, p.curScopeID, elLine)
+				if err := p.emitGetName(iterTmp, p.curScopeID, elLine); err != nil {
+					return err
+				}
 				p.fn.emitOp(OpIterNext, elLine) // [val, done]
-				p.emitSetName(doneTmp, p.curScopeID, elLine)
+				if err := p.emitSetName(doneTmp, p.curScopeID, elLine); err != nil {
+					return err
+				}
 				p.fn.emitOp(OpPop, elLine) // pop done
 				p.fn.emitOp(OpPop, elLine) // pop val
 				p.fn.patchJump(skipEl)
@@ -1279,15 +1376,23 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				// Collect remaining iterator items into a new array:
 				p.fn.emitU16(OpNewArray, 0, restLine) // [arr]
 				loopPC := len(p.fn.Code)
-				p.emitGetName(doneTmp, p.curScopeID, restLine)
+				if err := p.emitGetName(doneTmp, p.curScopeID, restLine); err != nil {
+					return err
+				}
 				alreadyDone := p.fn.emitJump(OpJumpIfTrue, restLine)
 				p.fn.emitOp(OpPushTrue, restLine)
-				p.emitSetName(doneTmp, p.curScopeID, restLine)
+				if err := p.emitSetName(doneTmp, p.curScopeID, restLine); err != nil {
+					return err
+				}
 				p.fn.emitOp(OpPop, restLine)
-				p.emitGetName(iterTmp, p.curScopeID, restLine)
+				if err := p.emitGetName(iterTmp, p.curScopeID, restLine); err != nil {
+					return err
+				}
 				p.fn.emitOp(OpIterNext, restLine) // [arr, val, done]
 				p.fn.emitOp(OpDup, restLine)
-				p.emitSetName(doneTmp, p.curScopeID, restLine)
+				if err := p.emitSetName(doneTmp, p.curScopeID, restLine); err != nil {
+					return err
+				}
 				p.fn.emitOp(OpPop, restLine)
 				doneJump := p.fn.emitJump(OpJumpIfTrue, restLine)
 				p.fn.emitOp(OpArrayPush, restLine) // [arr]
@@ -1319,15 +1424,23 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				}
 				hasElemDT = true
 			}
-			p.emitGetName(doneTmp, p.curScopeID, elemLine)
+			if err := p.emitGetName(doneTmp, p.curScopeID, elemLine); err != nil {
+				return err
+			}
 			isDoneJmp := p.fn.emitJump(OpJumpIfTrue, elemLine)
 			// Mark done=true before OpIterNext so a throw inside .next() does not trigger IteratorClose.
 			p.fn.emitOp(OpPushTrue, elemLine)
-			p.emitSetName(doneTmp, p.curScopeID, elemLine)
+			if err := p.emitSetName(doneTmp, p.curScopeID, elemLine); err != nil {
+				return err
+			}
 			p.fn.emitOp(OpPop, elemLine)
-			p.emitGetName(iterTmp, p.curScopeID, elemLine)
+			if err := p.emitGetName(iterTmp, p.curScopeID, elemLine); err != nil {
+				return err
+			}
 			p.fn.emitOp(OpIterNext, elemLine) // [val, done]
-			p.emitSetName(doneTmp, p.curScopeID, elemLine)
+			if err := p.emitSetName(doneTmp, p.curScopeID, elemLine); err != nil {
+				return err
+			}
 			p.fn.emitOp(OpPop, elemLine) // [val]
 			gotValJmp := p.fn.emitJump(OpJump, elemLine)
 			p.fn.patchJump(isDoneJmp)
@@ -1362,17 +1475,25 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 		// Catch: mark isThrow=true and rethrow so finally runs IteratorCloseAbrupt.
 		catchPC := len(p.fn.Code)
 		p.fn.emitOp(OpPushTrue, line)
-		p.emitSetName(isThrowTmp, p.curScopeID, line)
+		if err := p.emitSetName(isThrowTmp, p.curScopeID, line); err != nil {
+			return err
+		}
 		p.fn.emitOp(OpPop, line)
 		p.fn.emitOp(OpThrow, line)
 
 		// Finally: close iterator if !done (abrupt if isThrow, normal/return otherwise).
 		finallyPC := len(p.fn.Code)
 		p.fn.patchJump(normJump)
-		p.emitGetName(doneTmp, p.curScopeID, line)
+		if err := p.emitGetName(doneTmp, p.curScopeID, line); err != nil {
+			return err
+		}
 		skipClose := p.fn.emitJump(OpJumpIfTrue, line)
-		p.emitGetName(iterTmp, p.curScopeID, line)
-		p.emitGetName(isThrowTmp, p.curScopeID, line)
+		if err := p.emitGetName(iterTmp, p.curScopeID, line); err != nil {
+			return err
+		}
+		if err := p.emitGetName(isThrowTmp, p.curScopeID, line); err != nil {
+			return err
+		}
 		notThrowJump := p.fn.emitJump(OpJumpIfFalse, line)
 		p.fn.emitOp(OpIterCloseAbrupt, line)
 		afterCloseJump := p.fn.emitJump(OpJump, line)
@@ -1402,7 +1523,9 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				return err
 			}
 			p.fn.emitU16(OpNewArray, 0, line)
-			p.emitInitName(exclTmp, p.curScopeID, exclDecl, line)
+			if err := p.emitInitName(exclTmp, p.curScopeID, exclDecl, line); err != nil {
+				return err
+			}
 		}
 		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
 			propLine := p.cur.Line
@@ -1419,14 +1542,18 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 						return err
 					}
 					p.fn.emitOp(OpDup, propLine) // [obj, obj]
-					p.emitGetName(exclTmp, p.curScopeID, propLine)
+					if err := p.emitGetName(exclTmp, p.curScopeID, propLine); err != nil {
+						return err
+					}
 					p.fn.emitOp(OpObjectRest, propLine) // [obj, restObj]
 					if err := p.emitStoreDestrTarget(dt, propLine); err != nil {
 						return err
 					}
 				} else {
 					p.fn.emitOp(OpDup, propLine) // [obj, obj]
-					p.emitGetName(exclTmp, p.curScopeID, propLine)
+					if err := p.emitGetName(exclTmp, p.curScopeID, propLine); err != nil {
+						return err
+					}
 					p.fn.emitOp(OpObjectRest, propLine) // [obj, restObj]
 					if err := p.emitBindPattern(kind, isDecl, propLine); err != nil {
 						return err
@@ -1452,7 +1579,9 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 				p.fn.emitOp(OpToPropertyKey, propLine) // [obj, obj, propKey]
 				if hasRest {
 					p.fn.emitOp(OpDup, propLine) // [obj, obj, propKey, propKey]
-					p.emitGetName(exclTmp, p.curScopeID, propLine)
+					if err := p.emitGetName(exclTmp, p.curScopeID, propLine); err != nil {
+						return err
+					}
 					p.fn.emitOp(OpSwap, propLine)
 					p.fn.emitOp(OpArrayPush, propLine)
 					p.fn.emitOp(OpPop, propLine) // [obj, obj, propKey]
@@ -1466,12 +1595,16 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 					if err != nil {
 						return err
 					}
-					p.emitInitName(keyTmp, p.curScopeID, keyDecl, propLine) // [obj, obj]
+					if err := p.emitInitName(keyTmp, p.curScopeID, keyDecl, propLine); err != nil { // [obj, obj]
+						return err
+					}
 					dt, err := p.parseDestrTargetRef(propLine)
 					if err != nil {
 						return err
 					}
-					p.emitGetName(keyTmp, p.curScopeID, propLine) // [obj, obj, propKey]
+					if err := p.emitGetName(keyTmp, p.curScopeID, propLine); err != nil { // [obj, obj, propKey]
+						return err
+					}
 					p.fn.emitOp(OpGetElem, propLine)              // [obj, val]
 					identName := ""
 					if dt.lhs.kind == lhsIdent {
@@ -1525,7 +1658,9 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 					return err
 				}
 				if hasRest {
-					p.emitGetName(exclTmp, p.curScopeID, propLine)
+					if err := p.emitGetName(exclTmp, p.curScopeID, propLine); err != nil {
+						return err
+					}
 					p.fn.emitU16(OpPushConst, cidx, propLine)
 					p.fn.emitOp(OpArrayPush, propLine)
 					p.fn.emitOp(OpPop, propLine)
@@ -1588,12 +1723,16 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 						if err != nil {
 							return err
 						}
-						p.emitInitName(propName, p.curScopeID, decl, propLine)
+						if err := p.emitInitName(propName, p.curScopeID, decl, propLine); err != nil {
+							return err
+						}
 					} else {
 						if isStrictBindingForbidden(propName) {
 							return p.syntaxErr(fmt.Sprintf("cannot assign to %q in strict mode", propName))
 						}
-						p.emitSetName(propName, p.curScopeID, propLine)
+						if err := p.emitSetName(propName, p.curScopeID, propLine); err != nil {
+							return err
+						}
 						p.fn.emitOp(OpPop, propLine)
 					}
 				}
@@ -1720,7 +1859,9 @@ func (p *parser) parseDestrTargetRef(line uint32) (destrTarget, error) {
 		if err != nil {
 			return destrTarget{}, err
 		}
-		p.emitInitName(tmp, p.curScopeID, decl, line)
+		if err := p.emitInitName(tmp, p.curScopeID, decl, line); err != nil {
+			return destrTarget{}, err
+		}
 		tmps[i] = tmp
 	}
 	return destrTarget{lhs: lhs, tmps: tmps}, nil
@@ -1728,7 +1869,9 @@ func (p *parser) parseDestrTargetRef(line uint32) (destrTarget, error) {
 
 func (p *parser) emitStoreDestrTarget(dt destrTarget, line uint32) error {
 	if dt.lhs.kind == lhsIdent {
-		p.emitSetName(dt.lhs.name, dt.lhs.scopeID, line)
+		if err := p.emitSetName(dt.lhs.name, dt.lhs.scopeID, line); err != nil {
+			return err
+		}
 		p.fn.emitOp(OpPop, line)
 		return nil
 	}
@@ -1737,12 +1880,20 @@ func (p *parser) emitStoreDestrTarget(dt destrTarget, line uint32) error {
 	if err != nil {
 		return err
 	}
-	p.emitInitName(valTmp, p.curScopeID, valDecl, line)
-	for _, tmp := range dt.tmps {
-		p.emitGetName(tmp, p.curScopeID, line)
+	if err := p.emitInitName(valTmp, p.curScopeID, valDecl, line); err != nil {
+		return err
 	}
-	p.emitGetName(valTmp, p.curScopeID, line)
-	p.emitLHSStore(dt.lhs, line)
+	for _, tmp := range dt.tmps {
+		if err := p.emitGetName(tmp, p.curScopeID, line); err != nil {
+			return err
+		}
+	}
+	if err := p.emitGetName(valTmp, p.curScopeID, line); err != nil {
+		return err
+	}
+	if err := p.emitLHSStore(dt.lhs, line); err != nil {
+		return err
+	}
 	p.fn.emitOp(OpPop, line)
 	return nil
 }
@@ -2069,6 +2220,10 @@ func (p *parser) parseForStmt(labels []string) error {
 }
 
 func (p *parser) declarePatternTDZ(kind varKind) error {
+	if err := p.enterNesting(); err != nil {
+		return err
+	}
+	defer p.leaveNesting()
 	switch p.cur.Kind {
 	case TokIdent, TokAwait:
 		if err := p.requireValidIdent(); err != nil {
@@ -2295,7 +2450,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		p.popScope()
 		return err
 	}
-	p.emitInitName(iterTmp, p.curScopeID, iterDecl, line)
+	if err := p.emitInitName(iterTmp, p.curScopeID, iterDecl, line); err != nil {
+		return err
+	}
 	doneTmp := p.newTempName()
 	doneDecl, err := p.declareVar(doneTmp, varLet, p.curScopeID)
 	if err != nil {
@@ -2303,7 +2460,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		return err
 	}
 	p.fn.emitOp(OpPushFalse, line)
-	p.emitInitName(doneTmp, p.curScopeID, doneDecl, line)
+	if err := p.emitInitName(doneTmp, p.curScopeID, doneDecl, line); err != nil {
+		return err
+	}
 	isThrowTmp := p.newTempName()
 	isThrowDecl, err := p.declareVar(isThrowTmp, varLet, p.curScopeID)
 	if err != nil {
@@ -2311,7 +2470,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		return err
 	}
 	p.fn.emitOp(OpPushFalse, line)
-	p.emitInitName(isThrowTmp, p.curScopeID, isThrowDecl, line)
+	if err := p.emitInitName(isThrowTmp, p.curScopeID, isThrowDecl, line); err != nil {
+		return err
+	}
 
 	tryPatch := p.fn.emitPushTry(line)
 	tryEntry := p.allocCF(cfEntry{kind: cfTry, finallyPC: -1})
@@ -2323,9 +2484,13 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 
 	// Mark done=true before OpIterNext / OpAsyncIterNext so a throw inside .next() (or await) does not trigger IteratorClose.
 	p.fn.emitOp(OpPushTrue, line)
-	p.emitSetName(doneTmp, p.curScopeID, line)
+	if err := p.emitSetName(doneTmp, p.curScopeID, line); err != nil {
+		return err
+	}
 	p.fn.emitOp(OpPop, line)
-	p.emitGetName(iterTmp, p.curScopeID, line)
+	if err := p.emitGetName(iterTmp, p.curScopeID, line); err != nil {
+		return err
+	}
 	if isForAwait {
 		p.fn.emitOp(OpAsyncIterNext, line) // [nextPromise]
 		p.fn.emitOp(OpAwait, line)         // [resultObj]
@@ -2334,7 +2499,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		p.fn.emitOp(OpIterNext, line) // [val, done]
 	}
 	p.fn.emitOp(OpDup, line) // [val, done, done]
-	p.emitSetName(doneTmp, p.curScopeID, line)
+	if err := p.emitSetName(doneTmp, p.curScopeID, line); err != nil {
+		return err
+	}
 	p.fn.emitOp(OpPop, line) // [val, done]
 	exitJump := p.fn.emitJump(OpJumpIfTrue, line)
 
@@ -2389,7 +2556,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 
 	catchPC := len(p.fn.Code)
 	p.fn.emitOp(OpPushTrue, line)
-	p.emitSetName(isThrowTmp, p.curScopeID, line)
+	if err := p.emitSetName(isThrowTmp, p.curScopeID, line); err != nil {
+		return err
+	}
 	p.fn.emitOp(OpPop, line)
 	p.fn.emitOp(OpThrow, line)
 
@@ -2397,7 +2566,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 
 	finallyPC := len(p.fn.Code)
 	p.fn.patchJump(normJump)
-	p.emitGetName(doneTmp, p.curScopeID, line)
+	if err := p.emitGetName(doneTmp, p.curScopeID, line); err != nil {
+		return err
+	}
 	skipClose := p.fn.emitJump(OpJumpIfTrue, line)
 
 	if isForAwait {
@@ -2423,7 +2594,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		}
 
 		innerTryPatch := p.fn.emitPushTry(line)
-		p.emitGetName(iterTmp, p.curScopeID, line)
+		if err := p.emitGetName(iterTmp, p.curScopeID, line); err != nil {
+			return err
+		}
 		p.fn.emitU16(OpGetProp, retPropIdx, line) // [retMethod]
 		p.fn.emitOp(OpDup, line)
 		p.fn.emitOp(OpPushNull, line)
@@ -2435,10 +2608,14 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		isUndefJump := p.fn.emitJump(OpJumpIfTrue, line)
 
 		// retMethod is present and non-nullish: call retMethod.call(iterTmp) and await result.
-		p.emitGetName(iterTmp, p.curScopeID, line) // [retMethod, iterTmp]
+		if err := p.emitGetName(iterTmp, p.curScopeID, line); err != nil { // [retMethod, iterTmp]
+			return err
+		}
 		p.fn.emitU16(OpCallWithThis, 0, line)      // [promiseOrVal]
 		p.fn.emitOp(OpAwait, line)                 // [closeRes]
-		p.emitGetName(isThrowTmp, p.curScopeID, line)
+		if err := p.emitGetName(isThrowTmp, p.curScopeID, line); err != nil {
+			return err
+		}
 		abruptSkipObjCheck := p.fn.emitJump(OpJumpIfTrue, line)
 
 		// Verify closeRes is an Object (non-null object or function).
@@ -2459,7 +2636,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 
 		p.fn.patchJump(badNullJump)
 		p.fn.emitOp(OpPop, line) // pop closeRes
-		p.emitGetName("TypeError", p.curScopeID, line)
+		if err := p.emitGetName("TypeError", p.curScopeID, line); err != nil {
+			return err
+		}
 		p.fn.emitU16(OpPushConst, errMsgIdx, line)
 		p.fn.emitU16(OpNew, 1, line)
 		p.fn.emitOp(OpThrow, line)
@@ -2480,7 +2659,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 
 		innerCatchPC := len(p.fn.Code)
 		p.fn.emitOp(OpPopTry, line)
-		p.emitGetName(isThrowTmp, p.curScopeID, line)
+		if err := p.emitGetName(isThrowTmp, p.curScopeID, line); err != nil {
+			return err
+		}
 		rethrowJump := p.fn.emitJump(OpJumpIfFalse, line)
 		p.fn.emitOp(OpPop, line) // suppress close error when outer completion is throw
 		suppressJump := p.fn.emitJump(OpJump, line)
@@ -2491,8 +2672,12 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		p.fn.patchJump(innerNormJump)
 		p.fn.patchJump(suppressJump)
 	} else {
-		p.emitGetName(iterTmp, p.curScopeID, line)
-		p.emitGetName(isThrowTmp, p.curScopeID, line)
+		if err := p.emitGetName(iterTmp, p.curScopeID, line); err != nil {
+			return err
+		}
+		if err := p.emitGetName(isThrowTmp, p.curScopeID, line); err != nil {
+			return err
+		}
 		notThrowJump := p.fn.emitJump(OpJumpIfFalse, line)
 		p.fn.emitOp(OpIterCloseAbrupt, line)
 		afterCloseJump := p.fn.emitJump(OpJump, line)
@@ -2734,7 +2919,10 @@ func (p *parser) parseBreakStmt() error {
 	if targetIdx < 0 {
 		return p.syntaxErr("illegal 'break' statement")
 	}
-	tryCount, outerPops := p.emitUnwindTo(targetIdx, line)
+	tryCount, outerPops, err := p.emitUnwindTo(targetIdx, line)
+	if err != nil {
+		return err
+	}
 	target := p.cfStack[targetIdx]
 	var j int
 	if tryCount > 0 {
@@ -2775,7 +2963,10 @@ func (p *parser) parseContinueStmt() error {
 	if targetIdx < 0 {
 		return p.syntaxErr("illegal 'continue' statement")
 	}
-	tryCount, outerPops := p.emitUnwindTo(targetIdx, line)
+	tryCount, outerPops, err := p.emitUnwindTo(targetIdx, line)
+	if err != nil {
+		return err
+	}
 	target := p.cfStack[targetIdx]
 	var j int
 	if tryCount > 0 {
@@ -3007,6 +3198,10 @@ func (p *parser) parseFuncBody(name string, isAsync, isGen, isArrow bool) (uint1
 }
 
 func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper bool) (uint16, error) {
+	if err := p.enterNesting(); err != nil {
+		return 0, err
+	}
+	defer p.leaveNesting()
 	parentFn := p.fn
 	parentScope := p.curScopeID
 	parentCF := p.cfStack
@@ -3272,7 +3467,9 @@ func (p *parser) parseParamList(fn *FuncProto) (bool, error) {
 				} else {
 					paramCount++
 				}
-				p.emitGetName(tmpName, 0, line)
+				if err := p.emitGetName(tmpName, 0, line); err != nil {
+					return false, err
+				}
 				if p.cur.Kind == TokAssign {
 					if isRest {
 						return false, p.syntaxErr("rest parameter may not have a default initializer")
@@ -3305,7 +3502,9 @@ func (p *parser) parseParamList(fn *FuncProto) (bool, error) {
 					return false, err
 				}
 				decl.paramTDZ = true
-				p.emitInitName(name, 0, decl, line)
+				if err := p.emitInitName(name, 0, decl, line); err != nil {
+					return false, err
+				}
 			} else {
 				if _, err := p.declareVar(name, varParam, 0); err != nil {
 					return false, err
@@ -3350,7 +3549,9 @@ func (p *parser) parseParamList(fn *FuncProto) (bool, error) {
 			if err := p.skipTypeAnnotation(); err != nil {
 				return false, err
 			}
-			p.emitGetName(tmpName, 0, line)
+			if err := p.emitGetName(tmpName, 0, line); err != nil {
+				return false, err
+			}
 			if p.cur.Kind == TokAssign {
 				if isRest {
 					return false, p.syntaxErr("rest parameter may not have a default initializer")

@@ -262,9 +262,20 @@ func (vm *VM) allocArgumentsObjectPinned(argsPinBase, argsLen int) (value.Value,
 
 // runLoop executes bytecode iteratively until len(vm.frames) == stopDepth.
 // JS->JS calls push frames onto vm.frames with ZERO Go stack recursion.
-func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
+func (vm *VM) runLoop(stopDepth int) (retVal value.Value, retErr error) {
 	vm.nestingDepth++
-	defer func() { vm.nestingDepth-- }()
+	defer func() {
+		vm.nestingDepth--
+		if vm.restoredFromSnapshot {
+			if r := recover(); r != nil {
+				if len(vm.frames) > stopDepth {
+					vm.frames = vm.frames[:stopDepth]
+				}
+				retVal = value.Undefined()
+				retErr = fmt.Errorf("%w: execution invariant violation: %v", libcm.ErrSnapshotCorrupt, r)
+			}
+		}
+	}()
 	var (
 		frameIdx    int
 		f           *callFrame
@@ -308,6 +319,9 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 			frameDirty = false
 		}
 
+		if pc < 0 {
+			return value.Undefined(), fmt.Errorf("%w: negative bytecode PC %d", libcm.ErrSnapshotCorrupt, pc)
+		}
 		if pc >= len(code) {
 			f.pc = pc
 			retVal := value.Undefined()
@@ -336,6 +350,9 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 		}
 
 		op := compiler.Opcode(code[pc])
+		if instSize := op.InstSize(); instSize <= 0 || pc+instSize > len(code) {
+			return value.Undefined(), fmt.Errorf("%w: invalid bytecode instruction at PC %d (op=%s len=%d)", libcm.ErrSnapshotCorrupt, pc, op, len(code))
+		}
 		pc++
 
 		var execErr error
@@ -2233,7 +2250,9 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 		objVal := vm.stack[len(vm.stack)-2]
 		vm.stack = vm.stack[:len(vm.stack)-1]
 		nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-		execErr = vm.objectDefineProp(objVal.RefOffset(), nameOff, fnVal, arena.PropFlagDefault)
+		if !vm.isInternalKeyAtom(nameOff) {
+			execErr = vm.objectDefineProp(objVal.RefOffset(), nameOff, fnVal, arena.PropFlagDefault)
+		}
 	case compiler.OpSetProto:
 		protoVal := vm.stack[len(vm.stack)-1]
 		objVal := vm.stack[len(vm.stack)-2]
@@ -2383,28 +2402,22 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 		thisVal := vm.stack[len(vm.stack)-2]
 		callee := vm.stack[len(vm.stack)-3]
 		vm.stack = vm.stack[:len(vm.stack)-3]
-		var args []value.Value
-		if argsArr.IsObject() && vm.arena.CellKindOf(argsArr.RefOffset()) == arena.KindArray {
-			n := vm.arena.ArrayLen(argsArr.RefOffset())
-			args = make([]value.Value, n)
-			for i := uint32(0); i < n; i++ {
-				args[i] = vm.arena.ArrayGet(argsArr.RefOffset(), i)
-			}
+		args, spreadErr := vm.extractSpreadArgs(argsArr)
+		if spreadErr != nil {
+			execErr = spreadErr
+		} else {
+			execErr = vm.invokeCallable(callee, thisVal, args, false)
 		}
-		execErr = vm.invokeCallable(callee, thisVal, args, false)
 	case compiler.OpNewSpread:
 		argsArr := vm.stack[len(vm.stack)-1]
 		ctor := vm.stack[len(vm.stack)-2]
 		vm.stack = vm.stack[:len(vm.stack)-2]
-		var args []value.Value
-		if argsArr.IsObject() && vm.arena.CellKindOf(argsArr.RefOffset()) == arena.KindArray {
-			n := vm.arena.ArrayLen(argsArr.RefOffset())
-			args = make([]value.Value, n)
-			for i := uint32(0); i < n; i++ {
-				args[i] = vm.arena.ArrayGet(argsArr.RefOffset(), i)
-			}
+		args, spreadErr := vm.extractSpreadArgs(argsArr)
+		if spreadErr != nil {
+			execErr = spreadErr
+		} else {
+			execErr = vm.invokeCallable(ctor, value.Undefined(), args, true)
 		}
-		execErr = vm.invokeCallable(ctor, value.Undefined(), args, true)
 	case compiler.OpNewTarget:
 		vm.stack = append(vm.stack, f.newTarget)
 	case compiler.OpThrowRefErr:
@@ -2727,19 +2740,16 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 	case compiler.OpSuperCallSpread:
 		argsArr := vm.stack[len(vm.stack)-1]
 		vm.stack = vm.stack[:len(vm.stack)-1]
-		var args []value.Value
-		if argsArr.IsObject() && vm.arena.CellKindOf(argsArr.RefOffset()) == arena.KindArray {
-			n := vm.arena.ArrayLen(argsArr.RefOffset())
-			args = make([]value.Value, n)
-			for i := uint32(0); i < n; i++ {
-				args[i] = vm.arena.ArrayGet(argsArr.RefOffset(), i)
-			}
-		}
-		res, err := vm.execSuperCall(frameIdx, args)
-		if err != nil {
-			execErr = err
+		args, spreadErr := vm.extractSpreadArgs(argsArr)
+		if spreadErr != nil {
+			execErr = spreadErr
 		} else {
-			vm.stack = append(vm.stack, res)
+			res, err := vm.execSuperCall(frameIdx, args)
+			if err != nil {
+				execErr = err
+			} else {
+				vm.stack = append(vm.stack, res)
+			}
 		}
 
 	case compiler.OpSuperGetProp:
@@ -3443,11 +3453,94 @@ func (vm *VM) invokeNativePinned(off uint32, callee, thisVal value.Value, pinned
 	return nil
 }
 
+const maxBoundArgs = 65536
+
+// unwrapBoundFunc iteratively unwraps a chain of Function.prototype.bind wrappers,
+// charging fuel per hop and bounding chain length to prevent Go stack overflow.
+func (vm *VM) unwrapBoundFunc(callee, thisVal, newTarget value.Value, args []value.Value, isNew bool) (
+	target, effThis, effNewTarget value.Value,
+	combinedArgs []value.Value,
+	unwrapped bool,
+	err error,
+) {
+	cur := callee
+	effThis = thisVal
+	effNewTarget = newTarget
+	maxHops := int(vm.cfg.MaxCallDepth)
+	if maxHops < 64 {
+		maxHops = 64
+	}
+	var boundArgArrays []uint32
+	totalArgs := len(args)
+	hops := 0
+	for cur.IsObject() {
+		off := cur.RefOffset()
+		if vm.arena.CellKindOf(off) != arena.KindObject || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) == 0 {
+			break
+		}
+		nextTarget, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget)
+		if !hasBound {
+			break
+		}
+		hops++
+		if hops > maxHops {
+			return value.Undefined(), value.Undefined(), value.Undefined(), nil, false, vm.throwNewError("RangeError", "Maximum call stack size exceeded")
+		}
+		if err := vm.chargeFuel(1); err != nil {
+			return value.Undefined(), value.Undefined(), value.Undefined(), nil, false, err
+		}
+		bThis, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundThis)
+		effThis = bThis
+		if isNew && (effNewTarget.IsUndefined() || effNewTarget == cur) {
+			effNewTarget = nextTarget
+		}
+		bArgsVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundArgs)
+		if bArgsVal.IsObject() && vm.arena.CellKindOf(bArgsVal.RefOffset()) == arena.KindArray {
+			bn := vm.arena.ArrayLen(bArgsVal.RefOffset())
+			if bn > 0 {
+				if uint64(totalArgs)+uint64(bn) > maxBoundArgs {
+					return value.Undefined(), value.Undefined(), value.Undefined(), nil, false, vm.throwNewError("RangeError", "Maximum bound argument count exceeded")
+				}
+				boundArgArrays = append(boundArgArrays, bArgsVal.RefOffset())
+				totalArgs += int(bn)
+			}
+		}
+		cur = nextTarget
+	}
+	if hops == 0 {
+		return callee, thisVal, newTarget, args, false, nil
+	}
+	if isNew && !vm.isConstructor(cur) {
+		return value.Undefined(), value.Undefined(), value.Undefined(), nil, false, vm.throwNewError("TypeError", "function is not a constructor")
+	}
+	if len(boundArgArrays) == 0 {
+		return cur, effThis, effNewTarget, args, true, nil
+	}
+	combined := make([]value.Value, 0, totalArgs)
+	for i := len(boundArgArrays) - 1; i >= 0; i-- {
+		arrOff := boundArgArrays[i]
+		bn := vm.arena.ArrayLen(arrOff)
+		for j := uint32(0); j < bn; j++ {
+			combined = append(combined, vm.arena.ArrayGet(arrOff, j))
+		}
+	}
+	combined = append(combined, args...)
+	return cur, effThis, effNewTarget, combined, true, nil
+}
+
 func (vm *VM) invokeCallable(callee, thisVal value.Value, args []value.Value, isNew bool) error {
 	return vm.invokeCallableWithNewTarget(callee, thisVal, value.Undefined(), args, isNew)
 }
 
 func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value, args []value.Value, isNew bool) error {
+	if !callee.IsObject() {
+		return vm.throwNewError("TypeError", fmt.Sprintf("%s is not a function", vm.toStringNoAlloc(callee)))
+	}
+	var err error
+	callee, thisVal, newTarget, args, _, err = vm.unwrapBoundFunc(callee, thisVal, newTarget, args, isNew)
+	if err != nil {
+		return err
+	}
 	if !callee.IsObject() {
 		return vm.throwNewError("TypeError", fmt.Sprintf("%s is not a function", vm.toStringNoAlloc(callee)))
 	}
@@ -3577,7 +3670,14 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 				thisVal = newObj
 			}
 		}
+		var uNT func()
+		if !proto.IsArrow && !newTarget.IsUndefined() {
+			uNT = vm.pinVal(&newTarget)
+		}
 		frame, err := vm.initFrame(proto, uint32(protoID)-proto.ProtoID, off, constsOff, thisVal, args, isNew, newObj)
+		if uNT != nil {
+			uNT()
+		}
 		if err != nil {
 			return err
 		}
@@ -3597,30 +3697,6 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 		entry, ok := vm.nativeAt(nid)
 		if !ok {
 			return vm.throwNewError("TypeError", "unknown native function")
-		}
-		// Check bound function wrapper.
-		if int32(nid) == vm.boundNativeID {
-			if target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); hasBound {
-				if isNew && !vm.isConstructor(target) {
-					return vm.throwNewError("TypeError", "function is not a constructor")
-				}
-				bThis, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundThis)
-				bArgsVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundArgs)
-				var combined []value.Value
-				if bArgsVal.IsObject() && vm.arena.CellKindOf(bArgsVal.RefOffset()) == arena.KindArray {
-					bn := vm.arena.ArrayLen(bArgsVal.RefOffset())
-					combined = make([]value.Value, 0, int(bn)+len(args))
-					for i := uint32(0); i < bn; i++ {
-						combined = append(combined, vm.arena.ArrayGet(bArgsVal.RefOffset(), i))
-					}
-				}
-				combined = append(combined, args...)
-				nt := newTarget
-				if isNew && (nt.IsUndefined() || nt == callee) {
-					nt = target
-				}
-				return vm.invokeCallableWithNewTarget(target, bThis, nt, combined, isNew)
-			}
 		}
 
 		if isNew && !entry.isCtor {
@@ -3755,6 +3831,14 @@ func (vm *VM) callValue(callee, thisVal value.Value, args []value.Value) (value.
 	if !callee.IsObject() {
 		return value.Undefined(), vm.throwNewError("TypeError", fmt.Sprintf("%s is not a function", vm.toStringNoAlloc(callee)))
 	}
+	var unwrapErr error
+	callee, thisVal, _, args, _, unwrapErr = vm.unwrapBoundFunc(callee, thisVal, value.Undefined(), args, false)
+	if unwrapErr != nil {
+		return value.Undefined(), unwrapErr
+	}
+	if !callee.IsObject() {
+		return value.Undefined(), vm.throwNewError("TypeError", fmt.Sprintf("%s is not a function", vm.toStringNoAlloc(callee)))
+	}
 
 	off := callee.RefOffset()
 	kind := vm.arena.CellKindOf(off)
@@ -3839,21 +3923,6 @@ func (vm *VM) callValue(callee, thisVal value.Value, args []value.Value) (value.
 			return value.Undefined(), vm.throwNewError("TypeError", "invalid native function")
 		}
 		nid := int(nidVal.AsInt32())
-		if target, hasBound := vm.arena.ObjectGet(off, vm.atoms.slotBoundTarget); hasBound {
-			bThis, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundThis)
-			bArgsVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotBoundArgs)
-			var combined []value.Value
-			if bArgsVal.IsObject() && vm.arena.CellKindOf(bArgsVal.RefOffset()) == arena.KindArray {
-				bn := vm.arena.ArrayLen(bArgsVal.RefOffset())
-				combined = make([]value.Value, 0, int(bn)+len(pinnedArgs))
-				for i := uint32(0); i < bn; i++ {
-					combined = append(combined, vm.arena.ArrayGet(bArgsVal.RefOffset(), i))
-				}
-			}
-			combined = append(combined, pinnedArgs...)
-			popCallPins()
-			return vm.callValue(target, bThis, combined)
-		}
 		entry, ok := vm.nativeAt(nid)
 		if !ok {
 			popCallPins()
@@ -4176,6 +4245,58 @@ func (vm *VM) execBitwiseSlow(op compiler.Opcode, av, bv value.Value) (value.Val
 	return value.Undefined(), nil
 }
 
+const (
+	maxApplyArgs            = 65536
+	maxToStringNoAllocDepth = 64
+	maxToStringNoAllocBytes = 256 * 1024
+)
+
+func (vm *VM) extractSpreadArgs(argsArr value.Value) ([]value.Value, error) {
+	if !argsArr.IsObject() || vm.arena.CellKindOf(argsArr.RefOffset()) != arena.KindArray {
+		return nil, nil
+	}
+	arrOff := argsArr.RefOffset()
+	n := vm.arena.ArrayLen(arrOff)
+	if n > maxApplyArgs {
+		return nil, vm.throwNewError("RangeError", "Too many arguments passed to spread call")
+	}
+	if err := vm.chargeFuel(1 + uint64(n)/64); err != nil {
+		return nil, err
+	}
+	args := make([]value.Value, n)
+	for i := uint32(0); i < n; i++ {
+		v := vm.arena.ArrayGet(arrOff, i)
+		if v.IsHole() {
+			v = value.Undefined()
+		}
+		args[i] = v
+	}
+	return args, nil
+}
+
+type toStringNoAllocState struct {
+	maxBytes int
+	depth    int
+	visited  map[uint32]struct{}
+}
+
+func writeBoundedString(b *strings.Builder, s string, maxBytes int) {
+	rem := maxBytes - b.Len()
+	if rem <= 0 || len(s) == 0 {
+		return
+	}
+	if len(s) <= rem {
+		b.WriteString(s)
+		return
+	}
+	// Truncate cleanly on a UTF-8 rune boundary.
+	n := rem
+	for n > 0 && (s[n]&0xC0) == 0x80 {
+		n--
+	}
+	b.WriteString(s[:n])
+}
+
 func (vm *VM) toStringNoAlloc(v value.Value) string {
 	if v.IsString() {
 		return vm.arena.ReadString(v.RefOffset())
@@ -4204,64 +4325,172 @@ func (vm *VM) toStringNoAlloc(v value.Value) string {
 	if v.IsBigInt() {
 		return vm.bigIntToString(v, 10)
 	}
-	if v.IsObject() {
-		off := v.RefOffset()
-		switch vm.arena.CellKindOf(off) {
-		case arena.KindArray:
-			n := vm.arena.ArrayLen(off)
-			parts := make([]string, n)
-			for i := uint32(0); i < n; i++ {
-				el := vm.arena.ArrayGet(off, i)
-				if el.IsUndefined() || el.IsNull() {
-					parts[i] = ""
-				} else {
-					parts[i] = vm.toStringNoAlloc(el)
-				}
-			}
-			return strings.Join(parts, ",")
-		case arena.KindClosure:
-			tmplOff, _, _ := vm.arena.ClosureHandles(off)
-			pid := int(vm.arena.CellFlagsOf(tmplOff))
-			if pid < len(vm.protos) && vm.protos[pid] != nil && vm.protos[pid].SourceText != "" {
-				return vm.protos[pid].SourceText
-			}
-			return "function () { [native code] }"
-		case arena.KindProxy:
-			cur := off
-			for depth := 0; depth < 64 && vm.arena.CellKindOf(cur) == arena.KindProxy; depth++ {
-				targetOff, handlerOff := vm.arena.ProxyHandles(cur)
-				if targetOff == arena.NullOffset || handlerOff == arena.NullOffset {
-					return "[object Object]"
-				}
-				cur = targetOff
-			}
-			if vm.arena.CellKindOf(cur) == arena.KindProxy {
-				return "[object Object]"
-			}
-			return vm.toStringNoAlloc(value.ObjectRef(cur))
-		case arena.KindObject:
-			fl := vm.arena.CellFlagsOf(off)
-			if fl&objFlagNativeFn != 0 {
-				return "function () { [native code] }"
-			}
-			if fl&objFlagError != 0 || vm.hasProtoInChain(off, vm.arena.GetRoot(arena.RootErrorProto)) {
-				return vm.errorToStringNoAlloc(off)
-			}
-			if fl&objFlagDate != 0 {
-				if s, err := vm.dateToISOString(off); err == nil {
-					return s
-				}
-				return "Invalid Date"
-			}
-			if fl&objFlagRegExp != 0 {
-				src, _ := vm.objectGetName(off, slotRegexSource)
-				flg, _ := vm.objectGetName(off, slotRegexFlags)
-				return "/" + escapeRegExpPattern(vm.toStringNoAlloc(src)) + "/" + canonicalRegExpFlags(vm.toStringNoAlloc(flg))
-			}
-			return "[object Object]"
-		}
+	if !v.IsObject() {
+		return ""
 	}
-	return ""
+	maxBytes := vm.maxGoAllocBytes()
+	if maxBytes > maxToStringNoAllocBytes {
+		maxBytes = maxToStringNoAllocBytes
+	}
+	var b strings.Builder
+	st := toStringNoAllocState{maxBytes: maxBytes}
+	vm.toStringNoAllocInto(v, &b, &st)
+	return b.String()
+}
+
+func (vm *VM) toStringNoAllocInto(v value.Value, b *strings.Builder, st *toStringNoAllocState) {
+	if b.Len() >= st.maxBytes {
+		return
+	}
+	if v.IsString() {
+		writeBoundedString(b, vm.arena.ReadString(v.RefOffset()), st.maxBytes)
+		return
+	}
+	if v.IsUndefined() {
+		writeBoundedString(b, "undefined", st.maxBytes)
+		return
+	}
+	if v.IsNull() {
+		writeBoundedString(b, "null", st.maxBytes)
+		return
+	}
+	if v.IsBool() {
+		if v.AsBool() {
+			writeBoundedString(b, "true", st.maxBytes)
+		} else {
+			writeBoundedString(b, "false", st.maxBytes)
+		}
+		return
+	}
+	if v.IsInt32() {
+		writeBoundedString(b, strconv.FormatInt(int64(v.AsInt32()), 10), st.maxBytes)
+		return
+	}
+	if v.IsFloat() {
+		writeBoundedString(b, formatJSNumber(v.AsFloat64()), st.maxBytes)
+		return
+	}
+	if v.IsSymbol() {
+		writeBoundedString(b, vm.symbolToString(v.RefOffset()), st.maxBytes)
+		return
+	}
+	if v.IsBigInt() {
+		writeBoundedString(b, vm.bigIntToString(v, 10), st.maxBytes)
+		return
+	}
+	if !v.IsObject() {
+		return
+	}
+	off := v.RefOffset()
+	switch vm.arena.CellKindOf(off) {
+	case arena.KindArray:
+		if st.depth >= maxToStringNoAllocDepth {
+			return
+		}
+		if st.visited != nil {
+			if _, seen := st.visited[off]; seen {
+				return
+			}
+		} else {
+			st.visited = make(map[uint32]struct{}, 4)
+		}
+		st.visited[off] = struct{}{}
+		st.depth++
+		defer func() {
+			st.depth--
+			delete(st.visited, off)
+		}()
+		n := vm.arena.ArrayLen(off)
+		for i := uint32(0); i < n; i++ {
+			if b.Len() >= st.maxBytes {
+				break
+			}
+			if i > 0 {
+				b.WriteByte(',')
+				if b.Len() >= st.maxBytes {
+					break
+				}
+			}
+			el := vm.arena.ArrayGet(off, i)
+			if !el.IsUndefined() && !el.IsNull() && !el.IsHole() {
+				vm.toStringNoAllocInto(el, b, st)
+			}
+		}
+	case arena.KindClosure:
+		tmplOff, _, _ := vm.arena.ClosureHandles(off)
+		pid := int(vm.arena.CellFlagsOf(tmplOff))
+		if pid < len(vm.protos) && vm.protos[pid] != nil && vm.protos[pid].SourceText != "" {
+			writeBoundedString(b, vm.protos[pid].SourceText, st.maxBytes)
+			return
+		}
+		writeBoundedString(b, "function () { [native code] }", st.maxBytes)
+	case arena.KindProxy:
+		if st.depth >= maxToStringNoAllocDepth {
+			writeBoundedString(b, "[object Object]", st.maxBytes)
+			return
+		}
+		cur := off
+		for depth := 0; depth < maxToStringNoAllocDepth && vm.arena.CellKindOf(cur) == arena.KindProxy; depth++ {
+			targetOff, handlerOff := vm.arena.ProxyHandles(cur)
+			if targetOff == arena.NullOffset || handlerOff == arena.NullOffset {
+				writeBoundedString(b, "[object Object]", st.maxBytes)
+				return
+			}
+			cur = targetOff
+		}
+		if vm.arena.CellKindOf(cur) == arena.KindProxy {
+			writeBoundedString(b, "[object Object]", st.maxBytes)
+			return
+		}
+		st.depth++
+		vm.toStringNoAllocInto(value.ObjectRef(cur), b, st)
+		st.depth--
+	case arena.KindObject:
+		fl := vm.arena.CellFlagsOf(off)
+		if fl&objFlagNativeFn != 0 {
+			writeBoundedString(b, "function () { [native code] }", st.maxBytes)
+			return
+		}
+		if fl&objFlagError != 0 || vm.hasProtoInChain(off, vm.arena.GetRoot(arena.RootErrorProto)) {
+			vm.errorToStringNoAllocInto(off, b, st)
+			return
+		}
+		if fl&objFlagDate != 0 {
+			if s, err := vm.dateToISOString(off); err == nil {
+				writeBoundedString(b, s, st.maxBytes)
+				return
+			}
+			writeBoundedString(b, "Invalid Date", st.maxBytes)
+			return
+		}
+		if fl&objFlagRegExp != 0 {
+			if st.depth >= maxToStringNoAllocDepth {
+				writeBoundedString(b, "/(?:)/", st.maxBytes)
+				return
+			}
+			if st.visited != nil {
+				if _, seen := st.visited[off]; seen {
+					return
+				}
+			} else {
+				st.visited = make(map[uint32]struct{}, 4)
+			}
+			st.visited[off] = struct{}{}
+			st.depth++
+			defer func() {
+				st.depth--
+				delete(st.visited, off)
+			}()
+			src, _ := vm.objectGetName(off, slotRegexSource)
+			flg, _ := vm.objectGetName(off, slotRegexFlags)
+			var srcB, flgB strings.Builder
+			vm.toStringNoAllocInto(src, &srcB, st)
+			vm.toStringNoAllocInto(flg, &flgB, st)
+			writeBoundedString(b, "/"+escapeRegExpPattern(srcB.String())+"/"+canonicalRegExpFlags(flgB.String()), st.maxBytes)
+			return
+		}
+		writeBoundedString(b, "[object Object]", st.maxBytes)
+	}
 }
 
 func (vm *VM) hasProtoInChain(off, targetProto uint32) bool {
@@ -4278,22 +4507,52 @@ func (vm *VM) hasProtoInChain(off, targetProto uint32) bool {
 	return false
 }
 
-func (vm *VM) errorToStringNoAlloc(off uint32) string {
+func (vm *VM) errorToStringNoAllocInto(off uint32, b *strings.Builder, st *toStringNoAllocState) {
+	if b.Len() >= st.maxBytes || st.depth >= maxToStringNoAllocDepth {
+		return
+	}
+	if st.visited != nil {
+		if _, seen := st.visited[off]; seen {
+			return
+		}
+	} else {
+		st.visited = make(map[uint32]struct{}, 4)
+	}
+	st.visited[off] = struct{}{}
+	st.depth++
+	defer func() {
+		st.depth--
+		delete(st.visited, off)
+	}()
+	rem := st.maxBytes - b.Len()
+	if rem <= 0 {
+		return
+	}
 	name := "Error"
 	if nv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.name); ok && !nv.IsUndefined() {
-		name = vm.toStringNoAlloc(nv)
+		var nb strings.Builder
+		subSt := toStringNoAllocState{maxBytes: rem, depth: st.depth, visited: st.visited}
+		vm.toStringNoAllocInto(nv, &nb, &subSt)
+		name = nb.String()
 	}
 	msg := ""
 	if mv, _, ok := vm.lookupProtoChainEntry(off, vm.atoms.message); ok && !mv.IsUndefined() {
-		msg = vm.toStringNoAlloc(mv)
+		var mb strings.Builder
+		subSt := toStringNoAllocState{maxBytes: rem, depth: st.depth, visited: st.visited}
+		vm.toStringNoAllocInto(mv, &mb, &subSt)
+		msg = mb.String()
 	}
 	if name == "" {
-		return msg
+		writeBoundedString(b, msg, st.maxBytes)
+		return
 	}
 	if msg == "" {
-		return name
+		writeBoundedString(b, name, st.maxBytes)
+		return
 	}
-	return name + ": " + msg
+	writeBoundedString(b, name, st.maxBytes)
+	writeBoundedString(b, ": ", st.maxBytes)
+	writeBoundedString(b, msg, st.maxBytes)
 }
 
 func (vm *VM) toPrimitive(v value.Value, hint string) (value.Value, error) {
@@ -4879,7 +5138,16 @@ func (vm *VM) ordinaryHasInstance(c, o value.Value) (bool, error) {
 	}
 	if c.IsObject() && vm.arena.CellKindOf(c.RefOffset()) == arena.KindObject {
 		if target, hasBound := vm.arena.ObjectGet(c.RefOffset(), vm.atoms.slotBoundTarget); hasBound {
-			return vm.instanceofVal(o, target)
+			if err := vm.chargeFuel(1); err != nil {
+				return false, err
+			}
+			if vm.nestingDepth >= int(vm.cfg.MaxCallDepth) {
+				return false, vm.throwNewError("RangeError", "Maximum call stack size exceeded")
+			}
+			vm.nestingDepth++
+			res, err := vm.instanceofVal(o, target)
+			vm.nestingDepth--
+			return res, err
 		}
 	}
 	if !o.IsObject() {
@@ -6578,13 +6846,18 @@ func (vm *VM) deletePropertyAtom(obj value.Value, keyAtom uint32) (bool, error) 
 	}
 	off := obj.RefOffset()
 	if vm.arena.CellKindOf(off) == arena.KindProxy {
+		uK := vm.pinOff(&keyAtom)
 		ok, err := vm.proxyDeleteProperty(off, vm.keyAtomToValue(keyAtom))
 		if err != nil {
+			uK()
 			return false, err
 		}
 		if !ok {
-			return false, vm.throwNewError("TypeError", fmt.Sprintf("'deleteProperty' on proxy: trap returned falsish for property '%s'", vm.keyAtomLabel(keyAtom)))
+			label := vm.keyAtomLabel(keyAtom)
+			uK()
+			return false, vm.throwNewError("TypeError", fmt.Sprintf("'deleteProperty' on proxy: trap returned falsish for property '%s'", label))
 		}
+		uK()
 		return true, nil
 	}
 	if (vm.arena.CellFlagsOf(off) & objFlagFrozen) != 0 {
@@ -6597,13 +6870,18 @@ func (vm *VM) deletePropertyAtom(obj value.Value, keyAtom uint32) (bool, error) 
 	case arena.KindObject, arena.KindClosure:
 		if len(vm.modList) > 0 && vm.arena.CellKindOf(off) == arena.KindObject {
 			if mod, isDeferred := vm.findModuleNamespaceEx(off); mod != nil {
+				uK := vm.pinOff(&keyAtom)
 				ok, err := vm.moduleNsDeleteProperty(mod, isDeferred, keyAtom)
 				if err != nil {
+					uK()
 					return false, err
 				}
 				if !ok {
-					return false, vm.throwNewError("TypeError", fmt.Sprintf("Cannot delete property '%s' of module namespace", vm.keyAtomLabel(keyAtom)))
+					label := vm.keyAtomLabel(keyAtom)
+					uK()
+					return false, vm.throwNewError("TypeError", fmt.Sprintf("Cannot delete property '%s' of module namespace", label))
 				}
+				uK()
 				return true, nil
 			}
 		}
@@ -7022,6 +7300,23 @@ func (vm *VM) iterCloseBestEffort(iterVal value.Value) {
 	}
 }
 
+// iterClosePreservingErr closes iterVal on a non-fatal error path while pinning
+// any jsThrowSignal payload across .return() so moving GC cannot corrupt it.
+func (vm *VM) iterClosePreservingErr(iterVal value.Value, err error) error {
+	if err == nil || isFatalVMError(err) {
+		return err
+	}
+	var sig jsThrowSignal
+	if errors.As(err, &sig) {
+		uSig := vm.pinVal(&sig.val)
+		vm.iterCloseBestEffort(iterVal)
+		uSig()
+		return sig
+	}
+	vm.iterCloseBestEffort(iterVal)
+	return err
+}
+
 func (vm *VM) iterHelperReturn(itVal value.Value) (value.Value, error) {
 	if !itVal.IsObject() || vm.arena.CellKindOf(itVal.RefOffset()) != arena.KindObject || (vm.arena.CellFlagsOf(itVal.RefOffset())&objFlagIter) == 0 {
 		return value.Undefined(), vm.throwNewError("TypeError", "Iterator helper return called on incompatible receiver")
@@ -7148,40 +7443,52 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 	kindVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotIterKind)
 	target, _ := vm.arena.ObjectGet(off, vm.atoms.slotIterTarget)
 	idxVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotIterIndex)
-	idx := idxVal.AsInt32()
-	if idx == -2 {
+	var idx64 int64
+	if idxVal.IsInt32() {
+		idx64 = int64(idxVal.AsInt32())
+	} else if idxVal.IsNumber() {
+		idx64 = int64(idxVal.AsFloat64())
+	}
+	if idx64 == -2 {
 		return value.Undefined(), true, vm.throwNewError("TypeError", "Generator is already executing")
 	}
-	if idx < 0 {
+	if idx64 < 0 {
 		return value.Undefined(), true, nil
 	}
+	idx := int32(idx64)
 
 	if kindVal.AsInt32() == iterKindArray || kindVal.AsInt32() == iterKindKeysArray || kindVal.AsInt32() == iterKindMatchAll {
 		if !target.IsObject() || vm.arena.CellKindOf(target.RefOffset()) != arena.KindArray {
 			vm.markIterDone(off)
 			return value.Undefined(), true, nil
 		}
-		arrLen := int32(vm.arena.ArrayLen(target.RefOffset()))
+		arrLen := int64(vm.arena.ArrayLen(target.RefOffset()))
 		if kindVal.AsInt32() == iterKindKeysArray {
 			if extraVal, hasExtra := vm.objectGetName(off, slotIterExtra); hasExtra && extraVal.IsObject() {
 				uIt := vm.pinVal(&itVal)
 				uTarget := vm.pinVal(&target)
 				uExtra := vm.pinVal(&extraVal)
-				for idx < arrLen {
-					v := vm.arena.ArrayGet(target.RefOffset(), uint32(idx))
-					idx++
-					if vm.forInKeyExists(extraVal, v) {
-						if err := vm.objectSet(itVal.RefOffset(), vm.atoms.slotIterIndex, value.Int32(idx)); err != nil {
+				for idx64 < arrLen {
+					v := vm.arena.ArrayGet(target.RefOffset(), uint32(idx64))
+					idx64++
+					uV := vm.pinVal(&v)
+					exists := vm.forInKeyExists(extraVal, v)
+					if exists {
+						if err := vm.objectSet(itVal.RefOffset(), vm.atoms.slotIterIndex, value.NumberOrInt32(float64(idx64))); err != nil {
+							uV()
 							uExtra()
 							uTarget()
 							uIt()
 							return value.Undefined(), true, err
 						}
+						res := v
+						uV()
 						uExtra()
 						uTarget()
 						uIt()
-						return v, false, nil
+						return res, false, nil
 					}
+					uV()
 				}
 				uExtra()
 				uTarget()
@@ -7190,21 +7497,21 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 				return value.Undefined(), true, nil
 			}
 		}
-		if idx >= arrLen {
+		if idx64 >= arrLen {
 			vm.markIterDone(off)
 			return value.Undefined(), true, nil
 		}
-		if err := vm.objectSet(off, vm.atoms.slotIterIndex, value.Int32(idx+1)); err != nil {
+		if err := vm.objectSet(off, vm.atoms.slotIterIndex, value.NumberOrInt32(float64(idx64+1))); err != nil {
 			return value.Undefined(), true, err
 		}
 		// Updating an existing slot on iterObj cannot allocate in the arena.
 		if vm.arena.ArrayPropTable(target.RefOffset()) != arena.NullOffset {
-			v, err := vm.getElem(target, value.Int32(idx))
+			v, err := vm.getElem(target, value.NumberOrInt32(float64(idx64)))
 			return v, false, err
 		}
-		v := vm.arena.ArrayGet(target.RefOffset(), uint32(idx))
+		v := vm.arena.ArrayGet(target.RefOffset(), uint32(idx64))
 		if v.IsHole() {
-			v, err := vm.getElem(target, value.Int32(idx))
+			v, err := vm.getElem(target, value.NumberOrInt32(float64(idx64)))
 			return v, false, err
 		}
 		return v, false, nil
@@ -7218,52 +7525,62 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 	case iterKindArrayKeys:
 		uTarget := vm.pinVal(&target)
 		defer uTarget()
-		var arrLen int32
+		var arrLen int64
 		if target.IsObject() && vm.arena.CellKindOf(target.RefOffset()) == arena.KindArray {
-			arrLen = int32(vm.arena.ArrayLen(target.RefOffset()))
+			arrLen = int64(vm.arena.ArrayLen(target.RefOffset()))
 		} else {
 			lenVal, err := vm.getPropertyAtom(target, vm.atoms.length)
 			if err != nil {
 				return value.Undefined(), true, err
 			}
-			arrLen = vm.toInt32(lenVal)
+			arrLen, err = vm.toLengthVal(lenVal)
+			if err != nil {
+				return value.Undefined(), true, err
+			}
 		}
-		if arrLen < 0 || idx >= arrLen {
+		if arrLen <= 0 || idx64 >= arrLen {
 			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
-		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
+		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.NumberOrInt32(float64(idx64+1))); err != nil {
 			return value.Undefined(), true, err
 		}
-		return value.Int32(idx), false, nil
+		return value.NumberOrInt32(float64(idx64)), false, nil
 
 	case iterKindArrayEntries:
 		uTarget := vm.pinVal(&target)
 		defer uTarget()
 		isArr := target.IsObject() && vm.arena.CellKindOf(target.RefOffset()) == arena.KindArray
-		var arrLen int32
+		var arrLen int64
 		if isArr {
-			arrLen = int32(vm.arena.ArrayLen(target.RefOffset()))
+			arrLen = int64(vm.arena.ArrayLen(target.RefOffset()))
 		} else {
 			lenVal, err := vm.getPropertyAtom(target, vm.atoms.length)
 			if err != nil {
 				return value.Undefined(), true, err
 			}
-			arrLen = vm.toInt32(lenVal)
+			arrLen, err = vm.toLengthVal(lenVal)
+			if err != nil {
+				return value.Undefined(), true, err
+			}
 		}
-		if arrLen < 0 || idx >= arrLen {
+		if arrLen <= 0 || idx64 >= arrLen {
 			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
 		var el value.Value
-		if isArr {
-			el = vm.arena.ArrayGet(target.RefOffset(), uint32(idx))
+		if isArr && vm.arena.ArrayPropTable(target.RefOffset()) == arena.NullOffset {
+			el = vm.arena.ArrayGet(target.RefOffset(), uint32(idx64))
 			if el.IsHole() {
-				el = value.Undefined()
+				var err error
+				el, err = vm.getElem(target, value.NumberOrInt32(float64(idx64)))
+				if err != nil {
+					return value.Undefined(), true, err
+				}
 			}
 		} else {
 			var err error
-			el, err = vm.getElem(target, value.Int32(idx))
+			el, err = vm.getElem(target, value.NumberOrInt32(float64(idx64)))
 			if err != nil {
 				return value.Undefined(), true, err
 			}
@@ -7275,9 +7592,9 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			return value.Undefined(), true, err
 		}
 		uP := vm.pinOff(&pairOff)
-		_ = vm.arraySet(pairOff, 0, value.Int32(idx))
+		_ = vm.arraySet(pairOff, 0, value.NumberOrInt32(float64(idx64)))
 		_ = vm.arraySet(pairOff, 1, el)
-		err = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1))
+		err = vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.NumberOrInt32(float64(idx64+1)))
 		uP()
 		if err != nil {
 			return value.Undefined(), true, err
@@ -7291,18 +7608,21 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		if err != nil {
 			return value.Undefined(), true, err
 		}
-		arrLen := vm.toInt32(lenVal)
-		if arrLen < 0 || idx >= arrLen {
+		arrLen, err := vm.toLengthVal(lenVal)
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		if arrLen <= 0 || idx64 >= arrLen {
 			vm.markIterDone(itVal.RefOffset())
 			return value.Undefined(), true, nil
 		}
-		v, err := vm.getElem(target, value.Int32(idx))
+		v, err := vm.getElem(target, value.NumberOrInt32(float64(idx64)))
 		if err != nil {
 			return value.Undefined(), true, err
 		}
 		uV := vm.pinVal(&v)
 		defer uV()
-		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.Int32(idx+1)); err != nil {
+		if err := vm.objectSetName(itVal.RefOffset(), slotIterIndex, value.NumberOrInt32(float64(idx64+1))); err != nil {
 			return value.Undefined(), true, err
 		}
 		return v, false, nil
@@ -8165,6 +8485,8 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 	if obj.IsObject() {
 		seen := make(map[string]struct{})
 		cur := obj.RefOffset()
+		uCur := vm.pinOff(&cur)
+		defer uCur()
 		for steps := 0; cur != arena.NullOffset && steps < 64; steps++ {
 			switch vm.arena.CellKindOf(cur) {
 			case arena.KindObject, arena.KindClosure:
@@ -8230,7 +8552,6 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 				for i := range keys {
 					vm.pinnedVals = append(vm.pinnedVals, &keys[i])
 				}
-				uCur := vm.pinOff(&cur)
 				for i := range keys {
 					k := keys[i]
 					if !k.IsString() {
@@ -8245,7 +8566,6 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 					}
 					desc, err := vm.proxyGetOwnPropertyDescriptor(cur, k)
 					if err != nil {
-						uCur()
 						vm.pinnedVals = vm.pinnedVals[:savedPins]
 						return value.Undefined(), err
 					}
@@ -8256,7 +8576,6 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 					enumVal, err := vm.getProp(desc, "enumerable")
 					uDesc()
 					if err != nil {
-						uCur()
 						vm.pinnedVals = vm.pinnedVals[:savedPins]
 						return value.Undefined(), err
 					}
@@ -8265,13 +8584,11 @@ func (vm *VM) forInInit(obj value.Value) (value.Value, error) {
 					}
 					seen[ks] = struct{}{}
 					if _, err := vm.arrayPush(arrOff, keys[i]); err != nil {
-						uCur()
 						vm.pinnedVals = vm.pinnedVals[:savedPins]
 						return value.Undefined(), err
 					}
 				}
 				protoVal, err := vm.proxyGetPrototypeOf(cur)
-				uCur()
 				vm.pinnedVals = vm.pinnedVals[:savedPins]
 				if err != nil {
 					return value.Undefined(), err
@@ -8351,9 +8668,11 @@ func (vm *VM) forInKeyExists(obj, keyVal value.Value) bool {
 	defer uObj()
 	uKey := vm.pinVal(&keyVal)
 	defer uKey()
-	keyAtom := keyVal.RefOffset()
 	cur := obj.RefOffset()
+	uCur := vm.pinOff(&cur)
+	defer uCur()
 	for steps := 0; cur != arena.NullOffset && steps < 64; steps++ {
+		keyAtom := keyVal.RefOffset()
 		ck := vm.arena.CellKindOf(cur)
 		switch ck {
 		case arena.KindProxy:
@@ -8471,9 +8790,11 @@ func (vm *VM) spreadIntoObject(dstStackIdx int, src value.Value) error {
 				return err
 			}
 			dstOff := vm.stack[dstStackIdx].RefOffset()
-			if err := vm.objectSet(dstOff, keys[i].RefOffset(), val); err != nil {
-				vm.pinnedVals = vm.pinnedVals[:savedPins]
-				return err
+			if !vm.isInternalKeyAtom(keys[i].RefOffset()) {
+				if err := vm.objectSet(dstOff, keys[i].RefOffset(), val); err != nil {
+					vm.pinnedVals = vm.pinnedVals[:savedPins]
+					return err
+				}
 			}
 		}
 		vm.pinnedVals = vm.pinnedVals[:savedPins]

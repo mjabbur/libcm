@@ -836,7 +836,8 @@ func TestSnapshot_WithLibopsBind(t *testing.T) {
 		t.Fatalf("RunAsync baseline: %v", err)
 	}
 	for st == vm.StatusIdle {
-		for _, c := range vBase.PendingHostCalls() {
+		for vBase.HasPendingHostCalls() {
+			c := vBase.PendingHostCalls()[0]
 			res, _, rerr := defaultStepResolver(vBase, c)
 			if rerr != nil {
 				t.Fatalf("resolver: %v", rerr)

@@ -30,8 +30,10 @@ func (r *Runtime) bindPureHelpers(v *vm.VM, libObj value.Value) error {
 		{"compact", r.opCompact},
 		{"text", r.opText},
 	}
+	poLib := v.PushPinOff(libObj.RefOffset())
+	defer v.PopPinOff(poLib)
 	for _, m := range methods {
-		if err := setHostMethod(v, libObj, m.name, m.fn); err != nil {
+		if err := setHostMethod(v, value.ObjectRef(v.GetPinOff(poLib)), m.name, m.fn); err != nil {
 			return err
 		}
 	}

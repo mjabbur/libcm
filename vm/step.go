@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 
 	"github.com/mjabbur/libcm"
@@ -264,6 +265,12 @@ func (vm *VM) RejectHostCallTypedError(callID uint32, errName, msg string) error
 // Start compiles src under opts and prepares the initial execution frame.
 // Call Step() to advance execution until StatusDone, StatusIdle, StatusOutOfFuel, or StatusOutOfMemory.
 func (vm *VM) Start(src string, opts compiler.CompileOptions) error {
+	if opts.MaxSourceBytes == 0 {
+		opts.MaxSourceBytes = vm.cfg.EffectiveMaxSourceBytes()
+	}
+	if opts.MaxSourceBytes > 0 && len(src) > opts.MaxSourceBytes {
+		return fmt.Errorf("%w: source size %d exceeds maximum %d bytes", libcm.ErrSyntax, len(src), opts.MaxSourceBytes)
+	}
 	cacheKey := unitCacheKey{mode: opts.Mode, filename: opts.Filename, src: src}
 	cu, ok := vm.unitCache[cacheKey]
 	if !ok {
@@ -593,17 +600,29 @@ func (vm *VM) Call(fn, thisVal value.Value, args ...value.Value) (value.Value, e
 	return val, nil
 }
 
-func (vm *VM) canReclaimAsyncTables() bool {
+func (vm *VM) canReclaimSuspendedFrames() bool {
 	if len(vm.pendingHostCalls) != 0 || vm.hasPendingMicrotasks() {
 		return false
 	}
-	for _, pr := range vm.promises {
-		if pr != nil && pr.state == promisePending {
+	for _, sf := range vm.suspended {
+		if sf != nil && sf.State != SuspendCompleted {
 			return false
 		}
 	}
-	for _, sf := range vm.suspended {
-		if sf != nil && sf.State != SuspendCompleted {
+	return true
+}
+
+func (vm *VM) canReclaimAsyncTables() bool {
+	if !vm.canReclaimSuspendedFrames() {
+		return false
+	}
+	for _, m := range vm.modules {
+		if m != nil && m.topLevelPromiseID >= 0 {
+			return false
+		}
+	}
+	for _, pr := range vm.promises {
+		if pr != nil && (pr.state == promisePending || pr.objOff != arena.NullOffset) {
 			return false
 		}
 	}
@@ -629,13 +648,17 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	// Reclaim completed promise and suspended-frame metadata when no pending
 	// async operations or active generators remain, preventing unbounded growth
 	// across repeated warm Eval() calls on a reused VM.
-	if (len(vm.promises) > 0 || len(vm.suspended) > 0) && vm.canReclaimAsyncTables() {
-		clear(vm.promises)
-		vm.promises = vm.promises[:0]
-		clear(vm.promiseSlab[:vm.promiseSlabPos])
-		vm.promiseSlabPos = 0
+	if len(vm.suspended) > 0 && vm.canReclaimSuspendedFrames() {
 		clear(vm.suspended)
 		vm.suspended = vm.suspended[:0]
+	}
+	if len(vm.promises) > 0 && vm.canReclaimAsyncTables() {
+		clear(vm.promises)
+		vm.promises = vm.promises[:0]
+		vm.freePromiseIDs = vm.freePromiseIDs[:0]
+		vm.livePromises = 0
+		clear(vm.promiseSlab[:vm.promiseSlabPos])
+		vm.promiseSlabPos = 0
 	}
 
 	if unit == nil || unit.Main == nil {
@@ -657,6 +680,8 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	}
 	tmplOff := vm.getTemplateOff(protoID)
 	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+	uConsts := vm.pinOff(&constsOff)
+	defer uConsts()
 	protoBaseID := uint32(protoID) - unit.Main.ProtoID
 	if unit.Filename != "" && unit.Main.ModuleID != unit.Filename {
 		vm.setProtoBaseModuleID(protoBaseID, unit.Filename)
@@ -915,6 +940,8 @@ func (vm *VM) FormatDiagnostic(v value.Value) string {
 	if !v.IsObject() {
 		return vm.toStringNoAlloc(v)
 	}
+	uV := vm.pinVal(&v)
+	defer uV()
 	if s, err := vm.toStringVal(v); err == nil && s != "" && s != "[object Object]" {
 		return s
 	}
@@ -1004,30 +1031,28 @@ func (vm *VM) IsArray(v value.Value) bool {
 	return v.IsObject() && vm.arena.CellKindOf(v.RefOffset()) == arena.KindArray
 }
 
-func (vm *VM) objectKeysInternal(v value.Value, enumerableOnly bool, limit int, hasLimit bool) ([]string, bool) {
-	if !v.IsObject() {
-		return nil, false
-	}
-	off := v.RefOffset()
-	ck := vm.arena.CellKindOf(off)
-	if ck == arena.KindArray {
-		n := vm.arena.ArrayLen(off)
-		extra := uint64(0)
+func (vm *VM) objectArrayKeysInternal(off uint32, enumerableOnly bool, limit int, hasLimit bool) ([]string, bool) {
+	denseLen := vm.arena.ArrayDenseLen(off)
+	if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+		initCap := int(denseLen)
 		if !enumerableOnly {
-			extra = 1
+			initCap++
 		}
-		totalCap := uint64(n) + extra
-		initCap := int(totalCap)
-		if hasLimit && totalCap > uint64(limit)+1 {
+		if hasLimit && initCap > limit+1 {
 			initCap = limit + 1
 		}
+		if initCap > 1024 {
+			initCap = 1024
+		}
 		out := make([]string, 0, initCap)
-		for i := uint32(0); i < n; i++ {
-			if !vm.arena.ArrayGet(off, i).IsHole() {
-				out = append(out, strconv.FormatUint(uint64(i), 10))
-				if hasLimit && len(out) > limit {
-					return out, true
-				}
+		for i := uint32(0); i < denseLen; i++ {
+			if _, has := vm.arena.ArrayHasDenseElem(off, i); !has {
+				continue
+			}
+			_ = vm.chargeFuel(1)
+			out = append(out, strconv.FormatUint(uint64(i), 10))
+			if hasLimit && len(out) > limit {
+				return out, true
 			}
 		}
 		if !enumerableOnly {
@@ -1037,6 +1062,83 @@ func (vm *VM) objectKeysInternal(v value.Value, enumerableOnly bool, limit int, 
 			}
 		}
 		return out, false
+	}
+
+	var propKeys []uint32
+	if enumerableOnly {
+		propKeys = vm.arena.ObjectKeysEnumerable(off)
+	} else {
+		propKeys = vm.arena.ObjectKeys(off)
+	}
+	idxCap := min(int(denseLen)+len(propKeys), 1024)
+	idxSet := make(map[uint32]struct{}, idxCap)
+	indices := make([]uint32, 0, idxCap)
+	for i := uint32(0); i < denseLen; i++ {
+		if _, has := vm.arena.ArrayHasDenseElem(off, i); !has {
+			continue
+		}
+		_ = vm.chargeFuel(1)
+		idxSet[i] = struct{}{}
+		indices = append(indices, i)
+	}
+	var nonIdx []string
+	for _, k := range propKeys {
+		ks := vm.arena.ReadString(k)
+		if isInternalKey(ks) {
+			continue
+		}
+		_ = vm.chargeFuel(1)
+		idx, ok := parseArrayIndex(ks)
+		if !ok {
+			nonIdx = append(nonIdx, ks)
+			continue
+		}
+		if _, seen := idxSet[idx]; !seen {
+			idxSet[idx] = struct{}{}
+			indices = append(indices, idx)
+		}
+	}
+	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
+	initCap := len(indices) + len(nonIdx)
+	if !enumerableOnly {
+		initCap++
+	}
+	if hasLimit && initCap > limit+1 {
+		initCap = limit + 1
+	}
+	if initCap > 1024 {
+		initCap = 1024
+	}
+	out := make([]string, 0, initCap)
+	for _, idx := range indices {
+		out = append(out, strconv.FormatUint(uint64(idx), 10))
+		if hasLimit && len(out) > limit {
+			return out, true
+		}
+	}
+	if !enumerableOnly {
+		out = append(out, "length")
+		if hasLimit && len(out) > limit {
+			return out, true
+		}
+	}
+	for _, ks := range nonIdx {
+		out = append(out, ks)
+		if hasLimit && len(out) > limit {
+			return out, true
+		}
+	}
+	return out, false
+}
+
+func (vm *VM) objectKeysInternal(v value.Value, enumerableOnly bool, limit int, hasLimit bool) ([]string, bool) {
+	if !v.IsObject() {
+		return nil, false
+	}
+	off := v.RefOffset()
+	ck := vm.arena.CellKindOf(off)
+	if ck == arena.KindArray {
+		return vm.objectArrayKeysInternal(off, enumerableOnly, limit, hasLimit)
 	}
 	if ck != arena.KindObject && ck != arena.KindClosure {
 		return nil, false

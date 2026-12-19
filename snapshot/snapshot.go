@@ -36,8 +36,14 @@ type EncodedSnapshot struct {
 // RestoreOptions configures fresh VM creation and host binding during Restore.
 type RestoreOptions struct {
 	// Config is the VM resource budget configuration. If zero-valued, libcm.DefaultConfig()
-	// is used with MemoryLimitBytes matched to the snapshot's arena limit.
+	// is used as the host ceiling so untrusted snapshots cannot raise MemoryLimitBytes or
+	// FuelLimit above host defaults.
 	Config libcm.Config
+	// MinFuelUsed optionally enforces a host-tracked cumulative fuel floor across
+	// snapshot/restore cycles. When non-zero, the restored VM's FuelUsed is never
+	// lower than MinFuelUsed (preventing attacker-controlled fuel resets), and
+	// Restore fails with ErrSnapshotCorrupt if MinFuelUsed exceeds the resolved FuelLimit.
+	MinFuelUsed uint64
 	// VMOptions are forwarded to vm.New (e.g., vm.WithNowFn).
 	VMOptions []vm.Option
 	// CompileOpts optionally overrides the compiler options used to recompile scriptSource.
@@ -698,23 +704,26 @@ func Restore(data []byte, scriptSource string, opts RestoreOptions) (*vm.VM, err
 	def := libcm.DefaultConfig()
 	cfg := opts.Config
 	if cfg.MemoryLimitBytes == 0 {
-		if enc.State.Arena.Limit >= arena.MinMemoryLimit {
+		cfg.MemoryLimitBytes = def.MemoryLimitBytes
+		if enc.State.Arena.Limit >= arena.MinMemoryLimit && enc.State.Arena.Limit < def.MemoryLimitBytes {
 			cfg.MemoryLimitBytes = enc.State.Arena.Limit
-		} else {
-			cfg.MemoryLimitBytes = def.MemoryLimitBytes
 		}
-	} else if (cfg.MemoryLimitBytes&^7) < arena.MinMemoryLimit &&
-		enc.State.Arena.Top >= 64 && enc.State.Arena.Top <= enc.State.Arena.Limit &&
-		cfg.MemoryLimitBytes < enc.State.Arena.Top {
+	}
+	alignedMem := cfg.MemoryLimitBytes &^ 7
+	if enc.State.Arena.Top >= 64 && enc.State.Arena.Top <= enc.State.Arena.Limit &&
+		(alignedMem < arena.MinMemoryLimit || alignedMem < enc.State.Arena.Top) {
 		return nil, fmt.Errorf("%w: configured memory limit %d < snapshot arena top %d",
 			libcm.ErrOutOfMemory, cfg.MemoryLimitBytes, enc.State.Arena.Top)
 	}
 	if cfg.FuelLimit == 0 {
-		if enc.State.FuelLimit > 0 {
+		cfg.FuelLimit = def.FuelLimit
+		if enc.State.FuelLimit > 0 && enc.State.FuelLimit < def.FuelLimit {
 			cfg.FuelLimit = enc.State.FuelLimit
-		} else {
-			cfg.FuelLimit = def.FuelLimit
 		}
+	}
+	if opts.MinFuelUsed > cfg.FuelLimit {
+		return nil, fmt.Errorf("%w: host minFuelUsed %d exceeds fuel limit %d",
+			libcm.ErrSnapshotCorrupt, opts.MinFuelUsed, cfg.FuelLimit)
 	}
 	if cfg.MaxCallDepth == 0 {
 		cfg.MaxCallDepth = def.MaxCallDepth
@@ -748,6 +757,12 @@ func Restore(data []byte, scriptSource string, opts RestoreOptions) (*vm.VM, err
 	}
 	if err := v.RestoreIdleState(enc.State, scriptSource, opts.CompileOpts); err != nil {
 		return nil, err
+	}
+	if opts.MinFuelUsed > 0 && v.FuelUsed() < opts.MinFuelUsed {
+		if err := v.ChargeFuel(opts.MinFuelUsed - v.FuelUsed()); err != nil {
+			return nil, fmt.Errorf("%w: failed to apply host minFuelUsed %d: %v",
+				libcm.ErrSnapshotCorrupt, opts.MinFuelUsed, err)
+		}
 	}
 	return v, nil
 }

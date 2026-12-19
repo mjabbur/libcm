@@ -51,7 +51,7 @@ func RestoreSnapshotWithStarts(s Snapshot, startsBuf []uint64) (*Arena, []uint64
 	if s.Top < rootsCellSize || s.Top > s.Limit || (s.Top&7) != 0 {
 		return nil, nil, fmt.Errorf("%w: invalid arena top %d (limit %d)", libcm.ErrSnapshotCorrupt, s.Top, s.Limit)
 	}
-	if uint32(len(s.LiveBytes)) != s.Top {
+	if uint64(len(s.LiveBytes)) != uint64(s.Top) {
 		return nil, nil, fmt.Errorf("%w: arena live byte length %d != top %d", libcm.ErrSnapshotCorrupt, len(s.LiveBytes), s.Top)
 	}
 	if s.BaseEnd < rootsCellSize || s.BaseEnd > s.Top || (s.BaseEnd&7) != 0 {
@@ -62,7 +62,7 @@ func RestoreSnapshotWithStarts(s Snapshot, startsBuf []uint64) (*Arena, []uint64
 	// enforcing per-kind minimum sizes, internal bounds, cell-start boundaries, and references.
 	const stackStartWords = 512 // covers up to 256 KiB arena on the stack
 	var stackStarts [stackStartWords]uint64
-	numWords := int((s.Top + 511) >> 9)
+	numWords := int((uint64(s.Top) + 511) >> 9)
 	var starts []uint64
 	if cap(startsBuf) >= numWords {
 		starts = startsBuf[:numWords]
@@ -87,8 +87,12 @@ func RestoreSnapshotWithStarts(s Snapshot, startsBuf []uint64) (*Arena, []uint64
 		bufLen = initialBufSize
 	}
 	if s.Limit-s.Top >= restoreHeadroom {
-		if wanted := (s.Top + restoreHeadroom + 4095) &^ 4095; wanted > bufLen {
-			bufLen = wanted
+		wanted64 := (uint64(s.Top) + uint64(restoreHeadroom) + 4095) &^ 4095
+		if wanted64 > uint64(s.Limit) {
+			wanted64 = uint64(s.Limit)
+		}
+		if uint32(wanted64) > bufLen {
+			bufLen = uint32(wanted64)
 		}
 	} else {
 		bufLen = s.Limit
@@ -145,6 +149,9 @@ func validateLiveCells(live []byte, top uint32, starts []uint64) error {
 		return fmt.Errorf("%w: invalid roots cell header (kind=%d size=%d)", libcm.ErrSnapshotCorrupt, rootKind, rootSize)
 	}
 
+	symCounter := binary.LittleEndian.Uint32(live[rootsSymbolCounterOff : rootsSymbolCounterOff+4])
+	var seenSymIDs map[uint32]struct{}
+
 	var off uint32
 	for off < top {
 		if top-off < CellHeaderSize {
@@ -164,6 +171,19 @@ func validateLiveCells(live []byte, top uint32, starts []uint64) error {
 		}
 		if err := validateCellBounds(live, off, kind, size); err != nil {
 			return err
+		}
+		if kind == KindSymbol {
+			symID := binary.LittleEndian.Uint32(live[off+symIDOff : off+symIDOff+4])
+			if symID == 0 || symID > symCounter {
+				return fmt.Errorf("%w: KindSymbol at %d has invalid symID %d (counter=%d)", libcm.ErrSnapshotCorrupt, off, symID, symCounter)
+			}
+			if seenSymIDs == nil {
+				seenSymIDs = make(map[uint32]struct{}, 16)
+			}
+			if _, dup := seenSymIDs[symID]; dup {
+				return fmt.Errorf("%w: duplicate KindSymbol symID %d at offset %d", libcm.ErrSnapshotCorrupt, symID, off)
+			}
+			seenSymIDs[symID] = struct{}{}
 		}
 		setCellStart(starts, off)
 		off += size
@@ -210,7 +230,7 @@ func validateCellBounds(live []byte, off uint32, kind CellKind, size uint32) err
 		}
 		vaLen := binary.LittleEndian.Uint32(live[off+vaLenOff : off+vaLenOff+4])
 		vaCap := binary.LittleEndian.Uint32(live[off+vaCapOff : off+vaCapOff+4])
-		if vaLen > vaCap || uint64(vaBaseSize)+uint64(vaCap)*8 > uint64(size) {
+		if vaLen > vaCap || vaCap > maxValueArrayCap || uint64(vaBaseSize)+uint64(vaCap)*8 > uint64(size) {
 			return fmt.Errorf("%w: KindValueArray at %d len=%d cap=%d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, vaLen, vaCap, size)
 		}
 	case KindByteArray:
@@ -265,6 +285,15 @@ func validateCellBounds(live []byte, off uint32, kind CellKind, size uint32) err
 	case KindSymbol:
 		if size < symCellSize {
 			return fmt.Errorf("%w: KindSymbol at %d size %d < %d", libcm.ErrSnapshotCorrupt, off, size, symCellSize)
+		}
+		const validSymFlags uint16 = SymFlagHasDesc | SymFlagRegistered | SymFlagPrivate
+		flags := binary.LittleEndian.Uint16(live[off+2 : off+4])
+		if (flags&^validSymFlags) != 0 || ((flags&SymFlagPrivate) != 0 && (flags&SymFlagRegistered) != 0) {
+			return fmt.Errorf("%w: KindSymbol at %d has invalid flags 0x%x", libcm.ErrSnapshotCorrupt, off, flags)
+		}
+		desc := binary.LittleEndian.Uint32(live[off+symDescOff : off+symDescOff+4])
+		if ((flags & SymFlagHasDesc) != 0) != (desc != NullOffset) {
+			return fmt.Errorf("%w: KindSymbol at %d flags 0x%x inconsistent with desc %d", libcm.ErrSnapshotCorrupt, off, flags, desc)
 		}
 	case KindAccessor:
 		if size < accCellSize {
@@ -396,22 +425,85 @@ func isWeakKeyValValid(live []byte, starts []uint64, top uint32, raw uint64, all
 	return true
 }
 
+func expectedRootSlotKind(slot RootSlot) CellKind {
+	switch slot {
+	case RootAtomTable, RootMicrotaskQueue, RootPendingHostCalls:
+		return KindValueArray
+	case RootGlobalObject, RootObjectProto, RootFunctionProto, RootStringProto, RootErrorProto, RootPromiseProto:
+		return KindObject
+	case RootArrayProto:
+		return KindArray
+	default:
+		// RootUser0 and RootUser1 are caller-defined at the arena layer and strictly
+		// validated for expected CellKind and lengths at the VM layer.
+		return KindInvalid
+	}
+}
+
+func isObjLikeCellRefValid(live []byte, starts []uint64, top, ref uint32) bool {
+	if ref == NullOffset {
+		return true
+	}
+	if !isCellRefValid(live, starts, top, ref, KindInvalid) {
+		return false
+	}
+	k := CellKind(live[ref])
+	return k == KindObject || k == KindArray || k == KindClosure || k == KindProxy
+}
+
 func validateCellRefs(live []byte, starts []uint64, top, off uint32, kind CellKind) error {
 	switch kind {
 	case KindRoots:
 		for i := uint32(0); i < numRootSlots; i++ {
 			slotOff := binary.LittleEndian.Uint32(live[rootsSlotsOff+i*4 : rootsSlotsOff+i*4+4])
-			if !isCellRefValid(live, starts, top, slotOff, KindInvalid) {
-				return fmt.Errorf("%w: invalid root slot[%d] offset %d", libcm.ErrSnapshotCorrupt, i, slotOff)
+			expectedKind := expectedRootSlotKind(RootSlot(i))
+			if !isCellRefValid(live, starts, top, slotOff, expectedKind) {
+				return fmt.Errorf("%w: invalid root slot[%d] offset %d (expected kind %d)", libcm.ErrSnapshotCorrupt, i, slotOff, expectedKind)
+			}
+			if RootSlot(i) == RootAtomTable {
+				atomCount := binary.LittleEndian.Uint32(live[rootsAtomCountOff : rootsAtomCountOff+4])
+				if slotOff == NullOffset {
+					if atomCount != 0 {
+						return fmt.Errorf("%w: non-zero atomCount %d with null RootAtomTable", libcm.ErrSnapshotCorrupt, atomCount)
+					}
+					continue
+				}
+				vaLen := binary.LittleEndian.Uint32(live[slotOff+vaLenOff : slotOff+vaLenOff+4])
+				vaCap := binary.LittleEndian.Uint32(live[slotOff+vaCapOff : slotOff+vaCapOff+4])
+				if vaLen == 0 || vaLen != vaCap || (vaLen&(vaLen-1)) != 0 {
+					return fmt.Errorf("%w: invalid RootAtomTable len=%d cap=%d", libcm.ErrSnapshotCorrupt, vaLen, vaCap)
+				}
+				base := slotOff + vaDataOff
+				var strCount uint32
+				for j := uint32(0); j < vaLen; j++ {
+					raw := binary.LittleEndian.Uint64(live[base+j*8 : base+j*8+8])
+					if raw == 0 {
+						continue
+					}
+					if !value.Value(raw).IsString() {
+						return fmt.Errorf("%w: non-string entry in RootAtomTable[%d]", libcm.ErrSnapshotCorrupt, j)
+					}
+					strCount++
+				}
+				if atomCount != strCount {
+					return fmt.Errorf("%w: RootAtomTable atomCount %d != entries %d", libcm.ErrSnapshotCorrupt, atomCount, strCount)
+				}
 			}
 		}
 	case KindValueArray:
 		n := binary.LittleEndian.Uint32(live[off+vaLenOff : off+vaLenOff+4])
+		capVal := binary.LittleEndian.Uint32(live[off+vaCapOff : off+vaCapOff+4])
 		base := off + vaDataOff
 		for i := uint32(0); i < n; i++ {
 			raw := binary.LittleEndian.Uint64(live[base+i*8 : base+i*8+8])
 			if value.Value(raw).Tag() >= value.TagString && !isValRefValid(live, starts, top, raw) {
 				return fmt.Errorf("%w: invalid ref in KindValueArray at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			}
+		}
+		for i := n; i < capVal; i++ {
+			raw := binary.LittleEndian.Uint64(live[base+i*8 : base+i*8+8])
+			if raw != 0 {
+				return fmt.Errorf("%w: non-zero tail slot in KindValueArray at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
 			}
 		}
 	case KindPropTable:
@@ -437,15 +529,22 @@ func validateCellRefs(live []byte, starts []uint64, top, off uint32, kind CellKi
 	case KindObject:
 		proto := binary.LittleEndian.Uint32(live[off+objProtoOff : off+objProtoOff+4])
 		pt := binary.LittleEndian.Uint32(live[off+objPropTableOff : off+objPropTableOff+4])
-		if !isCellRefValid(live, starts, top, proto, KindInvalid) || !isCellRefValid(live, starts, top, pt, KindPropTable) {
+		if !isObjLikeCellRefValid(live, starts, top, proto) || !isCellRefValid(live, starts, top, pt, KindPropTable) {
 			return fmt.Errorf("%w: invalid ref in KindObject at %d", libcm.ErrSnapshotCorrupt, off)
 		}
 	case KindArray:
 		proto := binary.LittleEndian.Uint32(live[off+arrProtoOff : off+arrProtoOff+4])
 		elems := binary.LittleEndian.Uint32(live[off+arrElemsOff : off+arrElemsOff+4])
 		pt := binary.LittleEndian.Uint32(live[off+arrPropTableOff : off+arrPropTableOff+4])
-		if !isCellRefValid(live, starts, top, proto, KindInvalid) || !isCellRefValid(live, starts, top, elems, KindValueArray) || !isCellRefValid(live, starts, top, pt, KindPropTable) {
+		if !isObjLikeCellRefValid(live, starts, top, proto) || !isCellRefValid(live, starts, top, elems, KindValueArray) || !isCellRefValid(live, starts, top, pt, KindPropTable) {
 			return fmt.Errorf("%w: invalid ref in KindArray at %d", libcm.ErrSnapshotCorrupt, off)
+		}
+		if elems != NullOffset {
+			arrLen := binary.LittleEndian.Uint32(live[off+arrLenOff : off+arrLenOff+4])
+			vaLen := binary.LittleEndian.Uint32(live[elems+vaLenOff : elems+vaLenOff+4])
+			if vaLen > arrLen {
+				return fmt.Errorf("%w: KindArray at %d backing len %d > array len %d", libcm.ErrSnapshotCorrupt, off, vaLen, arrLen)
+			}
 		}
 	case KindBoxCell:
 		raw := binary.LittleEndian.Uint64(live[off+boxValOff : off+boxValOff+8])
@@ -471,7 +570,7 @@ func validateCellRefs(live []byte, starts []uint64, top, off uint32, kind CellKi
 		if tmpl == NullOffset ||
 			!isCellRefValid(live, starts, top, tmpl, KindFuncTemplate) ||
 			!isCellRefValid(live, starts, top, upvals, KindValueArray) ||
-			!isCellRefValid(live, starts, top, proto, KindInvalid) ||
+			!isObjLikeCellRefValid(live, starts, top, proto) ||
 			!isCellRefValid(live, starts, top, pt, KindPropTable) {
 			return fmt.Errorf("%w: invalid ref in KindClosure at %d", libcm.ErrSnapshotCorrupt, off)
 		}

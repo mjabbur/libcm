@@ -126,7 +126,7 @@ func (vm *VM) initStdlib() error {
 		slotNativeID, slotMapEntries, slotSetEntries, slotRegexSource, slotRegexFlags,
 		slotDateMs, slotIterKind, slotIterTarget, slotIterIndex, slotIterExtra,
 		slotFuncName, slotFuncLength, slotBoundTarget, slotBoundThis, slotBoundArgs,
-		slotPromiseID, slotAlreadyResolved, slotGenID,
+		slotPromiseID, slotPromiseObj, slotAlreadyResolved, slotGenID,
 		slotAsyncGenQueue, slotBufData, slotViewBuf, slotViewOff, slotViewLen, slotViewKind,
 		slotURLHref, slotURLParams, slotURLParamsOwner,
 		slotWeakData, slotRevokeProxy, slotNonExtensible, slotErrorStack,
@@ -615,6 +615,12 @@ func (vm *VM) initFunctionProto() error {
 			if vm.arena.CellKindOf(argArray.RefOffset()) == arena.KindArray {
 				arrOff := argArray.RefOffset()
 				n := vm.arena.ArrayLen(arrOff)
+				if n > maxApplyArgs {
+					return value.Undefined(), vm.throwNewError("RangeError", "Too many arguments passed to Function.prototype.apply")
+				}
+				if err := vm.chargeFuel(1 + uint64(n)/64); err != nil {
+					return value.Undefined(), err
+				}
 				callArgs = make([]value.Value, n)
 				for i := uint32(0); i < n; i++ {
 					v := vm.arena.ArrayGet(arrOff, i)
@@ -634,10 +640,13 @@ func (vm *VM) initFunctionProto() error {
 				}
 				var n uint32
 				if !math.IsNaN(lf) && lf > 0 {
-					if math.IsInf(lf, 1) || lf > 65536 {
+					if math.IsInf(lf, 1) || lf > maxApplyArgs {
 						return value.Undefined(), vm.throwNewError("RangeError", "Too many arguments passed to Function.prototype.apply")
 					}
 					n = uint32(math.Trunc(lf))
+				}
+				if err := vm.chargeFuel(1 + uint64(n)/64); err != nil {
+					return value.Undefined(), err
 				}
 				callArgs = make([]value.Value, n)
 				for i := uint32(0); i < n; i++ {

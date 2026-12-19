@@ -8,6 +8,7 @@ import (
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/compiler"
+	"github.com/mjabbur/libcm/value"
 	"github.com/mjabbur/libcm/vm"
 )
 
@@ -405,8 +406,10 @@ func TestWave1DOrdinaryToPrimitiveAndDiagnostics(t *testing.T) {
 		"d": "null-proto-msg",
 		"e": "PlainErr: plain-msg",
 	}
+	poRes := v.PushPinOff(res.RefOffset())
+	defer v.PopPinOff(poRes)
 	for k, want := range wantDiag {
-		val, ok := v.ObjectGet(res, k)
+		val, ok := v.ObjectGet(value.ObjectRef(v.GetPinOff(poRes)), k)
 		if !ok {
 			t.Fatalf("missing key %s", k)
 		}

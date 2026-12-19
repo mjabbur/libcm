@@ -210,8 +210,9 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 	}
 
 	unit, err := compiler.Compile(source, compiler.CompileOptions{
-		Mode:     compiler.ModeModule,
-		Filename: resolvedID,
+		Mode:           compiler.ModeModule,
+		Filename:       resolvedID,
+		MaxSourceBytes: vm.cfg.EffectiveMaxSourceBytes(),
 	})
 	if err != nil {
 		return nil, err
