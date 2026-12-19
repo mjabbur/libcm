@@ -52,6 +52,9 @@ type SuspendedFrame struct {
 	// the mode of the outer request currently being forwarded to it.
 	DelegatedAsyncIter value.Value
 	DelegateReqMode    genResumeMode
+
+	inlineLocals [8]value.Value
+	inlineStack  [4]value.Value
 }
 
 // clearState normalizes a completed SuspendedFrame into a reference-free tombstone,
@@ -69,6 +72,8 @@ func (sf *SuspendedFrame) clearState() {
 	sf.DelegatedIter = value.Undefined()
 	sf.DelegatedAsyncIter = value.Undefined()
 	sf.DelegateReqMode = genResumeNext
+	clear(sf.inlineLocals[:])
+	clear(sf.inlineStack[:])
 }
 
 // genYieldSignal is an internal sentinel returned by runLoop when OpYield or OpYieldStar suspends.
@@ -110,8 +115,16 @@ func (vm *VM) captureFrame(frameIdx int, sf *SuspendedFrame) {
 	sf.ConstsOff = f.constsOff
 	sf.ThisVal = f.thisVal
 	if f.baseLP >= 0 {
-		if len(f.locals) > 0 {
-			sf.Locals = append([]value.Value(nil), f.locals...)
+		n := len(f.locals)
+		if n > 0 {
+			if n <= len(sf.inlineLocals) {
+				sf.Locals = sf.inlineLocals[:n]
+			} else if cap(sf.Locals) >= n {
+				sf.Locals = sf.Locals[:n]
+			} else {
+				sf.Locals = make([]value.Value, n)
+			}
+			copy(sf.Locals, f.locals)
 		} else {
 			sf.Locals = nil
 		}
@@ -123,8 +136,16 @@ func (vm *VM) captureFrame(frameIdx int, sf *SuspendedFrame) {
 	// Copy frame-local operand stack slice.
 	stackLen := len(vm.stack) - f.baseSP
 	if stackLen > 0 {
-		sf.OperandStack = make([]value.Value, stackLen)
+		if stackLen <= len(sf.inlineStack) {
+			sf.OperandStack = sf.inlineStack[:stackLen]
+		} else if cap(sf.OperandStack) >= stackLen {
+			sf.OperandStack = sf.OperandStack[:stackLen]
+		} else {
+			sf.OperandStack = make([]value.Value, stackLen)
+		}
 		copy(sf.OperandStack, vm.stack[f.baseSP:])
+	} else if len(sf.OperandStack) > 0 {
+		sf.OperandStack = sf.OperandStack[:0]
 	} else {
 		sf.OperandStack = nil
 	}
@@ -223,7 +244,8 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 	})
 	if len(sf.OperandStack) > 0 {
 		vm.stack = append(vm.stack, sf.OperandStack...)
-		sf.OperandStack = nil
+		clear(sf.OperandStack)
+		sf.OperandStack = sf.OperandStack[:0]
 	}
 	if len(sf.TryStack) > 0 {
 		for _, h := range sf.TryStack {
@@ -257,24 +279,28 @@ func (vm *VM) startAsyncFrame(
 	thisVal value.Value,
 	args []value.Value,
 ) (int32, error) {
-	uCl := vm.pinOff(&closureOff)
-	defer uCl()
-	uCo := vm.pinOff(&constsOff)
-	defer uCo()
-	uTh := vm.pinVal(&thisVal)
-	defer uTh()
-	savedVals := len(vm.pinnedVals)
-	for i := range args {
-		vm.pinnedVals = append(vm.pinnedVals, &args[i])
+	po := len(vm.pinOffs)
+	pv := len(vm.pinVals)
+	vm.pinOffs = append(vm.pinOffs, closureOff, constsOff)
+	vm.pinVals = append(vm.pinVals, thisVal)
+	if len(args) > 0 {
+		vm.pinVals = append(vm.pinVals, args...)
 	}
-	defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
+	defer vm.popPins(pv, po)
 
 	pid, _, err := vm.newPromise()
 	if err != nil {
 		return -1, err
 	}
+	closureOff = vm.pinOffs[po]
+	constsOff = vm.pinOffs[po+1]
+	thisVal = vm.pinVals[pv]
+	var pinnedArgs []value.Value
+	if len(args) > 0 {
+		pinnedArgs = vm.pinVals[pv+1 : pv+1+len(args)]
+	}
 
-	frame, err := vm.initFrame(proto, protoBaseID, closureOff, constsOff, thisVal, args, false, value.Undefined())
+	frame, err := vm.initFrame(proto, protoBaseID, closureOff, constsOff, thisVal, pinnedArgs, false, value.Undefined())
 	if err != nil {
 		// If initFrame throws (e.g. stack overflow), reject the promise or propagate fatal error.
 		if isFatalVMError(err) {
@@ -287,6 +313,8 @@ func (vm *VM) startAsyncFrame(
 		}
 		return -1, err
 	}
+	closureOff = vm.pinOffs[po]
+	constsOff = vm.pinOffs[po+1]
 
 	sfID := int32(len(vm.suspended))
 	sf := &SuspendedFrame{
@@ -322,9 +350,6 @@ func (vm *VM) execAwait(stopDepth int, awaitedVal value.Value) (bool, value.Valu
 	if sf.Kind != SuspendAsync && sf.Kind != SuspendAsyncGenerator {
 		return false, value.Undefined(), vm.throwNewError("SyntaxError", "await is only valid in async functions")
 	}
-
-	uA := vm.pinVal(&awaitedVal)
-	defer uA()
 
 	awaitedPID, _, err := vm.promiseResolveBuiltin(awaitedVal)
 	if err != nil {
@@ -1996,10 +2021,13 @@ func (vm *VM) createAsyncIterator(iterable value.Value) (value.Value, error) {
 const iterKindAsyncFromSyncReturn int32 = 99
 
 func (vm *VM) promiseResolveBuiltin(val value.Value) (int32, value.Value, error) {
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, val, value.Undefined())
+	defer vm.popPinVals(pv)
+
 	if pid, ok := vm.getPromiseID(val); ok {
-		uVal := vm.pinVal(&val)
 		ctor, err := vm.getPropertyAtom(val, vm.atoms.constructor)
-		uVal()
+		val = vm.pinVals[pv]
 		if err != nil {
 			return -1, value.Undefined(), err
 		}
@@ -2007,18 +2035,16 @@ func (vm *VM) promiseResolveBuiltin(val value.Value) (int32, value.Value, error)
 			return pid, val, nil
 		}
 	}
-	uVal := vm.pinVal(&val)
-	defer uVal()
 	pid, pVal, err := vm.newPromise()
+	val = vm.pinVals[pv]
 	if err != nil {
 		return -1, value.Undefined(), err
 	}
-	uP := vm.pinVal(&pVal)
-	defer uP()
+	vm.pinVals[pv+1] = pVal
 	if err := vm.resolvePromise(pid, val); err != nil {
 		return -1, value.Undefined(), err
 	}
-	return pid, pVal, nil
+	return pid, vm.pinVals[pv+1], nil
 }
 
 func (vm *VM) asyncFromSyncStep(syncIter value.Value, methodName string, cachedNext value.Value, arg value.Value, hasArg bool) (value.Value, error) {

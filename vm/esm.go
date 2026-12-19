@@ -148,6 +148,7 @@ func (vm *VM) ensureDeferredNamespaceObj(m *moduleRecord) (uint32, error) {
 	if err := vm.objectSetName(m.deferredNsObjOff, slotNonExtensible, value.Bool(true)); err != nil {
 		return arena.NullOffset, err
 	}
+	vm.hasNonExtensible = true
 	return m.deferredNsObjOff, nil
 }
 
@@ -542,6 +543,7 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 		if err := vm.objectSetName(m.nsObjOff, slotNonExtensible, value.Bool(true)); err != nil {
 			return err
 		}
+		vm.hasNonExtensible = true
 
 		// Pre-instantiate top-level hoisted function declarations so cyclic modules can call them.
 		if m.unit.Module != nil {

@@ -265,6 +265,7 @@ func (vm *VM) initJSONStdlib() error {
 		if err := vm.objectSetName(objOff, slotNonExtensible, value.Bool(true)); err != nil {
 			return value.Undefined(), err
 		}
+		vm.hasNonExtensible = true
 		vm.arena.SetCellFlags(objOff, vm.arena.CellFlagsOf(objOff)|objFlagFrozen)
 		return value.ObjectRef(objOff), nil
 	}); err != nil {
@@ -794,10 +795,13 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 
 	if !st.hasAllow {
 		var stackEntries [32]arena.PropEntry
-		entries := vm.arena.AppendObjectStringEntries(off, stackEntries[:0], true, true)
+		entries, hasIdx, hasComplex := vm.arena.AppendObjectStringEntriesJSON(off, stackEntries[:0])
 		if len(entries) == 0 {
 			st.buf = append(st.buf, '{', '}')
 			return st.checkMaxOut()
+		}
+		if st.hasReplFn {
+			hasComplex = true
 		}
 		if len(entries) <= 32 {
 			for i := 1; i < len(entries); i++ {
@@ -819,19 +823,6 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 				}
 				return 0
 			})
-		}
-
-		hasIdx := false
-		hasComplex := st.hasReplFn
-		for i := range entries {
-			if b, ok := vm.arena.StringFirstByte(entries[i].KeyOff); ok && b >= '0' && b <= '9' {
-				if _, isIdx := vm.arena.StringParseArrayIndex(entries[i].KeyOff); isIdx {
-					hasIdx = true
-				}
-			}
-			if (entries[i].Flags&arena.PropFlagAccessor) != 0 || entries[i].Val.IsObject() || entries[i].Val.IsBigInt() {
-				hasComplex = true
-			}
 		}
 
 		// Fast path: no array-index keys, no replacer function, no accessors/nested objects/BigInts.
@@ -1345,12 +1336,6 @@ func writeJSONStringBytes(buf []byte, s []byte) []byte {
 	return append(buf, '"')
 }
 
-type jsonAtomCacheEntry struct {
-	key   string
-	off   uint32
-	gcGen uint64
-}
-
 type jsonParser struct {
 	vm         *VM
 	s          string
@@ -1360,7 +1345,6 @@ type jsonParser struct {
 	rawBuf     []byte
 	trackSrc   bool
 	lastNode   *jsonSourceNode
-	atomCache  [16]jsonAtomCacheEntry
 }
 
 var jsonParserPool = sync.Pool{
@@ -1392,9 +1376,6 @@ func putJSONParser(p *jsonParser) {
 	p.vm = nil
 	p.s = ""
 	p.lastNode = nil
-	for i := range p.atomCache {
-		p.atomCache[i] = jsonAtomCacheEntry{}
-	}
 	if cap(p.rawBuf) > 64*1024 {
 		p.rawBuf = make([]byte, 0, 512)
 	} else {
@@ -1442,28 +1423,41 @@ func (vm *VM) parseJSONArenaStringBytes(rb []byte) (value.Value, error) {
 }
 
 func (p *jsonParser) internKeyCached(key string) (uint32, error) {
-	var h uint32
-	if len(key) > 0 {
-		h = uint32(key[0]) ^ uint32(len(key))*31 ^ uint32(key[len(key)-1])*131
-	}
-	slot := &p.atomCache[h&15]
-	gcNow := p.vm.arena.GCCount()
-	if slot.off != 0 && slot.gcGen == gcNow && slot.key == key {
-		if err := p.vm.chargeFuel(1 + uint64(len(key))/32); err != nil {
+	vm := p.vm
+	n := len(key)
+	if n == 0 {
+		if err := vm.chargeFuel(1); err != nil {
 			return arena.NullOffset, err
 		}
-		return slot.off, nil
+		return vm.atoms.empty, nil
 	}
-	atom, err := p.vm.internString(key)
-	if err != nil {
-		return arena.NullOffset, err
+	if n <= 32 {
+		cache := vm.jsonKeys
+		if cache == nil {
+			cache = new(jsonKeyCache)
+			vm.jsonKeys = cache
+		}
+		h := uint32(key[0]) ^ uint32(n)*31 ^ uint32(key[n-1])*131 ^ uint32(key[n>>1])*17
+		slot := &cache.slots[h&31]
+		ep := vm.gcEpoch
+		if slot.epoch == ep && int(slot.keyLen) == n && slot.atomOff != arena.NullOffset &&
+			string(slot.key[:n]) == key {
+			if err := vm.chargeFuel(1 + uint64(n)/32); err != nil {
+				return arena.NullOffset, err
+			}
+			return slot.atomOff, nil
+		}
+		atom, err := vm.internString(key)
+		if err != nil {
+			return arena.NullOffset, err
+		}
+		slot.atomOff = atom
+		slot.epoch = vm.gcEpoch
+		slot.keyLen = uint8(n)
+		copy(slot.key[:], key)
+		return atom, nil
 	}
-	if p.vm.arena.GCCount() == gcNow {
-		slot.key = key
-		slot.off = atom
-		slot.gcGen = gcNow
-	}
-	return atom, nil
+	return vm.internString(key)
 }
 
 // parseJSONString deterministically parses a JSON string in a single recursive-descent

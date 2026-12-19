@@ -11,39 +11,51 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 	if !obj.IsObject() {
 		return nil
 	}
-	uObj := vm.pinVal(&obj)
-	defer uObj()
-	uVal := vm.pinVal(&val)
-	defer uVal()
+	pv := len(vm.pinVals)
+	po := len(vm.pinOffs)
+	vm.pinVals = append(vm.pinVals, obj, val)
+	defer vm.popPins(pv, po)
+
 	keyAtom, err := vm.propKeyAtom(key)
+	obj = vm.pinVals[pv]
+	val = vm.pinVals[pv+1]
 	if err != nil {
 		return err
 	}
 	if vm.isInternalKeyAtom(keyAtom) {
 		return nil
 	}
-	uKey := vm.pinOff(&keyAtom)
-	defer uKey()
+	vm.pinOffs = append(vm.pinOffs, keyAtom)
+
 	if vm.arena.CellKindOf(obj.RefOffset()) == arena.KindProxy {
 		descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+		obj = vm.pinVals[pv]
+		val = vm.pinVals[pv+1]
+		keyAtom = vm.pinOffs[po]
 		if err != nil {
 			return err
 		}
-		uDesc := vm.pinOff(&descOff)
-		defer uDesc()
+		vm.pinOffs = append(vm.pinOffs, descOff)
 		if err := vm.objectSetName(descOff, "value", val); err != nil {
 			return err
 		}
+		descOff = vm.pinOffs[po+1]
 		if err := vm.objectSetName(descOff, "enumerable", value.Bool((flBits&1) != 0)); err != nil {
 			return err
 		}
+		descOff = vm.pinOffs[po+1]
 		if err := vm.objectSetName(descOff, "writable", value.Bool((flBits&2) != 0)); err != nil {
 			return err
 		}
+		descOff = vm.pinOffs[po+1]
 		if err := vm.objectSetName(descOff, "configurable", value.Bool((flBits&4) != 0)); err != nil {
 			return err
 		}
+		obj = vm.pinVals[pv]
+		keyAtom = vm.pinOffs[po]
+		descOff = vm.pinOffs[po+1]
 		ok, err := vm.proxyDefineProperty(obj.RefOffset(), vm.keyAtomToValue(keyAtom), value.ObjectRef(descOff))
+		keyAtom = vm.pinOffs[po]
 		if err != nil {
 			return err
 		}
@@ -59,6 +71,7 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 				false, false, true, true, true, true,
 				val, (flBits&2) != 0, (flBits&1) != 0, (flBits&4) != 0,
 			)
+			keyAtom = vm.pinOffs[po]
 			if err != nil {
 				return err
 			}
@@ -66,20 +79,6 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 				return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s on module namespace object", vm.keyAtomLabel(keyAtom)))
 			}
 			return nil
-		}
-	}
-	if curVal, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
-		_ = curVal
-		if (curFl & arena.PropFlagConfigurable) == 0 {
-			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
-		}
-	} else {
-		ext, err := vm.isExtensibleVal(obj)
-		if err != nil {
-			return err
-		}
-		if !ext {
-			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s, object is not extensible", vm.keyAtomLabel(keyAtom)))
 		}
 	}
 	flags := arena.PropFlagLive
@@ -92,7 +91,31 @@ func (vm *VM) execDefineProp(obj, key, val value.Value, flBits uint16) error {
 	if flBits&4 != 0 {
 		flags |= arena.PropFlagConfigurable
 	}
-	return vm.objectDefineProp(obj.RefOffset(), keyAtom, val, flags)
+	ext, err := vm.isExtensibleVal(obj)
+	obj = vm.pinVals[pv]
+	val = vm.pinVals[pv+1]
+	keyAtom = vm.pinOffs[po]
+	if err != nil {
+		return err
+	}
+	if ext {
+		defined, err := vm.objectDefinePropIfConfigurable(obj.RefOffset(), keyAtom, val, flags)
+		keyAtom = vm.pinOffs[po]
+		if err != nil {
+			return err
+		}
+		if !defined {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
+		}
+		return nil
+	}
+	if _, curFl, found := vm.arena.ObjectGetEntry(obj.RefOffset(), keyAtom); found {
+		if (curFl & arena.PropFlagConfigurable) == 0 {
+			return vm.throwNewError("TypeError", fmt.Sprintf("Cannot redefine property: %s", vm.keyAtomLabel(keyAtom)))
+		}
+		return vm.objectDefineProp(obj.RefOffset(), keyAtom, val, flags)
+	}
+	return vm.throwNewError("TypeError", fmt.Sprintf("Cannot define property %s, object is not extensible", vm.keyAtomLabel(keyAtom)))
 }
 
 func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) error {

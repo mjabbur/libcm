@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"bytes"
 	"math"
 	"strings"
 	"unicode"
@@ -21,19 +22,63 @@ func (vm *VM) isRegExpVal(arg value.Value) (bool, error) {
 	if !arg.IsObject() {
 		return false, nil
 	}
-	uA := vm.pinVal(&arg)
-	defer uA()
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, arg)
 	if symMatch := vm.getWellKnown(wkSymMatch); symMatch != arena.NullOffset {
 		matcher, err := vm.getPropertyAtom(arg, symMatch)
+		arg = vm.pinVals[pv]
 		if err != nil {
+			vm.pinVals = vm.pinVals[:pv]
 			return false, err
 		}
 		if !matcher.IsUndefined() {
+			vm.pinVals = vm.pinVals[:pv]
 			return vm.isTruthy(matcher), nil
 		}
 	}
+	vm.pinVals = vm.pinVals[:pv]
 	return vm.arena.CellKindOf(arg.RefOffset()) == arena.KindObject &&
 		(vm.arena.CellFlagsOf(arg.RefOffset())&objFlagRegExp) != 0, nil
+}
+
+func (vm *VM) callSymbolMethod2IfPresent(target value.Value, symWK uint32, symName string, arg0, arg1 value.Value) (value.Value, bool, error) {
+	if !target.IsObject() {
+		return value.Undefined(), false, nil
+	}
+	symOff := vm.getWellKnown(symWK)
+	if symOff == arena.NullOffset {
+		return value.Undefined(), false, nil
+	}
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, target, arg0, arg1)
+	method, err := vm.getPropertyAtom(target, symOff)
+	target = vm.pinVals[pv]
+	arg0 = vm.pinVals[pv+1]
+	arg1 = vm.pinVals[pv+2]
+	vm.pinVals = vm.pinVals[:pv]
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	if method.IsUndefined() || method.IsNull() {
+		return value.Undefined(), false, nil
+	}
+	if !vm.isCallable(method) {
+		return value.Undefined(), true, vm.throwNewError("TypeError", symName+" is not a function")
+	}
+	if vm.nativeArgTop+2 <= len(vm.nativeArgBuf) {
+		base := vm.nativeArgTop
+		vm.nativeArgBuf[base] = arg0
+		vm.nativeArgBuf[base+1] = arg1
+		vm.nativeArgTop = base + 2
+		res, err := vm.callValue(method, target, vm.nativeArgBuf[base:base+2])
+		vm.nativeArgTop = base
+		return res, true, err
+	}
+	var callArgs [2]value.Value
+	callArgs[0] = arg0
+	callArgs[1] = arg1
+	res, err := vm.callValue(method, target, callArgs[:])
+	return res, true, err
 }
 
 func (vm *VM) callSymbolMethodIfPresent(target value.Value, symWK uint32, symName string, callArgs ...value.Value) (value.Value, bool, error) {
@@ -44,14 +89,13 @@ func (vm *VM) callSymbolMethodIfPresent(target value.Value, symWK uint32, symNam
 	if symOff == arena.NullOffset {
 		return value.Undefined(), false, nil
 	}
-	uT := vm.pinVal(&target)
-	defer uT()
-	savedPins := len(vm.pinnedVals)
-	for i := range callArgs {
-		vm.pinnedVals = append(vm.pinnedVals, &callArgs[i])
-	}
-	defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, target)
+	vm.pinVals = append(vm.pinVals, callArgs...)
 	method, err := vm.getPropertyAtom(target, symOff)
+	target = vm.pinVals[pv]
+	copy(callArgs, vm.pinVals[pv+1:pv+1+len(callArgs)])
+	vm.pinVals = vm.pinVals[:pv]
 	if err != nil {
 		return value.Undefined(), true, err
 	}
@@ -236,8 +280,6 @@ func (vm *VM) initStringStdlib() error {
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.split called on null or undefined")
 		}
-		uThis := vm.pinVal(&thisVal)
-		defer uThis()
 		var sepArg, limArg value.Value = value.Undefined(), value.Undefined()
 		if len(args) > 0 {
 			sepArg = args[0]
@@ -245,20 +287,110 @@ func (vm *VM) initStringStdlib() error {
 		if len(args) > 1 {
 			limArg = args[1]
 		}
-		uSep := vm.pinVal(&sepArg)
-		defer uSep()
-		uLim := vm.pinVal(&limArg)
-		defer uLim()
-		if res, handled, err := vm.callSymbolMethodIfPresent(sepArg, wkSymSplit, "Symbol.split", thisVal, limArg); handled {
-			return res, err
+		pv := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, thisVal, sepArg, limArg)
+		defer func() { vm.pinVals = vm.pinVals[:pv] }()
+
+		if sepArg.IsObject() {
+			if res, handled, err := vm.callSymbolMethod2IfPresent(sepArg, wkSymSplit, "Symbol.split", thisVal, limArg); handled {
+				return res, err
+			}
+			thisVal = vm.pinVals[pv]
+			sepArg = vm.pinVals[pv+1]
+			limArg = vm.pinVals[pv+2]
 		}
+
+		// Zero-alloc ASCII fast path when both receiver and separator are already arena strings.
+		if thisVal.IsString() && sepArg.IsString() {
+			limit := -1
+			if !limArg.IsUndefined() {
+				lf, err := vm.toNumberVal(limArg)
+				thisVal = vm.pinVals[pv]
+				sepArg = vm.pinVals[pv+1]
+				if err != nil {
+					return value.Undefined(), err
+				}
+				if math.IsNaN(lf) || math.IsInf(lf, 0) || lf == 0 {
+					limit = 0
+				} else {
+					limit = int(vm.toUint32(value.Number(lf)))
+				}
+			}
+			if limit == 0 {
+				arrOff, err := vm.allocArray(0)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				return value.ObjectRef(arrOff), nil
+			}
+			sLen, sASCII := vm.arena.StringASCIILen(thisVal.RefOffset())
+			sepLen, sepASCII := vm.arena.StringASCIILen(sepArg.RefOffset())
+			if sASCII && sepASCII && sepLen > 0 {
+				arrOff, err := vm.allocArray(4)
+				thisVal = vm.pinVals[pv]
+				sepArg = vm.pinVals[pv+1]
+				if err != nil {
+					return value.Undefined(), err
+				}
+				po := len(vm.pinOffs)
+				vm.pinOffs = append(vm.pinOffs, arrOff)
+				defer func() { vm.pinOffs = vm.pinOffs[:po] }()
+
+				pos := uint32(0)
+				count := 0
+				for {
+					if limit >= 0 && count >= limit {
+						break
+					}
+					sBytes := vm.arena.StringBytes(thisVal.RefOffset())
+					sepBytes := vm.arena.StringBytes(sepArg.RefOffset())
+					idx := bytes.Index(sBytes[pos:], sepBytes)
+					var partEnd uint32
+					done := false
+					if idx < 0 {
+						partEnd = sLen
+						done = true
+					} else {
+						partEnd = pos + uint32(idx)
+					}
+					if err := vm.chargeFuel(1 + uint64(partEnd-pos)/32); err != nil {
+						return value.Undefined(), err
+					}
+					partOff, err := vm.allocSubStringFromCell(thisVal.RefOffset(), pos, partEnd)
+					thisVal = vm.pinVals[pv]
+					sepArg = vm.pinVals[pv+1]
+					arrOff = vm.pinOffs[po]
+					if err != nil {
+						return value.Undefined(), err
+					}
+					_, err = vm.arrayPush(arrOff, value.StringRef(partOff))
+					thisVal = vm.pinVals[pv]
+					sepArg = vm.pinVals[pv+1]
+					arrOff = vm.pinOffs[po]
+					if err != nil {
+						return value.Undefined(), err
+					}
+					if done {
+						break
+					}
+					count++
+					pos = partEnd + sepLen
+				}
+				return value.ObjectRef(arrOff), nil
+			}
+		}
+
 		s, err := vm.toStringVal(thisVal)
+		thisVal = vm.pinVals[pv]
+		sepArg = vm.pinVals[pv+1]
+		limArg = vm.pinVals[pv+2]
 		if err != nil {
 			return value.Undefined(), err
 		}
 		limit := -1
 		if !limArg.IsUndefined() {
 			lf, err := vm.toNumberVal(limArg)
+			sepArg = vm.pinVals[pv+1]
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -271,6 +403,7 @@ func (vm *VM) initStringStdlib() error {
 		var sep string
 		if !sepArg.IsUndefined() {
 			sep, err = vm.toStringVal(sepArg)
+			sepArg = vm.pinVals[pv+1]
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -287,14 +420,17 @@ func (vm *VM) initStringStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
-			uA := vm.pinOff(&arrOff)
+			po := len(vm.pinOffs)
+			vm.pinOffs = append(vm.pinOffs, arrOff)
 			sOff, err := vm.allocString(s)
+			arrOff = vm.pinOffs[po]
 			if err != nil {
-				uA()
+				vm.pinOffs = vm.pinOffs[:po]
 				return value.Undefined(), err
 			}
 			_, err = vm.arrayPush(arrOff, value.StringRef(sOff))
-			uA()
+			arrOff = vm.pinOffs[po]
+			vm.pinOffs = vm.pinOffs[:po]
 			if err != nil {
 				return value.Undefined(), err
 			}
@@ -305,17 +441,21 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uA := vm.pinOff(&arrOff)
-		defer uA()
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, arrOff)
+		defer func() { vm.pinOffs = vm.pinOffs[:po] }()
+
 		pushPart := func(p string) error {
 			if err := vm.chargeFuel(1 + uint64(len(p))/32); err != nil {
 				return err
 			}
 			sOff, err := vm.allocString(p)
+			arrOff = vm.pinOffs[po]
 			if err != nil {
 				return err
 			}
 			_, err = vm.arrayPush(arrOff, value.StringRef(sOff))
+			arrOff = vm.pinOffs[po]
 			return err
 		}
 
@@ -408,6 +548,30 @@ func (vm *VM) initStringStdlib() error {
 	}
 
 	if err := vm.setMethod(sp, "trim", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
+		if thisVal.IsString() {
+			b := vm.arena.StringBytes(thisVal.RefOffset())
+			start := 0
+			end := len(b)
+			for start < end && isASCIIJSWhitespace(b[start]) {
+				start++
+			}
+			for end > start && isASCIIJSWhitespace(b[end-1]) {
+				end--
+			}
+			if start == end || (b[start] < 0x80 && b[end-1] < 0x80) {
+				if start == 0 && end == len(b) {
+					if err := vm.chargeFuel(1 + uint64(len(b))/32); err != nil {
+						return value.Undefined(), err
+					}
+					return thisVal, nil
+				}
+				off, err := vm.allocSubStringFromCell(thisVal.RefOffset(), uint32(start), uint32(end))
+				if err != nil {
+					return value.Undefined(), err
+				}
+				return value.StringRef(off), nil
+			}
+		}
 		s, err := vm.requireString(thisVal, "trim")
 		if err != nil {
 			return value.Undefined(), err
@@ -1716,8 +1880,6 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 	if thisVal.IsNull() || thisVal.IsUndefined() {
 		return value.Undefined(), vm.throwNewError("TypeError", "String.prototype."+name+" called on null or undefined")
 	}
-	uThis := vm.pinVal(&thisVal)
-	defer uThis()
 	var searchVal, replVal value.Value = value.Undefined(), value.Undefined()
 	if len(args) > 0 {
 		searchVal = args[0]
@@ -1725,19 +1887,24 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 	if len(args) > 1 {
 		replVal = args[1]
 	}
-	uSearch := vm.pinVal(&searchVal)
-	defer uSearch()
-	uRepl := vm.pinVal(&replVal)
-	defer uRepl()
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, thisVal, searchVal, replVal)
+	defer func() { vm.pinVals = vm.pinVals[:pv] }()
 
 	if !searchVal.IsUndefined() && !searchVal.IsNull() {
 		if all {
 			isRE, err := vm.isRegExpVal(searchVal)
+			thisVal = vm.pinVals[pv]
+			searchVal = vm.pinVals[pv+1]
+			replVal = vm.pinVals[pv+2]
 			if err != nil {
 				return value.Undefined(), err
 			}
 			if isRE {
-				flagsVal, err := vm.getProp(searchVal, "flags")
+				flagsVal, err := vm.getPropertyAtom(searchVal, vm.atoms.flags)
+				thisVal = vm.pinVals[pv]
+				searchVal = vm.pinVals[pv+1]
+				replVal = vm.pinVals[pv+2]
 				if err != nil {
 					return value.Undefined(), err
 				}
@@ -1745,6 +1912,9 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 					return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.replaceAll called with a non-global RegExp argument")
 				}
 				flagsStr, err := vm.toStringVal(flagsVal)
+				thisVal = vm.pinVals[pv]
+				searchVal = vm.pinVals[pv+1]
+				replVal = vm.pinVals[pv+2]
 				if err != nil {
 					return value.Undefined(), err
 				}
@@ -1753,12 +1923,19 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 				}
 			}
 		}
-		if res, handled, err := vm.callSymbolMethodIfPresent(searchVal, wkSymReplace, "Symbol.replace", thisVal, replVal); handled {
-			return res, err
+		if searchVal.IsObject() {
+			if res, handled, err := vm.callSymbolMethod2IfPresent(searchVal, wkSymReplace, "Symbol.replace", thisVal, replVal); handled {
+				return res, err
+			}
+			thisVal = vm.pinVals[pv]
+			searchVal = vm.pinVals[pv+1]
+			replVal = vm.pinVals[pv+2]
 		}
 	}
 
 	s, err := vm.toStringVal(thisVal)
+	searchVal = vm.pinVals[pv+1]
+	replVal = vm.pinVals[pv+2]
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -1771,6 +1948,7 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 	}
 	isFnRepl := vm.isCallable(replVal)
 	searchStr, err := vm.toStringVal(searchVal)
+	replVal = vm.pinVals[pv+2]
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -1996,26 +2174,26 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 		if err != nil {
 			return "", err
 		}
-		uM := vm.pinOff(&mOff)
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, mOff)
 		sOff, err := vm.allocString(s)
-		if err != nil {
-			uM()
-			return "", err
-		}
-		uS := vm.pinOff(&sOff)
-		res, err := vm.callValue(replVal, value.Undefined(), []value.Value{
-			value.StringRef(mOff),
-			value.Int32(int32(posU16)),
-			value.StringRef(sOff),
-		})
-		uS()
-		uM()
+		mOff = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
 		if err != nil {
 			return "", err
 		}
-		uRes := vm.pinVal(&res)
+		var cbArgs [3]value.Value
+		cbArgs[0] = value.StringRef(mOff)
+		cbArgs[1] = value.Int32(int32(posU16))
+		cbArgs[2] = value.StringRef(sOff)
+		res, err := vm.callValue(vm.pinVals[pv+2], value.Undefined(), cbArgs[:])
+		if err != nil {
+			return "", err
+		}
+		pvRes := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, res)
 		resStr, err := vm.toStringVal(res)
-		uRes()
+		vm.pinVals = vm.pinVals[:pvRes]
 		return resStr, err
 	}
 
@@ -2192,6 +2370,10 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 		return value.Undefined(), err
 	}
 	return value.StringRef(off), nil
+}
+
+func isASCIIJSWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
 }
 
 func isJSWhitespace(r rune) bool {

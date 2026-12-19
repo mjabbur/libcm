@@ -249,12 +249,24 @@ func (a *Arena) Clone() *Arena {
 // CloneWithLimit returns an independent copy of the Arena with hard memoryLimit
 // set to limit (aligned down to 8 bytes, must be >= MinMemoryLimit and >= a.top).
 func (a *Arena) CloneWithLimit(limit uint32) (*Arena, error) {
+	return a.CloneWithLimitAndMinCap(limit, 0)
+}
+
+// CloneWithLimitAndMinCap returns an independent copy of the Arena with hard memoryLimit
+// set to limit and an initial backing buffer of at least minCap bytes (clamped to limit).
+func (a *Arena) CloneWithLimitAndMinCap(limit, minCap uint32) (*Arena, error) {
 	targetLimit := limit &^ 7
 	if targetLimit < MinMemoryLimit || targetLimit < a.top {
 		return nil, fmt.Errorf("%w: configured memory limit %d < arena size %d",
 			libcm.ErrOutOfMemory, limit, a.top)
 	}
 	cloneLen := cloneBufferLen(a.top, targetLimit)
+	if minCap > cloneLen {
+		if minCap > targetLimit {
+			minCap = targetLimit
+		}
+		cloneLen = minCap
+	}
 	cloneBuf := make([]byte, cloneLen)
 	copy(cloneBuf, a.buf[:a.top])
 	threshold := a.gcThreshold

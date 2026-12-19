@@ -64,6 +64,9 @@ const (
 	PropFlagAccessor     uint32 = 1 << 4 // entry value is InternalRef(KindAccessor)
 	PropFlagDefault             = PropFlagLive | PropFlagWritable | PropFlagEnumerable | PropFlagConfigurable
 
+	// KindString header flags (stored in CellHeader flags uint16).
+	StrFlagInterned uint16 = 1 << 0
+
 	// KindSymbol header flags (stored in CellHeader flags uint16).
 	SymFlagHasDesc    uint16 = 1 << 0
 	SymFlagRegistered uint16 = 1 << 1
@@ -137,9 +140,16 @@ const (
 // rehashing during GC.
 func fnv1aString(s string) uint32 {
 	var h uint32 = 2166136261
+	const prime uint32 = 16777619
+	for len(s) >= 4 {
+		h = (h ^ uint32(s[0])) * prime
+		h = (h ^ uint32(s[1])) * prime
+		h = (h ^ uint32(s[2])) * prime
+		h = (h ^ uint32(s[3])) * prime
+		s = s[4:]
+	}
 	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= 16777619
+		h = (h ^ uint32(s[i])) * prime
 	}
 	return h
 }
@@ -176,6 +186,26 @@ func (a *Arena) ReadString(off uint32) string {
 // StringLen returns the UTF-8 byte length of a KindString cell at off.
 func (a *Arena) StringLen(off uint32) uint32 {
 	return a.getU32(off + strLenOff)
+}
+
+// StringASCIILen returns the byte length of a KindString cell and true if all bytes
+// are ASCII (< 0x80), in which case UTF-16 code unit length equals byte length.
+func (a *Arena) StringASCIILen(off uint32) (uint32, bool) {
+	buf := a.buf
+	n := binary.LittleEndian.Uint32(buf[off+strLenOff : off+strLenOff+4])
+	data := buf[off+strDataOff : off+strDataOff+n]
+	i := uint32(0)
+	for ; i+8 <= n; i += 8 {
+		if (binary.LittleEndian.Uint64(data[i:i+8]) & 0x8080808080808080) != 0 {
+			return 0, false
+		}
+	}
+	for ; i < n; i++ {
+		if data[i] >= 0x80 {
+			return 0, false
+		}
+	}
+	return n, true
 }
 
 // StringFirstByte returns the first UTF-8 byte of a KindString cell without allocating.
@@ -269,6 +299,149 @@ func (a *Arena) FindInternedString(s string) (uint32, bool) {
 	return NullOffset, false
 }
 
+// FindInternedCell looks up an already-interned string matching the KindString cell
+// at strOff using its cached FNV-1a hash without allocating or rehashing.
+func (a *Arena) FindInternedCell(strOff uint32) (uint32, bool) {
+	if strOff == NullOffset || a.CellKindOf(strOff) != KindString {
+		return NullOffset, false
+	}
+	tableOff := a.GetRoot(RootAtomTable)
+	if tableOff == NullOffset || a.CellKindOf(tableOff) != KindValueArray {
+		return NullOffset, false
+	}
+	buf := a.buf
+	capVal := binary.LittleEndian.Uint32(buf[tableOff+vaLenOff : tableOff+vaLenOff+4])
+	if capVal == 0 || (capVal&(capVal-1)) != 0 {
+		return NullOffset, false
+	}
+	h := binary.LittleEndian.Uint32(buf[strOff+strHashOff : strOff+strHashOff+4])
+	n := binary.LittleEndian.Uint32(buf[strOff+strLenOff : strOff+strLenOff+4])
+	data := buf[strOff+strDataOff : strOff+strDataOff+n]
+	mask := capVal - 1
+	tableBase := tableOff + vaDataOff
+	for i := uint32(0); i < capVal; i++ {
+		idx := (h + i) & mask
+		slotOff := tableBase + idx*8
+		slot := value.Value(binary.LittleEndian.Uint64(buf[slotOff : slotOff+8]))
+		if !slot.IsString() {
+			break
+		}
+		candOff := slot.RefOffset()
+		if candOff == strOff {
+			return candOff, true
+		}
+		if binary.LittleEndian.Uint32(buf[candOff+strHashOff:candOff+strHashOff+4]) == h &&
+			binary.LittleEndian.Uint32(buf[candOff+strLenOff:candOff+strLenOff+4]) == n &&
+			bytes.Equal(buf[candOff+strDataOff:candOff+strDataOff+n], data) {
+			return candOff, true
+		}
+	}
+	return NullOffset, false
+}
+
+// InternStringCell interns an existing KindString cell at strOff without copying or
+// rehashing its bytes, returning the canonical interned KindString offset.
+func (a *Arena) InternStringCell(strOff uint32) (uint32, error) {
+	if strOff == NullOffset || a.CellKindOf(strOff) != KindString {
+		return NullOffset, libcm.ErrUnsupportedSyntax
+	}
+	if (a.CellFlagsOf(strOff) & StrFlagInterned) != 0 {
+		return strOff, nil
+	}
+	buf := a.buf
+	h := binary.LittleEndian.Uint32(buf[strOff+strHashOff : strOff+strHashOff+4])
+	n := binary.LittleEndian.Uint32(buf[strOff+strLenOff : strOff+strLenOff+4])
+	data := buf[strOff+strDataOff : strOff+strDataOff+n]
+	tableOff := a.GetRoot(RootAtomTable)
+	var capVal uint32
+	var insertIdx uint32
+	hasInsertSlot := false
+	if tableOff != NullOffset {
+		capVal = binary.LittleEndian.Uint32(buf[tableOff+vaLenOff : tableOff+vaLenOff+4])
+		mask := capVal - 1
+		tableBase := tableOff + vaDataOff
+		for i := uint32(0); i < capVal; i++ {
+			idx := (h + i) & mask
+			slotOff := tableBase + idx*8
+			slot := value.Value(binary.LittleEndian.Uint64(buf[slotOff : slotOff+8]))
+			if !slot.IsString() {
+				insertIdx = idx
+				hasInsertSlot = true
+				break
+			}
+			candOff := slot.RefOffset()
+			if candOff == strOff {
+				return candOff, nil
+			}
+			if binary.LittleEndian.Uint32(buf[candOff+strHashOff:candOff+strHashOff+4]) == h &&
+				binary.LittleEndian.Uint32(buf[candOff+strLenOff:candOff+strLenOff+4]) == n &&
+				bytes.Equal(buf[candOff+strDataOff:candOff+strDataOff+n], data) {
+				return candOff, nil
+			}
+		}
+	}
+
+	atomCount := a.getU32(rootsAtomCountOff)
+	if tableOff == NullOffset || (atomCount+1)*4 > capVal*3 {
+		newCap := initialAtomTableCap
+		if capVal > 0 {
+			if capVal > math.MaxUint32/2 {
+				return NullOffset, libcm.ErrOutOfMemory
+			}
+			newCap = capVal * 2
+		}
+		newTable, err := a.AllocValueArray(newCap)
+		if err != nil {
+			return NullOffset, err
+		}
+		if tableOff != NullOffset {
+			newMask := newCap - 1
+			for i := uint32(0); i < capVal; i++ {
+				slot := a.ValueArrayGet(tableOff, i)
+				if !slot.IsString() {
+					continue
+				}
+				oldStr := slot.RefOffset()
+				oh := a.StringHash(oldStr)
+				for probe := uint32(0); probe < newCap; probe++ {
+					idx := (oh + probe) & newMask
+					if !a.ValueArrayGet(newTable, idx).IsString() {
+						a.ValueArraySet(newTable, idx, slot)
+						break
+					}
+				}
+			}
+		}
+		a.SetRoot(RootAtomTable, newTable)
+		tableOff = newTable
+		capVal = newCap
+		hasInsertSlot = false
+	}
+
+	if hasInsertSlot {
+		a.ValueArraySet(tableOff, insertIdx, value.StringRef(strOff))
+		a.putU32(rootsAtomCountOff, atomCount+1)
+		if strOff >= a.baseEnd {
+			a.SetCellFlags(strOff, a.CellFlagsOf(strOff)|StrFlagInterned)
+		}
+		return strOff, nil
+	}
+
+	mask := capVal - 1
+	for i := uint32(0); i < capVal; i++ {
+		idx := (h + i) & mask
+		if !a.ValueArrayGet(tableOff, idx).IsString() {
+			a.ValueArraySet(tableOff, idx, value.StringRef(strOff))
+			a.putU32(rootsAtomCountOff, atomCount+1)
+			if strOff >= a.baseEnd {
+				a.SetCellFlags(strOff, a.CellFlagsOf(strOff)|StrFlagInterned)
+			}
+			return strOff, nil
+		}
+	}
+	return NullOffset, libcm.ErrOutOfMemory
+}
+
 // InternString returns the deduplicated KindString arena offset for s, inserting
 // it into the arena-resident atom table (rooted at RootAtomTable) if absent.
 func (a *Arena) InternString(s string) (uint32, error) {
@@ -352,6 +525,9 @@ func (a *Arena) InternString(s string) (uint32, error) {
 	if hasInsertSlot {
 		a.ValueArraySet(tableOff, insertIdx, value.StringRef(strOff))
 		a.putU32(rootsAtomCountOff, atomCount+1)
+		if strOff >= a.baseEnd {
+			a.SetCellFlags(strOff, a.CellFlagsOf(strOff)|StrFlagInterned)
+		}
 		return strOff, nil
 	}
 
@@ -361,6 +537,9 @@ func (a *Arena) InternString(s string) (uint32, error) {
 		if !a.ValueArrayGet(tableOff, idx).IsString() {
 			a.ValueArraySet(tableOff, idx, value.StringRef(strOff))
 			a.putU32(rootsAtomCountOff, atomCount+1)
+			if strOff >= a.baseEnd {
+				a.SetCellFlags(strOff, a.CellFlagsOf(strOff)|StrFlagInterned)
+			}
 			return strOff, nil
 		}
 	}
@@ -1044,26 +1223,62 @@ func (a *Arena) ObjectHas(objOff, keyAtom uint32) bool {
 // Existing property flags are preserved when updating an existing key; newly
 // inserted keys receive PropFlagDefault.
 func (a *Arena) ObjectSet(objOff, keyAtom uint32, val value.Value) error {
-	return a.objectSetInternal(objOff, keyAtom, val, PropFlagDefault, false)
+	_, err := a.objectSetInternal(objOff, keyAtom, val, PropFlagDefault, false, false)
+	return err
 }
 
 // ObjectDefineProp defines or updates own property keyAtom on objOff with explicit
 // low-8-bit descriptor flags (PropFlagLive is always ensured).
 func (a *Arena) ObjectDefineProp(objOff, keyAtom uint32, val value.Value, flags uint32) error {
-	return a.objectSetInternal(objOff, keyAtom, val, (flags&0xFF)|PropFlagLive, true)
+	_, err := a.objectSetInternal(objOff, keyAtom, val, (flags&0xFF)|PropFlagLive, true, false)
+	return err
 }
 
-func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags uint32, updateFlags bool) error {
+// ObjectDefinePropIfConfigurable defines or updates own property keyAtom on objOff
+// in a single probe when the caller has already verified extensibility. If keyAtom
+// already exists and is non-configurable, it leaves objOff unchanged and returns (false, nil).
+func (a *Arena) ObjectDefinePropIfConfigurable(objOff, keyAtom uint32, val value.Value, flags uint32) (bool, error) {
+	return a.objectSetInternal(objOff, keyAtom, val, (flags&0xFF)|PropFlagLive, true, true)
+}
+
+// ObjectUpdateWritable updates an existing writable, non-accessor own property keyAtom
+// on a KindObject cell in a single probe without allocating. Returns true if updated.
+func (a *Arena) ObjectUpdateWritable(objOff, keyAtom uint32, val value.Value) bool {
+	if objOff == NullOffset {
+		return false
+	}
+	buf := a.buf
+	if CellKind(buf[objOff]) != KindObject {
+		return false
+	}
+	tableOff := binary.LittleEndian.Uint32(buf[objOff+objPropTableOff : objOff+objPropTableOff+4])
+	if tableOff == NullOffset || CellKind(buf[tableOff]) != KindPropTable {
+		return false
+	}
+	slot, found := a.propTableFind(tableOff, keyAtom)
+	if !found {
+		return false
+	}
+	eOff := tableOff + ptEntriesOff + slot*ptEntrySize
+	fl := binary.LittleEndian.Uint32(buf[eOff+ptEntryFlgOff : eOff+ptEntryFlgOff+4])
+	if (fl & (PropFlagWritable | PropFlagAccessor)) != PropFlagWritable {
+		return false
+	}
+	a.putVal(eOff+ptEntryValOff, val)
+	return true
+}
+
+func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags uint32, updateFlags, checkConfigurable bool) (bool, error) {
 	ptField := a.propTableFieldOff(objOff)
 	if ptField == NullOffset {
-		return libcm.ErrUnsupportedSyntax
+		return false, libcm.ErrUnsupportedSyntax
 	}
 	tableOff := a.getU32(ptField)
 	if tableOff == NullOffset {
 		var err error
 		tableOff, err = a.allocPropTable(initialPropTableCap)
 		if err != nil {
-			return err
+			return false, err
 		}
 		a.putU32(ptField, tableOff)
 		buf := a.buf
@@ -1074,18 +1289,21 @@ func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags
 		binary.LittleEndian.PutUint32(buf[eOff+ptEntryFlgOff:eOff+ptEntryFlgOff+4], (flags&0xFF)|propFlagLive|(1<<propOrderShift))
 		binary.LittleEndian.PutUint64(buf[eOff+ptEntryValOff:eOff+ptEntryValOff+8], uint64(val))
 		binary.LittleEndian.PutUint32(buf[tableOff+ptCountOff:tableOff+ptCountOff+4], 1)
-		return nil
+		return true, nil
 	}
 
 	slot, found := a.propTableFind(tableOff, keyAtom)
 	if found {
 		eOff := tableOff + ptEntriesOff + slot*ptEntrySize
+		if checkConfigurable && (a.getU32(eOff+ptEntryFlgOff)&PropFlagConfigurable) == 0 {
+			return false, nil
+		}
 		a.putVal(eOff+ptEntryValOff, val)
 		if updateFlags {
 			oldFlg := a.getU32(eOff + ptEntryFlgOff)
 			a.putU32(eOff+ptEntryFlgOff, (oldFlg&^0xFF)|(flags&0xFF))
 		}
-		return nil
+		return true, nil
 	}
 
 	buf := a.buf
@@ -1096,7 +1314,7 @@ func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags
 		if binary.LittleEndian.Uint32(buf[eOff+ptEntryKeyOff:eOff+ptEntryKeyOff+4]) == NullOffset {
 			order, err := a.nextPropOrder(tableOff)
 			if err != nil {
-				return err
+				return false, err
 			}
 			binary.LittleEndian.PutUint32(buf[eOff+ptEntryKeyOff:eOff+ptEntryKeyOff+4], keyAtom)
 			binary.LittleEndian.PutUint32(buf[eOff+ptEntryFlgOff:eOff+ptEntryFlgOff+4], (flags&0xFF)|propFlagLive|(order<<propOrderShift))
@@ -1110,17 +1328,17 @@ func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags
 					a.markBaseDirty(eOff + ptEntryValOff)
 				}
 			}
-			return nil
+			return true, nil
 		}
 	}
 	if (count+1)*4 > capVal*3 {
 		if capVal > math.MaxUint32/2 {
-			return libcm.ErrOutOfMemory
+			return false, libcm.ErrOutOfMemory
 		}
 		newCap := capVal * 2
 		newTable, err := a.allocPropTable(newCap)
 		if err != nil {
-			return err
+			return false, err
 		}
 		a.putU32(newTable+ptNextOrderOff, a.getU32(tableOff+ptNextOrderOff))
 		newMask := newCap - 1
@@ -1158,16 +1376,16 @@ func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags
 		if a.getU32(eOff+ptEntryKeyOff) == NullOffset {
 			order, err := a.nextPropOrder(tableOff)
 			if err != nil {
-				return err
+				return false, err
 			}
 			a.putU32(eOff+ptEntryKeyOff, keyAtom)
 			a.putU32(eOff+ptEntryFlgOff, (flags&0xFF)|propFlagLive|(order<<propOrderShift))
 			a.putVal(eOff+ptEntryValOff, val)
 			a.putU32(tableOff+ptCountOff, count+1)
-			return nil
+			return true, nil
 		}
 	}
-	return libcm.ErrOutOfMemory
+	return false, libcm.ErrOutOfMemory
 }
 
 // ObjectDelete removes own property keyAtom from objOff using backward-shift

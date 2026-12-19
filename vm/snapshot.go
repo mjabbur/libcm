@@ -751,18 +751,13 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			libcm.ErrOutOfMemory, targetLimit, state.Arena.Top)
 	}
 	var stackValidBits [512]uint64
-	newArena, validBits, err := arena.RestoreSnapshotWithStarts(state.Arena, stackValidBits[:])
+	newArena, validBits, err := arena.ValidateSnapshotForRestore(state.Arena, stackValidBits[:])
 	if err != nil {
 		return err
 	}
 	if targetLimit < arena.MinMemoryLimit || targetLimit < newArena.UsedBytes() {
 		return fmt.Errorf("%w: configured memory limit %d < snapshot arena top %d",
 			libcm.ErrOutOfMemory, targetLimit, newArena.UsedBytes())
-	}
-	if targetLimit != newArena.LimitBytes() {
-		if err := newArena.SetLimit(targetLimit); err != nil {
-			return err
-		}
 	}
 
 	usedBytes := newArena.UsedBytes()
@@ -1191,11 +1186,15 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 
 	// 11. Commit validated state atomically onto vm.
 	if vm.arena != nil {
-		if zeal := vm.arena.GCZeal(); zeal > 0 {
-			newArena.SetGCZeal(zeal)
+		vm.arena.CommitSnapshot(state.Arena, targetLimit)
+	} else {
+		committed := arena.NewCommittedSnapshot(state.Arena, targetLimit)
+		if defaultGCZeal > 0 {
+			committed.SetGCZeal(defaultGCZeal)
 		}
+		vm.arena = committed
 	}
-	vm.arena = newArena
+	newArena = vm.arena
 	vm.natives = newNatives
 	vm.protos = allProtos
 	vm.scriptHash = state.ScriptHash
@@ -1239,6 +1238,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		}
 	}
 	vm.arrayProtoIndexDirty = arrayProtoDirty
+	_, vm.hasNonExtensible = newArena.FindInternedString(slotNonExtensible)
 
 	livePromises := 0
 	var freePromiseIDs []int32
@@ -1276,6 +1276,9 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 	vm.regexOrder = vm.regexOrder[:0]
 	vm.regexCacheBytes = 0
+	vm.clearCollIndex()
+	vm.trimCollSlabPool()
+	vm.resetRegExpScratch()
 
 	vm.status = StatusIdle
 	return vm.assertIdleInvariant()

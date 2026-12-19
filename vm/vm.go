@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -342,6 +343,11 @@ const (
 	maxRepeatBytes       = 64 * 1024
 )
 
+type regexCacheKey struct {
+	flags   string
+	pattern string
+}
+
 type regexCacheEntry struct {
 	prog  *jsregexp.Program
 	bytes int
@@ -503,8 +509,52 @@ type vmHotCaches struct {
 	primValAtom      uint32
 	primValEpoch     uint32
 	primValAtomCount uint32
+	noExtAtom        uint32
+	noExtEpoch       uint32
+	resolveAtom      uint32
+	resolveEpoch     uint32
+	nextAtom         uint32
+	nextEpoch        uint32
+	returnAtom       uint32
+	returnEpoch      uint32
+	returnAtomCount  uint32
+	thenAtom         uint32
+	thenEpoch        uint32
+	execAtom         uint32
+	execEpoch        uint32
+	indexAtom        uint32
+	indexEpoch       uint32
+	inputAtom        uint32
+	inputEpoch       uint32
+	groupsAtom       uint32
+	groupsEpoch      uint32
+	hasIndicesAtom   uint32
+	hasIndicesEpoch  uint32
+	dotAllAtom       uint32
+	dotAllEpoch      uint32
+	unicodeAtom      uint32
+	unicodeEpoch     uint32
+	unicodeSetsAtom  uint32
+	unicodeSetsEpoch uint32
 	tmplCache        [64]tmplCacheEntry
 	nativeCache      [64]nativeIDCacheEntry
+}
+
+type vmRegExpScratch struct {
+	scratch    [2]jsregexp.MatchScratch
+	inUse      [2]bool
+	replaceBuf []byte
+}
+
+type jsonKeyCacheEntry struct {
+	key     [32]byte
+	keyLen  uint8
+	epoch   uint32
+	atomOff uint32
+}
+
+type jsonKeyCache struct {
+	slots [32]jsonKeyCacheEntry
 }
 
 // VM is a stackless, arena-bounded JavaScript/TypeScript virtual machine.
@@ -527,9 +577,19 @@ type VM struct {
 	atoms       hotAtoms
 
 	unitCache       map[unitCacheKey]cachedUnit
-	regexCache      map[string]regexCacheEntry
-	regexOrder      []string
+	regexCache      map[regexCacheKey]regexCacheEntry
+	regexOrder      []regexCacheKey
 	regexCacheBytes int
+
+	// Ephemeral GC-aware open-addressed hash indices for Map/Set (cleared on every bumpGCEpoch).
+	collIndex      map[uint32]*collHashIdx
+	collIndexBytes int
+	collSlabPool   [][]int32
+	collPoolBytes  int
+
+	// Lazily-allocated reentrant 2-deep RegExp scratch and persistent JSON key-atom cache.
+	reScratch *vmRegExpScratch
+	jsonKeys  *jsonKeyCache
 
 	// Temporary GC root pins held by Go native helpers across multi-step allocations.
 	pinnedVals []*value.Value
@@ -554,6 +614,7 @@ type VM struct {
 	hotBuf               vmHotCaches
 	codeValidated        []bool
 	arrayProtoIndexDirty bool
+	hasNonExtensible     bool
 	restoredFromSnapshot bool
 
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
@@ -596,6 +657,9 @@ type VM struct {
 	promiseThenNativeID    int32
 	promiseResolveNativeID int32
 	promiseSpeciesNativeID int32
+	reExecNativeID         int32
+	reFlagsGetNativeID     int32
+	reFlagGetNativeIDs     [8]int32
 	scriptHash             [32]byte
 	lastSrc                string
 	scriptHashValid        bool
@@ -661,6 +725,9 @@ func getDefaultStdlibTemplate() (*BaseImage, error) {
 			promiseThenNativeID:    v.promiseThenNativeID,
 			promiseResolveNativeID: v.promiseResolveNativeID,
 			promiseSpeciesNativeID: v.promiseSpeciesNativeID,
+			reExecNativeID:         v.reExecNativeID,
+			reFlagsGetNativeID:     v.reFlagsGetNativeID,
+			reFlagGetNativeIDs:     v.reFlagGetNativeIDs,
 		}
 	})
 	return defaultStdlibTmpl, defaultStdlibErr
@@ -730,6 +797,9 @@ func newRawVM(cfg libcm.Config, opts ...Option) (*VM, error) {
 		moduleResolver:         cfg.ModuleResolver,
 		topPromiseID:           -1,
 		promiseSpeciesNativeID: -1,
+		reExecNativeID:         -1,
+		reFlagsGetNativeID:     -1,
+		reFlagGetNativeIDs:     [8]int32{-1, -1, -1, -1, -1, -1, -1, -1},
 		lastResult:             value.Undefined(),
 	}
 	v.hot = &v.hotBuf
@@ -1840,12 +1910,31 @@ func (vm *VM) collectGC() {
 }
 
 func (vm *VM) bumpGCEpoch() {
+	vm.clearCollIndex()
 	vm.gcEpoch++
 	if vm.gcEpoch == 0 {
 		vm.gcEpoch = 1
 		if vm.hot != nil {
 			*vm.hot = vmHotCaches{}
 		}
+		if vm.jsonKeys != nil {
+			*vm.jsonKeys = jsonKeyCache{}
+		}
+	}
+}
+
+func (vm *VM) resetRegExpScratch() {
+	rs := vm.reScratch
+	if rs == nil {
+		return
+	}
+	rs.scratch[0].Reset()
+	rs.scratch[1].Reset()
+	rs.inUse = [2]bool{}
+	if cap(rs.replaceBuf) > 64*1024 {
+		rs.replaceBuf = nil
+	} else {
+		rs.replaceBuf = rs.replaceBuf[:0]
 	}
 }
 
@@ -1915,6 +2004,34 @@ func (vm *VM) allocString(s string) (uint32, error) {
 	return off, err
 }
 
+// allocSubStringFromCell allocates a new KindString cell containing bytes
+// [byteStart:byteEnd] of the KindString cell at srcOff without copying through a Go string.
+// GC-safe: pins srcOff and re-reads its post-compaction bytes on retry.
+func (vm *VM) allocSubStringFromCell(srcOff, byteStart, byteEnd uint32) (uint32, error) {
+	if byteStart >= byteEnd {
+		if err := vm.chargeFuel(1); err != nil {
+			return arena.NullOffset, err
+		}
+		return vm.atoms.empty, nil
+	}
+	n := byteEnd - byteStart
+	if err := vm.chargeFuel(1 + uint64(n)/32); err != nil {
+		return arena.NullOffset, err
+	}
+	b := vm.arena.StringBytes(srcOff)[byteStart:byteEnd]
+	off, err := vm.arena.AllocString(unsafe.String(unsafe.SliceData(b), len(b)))
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, srcOff)
+		vm.collectGC()
+		srcOff = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
+		b = vm.arena.StringBytes(srcOff)[byteStart:byteEnd]
+		off, err = vm.arena.AllocString(unsafe.String(unsafe.SliceData(b), len(b)))
+	}
+	return off, err
+}
+
 func (vm *VM) internString(s string) (uint32, error) {
 	if err := vm.chargeFuel(1 + uint64(len(s))/32); err != nil {
 		return arena.NullOffset, err
@@ -1923,6 +2040,28 @@ func (vm *VM) internString(s string) (uint32, error) {
 	if errors.Is(err, libcm.ErrOutOfMemory) {
 		vm.collectGC()
 		off, err = vm.arena.InternString(s)
+	}
+	return off, err
+}
+
+func (vm *VM) internStringCell(strOff uint32) (uint32, error) {
+	if err := vm.chargeFuel(1 + uint64(vm.arena.StringLen(strOff))/32); err != nil {
+		return arena.NullOffset, err
+	}
+	if (vm.arena.CellFlagsOf(strOff) & arena.StrFlagInterned) != 0 {
+		return strOff, nil
+	}
+	if existing, ok := vm.arena.FindInternedCell(strOff); ok {
+		return existing, nil
+	}
+	off, err := vm.arena.InternStringCell(strOff)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, strOff)
+		vm.collectGC()
+		strOff = vm.pinOffs[po]
+		vm.pinOffs = vm.pinOffs[:po]
+		off, err = vm.arena.InternStringCell(strOff)
 	}
 	return off, err
 }
@@ -2105,6 +2244,34 @@ func (vm *VM) objectDefineProp(objOff, keyAtom uint32, val value.Value, flags ui
 		}
 	}
 	return err
+}
+
+func (vm *VM) objectDefinePropIfConfigurable(objOff, keyAtom uint32, val value.Value, flags uint32) (bool, error) {
+	if err := vm.chargeFuel(1); err != nil {
+		return false, err
+	}
+	ok, err := vm.arena.ObjectDefinePropIfConfigurable(objOff, keyAtom, val, flags)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, objOff, keyAtom)
+		vm.pinVals = append(vm.pinVals, val)
+		vm.collectGC()
+		objOff = vm.pinOffs[po]
+		keyAtom = vm.pinOffs[po+1]
+		val = vm.pinVals[pv]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
+		ok, err = vm.arena.ObjectDefinePropIfConfigurable(objOff, keyAtom, val, flags)
+	}
+	if err == nil && ok && (objOff == vm.arena.GetRoot(arena.RootArrayProto) || objOff == vm.arena.GetRoot(arena.RootObjectProto)) && objOff != arena.NullOffset {
+		if vm.arena.CellKindOf(keyAtom) == arena.KindString {
+			if _, isIdx := vm.arena.StringParseArrayIndex(keyAtom); isIdx {
+				vm.arrayProtoIndexDirty = true
+			}
+		}
+	}
+	return ok, err
 }
 
 func (vm *VM) allocSymbol(descAtom uint32, flags uint16) (uint32, error) {

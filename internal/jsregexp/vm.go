@@ -1,6 +1,9 @@
 package jsregexp
 
-import "errors"
+import (
+	"errors"
+	"unsafe"
+)
 
 type backtrackKind uint8
 
@@ -52,10 +55,68 @@ type lookaheadFrame struct {
 	afterPC      int
 }
 
-// FindIndex searches u16 starting at startPos (in UTF-16 code units).
-// If sticky is true, only matches anchored at startPos are considered.
-// Returns caps of length 2*(NumCaptures+1) with -1 for unmatched captures.
-func (p *Program) FindIndex(u16 []uint16, startPos int, sticky bool, consumeFuel func(uint64) error) (caps []int, matched bool, err error) {
+const maxMatchScratchRetainBytes = 64 * 1024
+
+// MatchScratch holds reusable per-caller buffers for Program.FindIndexInto so
+// steady-state RegExp execution performs zero heap allocations.
+// Callers MUST NOT share a MatchScratch concurrently or across reentrant calls.
+type MatchScratch struct {
+	Caps  []int
+	Loops []loopState
+	BT    []backtrackFrame
+	Undo  []undoEntry
+	LA    []lookaheadFrame
+	U16   []uint16
+}
+
+// Reset clears active lengths and releases backing arrays exceeding 64 KiB.
+func (s *MatchScratch) Reset() {
+	if s == nil {
+		return
+	}
+	if cap(s.Caps)*int(unsafe.Sizeof(int(0))) > maxMatchScratchRetainBytes {
+		s.Caps = nil
+	} else {
+		s.Caps = s.Caps[:0]
+	}
+	if cap(s.Loops)*int(unsafe.Sizeof(loopState{})) > maxMatchScratchRetainBytes {
+		s.Loops = nil
+	} else {
+		s.Loops = s.Loops[:0]
+	}
+	if cap(s.BT)*int(unsafe.Sizeof(backtrackFrame{})) > maxMatchScratchRetainBytes {
+		s.BT = nil
+	} else {
+		s.BT = s.BT[:0]
+	}
+	if cap(s.Undo)*int(unsafe.Sizeof(undoEntry{})) > maxMatchScratchRetainBytes {
+		s.Undo = nil
+	} else {
+		s.Undo = s.Undo[:0]
+	}
+	if cap(s.LA)*int(unsafe.Sizeof(lookaheadFrame{})) > maxMatchScratchRetainBytes {
+		s.LA = nil
+	} else {
+		s.LA = s.LA[:0]
+	}
+	if cap(s.U16)*int(unsafe.Sizeof(uint16(0))) > maxMatchScratchRetainBytes {
+		s.U16 = nil
+	} else {
+		s.U16 = s.U16[:0]
+	}
+}
+
+// FindIndexInto searches u16 starting at startPos (in UTF-16 code units) using
+// caller-owned scratch buffers. On match, the returned caps slice aliases
+// scratch.Caps[:2*(NumCaptures+1)] and is valid only until the next call using
+// scratch or scratch.Reset().
+func (p *Program) FindIndexInto(
+	u16 []uint16,
+	startPos int,
+	sticky bool,
+	scratch *MatchScratch,
+	consumeFuel func(uint64) error,
+) (caps []int, matched bool, err error) {
 	if startPos < 0 {
 		startPos = 0
 	}
@@ -66,6 +127,10 @@ func (p *Program) FindIndex(u16 []uint16, startPos int, sticky bool, consumeFuel
 			}
 		}
 		return nil, false, nil
+	}
+	if scratch == nil {
+		var local MatchScratch
+		scratch = &local
 	}
 
 	var fuelPending uint64
@@ -84,7 +149,7 @@ func (p *Program) FindIndex(u16 []uint16, startPos int, sticky bool, consumeFuel
 		return nil
 	}
 
-	caps, matched, err = p.findVM(u16, startPos, sticky, charge)
+	caps, matched, err = p.findVMInto(u16, startPos, sticky, scratch, charge)
 	if consumeFuel != nil && (fuelPending > 0 || !charged) {
 		if err == nil || errors.Is(err, ErrBacktrackLimit) {
 			fuelPending = 0
@@ -95,6 +160,20 @@ func (p *Program) FindIndex(u16 []uint16, startPos int, sticky bool, consumeFuel
 		}
 	}
 	return caps, matched, err
+}
+
+// FindIndex searches u16 starting at startPos (in UTF-16 code units).
+// If sticky is true, only matches anchored at startPos are considered.
+// Returns caps of length 2*(NumCaptures+1) with -1 for unmatched captures.
+func (p *Program) FindIndex(u16 []uint16, startPos int, sticky bool, consumeFuel func(uint64) error) (caps []int, matched bool, err error) {
+	var scratch MatchScratch
+	res, matched, err := p.FindIndexInto(u16, startPos, sticky, &scratch, consumeFuel)
+	if err != nil || !matched {
+		return nil, false, err
+	}
+	out := make([]int, len(res))
+	copy(out, res)
+	return out, true, nil
 }
 
 func (p *Program) findPureLiteralRange(u16 []uint16, startPos int, sticky bool, charge func(uint64) error) (s, e int, ok bool, err error) {
@@ -155,7 +234,7 @@ func (p *Program) findPureLiteralRange(u16 []uint16, startPos int, sticky bool, 
 	return 0, 0, false, nil
 }
 
-func (p *Program) findVM(u16 []uint16, startPos int, sticky bool, charge func(uint64) error) ([]int, bool, error) {
+func (p *Program) findVMInto(u16 []uint16, startPos int, sticky bool, scratch *MatchScratch, charge func(uint64) error) ([]int, bool, error) {
 	if p.hasPureLiteral {
 		s, e, ok, err := p.findPureLiteralRange(u16, startPos, sticky, charge)
 		if err != nil {
@@ -164,26 +243,41 @@ func (p *Program) findVM(u16 []uint16, startPos int, sticky bool, charge func(ui
 		if !ok {
 			return nil, false, nil
 		}
-		return []int{s, e}, true, nil
+		if cap(scratch.Caps) < 2 {
+			scratch.Caps = make([]int, 2, 16)
+		} else {
+			scratch.Caps = scratch.Caps[:2]
+		}
+		scratch.Caps[0] = s
+		scratch.Caps[1] = e
+		return scratch.Caps, true, nil
 	}
 
 	numSlots := 2 * (p.NumCaptures + 1)
-	var stackCaps [16]int
-	var caps []int
-	if numSlots <= len(stackCaps) {
-		caps = stackCaps[:numSlots]
+	if cap(scratch.Caps) < numSlots {
+		initCap := numSlots
+		if initCap < 16 {
+			initCap = 16
+		}
+		scratch.Caps = make([]int, numSlots, initCap)
 	} else {
-		caps = make([]int, numSlots)
+		scratch.Caps = scratch.Caps[:numSlots]
 	}
+	caps := scratch.Caps
 
-	var stackLoops [8]loopState
 	var loops []loopState
 	if p.numLoops > 0 {
-		if p.numLoops <= len(stackLoops) {
-			loops = stackLoops[:p.numLoops]
+		if cap(scratch.Loops) < p.numLoops {
+			initCap := p.numLoops
+			if initCap < 8 {
+				initCap = 8
+			}
+			scratch.Loops = make([]loopState, p.numLoops, initCap)
 		} else {
-			loops = make([]loopState, p.numLoops)
+			scratch.Loops = scratch.Loops[:p.numLoops]
+			clear(scratch.Loops)
 		}
+		loops = scratch.Loops
 	}
 
 	if err := charge(1 + uint64(len(caps)+len(loops))); err != nil {
@@ -193,12 +287,15 @@ func (p *Program) findVM(u16 []uint16, startPos int, sticky bool, charge func(ui
 		caps[i] = -1
 	}
 
-	var stackBT [32]backtrackFrame
-	backtrack := stackBT[:0]
-	var stackUndo [32]undoEntry
-	undo := stackUndo[:0]
-	var stackLA [8]lookaheadFrame
-	laStack := stackLA[:0]
+	if cap(scratch.BT) < 32 {
+		scratch.BT = make([]backtrackFrame, 0, 32)
+	}
+	if cap(scratch.Undo) < 32 {
+		scratch.Undo = make([]undoEntry, 0, 32)
+	}
+	if cap(scratch.LA) < 8 {
+		scratch.LA = make([]lookaheadFrame, 0, 8)
+	}
 	unicodeMode := p.ParsedFlags.Unicode
 
 	tryStart := startPos
@@ -206,20 +303,19 @@ func (p *Program) findVM(u16 []uint16, startPos int, sticky bool, charge func(ui
 		if err := charge(1); err != nil {
 			return nil, false, err
 		}
-		backtrack = backtrack[:0]
-		undo = undo[:0]
-		laStack = laStack[:0]
+		scratch.BT = scratch.BT[:0]
+		scratch.Undo = scratch.Undo[:0]
+		scratch.LA = scratch.LA[:0]
 
-		matched, err := p.runAt(u16, tryStart, caps, loops, &backtrack, &undo, &laStack, charge)
+		matched, err := p.runAt(u16, tryStart, caps, loops, &scratch.BT, &scratch.Undo, &scratch.LA, charge)
 		if err != nil {
 			return nil, false, err
 		}
 		if matched {
-			out := make([]int, numSlots)
-			copy(out, caps)
-			return out, true, nil
+			return caps, true, nil
 		}
 		// Defensive cleanup in case any undo entry remained on non-match.
+		undo := scratch.Undo
 		for i := len(undo) - 1; i >= 0; i-- {
 			e := undo[i]
 			if e.kind == undoCap {

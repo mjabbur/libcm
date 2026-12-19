@@ -785,11 +785,10 @@ func (vm *VM) drainMicrotasks() error {
 		vm.pendingFinalizers[len(vm.pendingFinalizers)-1] = arena.FinalizerEntry{}
 		vm.pendingFinalizers = vm.pendingFinalizers[:len(vm.pendingFinalizers)-1]
 
-		uCb := vm.pinVal(&fe.Callback)
-		uHv := vm.pinVal(&fe.HeldValue)
-		_, err := vm.callValue(fe.Callback, value.Undefined(), []value.Value{fe.HeldValue})
-		uHv()
-		uCb()
+		pv := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, fe.Callback, fe.HeldValue)
+		_, err := vm.callValue1(fe.Callback, value.Undefined(), fe.HeldValue)
+		vm.pinVals = vm.pinVals[:pv]
 		if err != nil {
 			var es exitSignal
 			if errors.As(err, &es) || errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) || errors.Is(err, libcm.ErrInterrupted) {
@@ -851,19 +850,21 @@ func (vm *VM) UnhandledRejections() []value.Value {
 func (vm *VM) executeMicrotask(mt microtask) error {
 	switch mt.kind {
 	case mtThenable:
-		uT := vm.pinVal(&mt.thenable)
-		defer uT()
-		uF := vm.pinVal(&mt.thenFn)
-		defer uF()
+		pv := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, mt.thenable, mt.thenFn, value.Undefined(), value.Undefined())
+		defer vm.popPinVals(pv)
 		resFn, rejFn, err := vm.makeResolvingFunctions(mt.promiseID)
 		if err != nil {
 			return err
 		}
-		uRes := vm.pinVal(&resFn)
-		defer uRes()
-		uRej := vm.pinVal(&rejFn)
-		defer uRej()
-		_, err = vm.callValue(mt.thenFn, mt.thenable, []value.Value{resFn, rejFn})
+		vm.pinVals[pv+2] = resFn
+		vm.pinVals[pv+3] = rejFn
+		thenable := vm.pinVals[pv]
+		thenFn := vm.pinVals[pv+1]
+		var callArgs [2]value.Value
+		callArgs[0] = resFn
+		callArgs[1] = rejFn
+		_, err = vm.callValue(thenFn, thenable, callArgs[:])
 		if err != nil {
 			if isFatalVMError(err) {
 				return err
@@ -872,7 +873,7 @@ func (vm *VM) executeMicrotask(mt microtask) error {
 			if errors.As(err, &sig) {
 				// Per ECMAScript §27.2.2.2, route abrupt then() completion through
 				// the same resolving-function pair so throws after resolve/reject are ignored.
-				_ = vm.invokeResolvingFunc(rejFn.RefOffset(), false, sig.val)
+				_ = vm.invokeResolvingFunc(vm.pinVals[pv+3].RefOffset(), false, sig.val)
 				return nil
 			}
 			return err
@@ -2670,16 +2671,26 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 	iterable = vm.pinVals[pv+1]
 
 	// Step 3-4: Let promiseResolve be Completion(GetPromiseResolve(C)); IfAbruptRejectPromise.
-	resolveAtom, ok := vm.arena.FindInternedString("resolve")
-	if !ok {
-		resolveAtom, err = vm.internString("resolve")
-		if err != nil {
-			return value.Undefined(), err
+	var resolveAtom uint32
+	if vm.hot != nil && vm.hot.resolveEpoch == vm.gcEpoch && vm.hot.resolveAtom != arena.NullOffset {
+		resolveAtom = vm.hot.resolveAtom
+	} else {
+		var ok bool
+		resolveAtom, ok = vm.arena.FindInternedString("resolve")
+		if !ok {
+			resolveAtom, err = vm.internString("resolve")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			thisVal = vm.pinVals[pv]
+			iterable = vm.pinVals[pv+1]
+			pVal = vm.pinVals[pv+2]
+			capReject = vm.pinVals[pv+4]
 		}
-		thisVal = vm.pinVals[pv]
-		iterable = vm.pinVals[pv+1]
-		pVal = vm.pinVals[pv+2]
-		capReject = vm.pinVals[pv+4]
+		if vm.hot != nil {
+			vm.hot.resolveAtom = resolveAtom
+			vm.hot.resolveEpoch = vm.gcEpoch
+		}
 	}
 	promiseResolve, err := vm.getPropertyAtom(thisVal, resolveAtom)
 	thisVal = vm.pinVals[pv]
@@ -2696,8 +2707,31 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 	vm.pinVals[pv+5] = promiseResolve
 
 	// Step 5-6: Let iteratorRecord be Completion(GetIterator(iterable, sync)); IfAbruptRejectPromise.
-	nextAtom, hasNextAtom := vm.arena.FindInternedString("next")
-	retAtom, hasRetAtom := vm.arena.FindInternedString("return")
+	var nextAtom uint32
+	var hasNextAtom bool
+	if vm.hot != nil && vm.hot.nextEpoch == vm.gcEpoch && vm.hot.nextAtom != arena.NullOffset {
+		nextAtom = vm.hot.nextAtom
+		hasNextAtom = true
+	} else {
+		nextAtom, hasNextAtom = vm.arena.FindInternedString("next")
+		if hasNextAtom && vm.hot != nil {
+			vm.hot.nextAtom = nextAtom
+			vm.hot.nextEpoch = vm.gcEpoch
+		}
+	}
+	var retAtom uint32
+	var hasRetAtom bool
+	if vm.hot != nil && vm.hot.returnEpoch == vm.gcEpoch && (vm.hot.returnAtom != arena.NullOffset || vm.hot.returnAtomCount == vm.arena.AtomCount()) {
+		retAtom = vm.hot.returnAtom
+		hasRetAtom = retAtom != arena.NullOffset
+	} else {
+		retAtom, hasRetAtom = vm.arena.FindInternedString("return")
+		if vm.hot != nil {
+			vm.hot.returnAtom = retAtom
+			vm.hot.returnEpoch = vm.gcEpoch
+			vm.hot.returnAtomCount = vm.arena.AtomCount()
+		}
+	}
 	fastArrIter := hasNextAtom && vm.isFastArrayIter(iterable, nextAtom, retAtom, hasRetAtom)
 	var it, nextFn value.Value
 	if !fastArrIter {
@@ -2726,19 +2760,29 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 		vm.pinVals[pv+7] = nextFn
 	}
 
-	thenAtom, hasThenAtom := vm.arena.FindInternedString("then")
-	if !hasThenAtom {
-		thenAtom, err = vm.internString("then")
-		if err != nil {
-			return value.Undefined(), err
+	var thenAtom uint32
+	if vm.hot != nil && vm.hot.thenEpoch == vm.gcEpoch && vm.hot.thenAtom != arena.NullOffset {
+		thenAtom = vm.hot.thenAtom
+	} else {
+		var hasThenAtom bool
+		thenAtom, hasThenAtom = vm.arena.FindInternedString("then")
+		if !hasThenAtom {
+			thenAtom, err = vm.internString("then")
+			if err != nil {
+				return value.Undefined(), err
+			}
+			thisVal = vm.pinVals[pv]
+			pVal = vm.pinVals[pv+2]
+			capResolve = vm.pinVals[pv+3]
+			capReject = vm.pinVals[pv+4]
+			promiseResolve = vm.pinVals[pv+5]
+			it = vm.pinVals[pv+6]
+			nextFn = vm.pinVals[pv+7]
 		}
-		thisVal = vm.pinVals[pv]
-		pVal = vm.pinVals[pv+2]
-		capResolve = vm.pinVals[pv+3]
-		capReject = vm.pinVals[pv+4]
-		promiseResolve = vm.pinVals[pv+5]
-		it = vm.pinVals[pv+6]
-		nextFn = vm.pinVals[pv+7]
+		if vm.hot != nil {
+			vm.hot.thenAtom = thenAtom
+			vm.hot.thenEpoch = vm.gcEpoch
+		}
 	}
 	poThen := len(vm.pinOffs)
 	vm.pinOffs = append(vm.pinOffs, thenAtom)

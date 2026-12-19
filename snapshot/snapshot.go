@@ -784,28 +784,45 @@ func Restore(data []byte, scriptSource string, opts RestoreOptions) (retVM *vm.V
 		cfg.MaxOutputBytes = def.MaxOutputBytes
 	}
 
-	var v *vm.VM
+	var baseImg *vm.BaseImage
 	if opts.BaseImage != nil {
-		v, err = vm.NewFromBase(opts.BaseImage, cfg, opts.VMOptions...)
-	} else if baseImg, bErr := getDefaultBaseImage(); bErr == nil && baseImg != nil && (cfg.MemoryLimitBytes&^7) >= baseImg.ArenaBytes() {
-		v, err = vm.NewFromBase(baseImg, cfg, opts.VMOptions...)
-	} else {
-		v, err = vm.New(cfg, opts.VMOptions...)
+		baseImg = opts.BaseImage
+	} else if defBase, bErr := getDefaultBaseImage(); bErr == nil && defBase != nil && alignedMem >= defBase.ArenaBytes() {
+		baseImg = defBase
 	}
-	if err != nil {
-		return nil, err
-	}
-	if opts.BindHost != nil {
-		if cfg.FuelLimit < def.FuelLimit {
-			v.ResetFuel(def.FuelLimit)
-		}
-		if err := opts.BindHost(v); err != nil {
+
+	var v *vm.VM
+	if opts.BindHost == nil && baseImg != nil {
+		v, err = vm.RestoreFromBase(baseImg, cfg, enc.State, scriptSource, opts.CompileOpts, opts.VMOptions...)
+		if err != nil {
 			return nil, err
 		}
-		v.ResetFuel(cfg.FuelLimit)
-	}
-	if err := v.RestoreIdleState(enc.State, scriptSource, opts.CompileOpts); err != nil {
-		return nil, err
+	} else {
+		if baseImg != nil {
+			var minCap uint32
+			if uint64(len(enc.State.Arena.LiveBytes)) == uint64(enc.State.Arena.Top) &&
+				enc.State.Arena.Top >= 64 && enc.State.Arena.Top <= alignedMem {
+				minCap = arena.SnapshotBufferLen(enc.State.Arena.Top, alignedMem)
+			}
+			v, err = vm.NewFromBaseWithMinCap(baseImg, cfg, minCap, opts.VMOptions...)
+		} else {
+			v, err = vm.New(cfg, opts.VMOptions...)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if opts.BindHost != nil {
+			if cfg.FuelLimit < def.FuelLimit {
+				v.ResetFuel(def.FuelLimit)
+			}
+			if err := opts.BindHost(v); err != nil {
+				return nil, err
+			}
+			v.ResetFuel(cfg.FuelLimit)
+		}
+		if err := v.RestoreIdleState(enc.State, scriptSource, opts.CompileOpts); err != nil {
+			return nil, err
+		}
 	}
 	if opts.MinFuelUsed > 0 && v.FuelUsed() < opts.MinFuelUsed {
 		if err := v.ChargeFuel(opts.MinFuelUsed - v.FuelUsed()); err != nil {

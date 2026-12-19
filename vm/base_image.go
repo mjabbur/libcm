@@ -32,6 +32,9 @@ type BaseImage struct {
 	promiseThenNativeID    int32
 	promiseResolveNativeID int32
 	promiseSpeciesNativeID int32
+	reExecNativeID         int32
+	reFlagsGetNativeID     int32
+	reFlagGetNativeIDs     [8]int32
 }
 
 // ArenaBytes returns the size in bytes of the sealed base-image arena prefix.
@@ -80,6 +83,9 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 		promiseThenNativeID:    v.promiseThenNativeID,
 		promiseResolveNativeID: v.promiseResolveNativeID,
 		promiseSpeciesNativeID: v.promiseSpeciesNativeID,
+		reExecNativeID:         v.reExecNativeID,
+		reFlagsGetNativeID:     v.reFlagsGetNativeID,
+		reFlagGetNativeIDs:     v.reFlagGetNativeIDs,
 	}, nil
 }
 
@@ -130,17 +136,28 @@ func (vm *VM) applyBaseImageFields(img *BaseImage, cfg libcm.Config) {
 	vm.promiseThenNativeID = img.promiseThenNativeID
 	vm.promiseResolveNativeID = img.promiseResolveNativeID
 	vm.promiseSpeciesNativeID = img.promiseSpeciesNativeID
+	vm.reExecNativeID = img.reExecNativeID
+	vm.reFlagsGetNativeID = img.reFlagsGetNativeID
+	vm.reFlagGetNativeIDs = img.reFlagGetNativeIDs
 }
 
 // NewFromBase creates a new VM by cloning the sealed BaseImage arena and copying
 // its hot-atom offsets and stdlib native table, bypassing stdlib initialization.
 func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) {
+	return NewFromBaseWithMinCap(img, cfg, 0, opts...)
+}
+
+// NewFromBaseWithMinCap creates a new VM by cloning the sealed BaseImage arena
+// with at least minBufCap bytes of backing arena capacity (clamped to cfg.MemoryLimitBytes).
+// Snapshot restore uses this when BindHost is provided so the cloned arena buffer
+// can be reused in place during final atomic commit without a second ~100 KiB allocation.
+func NewFromBaseWithMinCap(img *BaseImage, cfg libcm.Config, minBufCap uint32, opts ...Option) (*VM, error) {
 	targetLimit, err := validateBaseImageConfig(img, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	cloned, err := img.arena.CloneWithLimit(targetLimit)
+	cloned, err := img.arena.CloneWithLimitAndMinCap(targetLimit, minBufCap)
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +170,30 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 	v.applyBaseImageFields(img, cfg)
 	if defaultGCZeal > 0 {
 		v.SetGCZeal(defaultGCZeal)
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(v)
+		}
+	}
+	return v, nil
+}
+
+// RestoreFromBase creates a VM directly from a BaseImage's metadata and a
+// validated SnapshotState without cloning the ~100 KiB base arena bytes.
+// Use when no host-binding callback needs to inspect or mutate a fresh base arena
+// prior to RestoreIdleState.
+func RestoreFromBase(img *BaseImage, cfg libcm.Config, state *SnapshotState, scriptSource string, compileOpts *compiler.CompileOptions, opts ...Option) (*VM, error) {
+	if _, err := validateBaseImageConfig(img, cfg); err != nil {
+		return nil, err
+	}
+	v := &VM{
+		gcEpoch: 1,
+	}
+	v.hot = &v.hotBuf
+	v.applyBaseImageFields(img, cfg)
+	if err := v.RestoreIdleState(state, scriptSource, compileOpts); err != nil {
+		return nil, err
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -216,8 +257,11 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 		vm.hot = &vm.hotBuf
 	}
 	vm.bumpGCEpoch()
+	vm.resetRegExpScratch()
+	vm.trimCollSlabPool()
 	vm.codeValidated = vm.codeValidated[:0]
 	vm.arrayProtoIndexDirty = false
+	vm.hasNonExtensible = false
 	vm.restoredFromSnapshot = false
 
 	clear(vm.promises)

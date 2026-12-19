@@ -1930,9 +1930,22 @@ func (vm *VM) isExtensibleVal(obj value.Value) (bool, error) {
 	if ck == arena.KindArray {
 		return (vm.arena.CellFlagsOf(off) & arrFlagNonExtensible) == 0, nil
 	}
-	slotAtom, ok := vm.arena.FindInternedString(slotNonExtensible)
-	if !ok {
+	if !vm.hasNonExtensible {
 		return true, nil
+	}
+	var slotAtom uint32
+	if vm.hot != nil && vm.hot.noExtEpoch == vm.gcEpoch && vm.hot.noExtAtom != arena.NullOffset {
+		slotAtom = vm.hot.noExtAtom
+	} else {
+		var ok bool
+		slotAtom, ok = vm.arena.FindInternedString(slotNonExtensible)
+		if !ok {
+			return true, nil
+		}
+		if vm.hot != nil {
+			vm.hot.noExtAtom = slotAtom
+			vm.hot.noExtEpoch = vm.gcEpoch
+		}
 	}
 	_, nonExt := vm.arena.ObjectGet(off, slotAtom)
 	return !nonExt, nil
@@ -1951,18 +1964,21 @@ func (vm *VM) preventExtensionsVal(obj value.Value) (bool, error) {
 		vm.arena.SetCellFlags(off, vm.arena.CellFlagsOf(off)|arrFlagNonExtensible)
 		return true, nil
 	}
-	uO := vm.pinOff(&off)
-	defer uO()
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, off)
+	defer vm.popPinOffs(po)
 	if ck == arena.KindClosure || (ck == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) {
 		var err error
 		off, err = vm.ensureClosureMeta(off)
 		if err != nil {
 			return false, err
 		}
+		vm.pinOffs[po] = off
 	}
 	if err := vm.objectSetName(off, slotNonExtensible, value.Bool(true)); err != nil {
 		return false, err
 	}
+	vm.hasNonExtensible = true
 	return true, nil
 }
 

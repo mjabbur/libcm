@@ -40,14 +40,15 @@ func computeNextThreshold(top, baseEnd, limit uint32) uint32 {
 	return top + grow
 }
 
-func (a *Arena) markCell(off, compactStart uint32, work []uint32) []uint32 {
+func (a *Arena) markCell(off, compactStart uint32, work []uint32, live int) ([]uint32, int) {
 	if off >= compactStart && off < a.top && (a.buf[off+1]&gcMarkBit) == 0 {
 		a.buf[off+1] |= gcMarkBit
+		live++
 		if a.buf[off] != byte(KindString) {
 			work = append(work, off)
 		}
 	}
-	return work
+	return work, live
 }
 
 func (a *Arena) isLiveRefAt(off, compactStart uint32) bool {
@@ -129,13 +130,14 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 
 	// ---- Pass 1: Iterative Mark ----
 	work := a.gcWork[:0]
+	liveCells := 0
 	a.gcWeakMaps = a.gcWeakMaps[:0]
 	a.gcWeakSets = a.gcWeakSets[:0]
 	a.gcWeakRefs = a.gcWeakRefs[:0]
 	a.gcFinRegs = a.gcFinRegs[:0]
 
 	// Seed from KindRoots at offset 0.
-	work = a.traceCellMark(RootsOffset, compactStart, work)
+	work, liveCells = a.traceCellMark(RootsOffset, compactStart, work, liveCells)
 
 	// Seed from any mutated base-image cells in [rootsCellSize, compactStart)
 	// that point into [compactStart, top).
@@ -145,7 +147,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 			if sz < CellHeaderSize {
 				break
 			}
-			work = a.traceCellMark(cur, compactStart, work)
+			work, liveCells = a.traceCellMark(cur, compactStart, work, liveCells)
 			cur += sz
 		}
 	} else {
@@ -175,7 +177,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 						cur = compactStart
 						break
 					}
-					work = a.traceCellMark(cur, compactStart, work)
+					work, liveCells = a.traceCellMark(cur, compactStart, work, liveCells)
 					cur += sz
 				}
 				if cur > lastEnd {
@@ -189,17 +191,17 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	for i := range a.gcFinalizers {
 		cb := a.gcFinalizers[i].Callback
 		if cb.IsRef() {
-			work = a.markCell(cb.RefOffset(), compactStart, work)
+			work, liveCells = a.markCell(cb.RefOffset(), compactStart, work, liveCells)
 		}
 		hv := a.gcFinalizers[i].HeldValue
 		if hv.IsRef() {
-			work = a.markCell(hv.RefOffset(), compactStart, work)
+			work, liveCells = a.markCell(hv.RefOffset(), compactStart, work, liveCells)
 		}
 	}
 
 	// Seed from caller-supplied extraRoots.
 	for _, off := range extraRoots {
-		work = a.markCell(off, compactStart, work)
+		work, liveCells = a.markCell(off, compactStart, work, liveCells)
 	}
 
 	// Drain worklist iteratively (zero recursion).
@@ -207,7 +209,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		last := len(work) - 1
 		off := work[last]
 		work = work[:last]
-		work = a.traceCellMark(off, compactStart, work)
+		work, liveCells = a.traceCellMark(off, compactStart, work, liveCells)
 	}
 
 	// Ephemeron fixed-point loop for WeakMap:
@@ -227,7 +229,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 				}
 				v := a.getVal(eOff + 8)
 				if v.IsRef() && !a.isLiveRefAt(v.RefOffset(), compactStart) {
-					work = a.markCell(v.RefOffset(), compactStart, work)
+					work, liveCells = a.markCell(v.RefOffset(), compactStart, work, liveCells)
 					changed = true
 				}
 			}
@@ -239,7 +241,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 			last := len(work) - 1
 			off := work[last]
 			work = work[:last]
-			work = a.traceCellMark(off, compactStart, work)
+			work, liveCells = a.traceCellMark(off, compactStart, work, liveCells)
 		}
 	}
 	a.gcWork = work[:0]
@@ -337,20 +339,31 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	a.gcFinRegs = a.gcFinRegs[:0]
 
 	// ---- Pass 2: Compute Forwarding Offsets ----
-	buf := a.buf
-	fwd := a.gcFwd[:0]
+	if cap(a.gcFwd) < liveCells {
+		a.gcFwd = make([]fwdEntry, 0, liveCells)
+	}
+	buf := a.buf[:top]
+	fwd := a.gcFwd[:cap(a.gcFwd)]
+	var n int
 	dst := compactStart
-	for cur := compactStart; cur < top; {
-		sz := binary.LittleEndian.Uint32(buf[cur+4 : cur+8])
+	for cur := compactStart; cur+8 <= top; {
+		hdr := binary.LittleEndian.Uint64(buf[cur : cur+8])
+		sz := uint32(hdr >> 32)
 		if sz < CellHeaderSize {
 			break
 		}
-		if (buf[cur+1] & gcMarkBit) != 0 {
-			fwd = append(fwd, fwdEntry{oldOff: cur, newOff: dst, size: sz})
+		if (hdr & (uint64(gcMarkBit) << 8)) != 0 {
+			if n < len(fwd) {
+				fwd[n] = fwdEntry{oldOff: cur, newOff: dst, size: sz}
+			} else {
+				fwd = append(fwd, fwdEntry{oldOff: cur, newOff: dst, size: sz})
+			}
+			n++
 			dst += sz
 		}
 		cur += sz
 	}
+	fwd = fwd[:n]
 	var zealPad uint32
 	if a.gcZeal != 0 && len(fwd) > 0 && fwd[0].newOff == fwd[0].oldOff {
 		const padBytes uint32 = 16
@@ -596,7 +609,7 @@ func (a *Arena) slideZealPad(fwd []fwdEntry, compactStart, top, dst, zealPad uin
 	}
 }
 
-func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 {
+func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32, live int) ([]uint32, int) {
 	buf := a.buf
 	top := a.top
 	switch CellKind(buf[off]) {
@@ -605,6 +618,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 			ref := binary.LittleEndian.Uint32(buf[rootsSlotsOff+i*4 : rootsSlotsOff+i*4+4])
 			if ref >= compactStart && ref < top && (buf[ref+1]&gcMarkBit) == 0 {
 				buf[ref+1] |= gcMarkBit
+				live++
 				work = append(work, ref)
 			}
 		}
@@ -617,6 +631,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 				ref := v.RefOffset()
 				if ref >= compactStart && ref < top && (buf[ref+1]&gcMarkBit) == 0 {
 					buf[ref+1] |= gcMarkBit
+					live++
 					if buf[ref] != byte(KindString) {
 						work = append(work, ref)
 					}
@@ -634,6 +649,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 			}
 			if k >= compactStart && k < top && (buf[k+1]&gcMarkBit) == 0 {
 				buf[k+1] |= gcMarkBit
+				live++
 				if buf[k] != byte(KindString) {
 					work = append(work, k)
 				}
@@ -643,6 +659,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 				ref := v.RefOffset()
 				if ref >= compactStart && ref < top && (buf[ref+1]&gcMarkBit) == 0 {
 					buf[ref+1] |= gcMarkBit
+					live++
 					if buf[ref] != byte(KindString) {
 						work = append(work, ref)
 					}
@@ -653,6 +670,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 		p := binary.LittleEndian.Uint32(buf[off+objProtoOff : off+objProtoOff+4])
 		if p >= compactStart && p < top && (buf[p+1]&gcMarkBit) == 0 {
 			buf[p+1] |= gcMarkBit
+			live++
 			if buf[p] != byte(KindString) {
 				work = append(work, p)
 			}
@@ -660,6 +678,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 		pt := binary.LittleEndian.Uint32(buf[off+objPropTableOff : off+objPropTableOff+4])
 		if pt >= compactStart && pt < top && (buf[pt+1]&gcMarkBit) == 0 {
 			buf[pt+1] |= gcMarkBit
+			live++
 			if CellKind(buf[pt]) == KindPropTable {
 				capVal := binary.LittleEndian.Uint32(buf[pt+ptCapOff : pt+ptCapOff+4])
 				base := pt + ptEntriesOff
@@ -671,6 +690,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 					}
 					if k >= compactStart && k < top && (buf[k+1]&gcMarkBit) == 0 {
 						buf[k+1] |= gcMarkBit
+						live++
 						if buf[k] != byte(KindString) {
 							work = append(work, k)
 						}
@@ -680,6 +700,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 						ref := v.RefOffset()
 						if ref >= compactStart && ref < top && (buf[ref+1]&gcMarkBit) == 0 {
 							buf[ref+1] |= gcMarkBit
+							live++
 							if buf[ref] != byte(KindString) {
 								work = append(work, ref)
 							}
@@ -694,51 +715,54 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 		p := binary.LittleEndian.Uint32(buf[off+arrProtoOff : off+arrProtoOff+4])
 		if p >= compactStart && p < top && (buf[p+1]&gcMarkBit) == 0 {
 			buf[p+1] |= gcMarkBit
+			live++
 			work = append(work, p)
 		}
 		el := binary.LittleEndian.Uint32(buf[off+arrElemsOff : off+arrElemsOff+4])
 		if el >= compactStart && el < top && (buf[el+1]&gcMarkBit) == 0 {
 			buf[el+1] |= gcMarkBit
+			live++
 			work = append(work, el)
 		}
 		pt := binary.LittleEndian.Uint32(buf[off+arrPropTableOff : off+arrPropTableOff+4])
 		if pt >= compactStart && pt < top && (buf[pt+1]&gcMarkBit) == 0 {
 			buf[pt+1] |= gcMarkBit
+			live++
 			work = append(work, pt)
 		}
 	case KindBoxCell:
 		v := value.Value(binary.LittleEndian.Uint64(buf[off+boxValOff : off+boxValOff+8]))
 		if v.IsRef() {
-			work = a.markCell(v.RefOffset(), compactStart, work)
+			work, live = a.markCell(v.RefOffset(), compactStart, work, live)
 		}
 	case KindFuncTemplate:
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+ftNameOff:off+ftNameOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+ftBytecodeOff:off+ftBytecodeOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+ftConstsOff:off+ftConstsOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+ftLinesOff:off+ftLinesOff+4]), compactStart, work)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+ftNameOff:off+ftNameOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+ftBytecodeOff:off+ftBytecodeOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+ftConstsOff:off+ftConstsOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+ftLinesOff:off+ftLinesOff+4]), compactStart, work, live)
 	case KindClosure:
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+clTemplateOff:off+clTemplateOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+clUpvaluesOff:off+clUpvaluesOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+clProtoOff:off+clProtoOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+clPropTableOff:off+clPropTableOff+4]), compactStart, work)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+clTemplateOff:off+clTemplateOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+clUpvaluesOff:off+clUpvaluesOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+clProtoOff:off+clProtoOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+clPropTableOff:off+clPropTableOff+4]), compactStart, work, live)
 	case KindFrameSlice:
 		n := binary.LittleEndian.Uint32(buf[off+fsCountOff : off+fsCountOff+4])
 		base := off + fsDataOff
 		for i := uint32(0); i < n; i++ {
 			v := value.Value(binary.LittleEndian.Uint64(buf[base+i*8 : base+i*8+8]))
 			if v.IsRef() {
-				work = a.markCell(v.RefOffset(), compactStart, work)
+				work, live = a.markCell(v.RefOffset(), compactStart, work, live)
 			}
 		}
 	case KindHostCall:
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+hcNameOff:off+hcNameOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+hcArgsOff:off+hcArgsOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+hcPromiseOff:off+hcPromiseOff+4]), compactStart, work)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+hcNameOff:off+hcNameOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+hcArgsOff:off+hcArgsOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+hcPromiseOff:off+hcPromiseOff+4]), compactStart, work, live)
 	case KindSymbol:
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+symDescOff:off+symDescOff+4]), compactStart, work)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+symDescOff:off+symDescOff+4]), compactStart, work, live)
 	case KindAccessor:
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+accGetterOff:off+accGetterOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+accSetterOff:off+accSetterOff+4]), compactStart, work)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+accGetterOff:off+accGetterOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+accSetterOff:off+accSetterOff+4]), compactStart, work, live)
 	case KindWeakMap:
 		a.gcWeakMaps = append(a.gcWeakMaps, off)
 	case KindWeakSet:
@@ -749,7 +773,7 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 		a.gcFinRegs = append(a.gcFinRegs, off)
 		cb := value.Value(binary.LittleEndian.Uint64(buf[off+frCallbackOff : off+frCallbackOff+8]))
 		if cb.IsRef() {
-			work = a.markCell(cb.RefOffset(), compactStart, work)
+			work, live = a.markCell(cb.RefOffset(), compactStart, work, live)
 		}
 		n := binary.LittleEndian.Uint32(buf[off+frCountOff : off+frCountOff+4])
 		base := off + frDataOff
@@ -757,16 +781,16 @@ func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 
 			// heldValue is strongly referenced; target and token are weak.
 			hv := value.Value(binary.LittleEndian.Uint64(buf[base+i*frEntrySize+8 : base+i*frEntrySize+16]))
 			if hv.IsRef() {
-				work = a.markCell(hv.RefOffset(), compactStart, work)
+				work, live = a.markCell(hv.RefOffset(), compactStart, work, live)
 			}
 		}
 	case KindProxy:
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+proxyTargetOff:off+proxyTargetOff+4]), compactStart, work)
-		work = a.markCell(binary.LittleEndian.Uint32(buf[off+proxyHandlerOff:off+proxyHandlerOff+4]), compactStart, work)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+proxyTargetOff:off+proxyTargetOff+4]), compactStart, work, live)
+		work, live = a.markCell(binary.LittleEndian.Uint32(buf[off+proxyHandlerOff:off+proxyHandlerOff+4]), compactStart, work, live)
 	case KindFree, KindString, KindByteArray, KindBigInt:
 		// Leaf cells: no outgoing references.
 	}
-	return work
+	return work, live
 }
 
 func (a *Arena) updateU32Field(fieldOff uint32, pageIdx []uint32, fwd []fwdEntry, fwdMap []uint32, compactStart, top uint32, checkBase bool) {

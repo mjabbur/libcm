@@ -90,6 +90,131 @@ func RestoreSnapshotWithStarts(s Snapshot, startsBuf []uint64) (*Arena, []uint64
 	return a, starts, nil
 }
 
+// SnapshotBufferLen returns the backing buffer size that RestoreSnapshot /
+// CommitSnapshot allocates for a snapshot with the given top and memory limit.
+func SnapshotBufferLen(top, limit uint32) uint32 {
+	const restoreHeadroom uint32 = 4096
+	bufLen := top
+	if bufLen < initialBufSize {
+		bufLen = initialBufSize
+	}
+	if limit >= top && limit-top >= restoreHeadroom {
+		wanted64 := (uint64(top) + uint64(restoreHeadroom) + 4095) &^ 4095
+		if wanted64 > uint64(limit) {
+			wanted64 = uint64(limit)
+		}
+		if uint32(wanted64) > bufLen {
+			bufLen = uint32(wanted64)
+		}
+	} else {
+		bufLen = limit
+	}
+	if bufLen > limit {
+		bufLen = limit
+	}
+	if bufLen < top {
+		bufLen = top
+	}
+	return bufLen
+}
+
+// ValidateSnapshotForRestore validates s and returns a read-only Arena view
+// backed directly by s.LiveBytes together with the cell-start bitset (reusing
+// startsBuf when large enough), avoiding any arena buffer allocation until
+// CommitSnapshot / NewCommittedSnapshot is called after all higher-level checks pass.
+//
+// Callers MUST treat the returned Arena as strictly read-only and MUST NOT
+// retain or install it directly (it aliases s.LiveBytes).
+func ValidateSnapshotForRestore(s Snapshot, startsBuf []uint64) (*Arena, []uint64, error) {
+	if err := validateSnapshotHeader(s); err != nil {
+		return nil, nil, err
+	}
+	numWords := int((uint64(s.Top) + 511) >> 9)
+	var starts []uint64
+	if cap(startsBuf) >= numWords {
+		starts = startsBuf[:numWords]
+		clear(starts)
+	} else {
+		starts = make([]uint64, numWords)
+	}
+	if err := validateLiveCells(s.LiveBytes, s.Top, starts); err != nil {
+		return nil, nil, err
+	}
+	if s.BaseEnd != 0 && s.BaseEnd != s.Top {
+		if !hasCellStart(starts, s.Top, s.BaseEnd) {
+			return nil, nil, fmt.Errorf("%w: arena baseEnd %d is not a valid cell start", libcm.ErrSnapshotCorrupt, s.BaseEnd)
+		}
+	}
+	return &Arena{
+		buf:         s.LiveBytes,
+		limit:       s.Limit,
+		top:         s.Top,
+		baseEnd:     s.BaseEnd,
+		gcThreshold: s.GCThreshold,
+		gcPending:   s.GCPending,
+		gcCount:     s.GCCount,
+	}, starts, nil
+}
+
+// CommitSnapshot atomically installs a previously validated Snapshot s into a
+// under targetLimit (already aligned and >= max(MinMemoryLimit, s.Top)).
+// When a.buf has sufficient capacity and does not alias s.LiveBytes, the backing
+// buffer is reused in place with tail-only zeroing.
+func (a *Arena) CommitSnapshot(s Snapshot, targetLimit uint32) {
+	bufLen := SnapshotBufferLen(s.Top, targetLimit)
+	canReuse := cap(a.buf) >= int(bufLen)
+	if canReuse && len(s.LiveBytes) > 0 && cap(a.buf) > 0 && &a.buf[:1][0] == &s.LiveBytes[0] {
+		canReuse = false
+	}
+	if canReuse {
+		buf := a.buf[:bufLen]
+		copy(buf[:s.Top], s.LiveBytes)
+		if bufLen > s.Top {
+			clear(buf[s.Top:bufLen])
+		}
+		a.buf = buf
+	} else {
+		buf := make([]byte, bufLen)
+		copy(buf[:s.Top], s.LiveBytes)
+		a.buf = buf
+	}
+	a.limit = targetLimit
+	a.top = s.Top
+	a.baseEnd = s.BaseEnd
+	if targetLimit == s.Limit {
+		threshold := s.GCThreshold
+		if threshold < s.Top {
+			threshold = s.Top
+		}
+		if threshold > targetLimit {
+			threshold = targetLimit
+		}
+		a.gcThreshold = threshold
+		a.gcPending = s.GCPending
+	} else {
+		a.gcThreshold = computeNextThreshold(s.Top, s.BaseEnd, targetLimit)
+		a.gcPending = s.Top >= a.gcThreshold
+	}
+	a.gcCount = s.GCCount
+	a.gcZealCounter = 0
+	a.gcZealSkip = 0
+	a.baseCardFirstCell = nil
+	clear(a.dirtyBase)
+	a.dirtyBase = nil
+	a.dirtyBaseInline = [dirtyBaseInlineWords]uint64{}
+	a.clearGCScratch()
+	clear(a.gcFinalizers)
+	a.gcFinalizers = a.gcFinalizers[:0]
+}
+
+// NewCommittedSnapshot allocates a single independent Arena for a previously
+// validated Snapshot s under targetLimit (already aligned and >= max(MinMemoryLimit, s.Top)).
+func NewCommittedSnapshot(s Snapshot, targetLimit uint32) *Arena {
+	a := &Arena{}
+	a.CommitSnapshot(s, targetLimit)
+	return a
+}
+
 func restoreSnapshotInto(s Snapshot, starts []uint64) (*Arena, error) {
 	// Validate the permanent KindRoots cell at offset 0 and walk every cell in [0, top)
 	// enforcing per-kind minimum sizes, internal bounds, cell-start boundaries, and references.
@@ -102,49 +227,7 @@ func restoreSnapshotInto(s Snapshot, starts []uint64) (*Arena, error) {
 		}
 	}
 
-	const restoreHeadroom uint32 = 4096
-	bufLen := s.Top
-	if bufLen < initialBufSize {
-		bufLen = initialBufSize
-	}
-	if s.Limit-s.Top >= restoreHeadroom {
-		wanted64 := (uint64(s.Top) + uint64(restoreHeadroom) + 4095) &^ 4095
-		if wanted64 > uint64(s.Limit) {
-			wanted64 = uint64(s.Limit)
-		}
-		if uint32(wanted64) > bufLen {
-			bufLen = uint32(wanted64)
-		}
-	} else {
-		bufLen = s.Limit
-	}
-	if bufLen > s.Limit {
-		bufLen = s.Limit
-	}
-	if bufLen < s.Top {
-		bufLen = s.Top
-	}
-
-	buf := make([]byte, bufLen)
-	copy(buf[:s.Top], s.LiveBytes)
-
-	threshold := s.GCThreshold
-	if threshold < s.Top {
-		threshold = s.Top
-	}
-	if threshold > s.Limit {
-		threshold = s.Limit
-	}
-
-	return &Arena{
-		buf:         buf,
-		limit:       s.Limit,
-		top:         s.Top,
-		baseEnd:     s.BaseEnd,
-		gcThreshold: threshold,
-		gcPending:   s.GCPending,
-		gcCount:     s.GCCount,
-	}, nil
+	return NewCommittedSnapshot(s, s.Limit), nil
 }
 
 func setCellStart(starts []uint64, off uint32) {
@@ -415,7 +498,7 @@ func isValRefValid(live []byte, starts []uint64, top uint32, raw uint64) bool {
 		return false
 	}
 	ref := v.RefOffset()
-	if ref == NullOffset || !hasCellStart(starts, top, ref) {
+	if ref == NullOffset || ref >= top || (ref&7) != 0 || (starts[ref>>9]&(uint64(1)<<((ref>>3)&63))) == 0 {
 		return false
 	}
 	k := CellKind(live[ref])
@@ -487,6 +570,10 @@ func isObjLikeCellRefValid(live []byte, starts []uint64, top, ref uint32) bool {
 }
 
 func validateCellRefs(live []byte, starts []uint64, top, off uint32, kind CellKind) error {
+	live = live[:top]
+	if top > 0 {
+		_ = starts[(top-1)>>9]
+	}
 	switch kind {
 	case KindRoots:
 		for i := uint32(0); i < numRootSlots; i++ {
@@ -534,37 +621,37 @@ func validateCellRefs(live []byte, starts []uint64, top, off uint32, kind CellKi
 		capVal := binary.LittleEndian.Uint32(live[off+vaCapOff : off+vaCapOff+4])
 		base := off + vaDataOff
 		slots := live[base : base+capVal*8]
-		for i := uint32(0); i < n; i++ {
-			raw := binary.LittleEndian.Uint64(slots[i*8 : i*8+8])
+		nBytes := int(n) * 8
+		for o := 0; o+8 <= nBytes; o += 8 {
+			raw := binary.LittleEndian.Uint64(slots[o : o+8])
 			if value.Value(raw).Tag() >= value.TagString && !isValRefValid(live, starts, top, raw) {
-				return fmt.Errorf("%w: invalid ref in KindValueArray at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+				return fmt.Errorf("%w: invalid ref in KindValueArray at %d[%d]", libcm.ErrSnapshotCorrupt, off, o>>3)
 			}
 		}
-		for i := n; i < capVal; i++ {
-			raw := binary.LittleEndian.Uint64(slots[i*8 : i*8+8])
-			if raw != 0 {
-				return fmt.Errorf("%w: non-zero tail slot in KindValueArray at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+		capBytes := len(slots)
+		for o := nBytes; o+8 <= capBytes; o += 8 {
+			if binary.LittleEndian.Uint64(slots[o:o+8]) != 0 {
+				return fmt.Errorf("%w: non-zero tail slot in KindValueArray at %d[%d]", libcm.ErrSnapshotCorrupt, off, o>>3)
 			}
 		}
 	case KindPropTable:
 		capVal := binary.LittleEndian.Uint32(live[off+ptCapOff : off+ptCapOff+4])
 		base := off + ptEntriesOff
 		entries := live[base : base+capVal*ptEntrySize]
-		for i := uint32(0); i < capVal; i++ {
-			e := entries[i*ptEntrySize : (i+1)*ptEntrySize]
-			k := binary.LittleEndian.Uint32(e[ptEntryKeyOff : ptEntryKeyOff+4])
+		for o := 0; o+int(ptEntrySize) <= len(entries); o += int(ptEntrySize) {
+			k := binary.LittleEndian.Uint32(entries[o+int(ptEntryKeyOff) : o+int(ptEntryKeyOff)+4])
 			if k == NullOffset {
 				continue
 			}
-			if !hasCellStart(starts, top, k) {
-				return fmt.Errorf("%w: invalid key atom %d in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, k, off, i)
+			if k >= top || (k&7) != 0 || (starts[k>>9]&(uint64(1)<<((k>>3)&63))) == 0 {
+				return fmt.Errorf("%w: invalid key atom %d in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, k, off, o/int(ptEntrySize))
 			}
 			if kk := CellKind(live[k]); kk != KindString && kk != KindSymbol {
-				return fmt.Errorf("%w: invalid key atom %d in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, k, off, i)
+				return fmt.Errorf("%w: invalid key atom %d in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, k, off, o/int(ptEntrySize))
 			}
-			raw := binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8])
+			raw := binary.LittleEndian.Uint64(entries[o+int(ptEntryValOff) : o+int(ptEntryValOff)+8])
 			if value.Value(raw).Tag() >= value.TagString && !isValRefValid(live, starts, top, raw) {
-				return fmt.Errorf("%w: invalid value ref in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+				return fmt.Errorf("%w: invalid value ref in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, off, o/int(ptEntrySize))
 			}
 		}
 	case KindObject:

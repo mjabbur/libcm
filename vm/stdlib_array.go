@@ -190,10 +190,12 @@ func (vm *VM) isArrayValue(v value.Value) (bool, error) {
 // arraySpeciesCreate implements ES262 ArraySpeciesCreate(originalArray, length).
 // Returns (resultObj, isPlainArray, err).
 func (vm *VM) arraySpeciesCreate(orig value.Value, length int64) (value.Value, bool, error) {
-	uOrig := vm.pinVal(&orig)
-	defer uOrig()
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, orig, value.Undefined())
+	defer vm.popPinVals(pv)
 
 	isArr, err := vm.isArrayValue(orig)
+	orig = vm.pinVals[pv]
 	if err != nil {
 		return value.Undefined(), false, err
 	}
@@ -209,8 +211,7 @@ func (vm *VM) arraySpeciesCreate(orig value.Value, length int64) (value.Value, b
 	if err != nil {
 		return value.Undefined(), false, err
 	}
-	uC := vm.pinVal(&cVal)
-	defer uC()
+	vm.pinVals[pv+1] = cVal
 
 	if cVal.IsObject() {
 		symSpecies := vm.getWellKnown(wkSymSpecies)
@@ -222,6 +223,7 @@ func (vm *VM) arraySpeciesCreate(orig value.Value, length int64) (value.Value, b
 			if cVal.IsNull() {
 				cVal = value.Undefined()
 			}
+			vm.pinVals[pv+1] = cVal
 		}
 	}
 
@@ -259,19 +261,21 @@ func (vm *VM) createDataPropOrThrow(obj value.Value, isPlainArr bool, idx int64,
 				return vm.arraySet(off, uint32(idx), val)
 			}
 			if idx >= sparseDenseIndexLimit && idx > int64(vm.arena.ArrayDenseLen(off))+1024 {
-				uObj := vm.pinVal(&obj)
-				defer uObj()
-				uVal := vm.pinVal(&val)
-				defer uVal()
+				pv := len(vm.pinVals)
+				po := len(vm.pinOffs)
+				vm.pinVals = append(vm.pinVals, obj, val)
+				defer vm.popPins(pv, po)
 				keyAtom, err := vm.internString(strconv.FormatInt(idx, 10))
+				obj = vm.pinVals[pv]
+				val = vm.pinVals[pv+1]
 				if err != nil {
 					return err
 				}
-				uKa := vm.pinOff(&keyAtom)
-				defer uKa()
+				vm.pinOffs = append(vm.pinOffs, keyAtom)
 				if err := vm.objectDefineProp(obj.RefOffset(), keyAtom, val, arena.PropFlagDefault); err != nil {
 					return err
 				}
+				obj = vm.pinVals[pv]
 				if uint32(idx)+1 > vm.arena.ArrayLen(obj.RefOffset()) {
 					vm.arena.SetArrayLen(obj.RefOffset(), uint32(idx)+1)
 				}
@@ -279,28 +283,34 @@ func (vm *VM) createDataPropOrThrow(obj value.Value, isPlainArr bool, idx int64,
 			}
 		}
 	}
-	uObj := vm.pinVal(&obj)
-	defer uObj()
-	uVal := vm.pinVal(&val)
-	defer uVal()
+	pv := len(vm.pinVals)
+	po := len(vm.pinOffs)
+	vm.pinVals = append(vm.pinVals, obj, val)
+	defer vm.popPins(pv, po)
 	descOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+	obj = vm.pinVals[pv]
+	val = vm.pinVals[pv+1]
 	if err != nil {
 		return err
 	}
-	uD := vm.pinOff(&descOff)
-	defer uD()
+	vm.pinOffs = append(vm.pinOffs, descOff)
 	if err := vm.objectSetName(descOff, "value", val); err != nil {
 		return err
 	}
+	descOff = vm.pinOffs[po]
 	if err := vm.objectSetName(descOff, "writable", value.Bool(true)); err != nil {
 		return err
 	}
+	descOff = vm.pinOffs[po]
 	if err := vm.objectSetName(descOff, "enumerable", value.Bool(true)); err != nil {
 		return err
 	}
+	descOff = vm.pinOffs[po]
 	if err := vm.objectSetName(descOff, "configurable", value.Bool(true)); err != nil {
 		return err
 	}
+	obj = vm.pinVals[pv]
+	descOff = vm.pinOffs[po]
 	return vm.definePropertyFromDesc(obj, value.NumberOrInt32(float64(idx)), value.ObjectRef(descOff))
 }
 
@@ -335,6 +345,37 @@ func (vm *VM) arrayLikeLen(thisVal *value.Value, method string) (int64, bool, er
 		*thisVal = obj
 	}
 	lenVal, err := vm.getPropertyAtom(*thisVal, vm.atoms.length)
+	if err != nil {
+		return 0, false, err
+	}
+	n, err := vm.toLengthVal(lenVal)
+	if err != nil {
+		return 0, false, err
+	}
+	return n, false, nil
+}
+
+// arrayLikeLenPin is equivalent to arrayLikeLen for a receiver stored at
+// vm.pinVals[pv]. Updating by slice index instead of passing &vm.pinVals[pv]
+// prevents writes to a stale backing array when toObject/getPropertyAtom grows
+// vm.pinVals.
+func (vm *VM) arrayLikeLenPin(pv int, method string) (int64, bool, error) {
+	tv := vm.pinVals[pv]
+	if tv.IsNull() || tv.IsUndefined() {
+		return 0, false, vm.throwNewError("TypeError", "Array.prototype."+method+" called on null or undefined")
+	}
+	if tv.IsObject() && vm.arena.CellKindOf(tv.RefOffset()) == arena.KindArray {
+		return int64(vm.arena.ArrayLen(tv.RefOffset())), true, nil
+	}
+	if !tv.IsObject() {
+		obj, err := vm.toObject(tv)
+		if err != nil {
+			return 0, false, err
+		}
+		vm.pinVals[pv] = obj
+		tv = obj
+	}
+	lenVal, err := vm.getPropertyAtom(tv, vm.atoms.length)
 	if err != nil {
 		return 0, false, err
 	}
@@ -712,6 +753,206 @@ func (vm *VM) forEachArrayLike(thisVal *value.Value, isArr bool, n int64, skipHo
 	return nil
 }
 
+func (vm *VM) arrayMap(thisVal value.Value, args []value.Value) (value.Value, error) {
+	var cb value.Value = value.Undefined()
+	hasCb := len(args) > 0
+	if hasCb {
+		cb = args[0]
+	}
+	var cbThis value.Value = value.Undefined()
+	if len(args) > 1 {
+		cbThis = args[1]
+	}
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, thisVal, cb, cbThis, value.Undefined())
+	defer vm.popPinVals(pv)
+
+	n, isArr, err := vm.arrayLikeLenPin(pv, "map")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	thisVal = vm.pinVals[pv]
+	cb = vm.pinVals[pv+1]
+	cbThis = vm.pinVals[pv+2]
+	if !hasCb || !vm.isCallable(cb) {
+		return value.Undefined(), vm.throwNewError("TypeError", "map requires a callback")
+	}
+
+	resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, n)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	thisVal = vm.pinVals[pv]
+	cb = vm.pinVals[pv+1]
+	cbThis = vm.pinVals[pv+2]
+	vm.pinVals[pv+3] = resVal
+
+	for i := int64(0); i < n; i++ {
+		if n-i > sparseSkipThreshold {
+			nextIdx, found, canSkip := vm.nextSparseIndex(thisVal, i, n)
+			if canSkip {
+				if !found {
+					break
+				}
+				i = nextIdx
+			}
+		}
+		if err := vm.chargeFuel(1); err != nil {
+			return value.Undefined(), err
+		}
+		var el value.Value
+		var hasEl bool
+		if isArr && i < math.MaxUint32 {
+			off := thisVal.RefOffset()
+			if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+				el, hasEl = vm.arena.ArrayHasDenseElem(off, uint32(i))
+			}
+		}
+		if !hasEl {
+			ok, err := vm.arrayLikeHas(&thisVal, isArr, i)
+			thisVal = vm.pinVals[pv]
+			cb = vm.pinVals[pv+1]
+			cbThis = vm.pinVals[pv+2]
+			resVal = vm.pinVals[pv+3]
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !ok {
+				continue
+			}
+			el, err = vm.arrayLikeGet(&thisVal, isArr, i)
+			thisVal = vm.pinVals[pv]
+			cb = vm.pinVals[pv+1]
+			cbThis = vm.pinVals[pv+2]
+			resVal = vm.pinVals[pv+3]
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		mapped, err := vm.callValue3(cb, cbThis, el, value.NumberOrInt32(float64(i)), thisVal)
+		thisVal = vm.pinVals[pv]
+		cb = vm.pinVals[pv+1]
+		cbThis = vm.pinVals[pv+2]
+		resVal = vm.pinVals[pv+3]
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.createDataPropOrThrow(resVal, isPlainArr, i, mapped); err != nil {
+			return value.Undefined(), err
+		}
+		thisVal = vm.pinVals[pv]
+		cb = vm.pinVals[pv+1]
+		cbThis = vm.pinVals[pv+2]
+		resVal = vm.pinVals[pv+3]
+	}
+	if isPlainArr && n <= math.MaxUint32 && vm.arena.ArrayLen(resVal.RefOffset()) < uint32(n) {
+		vm.arena.SetArrayLen(resVal.RefOffset(), uint32(n))
+	}
+	return resVal, nil
+}
+
+func (vm *VM) arrayFilter(thisVal value.Value, args []value.Value) (value.Value, error) {
+	var cb value.Value = value.Undefined()
+	hasCb := len(args) > 0
+	if hasCb {
+		cb = args[0]
+	}
+	var cbThis value.Value = value.Undefined()
+	if len(args) > 1 {
+		cbThis = args[1]
+	}
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, thisVal, cb, cbThis, value.Undefined(), value.Undefined())
+	defer vm.popPinVals(pv)
+
+	n, isArr, err := vm.arrayLikeLenPin(pv, "filter")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	thisVal = vm.pinVals[pv]
+	cb = vm.pinVals[pv+1]
+	cbThis = vm.pinVals[pv+2]
+	if !hasCb || !vm.isCallable(cb) {
+		return value.Undefined(), vm.throwNewError("TypeError", "filter requires a callback")
+	}
+
+	resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, 0)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	thisVal = vm.pinVals[pv]
+	cb = vm.pinVals[pv+1]
+	cbThis = vm.pinVals[pv+2]
+	vm.pinVals[pv+3] = resVal
+
+	var outIdx int64
+	for i := int64(0); i < n; i++ {
+		if n-i > sparseSkipThreshold {
+			nextIdx, found, canSkip := vm.nextSparseIndex(thisVal, i, n)
+			if canSkip {
+				if !found {
+					break
+				}
+				i = nextIdx
+			}
+		}
+		if err := vm.chargeFuel(1); err != nil {
+			return value.Undefined(), err
+		}
+		var el value.Value
+		var hasEl bool
+		if isArr && i < math.MaxUint32 {
+			off := thisVal.RefOffset()
+			if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+				el, hasEl = vm.arena.ArrayHasDenseElem(off, uint32(i))
+			}
+		}
+		if !hasEl {
+			ok, err := vm.arrayLikeHas(&thisVal, isArr, i)
+			thisVal = vm.pinVals[pv]
+			cb = vm.pinVals[pv+1]
+			cbThis = vm.pinVals[pv+2]
+			resVal = vm.pinVals[pv+3]
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if !ok {
+				continue
+			}
+			el, err = vm.arrayLikeGet(&thisVal, isArr, i)
+			thisVal = vm.pinVals[pv]
+			cb = vm.pinVals[pv+1]
+			cbThis = vm.pinVals[pv+2]
+			resVal = vm.pinVals[pv+3]
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		vm.pinVals[pv+4] = el
+		keep, err := vm.callValue3(cb, cbThis, el, value.NumberOrInt32(float64(i)), thisVal)
+		thisVal = vm.pinVals[pv]
+		cb = vm.pinVals[pv+1]
+		cbThis = vm.pinVals[pv+2]
+		resVal = vm.pinVals[pv+3]
+		el = vm.pinVals[pv+4]
+		if err != nil {
+			return value.Undefined(), err
+		}
+		if vm.isTruthy(keep) {
+			if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, el); err != nil {
+				return value.Undefined(), err
+			}
+			thisVal = vm.pinVals[pv]
+			cb = vm.pinVals[pv+1]
+			cbThis = vm.pinVals[pv+2]
+			resVal = vm.pinVals[pv+3]
+			outIdx++
+		}
+		vm.pinVals[pv+4] = value.Undefined()
+	}
+	return resVal, nil
+}
+
 func (vm *VM) arrayReduceAdvance(thisVal value.Value, cur, end int64, right bool) (int64, bool) {
 	if right {
 		if cur >= sparseSkipThreshold {
@@ -756,7 +997,7 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 	vm.pinVals = append(vm.pinVals, thisVal, cb, acc)
 	defer vm.popPinVals(pv)
 
-	n, isArr, err := vm.arrayLikeLen(&vm.pinVals[pv], method)
+	n, isArr, err := vm.arrayLikeLenPin(pv, method)
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -787,7 +1028,7 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			ok, err := vm.arrayLikeHas(&vm.pinVals[pv], isArr, idx)
+			ok, err := vm.arrayLikeHas(&thisVal, isArr, idx)
 			thisVal = vm.pinVals[pv]
 			if err != nil {
 				return value.Undefined(), err
@@ -796,7 +1037,7 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 				idx += step
 				continue
 			}
-			acc, err = vm.arrayLikeGet(&vm.pinVals[pv], isArr, idx)
+			acc, err = vm.arrayLikeGet(&thisVal, isArr, idx)
 			thisVal = vm.pinVals[pv]
 			if err != nil {
 				return value.Undefined(), err
@@ -827,7 +1068,7 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 		if err := vm.chargeFuel(1); err != nil {
 			return value.Undefined(), err
 		}
-		ok, err := vm.arrayLikeHas(&vm.pinVals[pv], isArr, idx)
+		ok, err := vm.arrayLikeHas(&thisVal, isArr, idx)
 		thisVal = vm.pinVals[pv]
 		if err != nil {
 			return value.Undefined(), err
@@ -836,7 +1077,7 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 			idx += step
 			continue
 		}
-		el, err := vm.arrayLikeGet(&vm.pinVals[pv], isArr, idx)
+		el, err := vm.arrayLikeGet(&thisVal, isArr, idx)
 		thisVal = vm.pinVals[pv]
 		cb = vm.pinVals[pv+1]
 		acc = vm.pinVals[pv+2]
@@ -2265,81 +2506,13 @@ func (vm *VM) initArrayStdlib() error {
 	}
 
 	if err := vm.setMethodLen(ap, "map", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		uT := vm.pinVal(&thisVal)
-		defer uT()
-		for i := range args {
-			uA := vm.pinVal(&args[i])
-			defer uA()
-		}
-		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "map")
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uCb := vm.pinVal(&cb)
-		defer uCb()
-		uCt := vm.pinVal(&cbThis)
-		defer uCt()
-		resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, n)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uR := vm.pinVal(&resVal)
-		defer uR()
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
-			mapped, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
-			if err != nil {
-				return false, err
-			}
-			return true, vm.createDataPropOrThrow(resVal, isPlainArr, i, mapped)
-		}); err != nil {
-			return value.Undefined(), err
-		}
-		if isPlainArr && n <= math.MaxUint32 && vm.arena.ArrayLen(resVal.RefOffset()) < uint32(n) {
-			vm.arena.SetArrayLen(resVal.RefOffset(), uint32(n))
-		}
-		return resVal, nil
+		return vm.arrayMap(thisVal, args)
 	}); err != nil {
 		return err
 	}
 
 	if err := vm.setMethodLen(ap, "filter", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		uT := vm.pinVal(&thisVal)
-		defer uT()
-		for i := range args {
-			uA := vm.pinVal(&args[i])
-			defer uA()
-		}
-		n, isArr, cb, cbThis, err := vm.prepareArrayIter(&thisVal, args, "filter")
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uCb := vm.pinVal(&cb)
-		defer uCb()
-		uCt := vm.pinVal(&cbThis)
-		defer uCt()
-		resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, 0)
-		if err != nil {
-			return value.Undefined(), err
-		}
-		uR := vm.pinVal(&resVal)
-		defer uR()
-		var outIdx int64
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
-			keep, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
-			if err != nil {
-				return false, err
-			}
-			if vm.isTruthy(keep) {
-				if err := vm.createDataPropOrThrow(resVal, isPlainArr, outIdx, *el); err != nil {
-					return false, err
-				}
-				outIdx++
-			}
-			return true, nil
-		}); err != nil {
-			return value.Undefined(), err
-		}
-		return resVal, nil
+		return vm.arrayFilter(thisVal, args)
 	}); err != nil {
 		return err
 	}

@@ -283,6 +283,63 @@ func (a *Arena) AppendObjectStringEntries(objOff uint32, dst []PropEntry, onlyEn
 	return dst
 }
 
+// AppendObjectStringEntriesJSON appends all own enumerable non-internal string-keyed
+// property entries of objOff into dst in a single scan while detecting whether any
+// entry has an array-index key (hasIdx) or requires non-primitive JSON serialization
+// (hasComplex: accessor, object, or BigInt).
+func (a *Arena) AppendObjectStringEntriesJSON(objOff uint32, dst []PropEntry) (entries []PropEntry, hasIdx bool, hasComplex bool) {
+	tableOff := a.propTableOff(objOff)
+	if tableOff == NullOffset {
+		return dst, false, false
+	}
+	count := a.getU32(tableOff + ptCountOff)
+	if count == 0 {
+		return dst, false, false
+	}
+	capVal := a.getU32(tableOff + ptCapOff)
+	seen := uint32(0)
+	for i := uint32(0); i < capVal && seen < count; i++ {
+		eOff := tableOff + ptEntriesOff + i*ptEntrySize
+		k := a.getU32(eOff + ptEntryKeyOff)
+		if k == NullOffset {
+			continue
+		}
+		seen++
+		if a.CellKindOf(k) != KindString {
+			continue
+		}
+		kLen := a.getU32(k + strLenOff)
+		var firstByte byte
+		if kLen > 0 {
+			firstByte = a.buf[k+strDataOff]
+			if firstByte == 0 {
+				continue
+			}
+		}
+		rawFlg := a.getU32(eOff + ptEntryFlgOff)
+		flg := rawFlg & 0xFF
+		if (flg & PropFlagEnumerable) == 0 {
+			continue
+		}
+		val := a.getVal(eOff + ptEntryValOff)
+		if !hasIdx && kLen > 0 && firstByte >= '0' && firstByte <= '9' {
+			if _, ok := a.StringParseArrayIndex(k); ok {
+				hasIdx = true
+			}
+		}
+		if !hasComplex && ((flg&PropFlagAccessor) != 0 || val.IsObject() || val.IsBigInt()) {
+			hasComplex = true
+		}
+		dst = append(dst, PropEntry{
+			KeyOff: k,
+			Val:    val,
+			Flags:  flg,
+			Order:  rawFlg >> propOrderShift,
+		})
+	}
+	return dst, hasIdx, hasComplex
+}
+
 // StringBytes returns a read-only view of the UTF-8 bytes of a KindString cell at off.
 // The returned slice aliases the arena buffer and is valid only until the next arena mutation or GC.
 func (a *Arena) StringBytes(off uint32) []byte {

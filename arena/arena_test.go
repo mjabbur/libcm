@@ -744,3 +744,139 @@ func TestGCZealMovesLiveCellsAndRespectsLimit(t *testing.T) {
 		t.Fatalf("RestoreSnapshot with KindFree pad failed: %v", err)
 	}
 }
+
+func TestFNV1aStringUnrollBitIdentical(t *testing.T) {
+	scalar := func(s string) uint32 {
+		var h uint32 = 2166136261
+		for i := 0; i < len(s); i++ {
+			h ^= uint32(s[i])
+			h *= 16777619
+		}
+		return h
+	}
+	buf := make([]byte, 64)
+	for i := range buf {
+		buf[i] = byte(i*37 + 13)
+	}
+	for n := 0; n <= 64; n++ {
+		s := string(buf[:n])
+		got := fnv1aString(s)
+		want := scalar(s)
+		if got != want {
+			t.Fatalf("len=%d: fnv1aString=0x%08x, scalar=0x%08x", n, got, want)
+		}
+	}
+}
+
+func TestStrFlagInternedAndZeroCopyCellHelpers(t *testing.T) {
+	a, err := New(64 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s1, err := a.AllocString("hello_world")
+	if err != nil {
+		t.Fatalf("AllocString: %v", err)
+	}
+	if (a.CellFlagsOf(s1) & StrFlagInterned) != 0 {
+		t.Fatalf("AllocString unexpectedly set StrFlagInterned")
+	}
+	if _, ok := a.FindInternedCell(s1); ok {
+		t.Fatalf("FindInternedCell unexpectedly hit before intern")
+	}
+	atom1, err := a.InternStringCell(s1)
+	if err != nil {
+		t.Fatalf("InternStringCell: %v", err)
+	}
+	if atom1 != s1 {
+		t.Fatalf("InternStringCell returned %d, want original cell %d", atom1, s1)
+	}
+	if (a.CellFlagsOf(atom1) & StrFlagInterned) == 0 {
+		t.Fatalf("InternStringCell did not set StrFlagInterned")
+	}
+	s2, err := a.AllocString("hello_world")
+	if err != nil {
+		t.Fatalf("AllocString s2: %v", err)
+	}
+	found, ok := a.FindInternedCell(s2)
+	if !ok || found != atom1 {
+		t.Fatalf("FindInternedCell(s2) = (%d, %v), want (%d, true)", found, ok, atom1)
+	}
+	atom2, err := a.InternStringCell(s2)
+	if err != nil || atom2 != atom1 {
+		t.Fatalf("InternStringCell(s2) = (%d, %v), want (%d, nil)", atom2, err, atom1)
+	}
+	if n, ascii := a.StringASCIILen(s1); !ascii || n != 11 {
+		t.Fatalf("StringASCIILen(ascii) = (%d, %v), want (11, true)", n, ascii)
+	}
+	utf8Str, err := a.AllocString("olá_mundo_😀")
+	if err != nil {
+		t.Fatalf("AllocString utf8: %v", err)
+	}
+	if _, ascii := a.StringASCIILen(utf8Str); ascii {
+		t.Fatalf("StringASCIILen(utf8) unexpectedly returned ascii=true")
+	}
+
+	// Verify base sealing prevents mutating flags of cells < baseEnd.
+	uninternedBase, err := a.AllocString("uninterned_in_base")
+	if err != nil {
+		t.Fatalf("AllocString uninternedBase: %v", err)
+	}
+	a.SealBaseImage()
+	if (a.CellFlagsOf(atom1) & StrFlagInterned) == 0 {
+		t.Fatalf("StrFlagInterned lost after SealBaseImage")
+	}
+	gotBase, err := a.InternStringCell(uninternedBase)
+	if err != nil || gotBase != uninternedBase {
+		t.Fatalf("InternStringCell(uninternedBase) = (%d, %v), want (%d, nil)", gotBase, err, uninternedBase)
+	}
+	if a.CellFlagsOf(uninternedBase) != 0 {
+		t.Fatalf("InternStringCell mutated header flags of base cell < baseEnd: 0x%x", a.CellFlagsOf(uninternedBase))
+	}
+}
+
+func TestObjectDefinePropIfConfigurableAndUpdateWritable(t *testing.T) {
+	a, err := New(64 * 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	obj, err := a.AllocObject(NullOffset)
+	if err != nil {
+		t.Fatalf("AllocObject: %v", err)
+	}
+	kA, err := a.InternString("a")
+	if err != nil {
+		t.Fatalf("InternString a: %v", err)
+	}
+	kB, err := a.InternString("b")
+	if err != nil {
+		t.Fatalf("InternString b: %v", err)
+	}
+
+	ok, err := a.ObjectDefinePropIfConfigurable(obj, kA, value.Int32(10), PropFlagDefault)
+	if err != nil || !ok {
+		t.Fatalf("define a: (%v, %v)", ok, err)
+	}
+	if !a.ObjectUpdateWritable(obj, kA, value.Int32(42)) {
+		t.Fatalf("ObjectUpdateWritable(a) = false, want true")
+	}
+	if v, found := a.ObjectGet(obj, kA); !found || v != value.Int32(42) {
+		t.Fatalf("ObjectGet(a) = (%v, %v), want (42, true)", v, found)
+	}
+	if a.ObjectUpdateWritable(obj, kB, value.Int32(1)) {
+		t.Fatalf("ObjectUpdateWritable(absent b) = true, want false")
+	}
+
+	// Non-configurable, non-writable property must reject both helpers.
+	if err := a.ObjectDefineProp(obj, kB, value.Int32(7), PropFlagEnumerable); err != nil {
+		t.Fatalf("ObjectDefineProp b: %v", err)
+	}
+	if ok, err := a.ObjectDefinePropIfConfigurable(obj, kB, value.Int32(9), PropFlagDefault); err != nil || ok {
+		t.Fatalf("ObjectDefinePropIfConfigurable(non-config b) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if a.ObjectUpdateWritable(obj, kB, value.Int32(9)) {
+		t.Fatalf("ObjectUpdateWritable(non-writable b) = true, want false")
+	}
+	if v, found := a.ObjectGet(obj, kB); !found || v != value.Int32(7) {
+		t.Fatalf("ObjectGet(b) = (%v, %v), want (7, true)", v, found)
+	}
+}
