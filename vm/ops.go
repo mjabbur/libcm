@@ -31,6 +31,25 @@ func (vm *VM) rollbackInitFrame(po, pv, baseLP int) {
 	vm.localsBuf = vm.localsBuf[:baseLP]
 }
 
+func (vm *VM) growLocalsBuf(need int) {
+	newCap := cap(vm.localsBuf) * 2
+	if newCap < 256 {
+		newCap = 256
+	}
+	if newCap < need {
+		newCap = need
+	}
+	grown := make([]value.Value, need, newCap)
+	copy(grown, vm.localsBuf)
+	vm.localsBuf = grown
+	for i := range vm.frames {
+		if vm.frames[i].baseLP >= 0 {
+			b := vm.frames[i].baseLP
+			vm.frames[i].locals = vm.localsBuf[b : b+vm.frames[i].localCount]
+		}
+	}
+}
+
 // initFrame constructs a new callFrame for proto, initializing parameter slots,
 // rest parameter arrays, TDZ/undefined locals, and BoxCells for captured locals.
 func (vm *VM) initFrame(
@@ -55,22 +74,7 @@ func (vm *VM) initFrame(
 		if cap(vm.localsBuf) >= need {
 			vm.localsBuf = vm.localsBuf[:need]
 		} else {
-			newCap := cap(vm.localsBuf) * 2
-			if newCap < 256 {
-				newCap = 256
-			}
-			if newCap < need {
-				newCap = need
-			}
-			grown := make([]value.Value, need, newCap)
-			copy(grown, vm.localsBuf)
-			vm.localsBuf = grown
-			for i := range vm.frames {
-				if vm.frames[i].baseLP >= 0 {
-					b := vm.frames[i].baseLP
-					vm.frames[i].locals = vm.localsBuf[b : b+vm.frames[i].localCount]
-				}
-			}
+			vm.growLocalsBuf(need)
 		}
 		locals = vm.localsBuf[baseLP:need]
 		// Initialize locals according to declaration kind:
@@ -266,11 +270,16 @@ func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
 	if vm.restoredFromSnapshot {
 		return vm.runLoopGuarded(stopDepth)
 	}
-	return vm.runLoopImpl(stopDepth)
+	vm.nestingDepth++
+	val, err := vm.runLoopImpl(stopDepth)
+	vm.nestingDepth--
+	return val, err
 }
 
 func (vm *VM) runLoopGuarded(stopDepth int) (retVal value.Value, retErr error) {
+	vm.nestingDepth++
 	defer func() {
+		vm.nestingDepth--
 		if r := recover(); r != nil {
 			if len(vm.frames) > stopDepth {
 				vm.frames = vm.frames[:stopDepth]
@@ -283,8 +292,6 @@ func (vm *VM) runLoopGuarded(stopDepth int) (retVal value.Value, retErr error) {
 }
 
 func (vm *VM) runLoopImpl(stopDepth int) (value.Value, error) {
-	vm.nestingDepth++
-	defer func() { vm.nestingDepth-- }()
 	if vm.interrupted.Load() {
 		return value.Undefined(), vm.interruptErr()
 	}
@@ -305,6 +312,7 @@ frames:
 		code := f.proto.Code
 		locals := f.locals
 		pc := f.pc
+		protoKey := f.protoBaseID + f.proto.ProtoID
 
 		if vm.restoredFromSnapshot {
 			protoIdx := int(f.protoBaseID + f.proto.ProtoID)
@@ -420,7 +428,7 @@ frames:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				off, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
+				off, err := vm.allocLiteralObject(protoKey, uint32(pc-1))
 				if err != nil {
 					execErr = err
 				} else {
@@ -1053,6 +1061,7 @@ frames:
 
 			// ---- Properties & Elements ----
 			case compiler.OpGetProp, compiler.OpGetPropOpt:
+				opPC := uint32(pc - 1)
 				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
 				n := len(vm.stack)
@@ -1061,9 +1070,18 @@ frames:
 					vm.stack[n-1] = value.Undefined()
 					continue
 				}
-				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+				var nameOff uint32
 				if obj.IsObject() {
 					off := obj.RefOffset()
+					icIdx := ((protoKey * 2654435761) ^ opPC) & 255
+					ic := &vm.hot.propIC[icIdx]
+					if ic.epoch == vm.gcEpoch && ic.protoKey == protoKey && ic.pc == opPC && ic.constsOff == f.constsOff {
+						if v, ok := vm.arena.ObjectGetOwnSlot(off, ic.slot, ic.atom); ok {
+							vm.stack[n-1] = v
+							continue
+						}
+					}
+					nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
 					ck := vm.arena.CellKindOf(off)
 					if ck == arena.KindArray && nameOff == vm.atoms.length && vm.arena.ArrayPropTable(off) == arena.NullOffset {
 						if arrLen := vm.arena.ArrayLen(off); arrLen <= math.MaxInt32 {
@@ -1071,15 +1089,30 @@ frames:
 							continue
 						}
 					} else if ck == arena.KindObject {
-						if v, fl, ok := vm.arena.ObjectGetEntry(off, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
+						if v, fl, slot, ok := vm.arena.ObjectGetEntryWithSlot(off, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
+							if nameOff != arena.NullOffset && vm.arena.CellKindOf(nameOff) == arena.KindString {
+								if b, hasB := vm.arena.StringFirstByte(nameOff); !hasB || b != 0 {
+									*ic = propICEntry{
+										epoch:     vm.gcEpoch,
+										protoKey:  protoKey,
+										pc:        opPC,
+										constsOff: f.constsOff,
+										atom:      nameOff,
+										slot:      slot,
+									}
+								}
+							}
 							vm.stack[n-1] = v
 							continue
 						}
 					}
-				} else if obj.IsString() && nameOff == vm.atoms.length {
-					if asciiLen, ok := vm.arena.StringASCIILen(obj.RefOffset()); ok && asciiLen <= math.MaxInt32 {
-						vm.stack[n-1] = value.Int32(int32(asciiLen))
-						continue
+				} else {
+					nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+					if obj.IsString() && nameOff == vm.atoms.length {
+						if asciiLen, ok := vm.arena.StringASCIILen(obj.RefOffset()); ok && asciiLen <= math.MaxInt32 {
+							vm.stack[n-1] = value.Int32(int32(asciiLen))
+							continue
+						}
 					}
 				}
 				vm.stack = vm.stack[:n-1]
@@ -1093,25 +1126,49 @@ frames:
 					vm.stack = append(vm.stack, res)
 				}
 			case compiler.OpSetProp:
+				opPC := uint32(pc - 1)
 				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
 				n := len(vm.stack)
 				val := vm.stack[n-1]
 				obj := vm.stack[n-2]
-				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+				var nameOff uint32
 				if fuelRem > 0 && obj.IsObject() && len(vm.modList) == 0 {
 					off := obj.RefOffset()
 					if vm.arena.CellKindOf(off) == arena.KindObject &&
 						(vm.arena.CellFlagsOf(off)&(objFlagFrozen|objFlagNativeFn|objFlagTypedArray)) == 0 {
-						if b, hasB := vm.arena.StringFirstByte(nameOff); !hasB || b != 0 {
-							if vm.arena.ObjectUpdateWritable(off, nameOff, val) {
+						icIdx := ((protoKey * 2654435761) ^ opPC) & 255
+						ic := &vm.hot.propIC[icIdx]
+						if ic.epoch == vm.gcEpoch && ic.protoKey == protoKey && ic.pc == opPC && ic.constsOff == f.constsOff {
+							if vm.arena.ObjectSetOwnSlotWritable(off, ic.slot, ic.atom, val) {
 								fuelRem--
 								vm.stack[n-2] = val
 								vm.stack = vm.stack[:n-1]
 								continue
 							}
 						}
+						nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+						if b, hasB := vm.arena.StringFirstByte(nameOff); !hasB || b != 0 {
+							if slot, ok := vm.arena.ObjectUpdateWritableWithSlot(off, nameOff, val); ok {
+								*ic = propICEntry{
+									epoch:     vm.gcEpoch,
+									protoKey:  protoKey,
+									pc:        opPC,
+									constsOff: f.constsOff,
+									atom:      nameOff,
+									slot:      slot,
+								}
+								fuelRem--
+								vm.stack[n-2] = val
+								vm.stack = vm.stack[:n-1]
+								continue
+							}
+						}
+					} else {
+						nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
 					}
+				} else {
+					nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
 				}
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
@@ -1146,6 +1203,16 @@ frames:
 						if b, hasB := vm.arena.StringFirstByte(keyOff); !hasB || b != 0 {
 							totalFuel := uint64(2) + uint64(vm.arena.StringLen(keyOff))/32
 							if fuelRem >= totalFuel {
+								objProto, arrProto := vm.cachedRootProtos()
+								if flBits == 7 &&
+									(vm.arena.CellFlagsOf(keyOff)&arena.StrFlagInterned) != 0 &&
+									off != objProto && off != arrProto &&
+									vm.arena.TryDefineLiteralData(off, keyOff, val) {
+									vm.noteOpenLitProp(off)
+									fuelRem -= totalFuel
+									vm.stack = vm.stack[:n-2] // leave obj on stack
+									continue
+								}
 								keyAtom := arena.NullOffset
 								if (vm.arena.CellFlagsOf(keyOff) & arena.StrFlagInterned) != 0 {
 									keyAtom = keyOff
@@ -1164,11 +1231,12 @@ frames:
 										flags |= arena.PropFlagConfigurable
 									}
 									if defined, err := vm.arena.ObjectDefinePropIfConfigurable(off, keyAtom, val, flags); err == nil && defined {
-										if (off == vm.arena.GetRoot(arena.RootArrayProto) || off == vm.arena.GetRoot(arena.RootObjectProto)) && off != arena.NullOffset {
+										if (off == arrProto || off == objProto) && off != arena.NullOffset {
 											if _, isIdx := vm.arena.StringParseArrayIndex(keyAtom); isIdx {
 												vm.arrayProtoIndexDirty = true
 											}
 										}
+										vm.noteOpenLitProp(off)
 										fuelRem -= totalFuel
 										vm.stack = vm.stack[:n-2] // leave obj on stack
 										continue
@@ -1183,6 +1251,9 @@ frames:
 				vm.stepCount = stepCount
 				vm.stack = vm.stack[:n-2] // leave obj on stack
 				execErr = vm.execDefineProp(obj, key, val, flBits)
+				if execErr == nil && len(vm.stack) > 0 && vm.stack[len(vm.stack)-1].IsObject() {
+					vm.noteOpenLitProp(vm.stack[len(vm.stack)-1].RefOffset())
+				}
 			case compiler.OpGetElem, compiler.OpGetElemOpt:
 				n := len(vm.stack)
 				key := vm.stack[n-1]
@@ -4164,6 +4235,239 @@ func (vm *VM) callValue1(callee, thisVal, arg0 value.Value) (value.Value, error)
 	return vm.callValue(callee, thisVal, []value.Value{arg0})
 }
 
+// simpleCallback caches invocation-local closure metadata for hot stdlib callbacks
+// (Array.prototype.map/filter/reduce) without mutating shared FuncProtos or escaping to the Go heap.
+type simpleCallback struct {
+	proto      *compiler.FuncProto
+	baseID     uint32
+	epoch      uint32
+	closureOff uint32
+	constsOff  uint32
+	uvOff      uint32
+	thisVal    value.Value // resolved once for arrow lexical this, or cbThis
+	newTarget  value.Value // resolved once for arrow lexical new.target, or undefined
+	localCount int
+	paramCount int
+	tdzMask    uint8
+	valid      bool
+	isArrow    bool
+}
+
+func (vm *VM) prepareSimpleCallback(cbVal, cbThis value.Value) simpleCallback {
+	if !cbVal.IsObject() {
+		return simpleCallback{}
+	}
+	off := cbVal.RefOffset()
+	if vm.arena.CellKindOf(off) != arena.KindClosure {
+		return simpleCallback{}
+	}
+	tmplOff, uvOff, _ := vm.arena.ClosureHandles(off)
+	protoID := vm.arena.CellFlagsOf(tmplOff)
+	proto := vm.protos[protoID]
+	if proto.IsClassCtor || proto.IsAsync || proto.IsGenerator ||
+		proto.HasRestParam || proto.ArgumentsSlot >= 0 || proto.HasCapturedLocal ||
+		proto.LocalCount > 8 || proto.ParamCount > proto.LocalCount {
+		return simpleCallback{}
+	}
+	thisVal := cbThis
+	newTarget := value.Undefined()
+	if proto.IsArrow && uvOff != arena.NullOffset {
+		uvLen := vm.arena.ValueArrayLen(uvOff)
+		uvBase := uint32(len(proto.Upvalues))
+		if uvLen >= uvBase+3 {
+			thisBoxVal := vm.arena.ValueArrayGet(uvOff, uvBase)
+			if thisBoxVal.IsInternal() {
+				// Derived-constructor arrow with boxed `this`: fall back to initFrame.
+				return simpleCallback{}
+			}
+			thisVal = thisBoxVal
+			newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+		} else if uvLen >= uvBase+2 {
+			thisVal = vm.arena.ValueArrayGet(uvOff, uvBase)
+			newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+		} else if uvLen > uvBase {
+			thisVal = vm.arena.ValueArrayGet(uvOff, uvLen-1)
+		}
+	}
+	var tdzMask uint8
+	localCount := int(proto.LocalCount)
+	for i := 0; i < localCount && i < len(proto.LocalTDZ); i++ {
+		if proto.LocalTDZ[i] {
+			tdzMask |= 1 << uint(i)
+		}
+	}
+	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+	return simpleCallback{
+		proto:      proto,
+		baseID:     uint32(protoID) - proto.ProtoID,
+		epoch:      vm.gcEpoch,
+		closureOff: off,
+		constsOff:  constsOff,
+		uvOff:      uvOff,
+		thisVal:    thisVal,
+		newTarget:  newTarget,
+		localCount: localCount,
+		paramCount: int(proto.ParamCount),
+		tdzMask:    tdzMask,
+		valid:      true,
+		isArrow:    proto.IsArrow,
+	}
+}
+
+func (vm *VM) refreshSimpleCallback(plan *simpleCallback, cbPin, cbThisPin int) {
+	cbVal := vm.pinVals[cbPin]
+	off := cbVal.RefOffset()
+	tmplOff, uvOff, _ := vm.arena.ClosureHandles(off)
+	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+	plan.closureOff = off
+	plan.uvOff = uvOff
+	plan.constsOff = constsOff
+	plan.epoch = vm.gcEpoch
+	thisVal := value.Undefined()
+	if cbThisPin >= 0 {
+		thisVal = vm.pinVals[cbThisPin]
+	}
+	newTarget := value.Undefined()
+	if plan.isArrow && uvOff != arena.NullOffset {
+		uvLen := vm.arena.ValueArrayLen(uvOff)
+		uvBase := uint32(len(plan.proto.Upvalues))
+		if uvLen >= uvBase+3 {
+			thisVal = vm.arena.ValueArrayGet(uvOff, uvBase)
+			newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+		} else if uvLen >= uvBase+2 {
+			thisVal = vm.arena.ValueArrayGet(uvOff, uvBase)
+			newTarget = vm.arena.ValueArrayGet(uvOff, uvBase+1)
+		} else if uvLen > uvBase {
+			thisVal = vm.arena.ValueArrayGet(uvOff, uvLen-1)
+		}
+	}
+	plan.thisVal = thisVal
+	plan.newTarget = newTarget
+}
+
+func (vm *VM) callSimple3(plan *simpleCallback, cbPin, cbThisPin int, a0, a1, a2 value.Value) (value.Value, error) {
+	stopDepth := len(vm.frames)
+	if stopDepth >= int(vm.cfg.MaxCallDepth) {
+		return value.Undefined(), vm.throwNewError("RangeError", "Maximum call stack size exceeded")
+	}
+	if vm.gcEpoch != plan.epoch {
+		vm.refreshSimpleCallback(plan, cbPin, cbThisPin)
+	}
+	localCount := plan.localCount
+	baseLP := len(vm.localsBuf)
+	var locals []value.Value
+	if localCount > 0 {
+		need := baseLP + localCount
+		if cap(vm.localsBuf) >= need {
+			vm.localsBuf = vm.localsBuf[:need]
+		} else {
+			vm.growLocalsBuf(need)
+		}
+		locals = vm.localsBuf[baseLP:need]
+		nCopy := plan.paramCount
+		if nCopy > 3 {
+			nCopy = 3
+		}
+		if nCopy > 0 {
+			locals[0] = a0
+			if nCopy > 1 {
+				locals[1] = a1
+				if nCopy > 2 {
+					locals[2] = a2
+				}
+			}
+		}
+		for i := nCopy; i < localCount; i++ {
+			if (plan.tdzMask & (1 << uint(i))) != 0 {
+				locals[i] = value.TDZ()
+			} else {
+				locals[i] = value.Undefined()
+			}
+		}
+	}
+	vm.frames = append(vm.frames, callFrame{
+		proto:       plan.proto,
+		protoBaseID: plan.baseID,
+		closureOff:  plan.closureOff,
+		uvOff:       plan.uvOff,
+		constsOff:   plan.constsOff,
+		pc:          0,
+		baseSP:      len(vm.stack),
+		baseLP:      baseLP,
+		localCount:  localCount,
+		thisVal:     plan.thisVal,
+		locals:      locals,
+		isNew:       false,
+		newObj:      value.Undefined(),
+		newTarget:   plan.newTarget,
+		suspendID:   -1,
+	})
+	return vm.runLoop(stopDepth)
+}
+
+func (vm *VM) callSimple4(plan *simpleCallback, cbPin int, a0, a1, a2, a3 value.Value) (value.Value, error) {
+	stopDepth := len(vm.frames)
+	if stopDepth >= int(vm.cfg.MaxCallDepth) {
+		return value.Undefined(), vm.throwNewError("RangeError", "Maximum call stack size exceeded")
+	}
+	if vm.gcEpoch != plan.epoch {
+		vm.refreshSimpleCallback(plan, cbPin, -1)
+	}
+	localCount := plan.localCount
+	baseLP := len(vm.localsBuf)
+	var locals []value.Value
+	if localCount > 0 {
+		need := baseLP + localCount
+		if cap(vm.localsBuf) >= need {
+			vm.localsBuf = vm.localsBuf[:need]
+		} else {
+			vm.growLocalsBuf(need)
+		}
+		locals = vm.localsBuf[baseLP:need]
+		nCopy := plan.paramCount
+		if nCopy > 4 {
+			nCopy = 4
+		}
+		if nCopy > 0 {
+			locals[0] = a0
+			if nCopy > 1 {
+				locals[1] = a1
+				if nCopy > 2 {
+					locals[2] = a2
+					if nCopy > 3 {
+						locals[3] = a3
+					}
+				}
+			}
+		}
+		for i := nCopy; i < localCount; i++ {
+			if (plan.tdzMask & (1 << uint(i))) != 0 {
+				locals[i] = value.TDZ()
+			} else {
+				locals[i] = value.Undefined()
+			}
+		}
+	}
+	vm.frames = append(vm.frames, callFrame{
+		proto:       plan.proto,
+		protoBaseID: plan.baseID,
+		closureOff:  plan.closureOff,
+		uvOff:       plan.uvOff,
+		constsOff:   plan.constsOff,
+		pc:          0,
+		baseSP:      len(vm.stack),
+		baseLP:      baseLP,
+		localCount:  localCount,
+		thisVal:     plan.thisVal,
+		locals:      locals,
+		isNew:       false,
+		newObj:      value.Undefined(),
+		newTarget:   plan.newTarget,
+		suspendID:   -1,
+	})
+	return vm.runLoop(stopDepth)
+}
+
 // callValue3 synchronously invokes a JS or native callable with three arguments,
 // keeping the argument slice stack-allocated on the fast closure path.
 func (vm *VM) callValue3(callee, thisVal, arg0, arg1, arg2 value.Value) (value.Value, error) {
@@ -4190,6 +4494,35 @@ func (vm *VM) callValue3(callee, thisVal, arg0, arg1, arg2 value.Value) (value.V
 		}
 	}
 	return vm.callValue(callee, thisVal, []value.Value{arg0, arg1, arg2})
+}
+
+// callValue4 synchronously invokes a JS or native callable with four arguments,
+// keeping the argument slice stack-allocated on the fast closure path.
+func (vm *VM) callValue4(callee, thisVal, arg0, arg1, arg2, arg3 value.Value) (value.Value, error) {
+	if callee.IsObject() {
+		off := callee.RefOffset()
+		if vm.arena.CellKindOf(off) == arena.KindClosure {
+			stopDepth := len(vm.frames)
+			tmplOff, _, _ := vm.arena.ClosureHandles(off)
+			protoID := vm.arena.CellFlagsOf(tmplOff)
+			proto := vm.protos[protoID]
+			if !proto.IsClassCtor && !proto.IsAsync && !proto.IsGenerator {
+				_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+				var four [4]value.Value
+				four[0] = arg0
+				four[1] = arg1
+				four[2] = arg2
+				four[3] = arg3
+				frame, err := vm.initFrame(proto, uint32(protoID)-proto.ProtoID, off, constsOff, thisVal, four[:], false, value.Undefined())
+				if err != nil {
+					return value.Undefined(), err
+				}
+				vm.frames = append(vm.frames, frame)
+				return vm.runLoop(stopDepth)
+			}
+		}
+	}
+	return vm.callValue(callee, thisVal, []value.Value{arg0, arg1, arg2, arg3})
 }
 
 // callValue synchronously invokes a JS or native callable from a native stdlib helper

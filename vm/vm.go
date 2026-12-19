@@ -501,10 +501,36 @@ type nativeIDCacheEntry struct {
 	special bool
 }
 
+type litPredictEntry struct {
+	protoKey uint32
+	pc       uint32
+	count    uint8
+}
+
+type openLitState struct {
+	epoch    uint32
+	objOff   uint32
+	protoKey uint32
+	pc       uint32
+	count    uint8
+}
+
+type propICEntry struct {
+	epoch     uint32
+	protoKey  uint32
+	pc        uint32
+	constsOff uint32
+	atom      uint32
+	slot      uint32
+}
+
 type vmHotCaches struct {
-	fnProtoCache     uint32
-	fnProtoEpoch     uint32
-	toJSONAtom       uint32
+	fnProtoCache       uint32
+	fnProtoEpoch       uint32
+	rootObjectProtoOff uint32
+	rootArrayProtoOff  uint32
+	rootProtosEpoch    uint32
+	toJSONAtom         uint32
 	toJSONEpoch      uint32
 	primValAtom      uint32
 	primValEpoch     uint32
@@ -538,6 +564,10 @@ type vmHotCaches struct {
 	unicodeSetsEpoch uint32
 	tmplCache        [64]tmplCacheEntry
 	nativeCache      [64]nativeIDCacheEntry
+	litPredict       [128]litPredictEntry
+	openLit          [4]openLitState
+	openLitTop       uint8
+	propIC           [256]propICEntry
 }
 
 const maxRegExpU16CacheLen = 16384
@@ -621,7 +651,6 @@ type VM struct {
 	stepCount            uint32
 	gcEpoch              uint32
 	hot                  *vmHotCaches
-	hotBuf               vmHotCaches
 	codeValidated        []bool
 	arrayProtoIndexDirty bool
 	hasNonExtensible     bool
@@ -688,6 +717,9 @@ type VM struct {
 	modBoxGetters      []uint32          // module namespace live-binding KindBoxCell offsets indexed by getter slot
 	protoModuleIDs     map[uint32]string // VM-local module ID overrides keyed by protoBaseID
 	nextAsyncEvalOrder uint64            // monotonic counter for ES2022 [[AsyncEvaluation]] ordering
+
+	// Inline backing storage for vm.hot placed at the end of VM so hot fields stay packed together.
+	hotBuf vmHotCaches
 }
 
 var (
@@ -1933,6 +1965,9 @@ func (vm *VM) collectGC() {
 
 func (vm *VM) bumpGCEpoch() {
 	vm.clearCollIndex()
+	if vm.hot != nil {
+		vm.hot.openLitTop = 0
+	}
 	vm.gcEpoch++
 	if vm.gcEpoch == 0 {
 		vm.gcEpoch = 1
@@ -1946,6 +1981,93 @@ func (vm *VM) bumpGCEpoch() {
 			vm.reScratch.u16CacheEpoch = 0
 		}
 	}
+}
+
+func (vm *VM) resetHotPredictors() {
+	if vm.hot != nil {
+		clear(vm.hot.litPredict[:])
+		vm.hot.openLitTop = 0
+	}
+}
+
+func (vm *VM) cachedRootProtos() (objProto, arrProto uint32) {
+	hot := vm.hot
+	if hot.rootProtosEpoch == vm.gcEpoch {
+		return hot.rootObjectProtoOff, hot.rootArrayProtoOff
+	}
+	objProto = vm.arena.GetRoot(arena.RootObjectProto)
+	arrProto = vm.arena.GetRoot(arena.RootArrayProto)
+	if objProto != arena.NullOffset && arrProto != arena.NullOffset {
+		hot.rootObjectProtoOff = objProto
+		hot.rootArrayProtoOff = arrProto
+		hot.rootProtosEpoch = vm.gcEpoch
+	}
+	return objProto, arrProto
+}
+
+func (vm *VM) noteOpenLitProp(objOff uint32) {
+	hot := vm.hot
+	for i := int(hot.openLitTop) - 1; i >= 0; i-- {
+		e := &hot.openLit[i]
+		if e.epoch == vm.gcEpoch && e.objOff == objOff {
+			if e.count < 64 {
+				e.count++
+			}
+			hot.openLitTop = uint8(i + 1)
+			pIdx := ((e.protoKey * 2654435761) ^ e.pc) & 127
+			p := &hot.litPredict[pIdx]
+			if p.protoKey != e.protoKey || p.pc != e.pc || e.count > p.count {
+				p.protoKey = e.protoKey
+				p.pc = e.pc
+				p.count = e.count
+			}
+			return
+		}
+	}
+}
+
+func (vm *VM) allocLiteralObject(protoKey, opPC uint32) (uint32, error) {
+	objProto, _ := vm.cachedRootProtos()
+	hot := vm.hot
+	predIdx := ((protoKey * 2654435761) ^ opPC) & 127
+	pred := hot.litPredict[predIdx]
+	var off uint32
+	var err error
+	if pred.protoKey == protoKey && pred.pc == opPC && pred.count >= 4 {
+		cnt := pred.count
+		if cnt > 64 {
+			cnt = 64
+		}
+		capVal := arena.PropTableCapForCount(uint32(cnt))
+		ptBytes := arena.PropTableByteSize(capVal)
+		if ptBytes < math.MaxUint32-1024 && vm.arena.RemainingBytes() >= ptBytes+1024 {
+			off, err = vm.allocObjectWithPropCap(objProto, capVal)
+		} else {
+			off, err = vm.allocObject(objProto)
+		}
+	} else {
+		off, err = vm.allocObject(objProto)
+	}
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	st := openLitState{
+		epoch:    vm.gcEpoch,
+		objOff:   off,
+		protoKey: protoKey,
+		pc:       opPC,
+		count:    0,
+	}
+	if hot.openLitTop < 4 {
+		hot.openLit[hot.openLitTop] = st
+		hot.openLitTop++
+	} else {
+		hot.openLit[0] = hot.openLit[1]
+		hot.openLit[1] = hot.openLit[2]
+		hot.openLit[2] = hot.openLit[3]
+		hot.openLit[3] = st
+	}
+	return off, nil
 }
 
 func (vm *VM) resetRegExpScratch() {

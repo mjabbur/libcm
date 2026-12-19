@@ -820,25 +820,11 @@ func (a *Arena) SetValueArrayLen(off, newLen uint32) {
 // Returns value.Undefined() if off is invalid or idx is out of bounds.
 func (a *Arena) ValueArrayGet(off, idx uint32) value.Value {
 	buf := a.buf
-	if off == NullOffset || uint64(off) >= uint64(len(buf)) {
+	elemOff := uint64(off) + uint64(vaDataOff) + uint64(idx)*8
+	if off == NullOffset || elemOff+8 > uint64(len(buf)) || idx >= binary.LittleEndian.Uint32(buf[uint64(off)+uint64(vaCapOff):]) {
 		return value.Undefined()
 	}
-	cell := buf[off:]
-	if len(cell) < int(vaDataOff) {
-		return value.Undefined()
-	}
-	if idx >= binary.LittleEndian.Uint32(cell[vaCapOff:vaCapOff+4]) {
-		return value.Undefined()
-	}
-	rel := uint64(vaDataOff) + uint64(idx)*8
-	if rel > uint64(len(cell)) {
-		return value.Undefined()
-	}
-	elem := cell[rel:]
-	if len(elem) < 8 {
-		return value.Undefined()
-	}
-	return value.Value(binary.LittleEndian.Uint64(elem[:8]))
+	return value.Value(binary.LittleEndian.Uint64(buf[elemOff:]))
 }
 
 // ValueArraySet writes element idx in a KindValueArray cell.
@@ -1192,6 +1178,15 @@ func PropTableCapForCount(count uint32) uint32 {
 		return 2
 	}
 	return uint32(1) << bits.Len32(minCap-1)
+}
+
+// PropTableByteSize returns the arena byte size of a KindPropTable with propCap entries.
+// Returns math.MaxUint32 if propCap would overflow uint32 allocation bounds.
+func PropTableByteSize(propCap uint32) uint32 {
+	if uint64(propCap) > uint64(math.MaxUint32-ptBaseSize-7)/uint64(ptEntrySize) {
+		return math.MaxUint32
+	}
+	return ptBaseSize + propCap*ptEntrySize
 }
 
 // AllocObjectWithPropCap allocates a KindObject cell with a pre-sized KindPropTable
@@ -1573,6 +1568,210 @@ func (a *Arena) ObjectGetEntry(objOff, keyAtom uint32) (value.Value, uint32, boo
 		binary.LittleEndian.Uint32(e[ptEntryFlgOff:ptEntryFlgOff+4]) & 0xFF, true
 }
 
+// ObjectGetEntryWithSlot looks up own property keyAtom on a KindObject cell and
+// returns its value, low-8-bit descriptor flags, PropTable slot index, and whether found.
+func (a *Arena) ObjectGetEntryWithSlot(objOff, keyAtom uint32) (value.Value, uint32, uint32, bool) {
+	if objOff == NullOffset {
+		return value.Undefined(), 0, 0, false
+	}
+	buf := a.buf
+	if uint64(objOff)+uint64(objCellSize) > uint64(len(buf)) {
+		return value.Undefined(), 0, 0, false
+	}
+	obj := buf[objOff : objOff+objCellSize]
+	if CellKind(obj[0]) != KindObject {
+		return value.Undefined(), 0, 0, false
+	}
+	tableOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
+	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) || CellKind(buf[tableOff]) != KindPropTable {
+		return value.Undefined(), 0, 0, false
+	}
+	slot, found := a.propTableFind(tableOff, keyAtom)
+	if !found {
+		return value.Undefined(), 0, 0, false
+	}
+	eOff := uint64(tableOff) + uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	if eOff+uint64(ptEntrySize) > uint64(len(buf)) {
+		return value.Undefined(), 0, 0, false
+	}
+	e := buf[eOff : eOff+uint64(ptEntrySize)]
+	return value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8])),
+		binary.LittleEndian.Uint32(e[ptEntryFlgOff:ptEntryFlgOff+4]) & 0xFF, slot, true
+}
+
+// ObjectGetOwnSlot reads an own non-accessor data property on a KindObject cell at a
+// predicted PropTable slot, verifying cell kind, table bounds, key atom identity, and
+// live/non-accessor flags. Returns (Undefined, false) on any mismatch.
+func (a *Arena) ObjectGetOwnSlot(objOff, slot, keyAtom uint32) (value.Value, bool) {
+	if objOff == NullOffset {
+		return value.Undefined(), false
+	}
+	buf := a.buf
+	if uint64(objOff) >= uint64(len(buf)) {
+		return value.Undefined(), false
+	}
+	obj := buf[objOff:]
+	if len(obj) < int(objCellSize) || CellKind(obj[0]) != KindObject {
+		return value.Undefined(), false
+	}
+	tableOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
+	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) {
+		return value.Undefined(), false
+	}
+	pt := buf[tableOff:]
+	if len(pt) < int(ptEntriesOff) || CellKind(pt[0]) != KindPropTable {
+		return value.Undefined(), false
+	}
+	if slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
+		return value.Undefined(), false
+	}
+	rel := uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	if rel >= uint64(len(pt)) {
+		return value.Undefined(), false
+	}
+	e := pt[rel:]
+	if len(e) < int(ptEntrySize) {
+		return value.Undefined(), false
+	}
+	_ = e[ptEntrySize-1]
+	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:ptEntryKeyOff+4]) != keyAtom {
+		return value.Undefined(), false
+	}
+	fl := binary.LittleEndian.Uint32(e[ptEntryFlgOff : ptEntryFlgOff+4])
+	if (fl & (PropFlagLive | PropFlagAccessor)) != PropFlagLive {
+		return value.Undefined(), false
+	}
+	return value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8])), true
+}
+
+// ObjectSetOwnSlotWritable updates an own writable non-accessor data property on a
+// KindObject cell at a predicted PropTable slot, verifying cell kind, table bounds,
+// key atom identity, and writable/live/non-accessor flags, while preserving base-image
+// card-table write barriers. Returns false without mutating on any mismatch.
+func (a *Arena) ObjectSetOwnSlotWritable(objOff, slot, keyAtom uint32, val value.Value) bool {
+	if objOff == NullOffset {
+		return false
+	}
+	buf := a.buf
+	if uint64(objOff) >= uint64(len(buf)) {
+		return false
+	}
+	obj := buf[objOff:]
+	if len(obj) < int(objCellSize) || CellKind(obj[0]) != KindObject {
+		return false
+	}
+	tableOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
+	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) {
+		return false
+	}
+	pt := buf[tableOff:]
+	if len(pt) < int(ptEntriesOff) || CellKind(pt[0]) != KindPropTable {
+		return false
+	}
+	if slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
+		return false
+	}
+	rel := uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	if rel >= uint64(len(pt)) {
+		return false
+	}
+	e := pt[rel:]
+	if len(e) < int(ptEntrySize) {
+		return false
+	}
+	_ = e[ptEntrySize-1]
+	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:ptEntryKeyOff+4]) != keyAtom {
+		return false
+	}
+	fl := binary.LittleEndian.Uint32(e[ptEntryFlgOff : ptEntryFlgOff+4])
+	if (fl & (PropFlagLive | PropFlagWritable | PropFlagAccessor)) != (PropFlagLive | PropFlagWritable) {
+		return false
+	}
+	binary.LittleEndian.PutUint64(e[ptEntryValOff:ptEntryValOff+8], uint64(val))
+	if tableOff < a.baseEnd && val.IsRef() && uint32(val) >= a.baseEnd {
+		a.markBaseDirty(tableOff + uint32(rel) + ptEntryValOff)
+	}
+	return true
+}
+
+// TryDefineLiteralData inserts a new enumerable/writable/configurable own data
+// property on a dynamic KindObject cell whose PropTable already has free capacity
+// (no rehash, no base-image card dirtying, no duplicate key).
+// Returns false without mutating the arena if any precondition does not hold.
+func (a *Arena) TryDefineLiteralData(objOff, keyAtom uint32, val value.Value) bool {
+	if objOff == NullOffset || objOff < a.baseEnd || keyAtom == NullOffset {
+		return false
+	}
+	buf := a.buf
+	if uint64(objOff) >= uint64(len(buf)) || uint64(keyAtom) >= uint64(len(buf)) {
+		return false
+	}
+	obj := buf[objOff:]
+	if len(obj) < int(objCellSize) || CellKind(obj[0]) != KindObject {
+		return false
+	}
+	ptOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
+	if ptOff == NullOffset || ptOff < a.baseEnd || uint64(ptOff) >= uint64(len(buf)) {
+		return false
+	}
+	pt := buf[ptOff:]
+	if len(pt) < int(ptEntriesOff) || CellKind(pt[0]) != KindPropTable {
+		return false
+	}
+	_ = pt[ptEntriesOff-1]
+	count := binary.LittleEndian.Uint32(pt[ptCountOff : ptCountOff+4])
+	capVal := binary.LittleEndian.Uint32(pt[ptCapOff : ptCapOff+4])
+	if capVal == 0 || (capVal&(capVal-1)) != 0 || uint64(count+1)*4 > uint64(capVal)*3 {
+		return false
+	}
+	nextOrder := binary.LittleEndian.Uint32(pt[ptNextOrderOff : ptNextOrderOff+4])
+	if nextOrder >= maxPropOrder {
+		return false
+	}
+	entriesBytes := uint64(capVal) * uint64(ptEntrySize)
+	entries := pt[ptEntriesOff:]
+	if entriesBytes > uint64(len(entries)) {
+		return false
+	}
+	entries = entries[:entriesBytes]
+	keyHdr := buf[keyAtom:]
+	if len(keyHdr) < int(strDataOff) || CellKind(keyHdr[0]) != KindString {
+		return false
+	}
+	h := binary.LittleEndian.Uint32(keyHdr[strHashOff : strHashOff+4])
+	mask := capVal - 1
+	for i := uint32(0); i < capVal; i++ {
+		idx := (h + i) & mask
+		o := uint64(idx) * uint64(ptEntrySize)
+		if o+uint64(ptEntrySize) > uint64(len(entries)) {
+			return false
+		}
+		e := entries[o : o+uint64(ptEntrySize)]
+		_ = e[ptEntrySize-1]
+		k := binary.LittleEndian.Uint32(e[ptEntryKeyOff : ptEntryKeyOff+4])
+		if k == NullOffset {
+			order := nextOrder + 1
+			binary.LittleEndian.PutUint32(e[ptEntryKeyOff:ptEntryKeyOff+4], keyAtom)
+			binary.LittleEndian.PutUint32(e[ptEntryFlgOff:ptEntryFlgOff+4], PropFlagDefault|(order<<propOrderShift))
+			binary.LittleEndian.PutUint64(e[ptEntryValOff:ptEntryValOff+8], uint64(val))
+			binary.LittleEndian.PutUint32(pt[ptCountOff:ptCountOff+4], count+1)
+			binary.LittleEndian.PutUint32(pt[ptNextOrderOff:ptNextOrderOff+4], order)
+			return true
+		}
+		if k == keyAtom {
+			return false
+		}
+		if uint64(k) < uint64(len(buf)) {
+			kHdr := buf[k:]
+			if len(kHdr) >= int(strDataOff) && CellKind(kHdr[0]) == KindString &&
+				binary.LittleEndian.Uint32(kHdr[strHashOff:strHashOff+4]) == h {
+				return false
+			}
+		}
+	}
+	return false
+}
+
 // IterStateGet reads the three internal iterator slots (kind, target, index) from a
 // KindObject cell in one pass. When the index slot is a writable, non-accessor data
 // property, idxEntryOff returns its byte offset in the arena for direct in-place updates
@@ -1748,39 +1947,44 @@ func (a *Arena) ObjectDefinePropIfConfigurable(objOff, keyAtom uint32, val value
 // ObjectUpdateWritable updates an existing writable, non-accessor own property keyAtom
 // on a KindObject cell in a single probe without allocating. Returns true if updated.
 func (a *Arena) ObjectUpdateWritable(objOff, keyAtom uint32, val value.Value) bool {
+	_, ok := a.ObjectUpdateWritableWithSlot(objOff, keyAtom, val)
+	return ok
+}
+
+// ObjectUpdateWritableWithSlot updates an existing writable, non-accessor own property
+// keyAtom on a KindObject cell in a single probe without allocating, returning its
+// PropTable slot index and whether updated.
+func (a *Arena) ObjectUpdateWritableWithSlot(objOff, keyAtom uint32, val value.Value) (uint32, bool) {
 	if objOff == NullOffset {
-		return false
+		return 0, false
 	}
 	buf := a.buf
-	if uint64(objOff) >= uint64(len(buf)) {
-		return false
+	if uint64(objOff)+uint64(objCellSize) > uint64(len(buf)) {
+		return 0, false
 	}
-	objHdr := buf[objOff:]
-	if len(objHdr) < int(objCellSize) || CellKind(objHdr[0]) != KindObject {
-		return false
+	objHdr := buf[objOff : objOff+objCellSize]
+	if CellKind(objHdr[0]) != KindObject {
+		return 0, false
 	}
 	tableOff := binary.LittleEndian.Uint32(objHdr[objPropTableOff : objPropTableOff+4])
 	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) || CellKind(buf[tableOff]) != KindPropTable {
-		return false
+		return 0, false
 	}
 	slot, found := a.propTableFind(tableOff, keyAtom)
 	if !found {
-		return false
+		return 0, false
 	}
 	eOff := uint64(tableOff) + uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
-	if eOff > uint64(len(buf)) {
-		return false
+	if eOff+uint64(ptEntrySize) > uint64(len(buf)) {
+		return 0, false
 	}
-	e := buf[eOff:]
-	if len(e) < int(ptEntrySize) {
-		return false
-	}
+	e := buf[eOff : eOff+uint64(ptEntrySize)]
 	fl := binary.LittleEndian.Uint32(e[ptEntryFlgOff : ptEntryFlgOff+4])
 	if (fl & (PropFlagWritable | PropFlagAccessor)) != PropFlagWritable {
-		return false
+		return 0, false
 	}
 	a.putVal(uint32(eOff)+ptEntryValOff, val)
-	return true
+	return slot, true
 }
 
 func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags uint32, updateFlags, checkConfigurable bool) (bool, error) {

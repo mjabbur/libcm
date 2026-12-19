@@ -269,6 +269,7 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 		vm.hot = &vm.hotBuf
 	}
 	vm.bumpGCEpoch()
+	vm.resetHotPredictors()
 	vm.resetRegExpScratch()
 	vm.trimCollSlabPool()
 	if vm.collIdxFreeLen > 0 {

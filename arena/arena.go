@@ -482,6 +482,14 @@ func (a *Arena) UsedBytes() uint32 { return a.top }
 // LimitBytes returns the hard arena memory limit in bytes.
 func (a *Arena) LimitBytes() uint32 { return a.limit }
 
+// RemainingBytes returns the remaining allocatable bytes before hitting the arena limit.
+func (a *Arena) RemainingBytes() uint32 {
+	if a.top >= a.limit {
+		return 0
+	}
+	return a.limit - a.top
+}
+
 // GCCount returns the total number of completed garbage collections.
 func (a *Arena) GCCount() uint64 { return a.gcCount }
 

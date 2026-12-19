@@ -501,6 +501,7 @@ func (vm *VM) exportIdleState(copyArena bool) (*SnapshotState, error) {
 // already registered on vm, then restores the arena and VM execution state to StatusIdle.
 func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compileOpts *compiler.CompileOptions) error {
 	vm.bumpGCEpoch()
+	vm.resetHotPredictors()
 	if state == nil {
 		return fmt.Errorf("%w: nil snapshot state", libcm.ErrSnapshotCorrupt)
 	}
