@@ -61,6 +61,72 @@ func (a *Arena) ArrayValuesInfo(arrOff uint32) (elems, denseLen, totalLen uint32
 	return elems, denseLen, totalLen
 }
 
+// HasArrayIndexStringKey reports whether objOff has any own string property key
+// that parses as an ECMAScript array index without allocating or capturing closures.
+func (a *Arena) HasArrayIndexStringKey(objOff uint32) bool {
+	tableOff := a.propTableOff(objOff)
+	if tableOff == NullOffset {
+		return false
+	}
+	count := a.getU32(tableOff + ptCountOff)
+	if count == 0 {
+		return false
+	}
+	capVal := a.getU32(tableOff + ptCapOff)
+	seen := uint32(0)
+	for i := uint32(0); i < capVal && seen < count; i++ {
+		eOff := tableOff + ptEntriesOff + i*ptEntrySize
+		k := a.getU32(eOff + ptEntryKeyOff)
+		if k == NullOffset {
+			continue
+		}
+		seen++
+		if a.CellKindOf(k) != KindString {
+			continue
+		}
+		if _, ok := a.StringParseArrayIndex(k); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// PropKeySet3 precomputes hashes and string-kind flags for up to three property key atoms
+// so callers scanning many objects (such as snapshot validation) avoid recomputing them per object.
+type PropKeySet3 struct {
+	K1, K2, K3             uint32
+	H1, H2, H3             uint32
+	IsStr1, IsStr2, IsStr3 bool
+	AnyValid               bool
+}
+
+// NewPropKeySet3 precomputes lookup metadata for up to three key atoms in a.
+func (a *Arena) NewPropKeySet3(k1, k2, k3 uint32) PropKeySet3 {
+	ks := PropKeySet3{K1: k1, K2: k2, K3: k3}
+	if k1 != NullOffset {
+		ks.AnyValid = true
+		if a.CellKindOf(k1) == KindString {
+			ks.H1 = a.getU32(k1 + strHashOff)
+			ks.IsStr1 = true
+		}
+	}
+	if k2 != NullOffset {
+		ks.AnyValid = true
+		if a.CellKindOf(k2) == KindString {
+			ks.H2 = a.getU32(k2 + strHashOff)
+			ks.IsStr2 = true
+		}
+	}
+	if k3 != NullOffset {
+		ks.AnyValid = true
+		if a.CellKindOf(k3) == KindString {
+			ks.H3 = a.getU32(k3 + strHashOff)
+			ks.IsStr3 = true
+		}
+	}
+	return ks
+}
+
 // PropTableFindAny3 looks up up to three key atoms on objOff, skipping empty tables
 // and scanning small tables once instead of issuing three separate hash probes.
 func (a *Arena) PropTableFindAny3(objOff, k1, k2, k3 uint32) (
@@ -68,6 +134,18 @@ func (a *Arena) PropTableFindAny3(objOff, k1, k2, k3 uint32) (
 	v2 value.Value, has2 bool,
 	v3 value.Value, has3 bool,
 ) {
+	return a.PropTableFindAny3Hashed(objOff, a.NewPropKeySet3(k1, k2, k3))
+}
+
+// PropTableFindAny3Hashed looks up up to three pre-hashed key atoms on objOff.
+func (a *Arena) PropTableFindAny3Hashed(objOff uint32, ks PropKeySet3) (
+	v1 value.Value, has1 bool,
+	v2 value.Value, has2 bool,
+	v3 value.Value, has3 bool,
+) {
+	if !ks.AnyValid {
+		return value.Undefined(), false, value.Undefined(), false, value.Undefined(), false
+	}
 	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
 		return value.Undefined(), false, value.Undefined(), false, value.Undefined(), false
@@ -76,22 +154,11 @@ func (a *Arena) PropTableFindAny3(objOff, k1, k2, k3 uint32) (
 	if count == 0 {
 		return value.Undefined(), false, value.Undefined(), false, value.Undefined(), false
 	}
+	k1, k2, k3 := ks.K1, ks.K2, ks.K3
 	capVal := a.getU32(tableOff + ptCapOff)
 	if capVal <= 16 {
-		var h1, h2, h3 uint32
-		var isStr1, isStr2, isStr3 bool
-		if k1 != NullOffset && a.CellKindOf(k1) == KindString {
-			h1 = a.getU32(k1 + strHashOff)
-			isStr1 = true
-		}
-		if k2 != NullOffset && a.CellKindOf(k2) == KindString {
-			h2 = a.getU32(k2 + strHashOff)
-			isStr2 = true
-		}
-		if k3 != NullOffset && a.CellKindOf(k3) == KindString {
-			h3 = a.getU32(k3 + strHashOff)
-			isStr3 = true
-		}
+		h1, h2, h3 := ks.H1, ks.H2, ks.H3
+		isStr1, isStr2, isStr3 := ks.IsStr1, ks.IsStr2, ks.IsStr3
 		seen := uint32(0)
 		for i := uint32(0); i < capVal && seen < count; i++ {
 			eOff := tableOff + ptEntriesOff + i*ptEntrySize

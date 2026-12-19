@@ -540,45 +540,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		// Zero reclaimed tail so future bump allocations start clean.
 		clear(buf[dst:top])
 	} else {
-		// GCZeal padded compaction: ensure backing buffer covers dst (<= a.limit).
-		if dst > uint32(len(buf)) {
-			newLen := uint32(len(buf)) * 2
-			if newLen < uint32(len(buf)) || newLen > a.limit {
-				newLen = a.limit
-			}
-			if newLen < dst {
-				newLen = dst
-			}
-			next := make([]byte, newLen)
-			copy(next[:top], buf[:top])
-			a.buf = next
-			buf = next
-		}
-		// delta = newOff - oldOff is monotonically non-increasing: slide cells
-		// moving upward (newOff > oldOff) in reverse order, then remaining cells
-		// (newOff <= oldOff) in forward order.
-		upEnd := 0
-		for upEnd < len(fwd) && fwd[upEnd].newOff > fwd[upEnd].oldOff {
-			upEnd++
-		}
-		for k := upEnd - 1; k >= 0; k-- {
-			e := fwd[k]
-			copy(buf[e.newOff:e.newOff+e.size], buf[e.oldOff:e.oldOff+e.size])
-			buf[e.newOff+1] &^= gcMarkBit
-		}
-		for k := upEnd; k < len(fwd); k++ {
-			e := fwd[k]
-			if e.newOff != e.oldOff {
-				copy(buf[e.newOff:e.newOff+e.size], buf[e.oldOff:e.oldOff+e.size])
-			}
-			buf[e.newOff+1] &^= gcMarkBit
-		}
-		// Write a valid unmarked KindFree padding cell at [compactStart, compactStart+zealPad).
-		clear(buf[compactStart : compactStart+zealPad])
-		a.writeHeader(compactStart, KindFree, 0, zealPad)
-		if dst < top {
-			clear(buf[dst:top])
-		}
+		a.slideZealPad(fwd, compactStart, top, dst, zealPad)
 	}
 	a.top = dst
 	a.gcFwd = fwd[:0]
@@ -588,6 +550,50 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	}
 	a.gcThreshold = computeNextThreshold(dst, compactStart, a.limit)
 	a.gcPending = dst >= a.gcThreshold
+}
+
+//go:noinline
+func (a *Arena) slideZealPad(fwd []fwdEntry, compactStart, top, dst, zealPad uint32) {
+	buf := a.buf
+	// GCZeal padded compaction: ensure backing buffer covers dst (<= a.limit).
+	if dst > uint32(len(buf)) {
+		newLen := uint32(len(buf)) * 2
+		if newLen < uint32(len(buf)) || newLen > a.limit {
+			newLen = a.limit
+		}
+		if newLen < dst {
+			newLen = dst
+		}
+		next := make([]byte, newLen)
+		copy(next[:top], buf[:top])
+		a.buf = next
+		buf = next
+	}
+	// delta = newOff - oldOff is monotonically non-increasing: slide cells
+	// moving upward (newOff > oldOff) in reverse order, then remaining cells
+	// (newOff <= oldOff) in forward order.
+	upEnd := 0
+	for upEnd < len(fwd) && fwd[upEnd].newOff > fwd[upEnd].oldOff {
+		upEnd++
+	}
+	for k := upEnd - 1; k >= 0; k-- {
+		e := fwd[k]
+		copy(buf[e.newOff:e.newOff+e.size], buf[e.oldOff:e.oldOff+e.size])
+		buf[e.newOff+1] &^= gcMarkBit
+	}
+	for k := upEnd; k < len(fwd); k++ {
+		e := fwd[k]
+		if e.newOff != e.oldOff {
+			copy(buf[e.newOff:e.newOff+e.size], buf[e.oldOff:e.oldOff+e.size])
+		}
+		buf[e.newOff+1] &^= gcMarkBit
+	}
+	// Write a valid unmarked KindFree padding cell at [compactStart, compactStart+zealPad).
+	clear(buf[compactStart : compactStart+zealPad])
+	a.writeHeader(compactStart, KindFree, 0, zealPad)
+	if dst < top {
+		clear(buf[dst:top])
+	}
 }
 
 func (a *Arena) traceCellMark(off, compactStart uint32, work []uint32) []uint32 {

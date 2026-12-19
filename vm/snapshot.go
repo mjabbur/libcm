@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"sync"
@@ -525,7 +526,16 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 
 	// 1. Verify script source SHA-256 hash.
-	gotHash := sha256.Sum256([]byte(scriptSource))
+	var gotHash [32]byte
+	if len(scriptSource) <= 1024 {
+		var stackSrc [1024]byte
+		n := copy(stackSrc[:], scriptSource)
+		gotHash = sha256.Sum256(stackSrc[:n])
+	} else {
+		h := sha256.New()
+		_, _ = io.WriteString(h, scriptSource)
+		h.Sum(gotHash[:0])
+	}
 	if gotHash != state.ScriptHash {
 		return fmt.Errorf("%w: script source hash does not match snapshot", libcm.ErrSnapshotMismatch)
 	}
@@ -955,22 +965,6 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	// 9. Reconstruct suspended frames.
 	suspended := make([]*SuspendedFrame, len(state.Suspended))
 	var codeMaps map[uint16]*protoCodeMap
-	getCodeMap := func(protoID uint16, proto *compiler.FuncProto) (*protoCodeMap, error) {
-		if codeMaps != nil {
-			if cm, ok := codeMaps[protoID]; ok {
-				return cm, nil
-			}
-		}
-		cm, err := buildProtoCodeMap(proto.Code)
-		if err != nil {
-			return nil, err
-		}
-		if codeMaps == nil {
-			codeMaps = make(map[uint16]*protoCodeMap, 4)
-		}
-		codeMaps[protoID] = cm
-		return cm, nil
-	}
 	for i, sfs := range state.Suspended {
 		if !sfs.Present {
 			continue
@@ -1013,44 +1007,20 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		if sfs.DelegateReqMode > uint8(genResumeThrow) {
 			return fmt.Errorf("%w: suspended[%d] invalid delegate request mode %d", libcm.ErrSnapshotCorrupt, i, sfs.DelegateReqMode)
 		}
-		cm, err := getCodeMap(sfs.ProtoID, proto)
-		if err != nil {
-			return fmt.Errorf("%w: suspended[%d] proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, err)
-		}
 		if sfs.State == uint8(SuspendCompleted) {
 			if len(sfs.TryStack) > 0 || len(sfs.Pending) > 0 || len(sfs.OperandStack) > 0 {
 				return fmt.Errorf("%w: suspended[%d] completed frame cannot retain active stack/handlers", libcm.ErrSnapshotCorrupt, i)
 			}
+			if err := validateProtoCode(proto.Code); err != nil {
+				return fmt.Errorf("%w: suspended[%d] proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, err)
+			}
 		} else {
-			if sfs.PC < 0 || int(sfs.PC) >= len(proto.Code) || !cm.validBoundary[sfs.PC] {
-				return fmt.Errorf("%w: suspended[%d] PC %d is not a valid instruction boundary", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+			if err := validateSuspendedPCs(proto, &sfs, i, &codeMaps); err != nil {
+				return err
 			}
 			if sfs.State == uint8(SuspendStart) {
-				validStartPC := sfs.PC == 0 || (proto.HasParamInit && cm.hasPrevOp[sfs.PC] && cm.prevOp[sfs.PC] == compiler.OpGenStart)
-				if !validStartPC {
-					return fmt.Errorf("%w: suspended[%d] SuspendStart invalid PC %d", libcm.ErrSnapshotCorrupt, i, sfs.PC)
-				}
 				if len(sfs.OperandStack) != 0 || len(sfs.TryStack) != 0 || len(sfs.Pending) != 0 {
 					return fmt.Errorf("%w: suspended[%d] SuspendStart cannot have non-empty stack/handlers", libcm.ErrSnapshotCorrupt, i)
-				}
-			} else if sfs.State == uint8(SuspendSuspended) {
-				if !cm.hasPrevOp[sfs.PC] {
-					return fmt.Errorf("%w: suspended[%d] SuspendSuspended PC %d has no preceding suspend opcode", libcm.ErrSnapshotCorrupt, i, sfs.PC)
-				}
-				prevOp := cm.prevOp[sfs.PC]
-				switch SuspendKind(sfs.Kind) {
-				case SuspendAsync:
-					if prevOp != compiler.OpAwait {
-						return fmt.Errorf("%w: suspended[%d] async PC %d not preceded by OpAwait", libcm.ErrSnapshotCorrupt, i, sfs.PC)
-					}
-				case SuspendGenerator:
-					if prevOp != compiler.OpYield && prevOp != compiler.OpYieldStar {
-						return fmt.Errorf("%w: suspended[%d] generator PC %d not preceded by OpYield/OpYieldStar", libcm.ErrSnapshotCorrupt, i, sfs.PC)
-					}
-				case SuspendAsyncGenerator:
-					if prevOp != compiler.OpAwait && prevOp != compiler.OpYield && prevOp != compiler.OpYieldStar {
-						return fmt.Errorf("%w: suspended[%d] async generator PC %d not preceded by suspend opcode", libcm.ErrSnapshotCorrupt, i, sfs.PC)
-					}
 				}
 			}
 			if len(sfs.Locals) != int(proto.LocalCount) {
@@ -1138,14 +1108,6 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 					return fmt.Errorf("%w: suspended[%d].tryStack[%d] SP %d out of range [0,%d]",
 						libcm.ErrSnapshotCorrupt, i, j, th.SP, len(sfs.OperandStack))
 				}
-				if th.CatchPC != -1 && (th.CatchPC < 0 || int(th.CatchPC) >= len(proto.Code) || !cm.validBoundary[th.CatchPC]) {
-					return fmt.Errorf("%w: suspended[%d].tryStack[%d] CatchPC %d is not a valid instruction boundary",
-						libcm.ErrSnapshotCorrupt, i, j, th.CatchPC)
-				}
-				if th.FinallyPC != -1 && (th.FinallyPC < 0 || int(th.FinallyPC) >= len(proto.Code) || !cm.validBoundary[th.FinallyPC]) {
-					return fmt.Errorf("%w: suspended[%d].tryStack[%d] FinallyPC %d is not a valid instruction boundary",
-						libcm.ErrSnapshotCorrupt, i, j, th.FinallyPC)
-				}
 				sf.TryStack[j] = tryHandler{
 					frameIdx:  int(th.FrameIdx),
 					sp:        int(th.SP),
@@ -1166,14 +1128,6 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				}
 				if !validValRef(pc.Val) {
 					return fmt.Errorf("%w: suspended[%d].pending[%d] invalid Val reference", libcm.ErrSnapshotCorrupt, i, j)
-				}
-				if pc.FinallyPC < 0 || int(pc.FinallyPC) >= len(proto.Code) || !cm.validBoundary[pc.FinallyPC] {
-					return fmt.Errorf("%w: suspended[%d].pending[%d] FinallyPC %d is not a valid instruction boundary",
-						libcm.ErrSnapshotCorrupt, i, j, pc.FinallyPC)
-				}
-				if pc.TargetPC < 0 || int(pc.TargetPC) >= len(proto.Code) || !cm.validBoundary[pc.TargetPC] {
-					return fmt.Errorf("%w: suspended[%d].pending[%d] TargetPC %d is not a valid instruction boundary",
-						libcm.ErrSnapshotCorrupt, i, j, pc.TargetPC)
 				}
 				if pc.RemainingTries < 0 || int(pc.RemainingTries) > len(sfs.TryStack) || pc.StackPops < 0 || int(pc.StackPops) > len(sfs.OperandStack) {
 					return fmt.Errorf("%w: suspended[%d].pending[%d] unwind counts out of range", libcm.ErrSnapshotCorrupt, i, j)
@@ -1256,24 +1210,19 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.nestingDepth = 0
 
 	arrayProtoDirty := false
-	checkIndexKeys := func(objOff uint32) {
-		if objOff == arena.NullOffset || arrayProtoDirty {
-			return
+	for _, objOff := range [2]uint32{
+		newArena.GetRoot(arena.RootArrayProto),
+		newArena.GetRoot(arena.RootObjectProto),
+	} {
+		if objOff == arena.NullOffset {
+			continue
 		}
-		if newArena.CellKindOf(objOff) == arena.KindArray && newArena.ArrayDenseLen(objOff) > 0 {
+		if (newArena.CellKindOf(objOff) == arena.KindArray && newArena.ArrayDenseLen(objOff) > 0) ||
+			newArena.HasArrayIndexStringKey(objOff) {
 			arrayProtoDirty = true
-			return
+			break
 		}
-		newArena.ObjectForEachStringKey(objOff, func(keyAtom uint32) {
-			if !arrayProtoDirty {
-				if _, ok := newArena.StringParseArrayIndex(keyAtom); ok {
-					arrayProtoDirty = true
-				}
-			}
-		})
 	}
-	checkIndexKeys(newArena.GetRoot(arena.RootArrayProto))
-	checkIndexKeys(newArena.GetRoot(arena.RootObjectProto))
 	vm.arrayProtoIndexDirty = arrayProtoDirty
 
 	livePromises := 0
@@ -1331,6 +1280,7 @@ func validateRestoredObjects(
 	viewOffAtom := hotAtoms[33]
 	viewLenAtom := hotAtoms[34]
 	viewKindAtom := hotAtoms[35]
+	specialKeys := newArena.NewPropKeySet3(bufDataAtom, viewBufAtom, asyncGenQueueAtom)
 
 	readBufMaxLen := func(bufOff uint32) (maxLen uint64, resizable bool, ok bool) {
 		if bufMaxLenAtom == arena.NullOffset {
@@ -1418,7 +1368,7 @@ func validateRestoredObjects(
 			}
 		} else if kind == arena.KindObject {
 			flags := newArena.CellFlagsOf(off)
-			bufDataVal, hasBufData, viewBufVal, hasViewBuf, agqVal, hasAGQ := newArena.PropTableFindAny3(off, bufDataAtom, viewBufAtom, asyncGenQueueAtom)
+			bufDataVal, hasBufData, viewBufVal, hasViewBuf, agqVal, hasAGQ := newArena.PropTableFindAny3Hashed(off, specialKeys)
 
 			if hasBufData || (flags&objFlagArrayBuffer) != 0 {
 				if !hasBufData {
@@ -1533,6 +1483,197 @@ type protoCodeMap struct {
 	validBoundary []bool
 	prevOp        []compiler.Opcode
 	hasPrevOp     []bool
+}
+
+func validateProtoCode(code []byte) error {
+	n := len(code)
+	for pos := 0; pos < n; {
+		op := compiler.Opcode(code[pos])
+		sz := op.InstSize()
+		if sz <= 0 || pos+sz > n {
+			return fmt.Errorf("truncated instruction at PC %d (op=%s sz=%d len=%d)", pos, op, sz, n)
+		}
+		pos += sz
+	}
+	return nil
+}
+
+type pcQuery struct {
+	pc        int32
+	found     bool
+	hasPrevOp bool
+	prevOp    compiler.Opcode
+}
+
+func validateSuspendPrevOp(proto *compiler.FuncProto, sfs *SuspendedFrameSnapshot, i int, hasPrevOp bool, prevOp compiler.Opcode) error {
+	if sfs.State == uint8(SuspendStart) {
+		validStartPC := sfs.PC == 0 || (proto.HasParamInit && hasPrevOp && prevOp == compiler.OpGenStart)
+		if !validStartPC {
+			return fmt.Errorf("%w: suspended[%d] SuspendStart invalid PC %d", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+		}
+	} else if sfs.State == uint8(SuspendSuspended) {
+		if !hasPrevOp {
+			return fmt.Errorf("%w: suspended[%d] SuspendSuspended PC %d has no preceding suspend opcode", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+		}
+		switch SuspendKind(sfs.Kind) {
+		case SuspendAsync:
+			if prevOp != compiler.OpAwait {
+				return fmt.Errorf("%w: suspended[%d] async PC %d not preceded by OpAwait", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+			}
+		case SuspendGenerator:
+			if prevOp != compiler.OpYield && prevOp != compiler.OpYieldStar {
+				return fmt.Errorf("%w: suspended[%d] generator PC %d not preceded by OpYield/OpYieldStar", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+			}
+		case SuspendAsyncGenerator:
+			if prevOp != compiler.OpAwait && prevOp != compiler.OpYield && prevOp != compiler.OpYieldStar {
+				return fmt.Errorf("%w: suspended[%d] async generator PC %d not preceded by suspend opcode", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+			}
+		}
+	}
+	return nil
+}
+
+func validateSuspendedPCs(proto *compiler.FuncProto, sfs *SuspendedFrameSnapshot, i int, codeMaps *map[uint16]*protoCodeMap) error {
+	code := proto.Code
+	n := len(code)
+	if sfs.PC < 0 || int(sfs.PC) >= n {
+		return fmt.Errorf("%w: suspended[%d] PC %d is not a valid instruction boundary", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+	}
+	maxQueries := 1 + len(sfs.TryStack)*2 + len(sfs.Pending)*2
+	if maxQueries <= 16 && (*codeMaps == nil || (*codeMaps)[sfs.ProtoID] == nil) {
+		var stackQueries [16]pcQuery
+		queries := stackQueries[:0]
+		queries = append(queries, pcQuery{pc: sfs.PC})
+		for j, th := range sfs.TryStack {
+			if th.CatchPC != -1 {
+				if th.CatchPC < 0 || int(th.CatchPC) >= n {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] CatchPC %d is not a valid instruction boundary",
+						libcm.ErrSnapshotCorrupt, i, j, th.CatchPC)
+				}
+				queries = append(queries, pcQuery{pc: th.CatchPC})
+			}
+			if th.FinallyPC != -1 {
+				if th.FinallyPC < 0 || int(th.FinallyPC) >= n {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] FinallyPC %d is not a valid instruction boundary",
+						libcm.ErrSnapshotCorrupt, i, j, th.FinallyPC)
+				}
+				queries = append(queries, pcQuery{pc: th.FinallyPC})
+			}
+		}
+		for j, pc := range sfs.Pending {
+			if pc.FinallyPC < 0 || int(pc.FinallyPC) >= n {
+				return fmt.Errorf("%w: suspended[%d].pending[%d] FinallyPC %d is not a valid instruction boundary",
+					libcm.ErrSnapshotCorrupt, i, j, pc.FinallyPC)
+			}
+			queries = append(queries, pcQuery{pc: pc.FinallyPC})
+			if pc.TargetPC < 0 || int(pc.TargetPC) >= n {
+				return fmt.Errorf("%w: suspended[%d].pending[%d] TargetPC %d is not a valid instruction boundary",
+					libcm.ErrSnapshotCorrupt, i, j, pc.TargetPC)
+			}
+			queries = append(queries, pcQuery{pc: pc.TargetPC})
+		}
+
+		var prevOp compiler.Opcode
+		hasPrev := false
+		for pos := 0; pos < n; {
+			for qi := range queries {
+				if int(queries[qi].pc) == pos {
+					queries[qi].found = true
+					queries[qi].hasPrevOp = hasPrev
+					queries[qi].prevOp = prevOp
+				}
+			}
+			op := compiler.Opcode(code[pos])
+			sz := op.InstSize()
+			if sz <= 0 || pos+sz > n {
+				return fmt.Errorf("%w: suspended[%d] proto %d invalid bytecode: truncated instruction at PC %d (op=%s sz=%d len=%d)",
+					libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, pos, op, sz, n)
+			}
+			prevOp = op
+			hasPrev = true
+			pos += sz
+		}
+
+		if !queries[0].found {
+			return fmt.Errorf("%w: suspended[%d] PC %d is not a valid instruction boundary", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+		}
+		if err := validateSuspendPrevOp(proto, sfs, i, queries[0].hasPrevOp, queries[0].prevOp); err != nil {
+			return err
+		}
+		qi := 1
+		for j, th := range sfs.TryStack {
+			if th.CatchPC != -1 {
+				if !queries[qi].found {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] CatchPC %d is not a valid instruction boundary",
+						libcm.ErrSnapshotCorrupt, i, j, th.CatchPC)
+				}
+				qi++
+			}
+			if th.FinallyPC != -1 {
+				if !queries[qi].found {
+					return fmt.Errorf("%w: suspended[%d].tryStack[%d] FinallyPC %d is not a valid instruction boundary",
+						libcm.ErrSnapshotCorrupt, i, j, th.FinallyPC)
+				}
+				qi++
+			}
+		}
+		for j, pc := range sfs.Pending {
+			if !queries[qi].found {
+				return fmt.Errorf("%w: suspended[%d].pending[%d] FinallyPC %d is not a valid instruction boundary",
+					libcm.ErrSnapshotCorrupt, i, j, pc.FinallyPC)
+			}
+			qi++
+			if !queries[qi].found {
+				return fmt.Errorf("%w: suspended[%d].pending[%d] TargetPC %d is not a valid instruction boundary",
+					libcm.ErrSnapshotCorrupt, i, j, pc.TargetPC)
+			}
+			qi++
+		}
+		return nil
+	}
+
+	var cm *protoCodeMap
+	if *codeMaps != nil {
+		cm = (*codeMaps)[sfs.ProtoID]
+	}
+	if cm == nil {
+		var err error
+		cm, err = buildProtoCodeMap(code)
+		if err != nil {
+			return fmt.Errorf("%w: suspended[%d] proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, err)
+		}
+		if *codeMaps == nil {
+			*codeMaps = make(map[uint16]*protoCodeMap, 4)
+		}
+		(*codeMaps)[sfs.ProtoID] = cm
+	}
+	if !cm.validBoundary[sfs.PC] {
+		return fmt.Errorf("%w: suspended[%d] PC %d is not a valid instruction boundary", libcm.ErrSnapshotCorrupt, i, sfs.PC)
+	}
+	if err := validateSuspendPrevOp(proto, sfs, i, cm.hasPrevOp[sfs.PC], cm.prevOp[sfs.PC]); err != nil {
+		return err
+	}
+	for j, th := range sfs.TryStack {
+		if th.CatchPC != -1 && (th.CatchPC < 0 || int(th.CatchPC) >= n || !cm.validBoundary[th.CatchPC]) {
+			return fmt.Errorf("%w: suspended[%d].tryStack[%d] CatchPC %d is not a valid instruction boundary",
+				libcm.ErrSnapshotCorrupt, i, j, th.CatchPC)
+		}
+		if th.FinallyPC != -1 && (th.FinallyPC < 0 || int(th.FinallyPC) >= n || !cm.validBoundary[th.FinallyPC]) {
+			return fmt.Errorf("%w: suspended[%d].tryStack[%d] FinallyPC %d is not a valid instruction boundary",
+				libcm.ErrSnapshotCorrupt, i, j, th.FinallyPC)
+		}
+	}
+	for j, pc := range sfs.Pending {
+		if pc.FinallyPC < 0 || int(pc.FinallyPC) >= n || !cm.validBoundary[pc.FinallyPC] {
+			return fmt.Errorf("%w: suspended[%d].pending[%d] FinallyPC %d is not a valid instruction boundary",
+				libcm.ErrSnapshotCorrupt, i, j, pc.FinallyPC)
+		}
+		if pc.TargetPC < 0 || int(pc.TargetPC) >= n || !cm.validBoundary[pc.TargetPC] {
+			return fmt.Errorf("%w: suspended[%d].pending[%d] TargetPC %d is not a valid instruction boundary",
+				libcm.ErrSnapshotCorrupt, i, j, pc.TargetPC)
+		}
+	}
+	return nil
 }
 
 func buildProtoCodeMap(code []byte) (*protoCodeMap, error) {

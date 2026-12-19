@@ -96,6 +96,7 @@ func FuzzSnapshotRestore(f *testing.F) {
 	boundedCfg := libcm.DefaultConfig()
 	boundedCfg.MemoryLimitBytes = 512 * 1024
 	boundedCfg.FuelLimit = 100_000
+	boundedCfg.DisablePanicRecovery = true
 
 	bindPause := func(v *vm.VM) error {
 		return v.RegisterAsyncHostFunc("hostPause")
@@ -108,6 +109,9 @@ func FuzzSnapshotRestore(f *testing.F) {
 				BindHost: bind,
 			})
 			if err != nil {
+				if errors.Is(err, libcm.ErrInternalPanic) {
+					t.Fatalf("FuzzSnapshotRestore caught masked internal panic: %v", err)
+				}
 				if !errors.Is(err, libcm.ErrSnapshotCorrupt) &&
 					!errors.Is(err, libcm.ErrSnapshotVersion) &&
 					!errors.Is(err, libcm.ErrSnapshotMismatch) &&
@@ -129,7 +133,10 @@ func FuzzSnapshotRestore(f *testing.F) {
 			for _, call := range v.PendingHostCalls() {
 				_ = v.ResolveHostCall(call.ID, value.Int32(1))
 			}
-			_, _, _ = v.Step()
+			_, _, stepErr := v.Step()
+			if errors.Is(stepErr, libcm.ErrInternalPanic) {
+				t.Fatalf("FuzzSnapshotRestore Step caught masked internal panic: %v", stepErr)
+			}
 		}
 
 		checkRestore(data, fuzzSuspendedScript, bindPause)

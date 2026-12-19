@@ -883,3 +883,72 @@ func TestWave4RegExpSurrogateSubstitutionMerging(t *testing.T) {
 	}
 }
 
+// Regression test for the 10 Test262 cases broken by SEC-37 over-eager Proxy
+// [[GetPrototypeOf]] traversal and arrFlagNonExtensible bit collision on closures/native fns.
+func TestTest262Regression_SEC37_OrdinarySetPrototypeOf(t *testing.T) {
+	res := evalJSONHelper(t, `(() => {
+		// 1-4. Proxy traps on prototype must NOT invoke [[GetPrototypeOf]] during Object.setPrototypeOf.
+		let getProtoCalled = false;
+		const protoProxy = new Proxy({}, {
+			getPrototypeOf() { getProtoCalled = true; throw new Error("[[GetPrototypeOf]] trap called"); },
+			has(t, k) { return k === "0"; },
+			set(t, k, v) { t[k] = v; return true; },
+		});
+		const arr = [];
+		Object.setPrototypeOf(arr, protoProxy);
+		const has0 = "0" in arr;
+		arr[1] = 42;
+		const idxOf = Array.prototype.indexOf.call({ length: 1, __proto__: protoProxy }, 99);
+		const lastIdxOf = Array.prototype.lastIndexOf.call({ length: 1, __proto__: protoProxy }, 99);
+
+		// 5. __proto__/set-cycle-shadowed: Proxy shadows ordinary cycle check per ES262 §10.1.2.1 step 7.c.i.
+		const target = {};
+		const shadow = new Proxy(target, {});
+		const cycleShadowOk = Reflect.setPrototypeOf(target, shadow);
+
+		// 6. AsyncFunction subclassing (native function has objFlagNativeFn == 1<<1).
+		const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+		class SubAsync extends AsyncFunction {}
+		const asyncSubOk = Object.getPrototypeOf(SubAsync) === AsyncFunction;
+
+		// 7-10. Setting prototype of classes/closures (with closureFlagMetaInit == 1<<1) to null or non-ctor.
+		class Base {}
+		class Derived extends Base {
+			constructor() { super(); }
+		}
+		void Derived.name; // materialize closureFlagMetaInit
+		Object.setPrototypeOf(Derived, null);
+		let superNullThrew = false;
+		try { new Derived(); } catch (e) { superNullThrew = e instanceof TypeError; }
+
+		class Derived2 extends Base {
+			constructor() { super(); }
+		}
+		void Derived2.name;
+		Object.setPrototypeOf(Derived2, {});
+		let superNotCtorThrew = false;
+		try { new Derived2(); } catch (e) { superNotCtorThrew = e instanceof TypeError; }
+
+		const obj = { m() { delete super.x; } };
+		Object.setPrototypeOf(obj, null);
+		let delSuperNullThrew = false;
+		try { obj.m(); } catch (e) { delSuperNullThrew = e instanceof ReferenceError || e instanceof TypeError; }
+
+		return {
+			noGetProtoTrap: !getProtoCalled,
+			has0,
+			idxOfOk: idxOf === -1 && lastIdxOf === -1,
+			cycleShadowOk,
+			asyncSubOk,
+			superNullThrew,
+			superNotCtorThrew,
+			delSuperNullThrew,
+		};
+	})()`).(map[string]any)
+	for k, v := range res {
+		if v != true {
+			t.Fatalf("SEC-37 Test262 regression check %s = %#v, want true", k, v)
+		}
+	}
+}
+

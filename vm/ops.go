@@ -262,20 +262,30 @@ func (vm *VM) allocArgumentsObjectPinned(argsPinBase, argsLen int) (value.Value,
 
 // runLoop executes bytecode iteratively until len(vm.frames) == stopDepth.
 // JS->JS calls push frames onto vm.frames with ZERO Go stack recursion.
-func (vm *VM) runLoop(stopDepth int) (retVal value.Value, retErr error) {
-	vm.nestingDepth++
+func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
+	if vm.restoredFromSnapshot {
+		return vm.runLoopGuarded(stopDepth)
+	}
+	return vm.runLoopImpl(stopDepth)
+}
+
+func (vm *VM) runLoopGuarded(stopDepth int) (retVal value.Value, retErr error) {
 	defer func() {
-		vm.nestingDepth--
-		if vm.restoredFromSnapshot {
-			if r := recover(); r != nil {
-				if len(vm.frames) > stopDepth {
-					vm.frames = vm.frames[:stopDepth]
-				}
-				retVal = value.Undefined()
-				retErr = fmt.Errorf("%w: execution invariant violation: %v", libcm.ErrSnapshotCorrupt, r)
+		if r := recover(); r != nil {
+			if len(vm.frames) > stopDepth {
+				vm.frames = vm.frames[:stopDepth]
 			}
+			retVal = value.Undefined()
+			retErr = fmt.Errorf("%w: execution invariant violation: %v", libcm.ErrSnapshotCorrupt, r)
 		}
 	}()
+	return vm.runLoopImpl(stopDepth)
+}
+
+func (vm *VM) runLoopImpl(stopDepth int) (value.Value, error) {
+	vm.nestingDepth++
+	defer func() { vm.nestingDepth-- }()
+	restored := vm.restoredFromSnapshot
 	var (
 		frameIdx    int
 		f           *callFrame
@@ -319,10 +329,10 @@ func (vm *VM) runLoop(stopDepth int) (retVal value.Value, retErr error) {
 			frameDirty = false
 		}
 
-		if pc < 0 {
-			return value.Undefined(), fmt.Errorf("%w: negative bytecode PC %d", libcm.ErrSnapshotCorrupt, pc)
-		}
-		if pc >= len(code) {
+		if uint(pc) >= uint(len(code)) {
+			if pc < 0 {
+				return value.Undefined(), fmt.Errorf("%w: negative bytecode PC %d", libcm.ErrSnapshotCorrupt, pc)
+			}
 			f.pc = pc
 			retVal := value.Undefined()
 			if done, val, err := vm.handleReturn(stopDepth, retVal); err != nil {
@@ -350,8 +360,10 @@ func (vm *VM) runLoop(stopDepth int) (retVal value.Value, retErr error) {
 		}
 
 		op := compiler.Opcode(code[pc])
-		if instSize := op.InstSize(); instSize <= 0 || pc+instSize > len(code) {
-			return value.Undefined(), fmt.Errorf("%w: invalid bytecode instruction at PC %d (op=%s len=%d)", libcm.ErrSnapshotCorrupt, pc, op, len(code))
+		if restored {
+			if instSize := op.InstSize(); instSize <= 0 || pc+instSize > len(code) {
+				return value.Undefined(), fmt.Errorf("%w: invalid bytecode instruction at PC %d (op=%s len=%d)", libcm.ErrSnapshotCorrupt, pc, op, len(code))
+			}
 		}
 		pc++
 

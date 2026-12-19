@@ -80,10 +80,7 @@ func (vm *VM) initJSONStdlib() error {
 
 		pvBase := len(vm.pinVals)
 		poBase := len(vm.pinOffs)
-		defer func() {
-			vm.pinVals = vm.pinVals[:pvBase]
-			vm.pinOffs = vm.pinOffs[:poBase]
-		}()
+		defer vm.popPins(pvBase, poBase)
 
 		valPin := len(vm.pinVals)
 		vm.pinVals = append(vm.pinVals, val)
@@ -123,14 +120,36 @@ func (vm *VM) initJSONStdlib() error {
 		toJSONPin := -1
 		primValPin := -1
 		if val.IsObject() || val.IsBigInt() || hasReplFn {
-			toJSONAtom, err := vm.internString("toJSON")
-			if err != nil {
-				return value.Undefined(), err
+			hot := vm.hot
+			if hot == nil {
+				hot = &vmHotCaches{}
+				vm.hot = hot
+			}
+			var toJSONAtom uint32
+			if hot.toJSONEpoch == vm.gcEpoch && hot.toJSONAtom != arena.NullOffset {
+				toJSONAtom = hot.toJSONAtom
+			} else {
+				var err error
+				toJSONAtom, err = vm.internString("toJSON")
+				if err != nil {
+					return value.Undefined(), err
+				}
+				hot.toJSONAtom = toJSONAtom
+				hot.toJSONEpoch = vm.gcEpoch
 			}
 			toJSONPin = len(vm.pinOffs)
 			vm.pinOffs = append(vm.pinOffs, toJSONAtom)
 
-			if pAtom, ok := vm.arena.FindInternedString(slotPrimitiveVal); ok {
+			var pAtom uint32
+			if hot.primValEpoch == vm.gcEpoch && (hot.primValAtom != arena.NullOffset || hot.primValAtomCount == vm.arena.AtomCount()) {
+				pAtom = hot.primValAtom
+			} else {
+				pAtom, _ = vm.arena.FindInternedString(slotPrimitiveVal)
+				hot.primValAtom = pAtom
+				hot.primValEpoch = vm.gcEpoch
+				hot.primValAtomCount = vm.arena.AtomCount()
+			}
+			if pAtom != arena.NullOffset {
 				primValPin = len(vm.pinOffs)
 				vm.pinOffs = append(vm.pinOffs, pAtom)
 			}
@@ -822,12 +841,12 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 		// Fast path: no array-index keys, no replacer function, no accessors/nested objects/BigInts.
 		// Nothing in this loop mutates the arena or triggers GC, so entries remain valid without pinning.
 		if !hasIdx && !hasComplex {
+			if depth+1 > vm.cfg.MaxJSONDepth {
+				return vm.throwNewError("RangeError", "JSON.stringify maximum depth exceeded")
+			}
 			st.buf = append(st.buf, '{')
 			written := 0
 			for i := range entries {
-				if depth+1 > vm.cfg.MaxJSONDepth {
-					return vm.throwNewError("RangeError", "JSON.stringify maximum depth exceeded")
-				}
 				if err := vm.chargeFuel(1); err != nil {
 					return err
 				}
@@ -918,14 +937,14 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 		gcStart := vm.arena.GCCount()
 		mutated := hasIdx || st.hasReplFn
 
+		if depth+1 > vm.cfg.MaxJSONDepth {
+			vm.pinOffs = vm.pinOffs[:keysBase]
+			return vm.throwNewError("RangeError", "JSON.stringify maximum depth exceeded")
+		}
 		st.buf = append(st.buf, '{')
 		written := 0
 		for i := 0; i < keyCount; i++ {
 			ka := vm.pinOffs[keysBase+i]
-			if depth+1 > vm.cfg.MaxJSONDepth {
-				vm.pinOffs = vm.pinOffs[:keysBase]
-				return vm.throwNewError("RangeError", "JSON.stringify maximum depth exceeded")
-			}
 			if err := vm.chargeFuel(1); err != nil {
 				vm.pinOffs = vm.pinOffs[:keysBase]
 				return err

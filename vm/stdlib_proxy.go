@@ -1870,53 +1870,32 @@ func (vm *VM) setPrototypeOfBool(obj, proto value.Value) (bool, error) {
 	if !ext {
 		return false, nil
 	}
-	if proto.IsObject() {
-		// Cycle check across both ordinary objects and Proxies under strict
-		// step and fuel bounds (SEC-37).
+	if newProto != arena.NullOffset {
+		// ES262 §10.1.2.1 OrdinarySetPrototypeOf step 7:
+		// Walk ordinary prototypes for cycle detection under step and fuel bounds
+		// (SEC-37). Stop immediately at any Proxy (non-ordinary [[GetPrototypeOf]])
+		// without invoking its getPrototypeOf trap.
 		const maxProtoCycleDepth = 256
-		curVal := proto
-		uCur := vm.pinVal(&curVal)
-		defer uCur()
-		reachedNull := false
+		cur := newProto
+		done := false
 		for steps := 0; steps < maxProtoCycleDepth; steps++ {
 			if err := vm.chargeFuel(1); err != nil {
 				return false, err
 			}
-			curOff := curVal.RefOffset()
-			if curOff == obj.RefOffset() {
+			if cur == off {
 				return false, nil
 			}
-			var nextVal value.Value
-			if vm.arena.CellKindOf(curOff) == arena.KindProxy {
-				// Reject direct/nested transparent proxy wrapping obj itself.
-				target := curOff
-				for unwrap := 0; unwrap < maxProtoCycleDepth && target != arena.NullOffset && vm.arena.CellKindOf(target) == arena.KindProxy; unwrap++ {
-					t, _ := vm.arena.ProxyHandles(target)
-					if t == obj.RefOffset() {
-						return false, nil
-					}
-					target = t
-				}
-				var err error
-				nextVal, err = vm.proxyGetPrototypeOf(curOff)
-				if err != nil {
-					return false, err
-				}
-			} else {
-				np := vm.protoOf(curOff)
-				if np == arena.NullOffset {
-					nextVal = value.Null()
-				} else {
-					nextVal = value.ObjectRef(np)
-				}
-			}
-			if !nextVal.IsObject() {
-				reachedNull = true
+			if vm.arena.CellKindOf(cur) == arena.KindProxy {
+				done = true
 				break
 			}
-			curVal = nextVal
+			cur = vm.protoOf(cur)
+			if cur == arena.NullOffset {
+				done = true
+				break
+			}
 		}
-		if !reachedNull {
+		if !done {
 			return false, nil
 		}
 	}
@@ -1924,10 +1903,6 @@ func (vm *VM) setPrototypeOfBool(obj, proto value.Value) (bool, error) {
 	newProto = arena.NullOffset
 	if proto.IsObject() {
 		newProto = proto.RefOffset()
-	}
-	// Re-check extensibility after any Proxy traps may have run.
-	if (vm.arena.CellFlagsOf(off)&objFlagFrozen) != 0 || (vm.arena.CellFlagsOf(off)&arrFlagNonExtensible) != 0 {
-		return false, nil
 	}
 	switch vm.arena.CellKindOf(off) {
 	case arena.KindObject:

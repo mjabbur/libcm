@@ -3,7 +3,12 @@
 // native TypeScript type erasure, and idle-point durable snapshots.
 package libcm
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"os"
+	"runtime/debug"
+)
 
 const (
 	defaultMemoryLimitBytes uint32 = 16 * 1024 * 1024 // 16 MiB
@@ -12,10 +17,56 @@ const (
 	defaultMaxJSONDepth     int    = 64
 	defaultMaxOutputBytes   int    = 256 * 1024      // 256 KiB
 	defaultMaxSourceBytes   int    = 4 * 1024 * 1024 // 4 MiB
+	maxPanicStackBytes      int    = 4096
 
 	// DefaultMaxSourceBytes is the default maximum script/module source size in bytes.
 	DefaultMaxSourceBytes int = defaultMaxSourceBytes
 )
+
+var envNoRecover = os.Getenv("LIBCM_NO_RECOVER") == "1"
+
+// ErrInternalPanic is wrapped by InternalPanicError when an unexpected panic
+// is caught at a public libcm API boundary.
+var ErrInternalPanic = errors.New("libcm: internal panic")
+
+// InternalPanicError reports an unexpected panic recovered at a top-level
+// libcm API boundary, preserving the panic value and a bounded stack trace.
+type InternalPanicError struct {
+	Value any
+	Stack string
+}
+
+// Error formats the recovered panic value.
+func (e *InternalPanicError) Error() string {
+	if e == nil {
+		return ErrInternalPanic.Error()
+	}
+	return fmt.Sprintf("%s: %v", ErrInternalPanic.Error(), e.Value)
+}
+
+// Unwrap returns ErrInternalPanic so errors.Is(err, libcm.ErrInternalPanic) matches.
+func (e *InternalPanicError) Unwrap() error {
+	return ErrInternalPanic
+}
+
+// NewInternalPanicError constructs an InternalPanicError with a stack trace
+// bounded to 4 KiB.
+func NewInternalPanicError(val any) *InternalPanicError {
+	stack := debug.Stack()
+	if len(stack) > maxPanicStackBytes {
+		stack = stack[:maxPanicStackBytes]
+	}
+	return &InternalPanicError{
+		Value: val,
+		Stack: string(stack),
+	}
+}
+
+// EnvPanicRecoveryDisabled reports whether defensive panic recovery was disabled
+// via the LIBCM_NO_RECOVER=1 environment variable.
+func EnvPanicRecoveryDisabled() bool {
+	return envNoRecover || os.Getenv("LIBCM_NO_RECOVER") == "1"
+}
 
 // ModuleResolver resolves an ES module specifier relative to a referrer ID
 // (empty string for the top-level entry script) and returns a canonical
@@ -48,6 +99,24 @@ type Config struct {
 	// import/export declarations and dynamic import() calls. When nil, any
 	// runtime ES module usage fails closed without ambient filesystem/network access.
 	ModuleResolver ModuleResolver
+
+	// DisablePanicRecovery disables the defensive recover() boundary on top-level
+	// public API entrypoints (useful for fuzzing and strict debugging). When false
+	// (default), unexpected panics are converted into *InternalPanicError unless
+	// LIBCM_NO_RECOVER=1 is set in the environment.
+	DisablePanicRecovery bool
+}
+
+// PanicRecoveryDisabledFast performs a lock-free fast check (without os.Getenv)
+// for whether panic recovery is disabled by Config or process startup env.
+func (c Config) PanicRecoveryDisabledFast() bool {
+	return c.DisablePanicRecovery || envNoRecover
+}
+
+// PanicRecoveryDisabled reports whether panic recovery is disabled by Config
+// or by LIBCM_NO_RECOVER=1 (including dynamic changes via t.Setenv).
+func (c Config) PanicRecoveryDisabled() bool {
+	return c.DisablePanicRecovery || EnvPanicRecoveryDisabled()
 }
 
 // DefaultConfig returns a conservative default Config calibrated for agent-codemode scripts.

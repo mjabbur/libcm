@@ -136,27 +136,10 @@ const (
 // GC compaction and allows open-addressed tables keyed by string atoms to avoid
 // rehashing during GC.
 func fnv1aString(s string) uint32 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	var h uint32 = offset32
-	i := 0
-	n := len(s)
-	for i+4 <= n {
+	var h uint32 = 2166136261
+	for i := 0; i < len(s); i++ {
 		h ^= uint32(s[i])
-		h *= prime32
-		h ^= uint32(s[i+1])
-		h *= prime32
-		h ^= uint32(s[i+2])
-		h *= prime32
-		h ^= uint32(s[i+3])
-		h *= prime32
-		i += 4
-	}
-	for ; i < n; i++ {
-		h ^= uint32(s[i])
-		h *= prime32
+		h *= 16777619
 	}
 	return h
 }
@@ -319,7 +302,7 @@ func (a *Arena) InternString(s string) (uint32, error) {
 	}
 
 	// Allocate the string first so OOM never leaves a mutated atom table.
-	zealRetry := a.gcZealSkip > 0
+	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
 	strOff, err := a.allocStringWithHash(s, h)
 	if err != nil {
 		return NullOffset, err
@@ -444,35 +427,28 @@ func (a *Arena) SetValueArrayLen(off, newLen uint32) {
 // ValueArrayGet reads element idx from a KindValueArray cell.
 // Returns value.Undefined() if off is invalid or idx is out of bounds.
 func (a *Arena) ValueArrayGet(off, idx uint32) value.Value {
-	bufLen := uint64(len(a.buf))
-	if off == NullOffset || uint64(off)+uint64(vaBaseSize) > bufLen {
+	buf := a.buf
+	elemOff := uint64(off) + uint64(vaDataOff) + uint64(idx)*8
+	if off == NullOffset || elemOff+8 > uint64(len(buf)) || idx >= binary.LittleEndian.Uint32(buf[off+vaCapOff:]) {
 		return value.Undefined()
 	}
-	capVal := a.getU32(off + vaCapOff)
-	if idx >= capVal {
-		return value.Undefined()
-	}
-	if uint64(off)+uint64(vaDataOff)+uint64(idx)*8+8 > bufLen {
-		return value.Undefined()
-	}
-	return a.getVal(off + vaDataOff + idx*8)
+	return value.Value(binary.LittleEndian.Uint64(buf[elemOff:]))
 }
 
 // ValueArraySet writes element idx in a KindValueArray cell.
 // Out-of-bounds indices are ignored rather than panicking.
 func (a *Arena) ValueArraySet(off, idx uint32, v value.Value) {
-	bufLen := uint64(len(a.buf))
-	if off == NullOffset || uint64(off)+uint64(vaBaseSize) > bufLen {
+	buf := a.buf
+	elemOff := uint64(off) + uint64(vaDataOff) + uint64(idx)*8
+	if off == NullOffset || elemOff+8 > uint64(len(buf)) || idx >= binary.LittleEndian.Uint32(buf[off+vaCapOff:]) {
 		return
 	}
-	capVal := a.getU32(off + vaCapOff)
-	if idx >= capVal {
-		return
+	binary.LittleEndian.PutUint64(buf[elemOff:], uint64(v))
+	if off < a.baseEnd {
+		if wi := elemOff >> (baseCardShift + 6); int(wi) < len(a.dirtyBase) {
+			a.dirtyBase[wi] |= 1 << ((elemOff >> baseCardShift) & 63)
+		}
 	}
-	if uint64(off)+uint64(vaDataOff)+uint64(idx)*8+8 > bufLen {
-		return
-	}
-	a.putVal(off+vaDataOff+idx*8, v)
 }
 
 // ---- ByteArray ----
@@ -572,7 +548,7 @@ func (a *Arena) BigIntBytes(off uint32) []byte {
 
 // AllocArray allocates a KindArray cell with an optional initial backing capacity.
 func (a *Arena) AllocArray(initialCap uint32) (uint32, error) {
-	zealRetry := a.gcZealSkip > 0
+	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
 	var elems uint32
 	if initialCap > 0 {
 		var err error
@@ -789,7 +765,7 @@ func PropTableCapForCount(count uint32) uint32 {
 // AllocObjectWithPropCap allocates a KindObject cell with a pre-sized KindPropTable
 // (e.g. capacity 2 for single-slot native function objects).
 func (a *Arena) AllocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
-	zealRetry := a.gcZealSkip > 0
+	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
 	ptOff, err := a.allocPropTable(propCap)
 	if err != nil {
 		return NullOffset, err
@@ -812,7 +788,7 @@ func (a *Arena) AllocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
 // AllocObjectWithSingleProp allocates a KindObject cell with a pre-sized KindPropTable
 // (power-of-two propCap >= 2) and inserts its initial property in one pass.
 func (a *Arena) AllocObjectWithSingleProp(proto, propCap, keyAtom uint32, val value.Value, flags uint32) (uint32, error) {
-	zealRetry := a.gcZealSkip > 0
+	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
 	ptOff, err := a.allocPropTable(propCap)
 	if err != nil {
 		return NullOffset, err

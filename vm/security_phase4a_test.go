@@ -163,22 +163,43 @@ func TestPhase4A_SEC36_IsPrototypeOfGCZeal(t *testing.T) {
 }
 
 func TestPhase4A_SEC37_SetPrototypeOfProxyCycleAndFuel(t *testing.T) {
-	t.Run("RejectsProxyGetPrototypeOfCycle", func(t *testing.T) {
+	t.Run("OrdinaryCycleRejectedAndProxyStopConformsES262", func(t *testing.T) {
 		evalPhase4AUnderZeal(t, 1, `
+			// Ordinary prototype cycles are rejected per ES262 §10.1.2.1.
+			const a = {};
+			const b = Object.create(a);
+			const ordCycle = Reflect.setPrototypeOf(a, b);
+			let ordThrew = false;
+			try { Object.setPrototypeOf(a, b); } catch (e) { ordThrew = e instanceof TypeError; }
+
+			// ES262 §10.1.2.1 step 7.c.i: OrdinarySetPrototypeOf stops at a Proxy
+			// without invoking its [[GetPrototypeOf]] trap.
+			let trapCalls = 0;
 			const o = {};
-			const p = new Proxy({}, { getPrototypeOf() { return o; } });
-			const r1 = Reflect.setPrototypeOf(o, p);
-			let threw = false;
-			try { Object.setPrototypeOf(o, p); } catch (e) { threw = e instanceof TypeError; }
-			const p2 = new Proxy(o, {});
-			const r2 = Reflect.setPrototypeOf(o, p2);
-			const pSelf = new Proxy({}, { getPrototypeOf() { return pSelf; } });
-			const r3 = Reflect.setPrototypeOf(o, pSelf);
-			// Valid non-cyclic proxy prototype still succeeds.
+			const pCycle = new Proxy({}, { getPrototypeOf() { trapCalls++; return o; } });
+			const rProxy = Reflect.setPrototypeOf(o, pCycle);
+			const callsAfterSet = trapCalls;
+
+			// Walking a cyclic Proxy prototype chain must still stay bounded (SEC-37).
+			const inst = o instanceof Object;
+			const isP = ({}).isPrototypeOf(o);
+			for (const _k in o) {}
+			const callsAfterWalk = trapCalls > 0;
+
+			// Native functions and closures with materialized meta remain extensible for setPrototypeOf.
+			function fn() {}
+			void fn.name;
+			const rFnNull = Reflect.setPrototypeOf(fn, null);
+			const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+			class SubAsync extends AsyncFunction {}
+			const subOk = Object.getPrototypeOf(SubAsync) === AsyncFunction;
+
+			// Valid non-cyclic proxy prototype still works.
+			const o2 = {};
 			const validProxy = new Proxy({ k: 7 }, { getPrototypeOf(t) { return Reflect.getPrototypeOf(t); } });
-			const r4 = Reflect.setPrototypeOf(o, validProxy);
-			JSON.stringify([r1, threw, r2, r3, r4, o.k]);
-		`, `[false,true,false,false,true,7]`)
+			const rValid = Reflect.setPrototypeOf(o2, validProxy);
+			JSON.stringify([ordCycle, ordThrew, rProxy, callsAfterSet, inst, isP, callsAfterWalk, rFnNull, subOk, rValid, o2.k]);
+		`, `[false,true,true,0,false,false,true,true,true,true,7]`)
 	})
 
 	t.Run("FuelBoundedInfiniteProxyProtoChain", func(t *testing.T) {
@@ -192,6 +213,7 @@ func TestPhase4A_SEC37_SetPrototypeOfProxyCycleAndFuel(t *testing.T) {
 			const o = {};
 			const p = new Proxy({}, { getPrototypeOf() { return p; } });
 			Reflect.setPrototypeOf(o, p);
+			o instanceof Object;
 		`, compiler.CompileOptions{Mode: compiler.ModeScript})
 		if err == nil {
 			t.Fatalf("expected ErrOutOfFuel on tight fuel limit")

@@ -1,6 +1,7 @@
 package vm_test
 
 import (
+	"errors"
 	"sync"
 	"testing"
 
@@ -204,6 +205,7 @@ arr.length;`, 0},
 		}
 		cfg.MemoryLimitBytes = targetMem
 		cfg.FuelLimit = 5000
+		cfg.DisablePanicRecovery = true
 
 		v, err := vm.NewFromBase(img, cfg)
 		if err != nil {
@@ -219,13 +221,16 @@ arr.length;`, 0},
 		switch modeSel % 3 {
 		case 0:
 			opts.Mode = compiler.ModeScript
-			_, _ = v.Eval(string(src), opts)
+			_, err = v.Eval(string(src), opts)
 		case 1:
 			opts.Mode = compiler.ModeAsyncFunction
-			_, _, _ = v.RunAsync(string(src), opts)
+			_, _, err = v.RunAsync(string(src), opts)
 		default:
 			opts.Mode = compiler.ModeModule
-			_, _ = v.Eval(string(src), opts)
+			_, err = v.Eval(string(src), opts)
+		}
+		if errors.Is(err, libcm.ErrInternalPanic) {
+			t.Fatalf("FuzzEvalBounded caught masked internal panic: %v", err)
 		}
 	})
 }

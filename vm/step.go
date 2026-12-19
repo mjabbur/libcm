@@ -264,7 +264,18 @@ func (vm *VM) RejectHostCallTypedError(callID uint32, errName, msg string) error
 
 // Start compiles src under opts and prepares the initial execution frame.
 // Call Step() to advance execution until StatusDone, StatusIdle, StatusOutOfFuel, or StatusOutOfMemory.
-func (vm *VM) Start(src string, opts compiler.CompileOptions) error {
+func (vm *VM) Start(src string, opts compiler.CompileOptions) (retErr error) {
+	if !vm.cfg.PanicRecoveryDisabledFast() {
+		defer func() {
+			if r := recover(); r != nil {
+				if vm.cfg.PanicRecoveryDisabled() {
+					panic(r)
+				}
+				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				retErr = libcm.NewInternalPanicError(r)
+			}
+		}()
+	}
 	if opts.MaxSourceBytes == 0 {
 		opts.MaxSourceBytes = vm.cfg.EffectiveMaxSourceBytes()
 	}
@@ -304,7 +315,18 @@ func (vm *VM) Start(src string, opts compiler.CompileOptions) error {
 // The same *compiler.CompiledUnit may be reused across fresh VMs and ResetFromBase VMs.
 // Call Step() to advance execution until StatusDone, StatusIdle, StatusOutOfFuel,
 // StatusOutOfMemory, or StatusInterrupted.
-func (vm *VM) StartCompiled(unit *compiler.CompiledUnit) error {
+func (vm *VM) StartCompiled(unit *compiler.CompiledUnit) (retErr error) {
+	if !vm.cfg.PanicRecoveryDisabledFast() {
+		defer func() {
+			if r := recover(); r != nil {
+				if vm.cfg.PanicRecoveryDisabled() {
+					panic(r)
+				}
+				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				retErr = libcm.NewInternalPanicError(r)
+			}
+		}()
+	}
 	if unit == nil {
 		return fmt.Errorf("libcm: nil compiled unit")
 	}
@@ -403,7 +425,18 @@ func (vm *VM) unwrapBoundCall(fn, thisVal value.Value, args []value.Value) (valu
 // StartCall prepares a top-level call to callable fn with receiver thisVal and args,
 // so the host can drive execution via Step() (including async functions, Promises,
 // microtasks, and RegisterAsyncHostFunc).
-func (vm *VM) StartCall(fn, thisVal value.Value, args ...value.Value) error {
+func (vm *VM) StartCall(fn, thisVal value.Value, args ...value.Value) (retErr error) {
+	if !vm.cfg.PanicRecoveryDisabledFast() {
+		defer func() {
+			if r := recover(); r != nil {
+				if vm.cfg.PanicRecoveryDisabled() {
+					panic(r)
+				}
+				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				retErr = libcm.NewInternalPanicError(r)
+			}
+		}()
+	}
 	vm.status = StatusReady
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
@@ -539,7 +572,24 @@ func (vm *VM) StartCall(fn, thisVal value.Value, args ...value.Value) error {
 // draining microtasks. If the call returns a Promise that settles synchronously or via
 // microtasks, Call unwraps and returns its fulfilled value or rejection RuntimeError.
 // If the returned Promise remains pending, Call returns the Promise value itself.
-func (vm *VM) Call(fn, thisVal value.Value, args ...value.Value) (value.Value, error) {
+func (vm *VM) Call(fn, thisVal value.Value, args ...value.Value) (retVal value.Value, retErr error) {
+	if !vm.cfg.PanicRecoveryDisabledFast() {
+		savedFrames := len(vm.frames)
+		savedPV := len(vm.pinVals)
+		savedPO := len(vm.pinOffs)
+		savedPPV := len(vm.pinnedVals)
+		savedPPO := len(vm.pinnedOffs)
+		defer func() {
+			if r := recover(); r != nil {
+				if vm.cfg.PanicRecoveryDisabled() {
+					panic(r)
+				}
+				vm.resetAfterPanic(savedFrames, savedPV, savedPO, savedPPV, savedPPO)
+				retVal = value.Undefined()
+				retErr = libcm.NewInternalPanicError(r)
+			}
+		}()
+	}
 	if len(vm.frames) > 0 {
 		// Re-entrant call from inside a synchronous host function: preserve outer frames.
 		uFn := vm.pinVal(&fn)
@@ -680,14 +730,21 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	}
 	tmplOff := vm.getTemplateOff(protoID)
 	_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
-	uConsts := vm.pinOff(&constsOff)
-	defer uConsts()
+	po := len(vm.pinOffs)
+	hasConsts := constsOff != arena.NullOffset
+	if hasConsts {
+		vm.pinOffs = append(vm.pinOffs, constsOff)
+		defer vm.popPinOffs(po)
+	}
 	protoBaseID := uint32(protoID) - unit.Main.ProtoID
 	if unit.Filename != "" && unit.Main.ModuleID != unit.Filename {
 		vm.setProtoBaseModuleID(protoBaseID, unit.Filename)
 	}
 
 	if unit.Module != nil {
+		if hasConsts {
+			constsOff = vm.pinOffs[po]
+		}
 		evalPID, err := vm.prepareEntryModule(unit, protoID, protoBaseID, constsOff)
 		if err != nil {
 			return protoID, true, err
@@ -707,6 +764,9 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	}
 
 	topThis := value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject))
+	if hasConsts {
+		constsOff = vm.pinOffs[po]
+	}
 
 	if unit.Main.IsAsync {
 		pid, err := vm.startAsyncFrame(unit.Main, protoID, protoBaseID, arena.NullOffset, constsOff, topThis, nil)
@@ -732,7 +792,22 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 //   - StatusIdle: execution is paused waiting on >= 1 PendingHostCalls (safe for snapshots)
 //   - StatusOutOfFuel / StatusOutOfMemory: execution hit a hard resource limit
 func (vm *VM) Step() (st Status, val value.Value, err error) {
-	defer func() { vm.status = st }()
+	if !vm.cfg.PanicRecoveryDisabledFast() {
+		defer func() {
+			if r := recover(); r != nil {
+				if vm.cfg.PanicRecoveryDisabled() {
+					panic(r)
+				}
+				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				st = StatusDone
+				val = value.Undefined()
+				err = libcm.NewInternalPanicError(r)
+			}
+			vm.status = st
+		}()
+	} else {
+		defer func() { vm.status = st }()
+	}
 	vm.status = StatusRunning
 	if vm.exited {
 		return StatusDone, value.Undefined(), nil

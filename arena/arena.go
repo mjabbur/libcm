@@ -459,11 +459,8 @@ func (a *Arena) rebuildBaseCards() {
 }
 
 func (a *Arena) markBaseDirty(off uint32) {
-	if off < a.baseEnd && off >= rootsCellSize {
-		card := off >> baseCardShift
-		if wi := int(card >> 6); wi < len(a.dirtyBase) {
-			a.dirtyBase[wi] |= uint64(1) << (card & 63)
-		}
+	if wi := off >> (baseCardShift + 6); off >= rootsCellSize && off < a.baseEnd && int(wi) < len(a.dirtyBase) {
+		a.dirtyBase[wi] |= 1 << ((off >> baseCardShift) & 63)
 	}
 }
 
@@ -551,7 +548,7 @@ func (a *Arena) getU32(off uint32) uint32 {
 }
 
 func (a *Arena) putU32(off uint32, v uint32) {
-	binary.LittleEndian.PutUint32(a.buf[off:off+4], v)
+	binary.LittleEndian.PutUint32(a.buf[off:], v)
 	if off < a.baseEnd && v >= a.baseEnd {
 		a.markBaseDirty(off)
 	}
@@ -570,10 +567,41 @@ func (a *Arena) getVal(off uint32) value.Value {
 }
 
 func (a *Arena) putVal(off uint32, v value.Value) {
-	a.putU64(off, uint64(v))
-	if off < a.baseEnd && v.IsRef() && v.RefOffset() >= a.baseEnd {
+	binary.LittleEndian.PutUint64(a.buf[off:], uint64(v))
+	if off < a.baseEnd && v.IsRef() && uint32(v) >= a.baseEnd {
 		a.markBaseDirty(off)
 	}
+}
+
+//go:noinline
+func (a *Arena) shouldZealOOM() bool {
+	if a.gcZealSkip > 0 {
+		a.gcZealSkip--
+		return false
+	}
+	a.gcZealCounter++
+	if a.gcZealCounter >= a.gcZeal {
+		a.gcZealCounter = 0
+		return true
+	}
+	return false
+}
+
+//go:noinline
+func (a *Arena) growBuf(needed uint32) {
+	newLen := uint32(len(a.buf)) * 2
+	if newLen < uint32(len(a.buf)) || newLen > a.limit {
+		newLen = a.limit
+	}
+	if newLen < needed {
+		newLen = needed
+	}
+	if newLen > a.limit {
+		newLen = a.limit
+	}
+	next := make([]byte, newLen)
+	copy(next[:a.top], a.buf[:a.top])
+	a.buf = next
 }
 
 // allocRaw bump-allocates a zeroed cell of the given kind and size.
@@ -583,16 +611,8 @@ func (a *Arena) allocRaw(kind CellKind, rawSize uint32) (uint32, error) {
 	if rawSize < CellHeaderSize || rawSize > math.MaxUint32-7 {
 		return NullOffset, libcm.ErrOutOfMemory
 	}
-	if a.gcZeal != 0 {
-		if a.gcZealSkip > 0 {
-			a.gcZealSkip--
-		} else {
-			a.gcZealCounter++
-			if a.gcZealCounter >= a.gcZeal {
-				a.gcZealCounter = 0
-				return NullOffset, libcm.ErrOutOfMemory
-			}
-		}
+	if a.gcZeal != 0 && a.shouldZealOOM() {
+		return NullOffset, libcm.ErrOutOfMemory
 	}
 	size := Align8(rawSize)
 	if a.top > a.limit || size > a.limit-a.top {
@@ -601,19 +621,7 @@ func (a *Arena) allocRaw(kind CellKind, rawSize uint32) (uint32, error) {
 
 	needed := a.top + size
 	if needed > uint32(len(a.buf)) {
-		newLen := uint32(len(a.buf)) * 2
-		if newLen < uint32(len(a.buf)) || newLen > a.limit {
-			newLen = a.limit
-		}
-		if newLen < needed {
-			newLen = needed
-		}
-		if newLen > a.limit {
-			newLen = a.limit
-		}
-		next := make([]byte, newLen)
-		copy(next[:a.top], a.buf[:a.top])
-		a.buf = next
+		a.growBuf(needed)
 	}
 
 	off := a.top

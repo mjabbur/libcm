@@ -75,15 +75,27 @@ func getDefaultBaseImage() (*vm.BaseImage, error) {
 
 // Encode exports the idle-point state of v and serializes it into a deterministic,
 // versioned, SHA-256-checksummed binary blob. Returns libcm.ErrNotIdle if v is not at StatusIdle.
-func Encode(v *vm.VM) ([]byte, error) {
+func Encode(v *vm.VM) (data []byte, retErr error) {
 	if v == nil {
 		return nil, fmt.Errorf("%w: nil vm", libcm.ErrNotIdle)
+	}
+	cfg := v.Config()
+	if !cfg.PanicRecoveryDisabledFast() {
+		defer func() {
+			if r := recover(); r != nil {
+				if cfg.PanicRecoveryDisabled() {
+					panic(r)
+				}
+				data = nil
+				retErr = libcm.NewInternalPanicError(r)
+			}
+		}()
 	}
 	st, err := v.ExportIdleStateView()
 	if err != nil {
 		return nil, err
 	}
-	return EncodeState(st)
+	return encodeState(st)
 }
 
 func encodedPayloadSize(st *vm.SnapshotState) int {
@@ -128,7 +140,22 @@ func encodedPayloadSize(st *vm.SnapshotState) int {
 }
 
 // EncodeState serializes an already-exported SnapshotState into the versioned binary format.
-func EncodeState(st *vm.SnapshotState) ([]byte, error) {
+func EncodeState(st *vm.SnapshotState) (data []byte, retErr error) {
+	if !libcm.EnvPanicRecoveryDisabled() {
+		defer func() {
+			if r := recover(); r != nil {
+				if libcm.EnvPanicRecoveryDisabled() {
+					panic(r)
+				}
+				data = nil
+				retErr = libcm.NewInternalPanicError(r)
+			}
+		}()
+	}
+	return encodeState(st)
+}
+
+func encodeState(st *vm.SnapshotState) ([]byte, error) {
 	if st == nil {
 		return nil, fmt.Errorf("%w: nil snapshot state", libcm.ErrSnapshotCorrupt)
 	}
@@ -273,7 +300,18 @@ func EncodeState(st *vm.SnapshotState) ([]byte, error) {
 
 // Decode validates the magic, version, framing, SHA-256 checksum, and strict bounds
 // of data, returning the decoded EncodedSnapshot. Never panics on malformed input.
-func Decode(data []byte) (*EncodedSnapshot, error) {
+func Decode(data []byte) (enc *EncodedSnapshot, retErr error) {
+	if !libcm.EnvPanicRecoveryDisabled() {
+		defer func() {
+			if r := recover(); r != nil {
+				if libcm.EnvPanicRecoveryDisabled() {
+					panic(r)
+				}
+				enc = nil
+				retErr = libcm.NewInternalPanicError(r)
+			}
+		}()
+	}
 	return decode(data, true)
 }
 
@@ -695,7 +733,18 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 
 // Restore decodes data, creates a fresh VM, invokes opts.BindHost, verifies scriptSource
 // and host bindings, and restores the VM to StatusIdle ready for ResolveHostCall/Step.
-func Restore(data []byte, scriptSource string, opts RestoreOptions) (*vm.VM, error) {
+func Restore(data []byte, scriptSource string, opts RestoreOptions) (retVM *vm.VM, retErr error) {
+	if !opts.Config.PanicRecoveryDisabledFast() {
+		defer func() {
+			if r := recover(); r != nil {
+				if opts.Config.PanicRecoveryDisabled() {
+					panic(r)
+				}
+				retVM = nil
+				retErr = libcm.NewInternalPanicError(r)
+			}
+		}()
+	}
 	enc, err := decode(data, false)
 	if err != nil {
 		return nil, err
