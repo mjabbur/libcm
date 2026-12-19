@@ -149,6 +149,7 @@ func NewFromBase(img *BaseImage, cfg libcm.Config, opts ...Option) (*VM, error) 
 		arena:   cloned,
 		gcEpoch: 1,
 	}
+	v.hot = &v.hotBuf
 	v.applyBaseImageFields(img, cfg)
 	if defaultGCZeal > 0 {
 		v.SetGCZeal(defaultGCZeal)
@@ -211,7 +212,11 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.gcRootsBuf = vm.gcRootsBuf[:0]
 
 	vm.stepCount = 0
+	if vm.hot == nil {
+		vm.hot = &vm.hotBuf
+	}
 	vm.bumpGCEpoch()
+	vm.codeValidated = vm.codeValidated[:0]
 	vm.arrayProtoIndexDirty = false
 	vm.restoredFromSnapshot = false
 

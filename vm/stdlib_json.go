@@ -121,10 +121,6 @@ func (vm *VM) initJSONStdlib() error {
 		primValPin := -1
 		if val.IsObject() || val.IsBigInt() || hasReplFn {
 			hot := vm.hot
-			if hot == nil {
-				hot = &vmHotCaches{}
-				vm.hot = hot
-			}
 			var toJSONAtom uint32
 			if hot.toJSONEpoch == vm.gcEpoch && hot.toJSONAtom != arena.NullOffset {
 				toJSONAtom = hot.toJSONAtom

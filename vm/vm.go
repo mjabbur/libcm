@@ -368,21 +368,24 @@ type nativeEntry struct {
 }
 
 type callFrame struct {
+	// First 64-byte cache line: hottest frame-entry and inner-dispatch fields.
 	proto       *compiler.FuncProto
-	protoBaseID uint32 // base offset in vm.protos for this unit (childID = protoBaseID + child.ProtoID)
-	closureOff  uint32 // KindClosure arena offset (NullOffset for top-level script)
-	uvOff       uint32 // cached KindValueArray of upvalues (NullOffset if none)
-	constsOff   uint32 // KindValueArray of materialized constants for proto
-	pc          int
-	baseSP      int           // operand stack height on frame entry
-	baseLP      int           // start index in vm.localsBuf (-1 for standalone/non-pooled locals slice)
-	localCount  int           // number of slots reserved in vm.localsBuf when baseLP >= 0
-	thisVal     value.Value   // bound `this`
 	locals      []value.Value // local slots (captured slots hold InternalRef(KindBoxCell))
-	isNew       bool
-	newObj      value.Value // newly allocated object for `new fn(...)`
-	newTarget   value.Value // constructor passed to `new` (for derived class super() prototype)
-	suspendID   int32       // >= 0 if running an async or generator SuspendedFrame, -1 otherwise
+	pc          int
+	baseSP      int    // operand stack height on frame entry
+	closureOff  uint32 // KindClosure arena offset (NullOffset for top-level script)
+	constsOff   uint32 // KindValueArray of materialized constants for proto
+	uvOff       uint32 // cached KindValueArray of upvalues (NullOffset if none)
+	protoBaseID uint32 // base offset in vm.protos for this unit (childID = protoBaseID + child.ProtoID)
+
+	// Cold / return / constructor / suspend fields.
+	baseLP     int         // start index in vm.localsBuf (-1 for standalone/non-pooled locals slice)
+	localCount int         // number of slots reserved in vm.localsBuf when baseLP >= 0
+	thisVal    value.Value // bound `this`
+	newObj     value.Value // newly allocated object for `new fn(...)`
+	newTarget  value.Value // constructor passed to `new` (for derived class super() prototype)
+	suspendID  int32       // >= 0 if running an async or generator SuspendedFrame, -1 otherwise
+	isNew      bool
 }
 
 type tryHandler struct {
@@ -476,10 +479,13 @@ type jsThrowSignal struct {
 func (s jsThrowSignal) Error() string { return "js throw" }
 
 type tmplCacheEntry struct {
-	id        uint16
-	epoch     uint32
-	tmplOff   uint32
-	constsOff uint32
+	id         uint16
+	extraSlots uint8 // cached extraArrowSlots (0, 2, or 3); 0xFF = uncached
+	_          uint8
+	epoch      uint32
+	tmplOff    uint32
+	constsOff  uint32
+	fnProto    uint32
 }
 
 type nativeIDCacheEntry struct {
@@ -545,6 +551,8 @@ type VM struct {
 	stepCount            uint32
 	gcEpoch              uint32
 	hot                  *vmHotCaches
+	hotBuf               vmHotCaches
+	codeValidated        []bool
 	arrayProtoIndexDirty bool
 	restoredFromSnapshot bool
 
@@ -674,6 +682,7 @@ func New(cfg libcm.Config, opts ...Option) (*VM, error) {
 				arena:   cloned,
 				gcEpoch: 1,
 			}
+			v.hot = &v.hotBuf
 			v.applyBaseImageFields(tmpl, cfg)
 			if defaultGCZeal > 0 {
 				v.SetGCZeal(defaultGCZeal)
@@ -723,6 +732,7 @@ func newRawVM(cfg libcm.Config, opts ...Option) (*VM, error) {
 		promiseSpeciesNativeID: -1,
 		lastResult:             value.Undefined(),
 	}
+	v.hot = &v.hotBuf
 	for _, opt := range opts {
 		if opt != nil {
 			opt(v)
@@ -1881,10 +1891,15 @@ func (vm *VM) chargeFuel(cost uint64) error {
 	if vm.interrupted.Load() {
 		return vm.interruptErr()
 	}
-	vm.fuelUsed += cost
-	if vm.fuelUsed > vm.fuelLimit {
+	if vm.fuelUsed > vm.fuelLimit || cost > vm.fuelLimit-vm.fuelUsed {
+		if next := vm.fuelUsed + cost; next > vm.fuelUsed {
+			vm.fuelUsed = next
+		} else {
+			vm.fuelUsed = math.MaxUint64
+		}
 		return libcm.ErrOutOfFuel
 	}
+	vm.fuelUsed += cost
 	return nil
 }
 

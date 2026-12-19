@@ -285,1635 +285,1805 @@ func (vm *VM) runLoopGuarded(stopDepth int) (retVal value.Value, retErr error) {
 func (vm *VM) runLoopImpl(stopDepth int) (value.Value, error) {
 	vm.nestingDepth++
 	defer func() { vm.nestingDepth-- }()
-	restored := vm.restoredFromSnapshot
-	var (
-		frameIdx    int
-		f           *callFrame
-		code        []byte
-		locals      []value.Value
-		hasCaptured bool
-		pc          int
-		frameDirty  = true
-	)
 	if vm.interrupted.Load() {
 		return value.Undefined(), vm.interruptErr()
 	}
+	fuelUsed := vm.fuelUsed
+	fuelLimit := vm.fuelLimit
+	stepCount := vm.stepCount
+
+frames:
 	for len(vm.frames) > stopDepth {
-		vm.fuelUsed++
-		if vm.fuelUsed > vm.fuelLimit {
-			if f != nil {
-				f.pc = pc
-			}
-			return value.Undefined(), libcm.ErrOutOfFuel
-		}
-		vm.stepCount++
-		if vm.stepCount&0x3F == 0 {
-			if vm.interrupted.Load() {
-				if f != nil {
+		frameIdx := len(vm.frames) - 1
+		f := &vm.frames[frameIdx]
+		code := f.proto.Code
+		locals := f.locals
+		pc := f.pc
+
+		if vm.restoredFromSnapshot {
+			protoIdx := int(f.protoBaseID + f.proto.ProtoID)
+			if uint(protoIdx) >= uint(len(vm.codeValidated)) || !vm.codeValidated[protoIdx] {
+				if err := vm.validateFrameCode(protoIdx, code); err != nil {
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
 					f.pc = pc
-				}
-				return value.Undefined(), vm.interruptErr()
-			}
-			if vm.arena.GCPending() {
-				vm.collectGC()
-			}
-		}
-
-		if frameDirty {
-			frameIdx = len(vm.frames) - 1
-			f = &vm.frames[frameIdx]
-			code = f.proto.Code
-			locals = f.locals
-			hasCaptured = f.proto.HasCapturedLocal
-			pc = f.pc
-			frameDirty = false
-		}
-
-		if uint(pc) >= uint(len(code)) {
-			if pc < 0 {
-				return value.Undefined(), fmt.Errorf("%w: negative bytecode PC %d", libcm.ErrSnapshotCorrupt, pc)
-			}
-			f.pc = pc
-			retVal := value.Undefined()
-			if done, val, err := vm.handleReturn(stopDepth, retVal); err != nil {
-				if isFatalVMError(err) {
 					return value.Undefined(), err
 				}
-				var sig jsThrowSignal
-				if errors.As(err, &sig) {
-					caught, settled, settledVal := vm.handleThrowEx(stopDepth, sig.val)
+			}
+		}
+
+		for {
+			if fuelUsed >= fuelLimit {
+				return vm.failOutOfFuel(fuelUsed, 1, stepCount, f, pc)
+			}
+			fuelUsed++
+			stepCount++
+			if stepCount&0x3F == 0 {
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				f.pc = pc
+				if vm.interrupted.Load() {
+					return value.Undefined(), vm.interruptErr()
+				}
+				if vm.arena.GCPending() {
+					vm.collectGC()
+					fuelUsed = vm.fuelUsed
+				}
+			}
+
+			if uint(pc) >= uint(len(code)) {
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if pc < 0 {
+					return value.Undefined(), corruptPCErr(pc)
+				}
+				f.pc = pc
+				done, val, err := vm.handleReturn(stopDepth, value.Undefined())
+				if err != nil {
+					caught, settled, settledVal, outErr := vm.resolveExecError(stopDepth, err)
 					if settled {
 						return settledVal, nil
 					}
 					if caught {
-						frameDirty = true
-						continue
+						fuelUsed = vm.fuelUsed
+						fuelLimit = vm.fuelLimit
+						stepCount = vm.stepCount
+						continue frames
 					}
-					return value.Undefined(), sig
+					return value.Undefined(), outErr
 				}
-				return value.Undefined(), err
-			} else if done {
-				return val, nil
-			}
-			frameDirty = true
-			continue
-		}
-
-		op := compiler.Opcode(code[pc])
-		if restored {
-			if instSize := op.InstSize(); instSize <= 0 || pc+instSize > len(code) {
-				return value.Undefined(), fmt.Errorf("%w: invalid bytecode instruction at PC %d (op=%s len=%d)", libcm.ErrSnapshotCorrupt, pc, op, len(code))
-			}
-		}
-		pc++
-
-		var execErr error
-
-		switch op {
-		// ---- Constants & Literals ----
-		case compiler.OpPushUndef:
-			vm.stack = append(vm.stack, value.Undefined())
-			continue
-		case compiler.OpPushNull:
-			vm.stack = append(vm.stack, value.Null())
-			continue
-		case compiler.OpPushTrue:
-			vm.stack = append(vm.stack, value.Bool(true))
-			continue
-		case compiler.OpPushFalse:
-			vm.stack = append(vm.stack, value.Bool(false))
-			continue
-		case compiler.OpPushHole:
-			vm.stack = append(vm.stack, value.Hole())
-			continue
-		case compiler.OpPushInt32:
-			n := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
-			pc += 4
-			vm.stack = append(vm.stack, value.Int32(n))
-			continue
-		case compiler.OpPushConst:
-			idx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			vm.stack = append(vm.stack, vm.arena.ValueArrayGet(f.constsOff, uint32(idx)))
-			continue
-		case compiler.OpNewObject:
-			f.pc = pc
-			off, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
-			if err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.ObjectRef(off))
-				continue
-			}
-		case compiler.OpNewArray:
-			count := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
-			pc += 2
-			f.pc = pc
-			arrOff, err := vm.allocArray(uint32(count))
-			if err != nil {
-				execErr = err
-				break
-			}
-			base := len(vm.stack) - count
-			po := len(vm.pinOffs)
-			vm.pinOffs = append(vm.pinOffs, arrOff)
-			for i := 0; i < count; i++ {
-				if err := vm.arraySet(vm.pinOffs[po], uint32(i), vm.stack[base+i]); err != nil {
-					execErr = err
-					break
+				if done {
+					return val, nil
 				}
-			}
-			arrOff = vm.pinOffs[po]
-			vm.pinOffs = vm.pinOffs[:po]
-			if execErr == nil {
-				vm.stack = vm.stack[:base]
-				vm.stack = append(vm.stack, value.ObjectRef(arrOff))
-				continue
-			}
-		case compiler.OpNewClosure:
-			childIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			f.pc = pc
-			clVal, err := vm.makeClosure(frameIdx, childIdx)
-			if err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, clVal)
-				continue
+				fuelUsed = vm.fuelUsed
+				fuelLimit = vm.fuelLimit
+				stepCount = vm.stepCount
+				continue frames
 			}
 
-		// ---- Stack Operations ----
-		case compiler.OpPop:
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			continue
-		case compiler.OpDup:
-			vm.stack = append(vm.stack, vm.stack[len(vm.stack)-1])
-			continue
-		case compiler.OpDup2:
-			n := len(vm.stack)
-			vm.stack = append(vm.stack, vm.stack[n-2], vm.stack[n-1])
-			continue
-		case compiler.OpSwap:
-			n := len(vm.stack)
-			vm.stack[n-1], vm.stack[n-2] = vm.stack[n-2], vm.stack[n-1]
-			continue
-		case compiler.OpRot3:
-			n := len(vm.stack)
-			a, b, c := vm.stack[n-3], vm.stack[n-2], vm.stack[n-1]
-			vm.stack[n-3], vm.stack[n-2], vm.stack[n-1] = c, a, b
-			continue
+			op := compiler.Opcode(code[pc])
+			pc++
 
-		// ---- Variables & Upvalues ----
-		case compiler.OpGetLocal:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			v := locals[slot]
-			if hasCaptured && v.IsInternal() && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
-				v = vm.arena.BoxGet(v.RefOffset())
-			}
-			if v.IsTDZ() {
+			var execErr error
+
+			switch op {
+			// ---- Constants & Literals ----
+			case compiler.OpPushUndef:
+				vm.stack = append(vm.stack, value.Undefined())
+				continue
+			case compiler.OpPushNull:
+				vm.stack = append(vm.stack, value.Null())
+				continue
+			case compiler.OpPushTrue:
+				vm.stack = append(vm.stack, value.Bool(true))
+				continue
+			case compiler.OpPushFalse:
+				vm.stack = append(vm.stack, value.Bool(false))
+				continue
+			case compiler.OpPushHole:
+				vm.stack = append(vm.stack, value.Hole())
+				continue
+			case compiler.OpPushInt32:
+				n := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
+				pc += 4
+				vm.stack = append(vm.stack, value.Int32(n))
+				continue
+			case compiler.OpPushConst:
+				idx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				vm.stack = append(vm.stack, vm.arena.ValueArrayGet(f.constsOff, uint32(idx)))
+				continue
+			case compiler.OpNewObject:
 				f.pc = pc
-				execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
-			} else {
-				vm.stack = append(vm.stack, v)
-				continue
-			}
-		case compiler.OpSetLocal:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			val := vm.stack[len(vm.stack)-1]
-			if hasCaptured && locals[slot].IsInternal() && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
-				boxOff := locals[slot].RefOffset()
-				if vm.arena.BoxGet(boxOff).IsTDZ() {
-					f.pc = pc
-					execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
-					break
-				}
-				vm.arena.BoxSet(boxOff, val)
-				continue
-			} else {
-				if locals[slot].IsTDZ() {
-					f.pc = pc
-					execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
-					break
-				}
-				locals[slot] = val
-				continue
-			}
-		case compiler.OpSetLocalPop:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			if locals[slot].IsTDZ() {
-				f.pc = pc
-				execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
-				break
-			}
-			vm.fuelUsed++
-			if vm.fuelUsed > vm.fuelLimit {
-				f.pc = pc
-				return value.Undefined(), libcm.ErrOutOfFuel
-			}
-			n := len(vm.stack)
-			locals[slot] = vm.stack[n-1]
-			vm.stack = vm.stack[:n-1]
-			continue
-		// ---- Perf Wave 2C: Fuel-exact uncaptured-local & numeric loop superinstructions ----
-		case compiler.OpIncLocalInt32:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 6
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				n := v.AsInt32()
-				if n < math.MaxInt32 {
-					locals[slot] = value.Int32(n + 1)
-				} else {
-					locals[slot] = value.Number(float64(int64(n) + 1))
-				}
-				continue
-			}
-			f.pc = pc
-			if err := vm.execIncLocalSlow(frameIdx, slot, v); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-				break
-			}
-
-		case compiler.OpIncLocalInt32Jump:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			rel := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
-			pc += 6
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 7
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				n := v.AsInt32()
-				if n < math.MaxInt32 {
-					locals[slot] = value.Int32(n + 1)
-				} else {
-					locals[slot] = value.Number(float64(int64(n) + 1))
-				}
-				pc += int(rel)
-				continue
-			}
-			f.pc = pc
-			if err := vm.execIncLocalSlow(frameIdx, slot, v); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-				break
-			}
-			vm.fuelUsed++
-			if vm.fuelUsed > vm.fuelLimit {
-				f.pc = pc
-				return value.Undefined(), libcm.ErrOutOfFuel
-			}
-			vm.frames[frameIdx].pc = pc + int(rel)
-
-		case compiler.OpLtLocalInt32JumpFalse:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
-			rel := int32(uint32(code[pc+9])<<24 | uint32(code[pc+8])<<16 | uint32(code[pc+7])<<8 | uint32(code[pc+6]))
-			pc += 10
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 3
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				if !(v.AsInt32() < imm) {
-					pc += int(rel)
-				}
-				continue
-			}
-			f.pc = pc
-			if err := vm.execLtLocalInt32Slow(v, imm, rel); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-				break
-			}
-
-		case compiler.OpLtLocalLocalJumpFalse:
-			slotA := uint16(code[pc+1])<<8 | uint16(code[pc])
-			slotB := uint16(code[pc+3])<<8 | uint16(code[pc+2])
-			rel := int32(uint32(code[pc+7])<<24 | uint32(code[pc+6])<<16 | uint32(code[pc+5])<<8 | uint32(code[pc+4]))
-			pc += 8
-			a := locals[slotA]
-			b := locals[slotB]
-			if a.IsInt32() && b.IsInt32() {
-				vm.fuelUsed += 3
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				if !(a.AsInt32() < b.AsInt32()) {
-					pc += int(rel)
-				}
-				continue
-			}
-			f.pc = pc
-			if err := vm.execLtLocalLocalSlow(a, b, rel); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-				break
-			}
-
-		case compiler.OpAddLocalInt32:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
-			pc += 6
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 2
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				s := int64(v.AsInt32()) + int64(imm)
-				if s >= math.MinInt32 && s <= math.MaxInt32 {
-					vm.stack = append(vm.stack, value.Int32(int32(s)))
-				} else {
-					vm.stack = append(vm.stack, value.Number(float64(s)))
-				}
-				continue
-			}
-			f.pc = pc
-			if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-			}
-
-		case compiler.OpSubLocalInt32:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
-			pc += 6
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 2
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				d := int64(v.AsInt32()) - int64(imm)
-				if d >= math.MinInt32 && d <= math.MaxInt32 {
-					vm.stack = append(vm.stack, value.Int32(int32(d)))
-				} else {
-					vm.stack = append(vm.stack, value.Number(float64(d)))
-				}
-				continue
-			}
-			f.pc = pc
-			if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-			}
-
-		case compiler.OpMulLocalInt32:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
-			pc += 6
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 2
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				ai := v.AsInt32()
-				p := int64(ai) * int64(imm)
-				if p == 0 {
-					if (ai | imm) < 0 {
-						vm.stack = append(vm.stack, value.Number(math.Copysign(0, -1)))
-					} else {
-						vm.stack = append(vm.stack, value.Int32(0))
-					}
-				} else if p >= math.MinInt32 && p <= math.MaxInt32 {
-					vm.stack = append(vm.stack, value.Int32(int32(p)))
-				} else {
-					vm.stack = append(vm.stack, value.Number(float64(p)))
-				}
-				continue
-			}
-			f.pc = pc
-			if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-			}
-
-		case compiler.OpBitAndLocalInt32:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
-			pc += 6
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 2
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				vm.stack = append(vm.stack, value.Int32(v.AsInt32()&imm))
-				continue
-			}
-			f.pc = pc
-			if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-			}
-
-		case compiler.OpUShrLocalInt32:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
-			pc += 6
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 2
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				u := uint32(v.AsInt32()) >> (uint32(imm) & 0x1F)
-				if u <= math.MaxInt32 {
-					vm.stack = append(vm.stack, value.Int32(int32(u)))
-				} else {
-					vm.stack = append(vm.stack, value.Number(float64(u)))
-				}
-				continue
-			}
-			f.pc = pc
-			if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-			}
-
-		case compiler.OpShrLocalInt32:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
-			pc += 6
-			v := locals[slot]
-			if v.IsInt32() {
-				vm.fuelUsed += 2
-				if vm.fuelUsed > vm.fuelLimit {
-					f.pc = pc
-					return value.Undefined(), libcm.ErrOutOfFuel
-				}
-				vm.stack = append(vm.stack, value.Int32(v.AsInt32()>>(uint32(imm)&0x1F)))
-				continue
-			}
-			f.pc = pc
-			if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
-				if isFatalVMError(err) {
-					return value.Undefined(), err
-				}
-				execErr = err
-			}
-
-		case compiler.OpInitLocal:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			val := vm.stack[len(vm.stack)-1]
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			if slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] && locals[slot].IsInternal() {
-				vm.arena.BoxSet(locals[slot].RefOffset(), val)
-			} else {
-				locals[slot] = val
-			}
-			continue
-		case compiler.OpCheckTDZ:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			v := locals[slot]
-			if slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] && v.IsInternal() {
-				v = vm.arena.BoxGet(v.RefOffset())
-			}
-			if v.IsTDZ() {
-				f.pc = pc
-				execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
-			} else {
-				continue
-			}
-		case compiler.OpReboxLocal:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			if hasCaptured && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] && locals[slot].IsInternal() {
-				f.pc = pc
-				curVal := vm.arena.BoxGet(locals[slot].RefOffset())
-				newBox, err := vm.allocBoxCell(curVal)
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				off, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
 				if err != nil {
 					execErr = err
-					break
-				}
-				locals[slot] = value.InternalRef(newBox)
-			}
-			continue
-		case compiler.OpResetLocal:
-			slot := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			if slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
-				f.pc = pc
-				newBox, err := vm.allocBoxCell(value.TDZ())
-				if err != nil {
-					execErr = err
-					break
-				}
-				locals[slot] = value.InternalRef(newBox)
-			} else {
-				locals[slot] = value.TDZ()
-			}
-			continue
-		case compiler.OpGetUpvalue:
-			idx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			boxRef := vm.arena.ValueArrayGet(f.uvOff, uint32(idx))
-			v := vm.arena.BoxGet(boxRef.RefOffset())
-			if v.IsTDZ() {
-				f.pc = pc
-				execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
-			} else {
-				vm.stack = append(vm.stack, v)
-				continue
-			}
-		case compiler.OpSetUpvalue:
-			idx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			val := vm.stack[len(vm.stack)-1]
-			boxRef := vm.arena.ValueArrayGet(f.uvOff, uint32(idx))
-			if vm.arena.BoxGet(boxRef.RefOffset()).IsTDZ() {
-				f.pc = pc
-				execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
-			} else {
-				vm.arena.BoxSet(boxRef.RefOffset(), val)
-				continue
-			}
-		case compiler.OpInitUpvalue:
-			idx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			val := vm.stack[len(vm.stack)-1]
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			boxRef := vm.arena.ValueArrayGet(f.uvOff, uint32(idx))
-			vm.arena.BoxSet(boxRef.RefOffset(), val)
-			continue
-		case compiler.OpGetGlobal, compiler.OpGetGlobalSoft:
-			nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			nameVal := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx))
-			nameOff := nameVal.RefOffset()
-			if nameOff == vm.atoms.this {
-				tv := f.thisVal
-				if (f.proto.IsDerivedCtor || f.proto.IsArrow) && f.newObj.IsInternal() {
-					tv = vm.arena.BoxGet(f.newObj.RefOffset())
-				}
-				if tv.IsTDZ() {
-					f.pc = pc
-					execErr = vm.throwNewError("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
 				} else {
-					vm.stack = append(vm.stack, tv)
+					fuelUsed = vm.fuelUsed
+					vm.stack = append(vm.stack, value.ObjectRef(off))
 					continue
 				}
-				break
-			}
-			globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
-			if v, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); ok {
-				if (fl & arena.PropFlagAccessor) == 0 {
+			case compiler.OpNewArray:
+				count := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
+				pc += 2
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				arrOff, err := vm.allocArray(uint32(count))
+				if err != nil {
+					execErr = err
+					break
+				}
+				base := len(vm.stack) - count
+				po := len(vm.pinOffs)
+				vm.pinOffs = append(vm.pinOffs, arrOff)
+				for i := 0; i < count; i++ {
+					if err := vm.arraySet(vm.pinOffs[po], uint32(i), vm.stack[base+i]); err != nil {
+						execErr = err
+						break
+					}
+				}
+				arrOff = vm.pinOffs[po]
+				vm.pinOffs = vm.pinOffs[:po]
+				if execErr == nil {
+					fuelUsed = vm.fuelUsed
+					vm.stack = vm.stack[:base]
+					vm.stack = append(vm.stack, value.ObjectRef(arrOff))
+					continue
+				}
+			case compiler.OpNewClosure:
+				childIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				clVal, err := vm.makeClosure(frameIdx, childIdx)
+				if err != nil {
+					execErr = err
+				} else {
+					fuelUsed = vm.fuelUsed
+					vm.stack = append(vm.stack, clVal)
+					continue
+				}
+
+			// ---- Stack Operations ----
+			case compiler.OpPop:
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				continue
+			case compiler.OpDup:
+				vm.stack = append(vm.stack, vm.stack[len(vm.stack)-1])
+				continue
+			case compiler.OpDup2:
+				n := len(vm.stack)
+				vm.stack = append(vm.stack, vm.stack[n-2], vm.stack[n-1])
+				continue
+			case compiler.OpSwap:
+				n := len(vm.stack)
+				vm.stack[n-1], vm.stack[n-2] = vm.stack[n-2], vm.stack[n-1]
+				continue
+			case compiler.OpRot3:
+				n := len(vm.stack)
+				a, b, c := vm.stack[n-3], vm.stack[n-2], vm.stack[n-1]
+				vm.stack[n-3], vm.stack[n-2], vm.stack[n-1] = c, a, b
+				continue
+
+			// ---- Variables & Upvalues ----
+			case compiler.OpGetLocal:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				v := locals[slot]
+				if v.IsInternal() && f.proto.HasCapturedLocal && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
+					v = vm.arena.BoxGet(v.RefOffset())
+				}
+				if v.IsTDZ() {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+				} else {
 					vm.stack = append(vm.stack, v)
 					continue
 				}
-				f.pc = pc
-				execErr = vm.execGetGlobalAccessor(globalOff, v, fl)
-			} else if op == compiler.OpGetGlobalSoft {
-				vm.stack = append(vm.stack, value.Undefined())
-				continue
-			} else {
-				f.pc = pc
-				execErr = vm.throwNewError("ReferenceError", fmt.Sprintf("%s is not defined", vm.arena.ReadString(nameOff)))
-			}
-		case compiler.OpSetGlobal:
-			nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			f.pc = pc
-			nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-			val := vm.stack[len(vm.stack)-1]
-			globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
-			if _, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); !ok {
-				execErr = vm.throwNewError("ReferenceError", fmt.Sprintf("%s is not defined", vm.arena.ReadString(nameOff)))
-			} else if (fl&(arena.PropFlagAccessor|arena.PropFlagWritable)) == arena.PropFlagWritable && (vm.arena.CellFlagsOf(globalOff)&objFlagFrozen) == 0 {
-				execErr = vm.objectSet(globalOff, nameOff, val)
-				if execErr == nil {
+			case compiler.OpSetLocal:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				val := vm.stack[len(vm.stack)-1]
+				cur := locals[slot]
+				if cur.IsInternal() && f.proto.HasCapturedLocal && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
+					boxOff := cur.RefOffset()
+					if vm.arena.BoxGet(boxOff).IsTDZ() {
+						f.pc = pc
+						vm.fuelUsed = fuelUsed
+						vm.stepCount = stepCount
+						execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+						break
+					}
+					vm.arena.BoxSet(boxOff, val)
 					continue
 				}
-			} else {
-				execErr = vm.setPropertyAtom(value.ObjectRef(globalOff), nameOff, val)
-			}
-		case compiler.OpNop:
-			pc += 2
-			continue
-		case compiler.OpCheckGlobalExists:
-			nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-			globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
-			_, _, ok := vm.arena.ObjectGetEntry(globalOff, nameOff)
-			vm.stack = append(vm.stack, value.Bool(ok))
-			continue
-		case compiler.OpSetGlobalChecked:
-			nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			f.pc = pc
-			n := len(vm.stack)
-			val := vm.stack[n-1]
-			resolved := vm.stack[n-2].AsBool()
-			vm.stack[n-2] = val
-			vm.stack = vm.stack[:n-1]
-			nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-			if !resolved {
-				execErr = vm.throwNewError("ReferenceError", fmt.Sprintf("%s is not defined", vm.arena.ReadString(nameOff)))
-			} else {
-				globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
-				if _, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); !ok {
-					if (vm.arena.CellFlagsOf(globalOff) & objFlagFrozen) != 0 {
-						execErr = vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", vm.arena.ReadString(nameOff)))
+				if cur.IsTDZ() {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+					break
+				}
+				locals[slot] = val
+				continue
+			case compiler.OpSetLocalPop:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				if locals[slot].IsTDZ() {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+					break
+				}
+				if fuelUsed >= fuelLimit {
+					return vm.failOutOfFuel(fuelUsed, 1, stepCount, f, pc)
+				}
+				fuelUsed++
+				n := len(vm.stack)
+				locals[slot] = vm.stack[n-1]
+				vm.stack = vm.stack[:n-1]
+				continue
+			// ---- Perf Wave 2C: Fuel-exact uncaptured-local & numeric loop superinstructions ----
+			case compiler.OpIncLocalInt32:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 6 {
+						return vm.failOutOfFuel(fuelUsed, 6, stepCount, f, pc)
+					}
+					fuelUsed += 6
+					n := v.AsInt32()
+					if n < math.MaxInt32 {
+						locals[slot] = value.Int32(n + 1)
 					} else {
-						execErr = vm.objectSet(globalOff, nameOff, val)
-						if execErr == nil {
+						locals[slot] = value.Number(float64(int64(n) + 1))
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execIncLocalSlow(frameIdx, slot, v); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpIncLocalInt32Jump:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				rel := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
+				pc += 6
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 7 {
+						return vm.failOutOfFuel(fuelUsed, 7, stepCount, f, pc)
+					}
+					fuelUsed += 7
+					n := v.AsInt32()
+					if n < math.MaxInt32 {
+						locals[slot] = value.Int32(n + 1)
+					} else {
+						locals[slot] = value.Number(float64(int64(n) + 1))
+					}
+					pc += int(rel)
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execIncLocalSlow(frameIdx, slot, v); err != nil {
+					execErr = err
+					break
+				}
+				if vm.fuelUsed >= vm.fuelLimit {
+					return vm.failOutOfFuel(vm.fuelUsed, 1, vm.stepCount, &vm.frames[frameIdx], pc)
+				}
+				vm.fuelUsed++
+				vm.frames[frameIdx].pc = pc + int(rel)
+
+			case compiler.OpLtLocalInt32JumpFalse:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
+				rel := int32(uint32(code[pc+9])<<24 | uint32(code[pc+8])<<16 | uint32(code[pc+7])<<8 | uint32(code[pc+6]))
+				pc += 10
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 3 {
+						return vm.failOutOfFuel(fuelUsed, 3, stepCount, f, pc)
+					}
+					fuelUsed += 3
+					if !(v.AsInt32() < imm) {
+						pc += int(rel)
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execLtLocalInt32Slow(v, imm, rel); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpLtLocalLocalJumpFalse:
+				slotA := uint16(code[pc+1])<<8 | uint16(code[pc])
+				slotB := uint16(code[pc+3])<<8 | uint16(code[pc+2])
+				rel := int32(uint32(code[pc+7])<<24 | uint32(code[pc+6])<<16 | uint32(code[pc+5])<<8 | uint32(code[pc+4]))
+				pc += 8
+				a := locals[slotA]
+				b := locals[slotB]
+				if a.IsInt32() && b.IsInt32() {
+					if fuelLimit-fuelUsed < 3 {
+						return vm.failOutOfFuel(fuelUsed, 3, stepCount, f, pc)
+					}
+					fuelUsed += 3
+					if !(a.AsInt32() < b.AsInt32()) {
+						pc += int(rel)
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execLtLocalLocalSlow(a, b, rel); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpAddLocalInt32:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
+				pc += 6
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 2 {
+						return vm.failOutOfFuel(fuelUsed, 2, stepCount, f, pc)
+					}
+					fuelUsed += 2
+					s := int64(v.AsInt32()) + int64(imm)
+					if s >= math.MinInt32 && s <= math.MaxInt32 {
+						vm.stack = append(vm.stack, value.Int32(int32(s)))
+					} else {
+						vm.stack = append(vm.stack, value.Number(float64(s)))
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpSubLocalInt32:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
+				pc += 6
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 2 {
+						return vm.failOutOfFuel(fuelUsed, 2, stepCount, f, pc)
+					}
+					fuelUsed += 2
+					d := int64(v.AsInt32()) - int64(imm)
+					if d >= math.MinInt32 && d <= math.MaxInt32 {
+						vm.stack = append(vm.stack, value.Int32(int32(d)))
+					} else {
+						vm.stack = append(vm.stack, value.Number(float64(d)))
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpMulLocalInt32:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
+				pc += 6
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 2 {
+						return vm.failOutOfFuel(fuelUsed, 2, stepCount, f, pc)
+					}
+					ai := v.AsInt32()
+					p := int64(ai) * int64(imm)
+					if p == 0 {
+						if (ai | imm) < 0 {
+							fuelUsed += 2
+							vm.stack = append(vm.stack, value.Number(math.Copysign(0, -1)))
 							continue
 						}
 					}
+					if p >= math.MinInt32 && p <= math.MaxInt32 {
+						// Guarded runtime arithmetic fusion: OpMulLocalInt32 + OpAdd with exact fuel & safepoint checks.
+						if pc < len(code) && compiler.Opcode(code[pc]) == compiler.OpAdd && (stepCount+1)&0x3F != 0 && fuelLimit-fuelUsed >= 3 {
+							if n := len(vm.stack); n > 0 {
+								if top := vm.stack[n-1]; top.IsInt32() {
+									s := int64(top.AsInt32()) + p
+									if s >= math.MinInt32 && s <= math.MaxInt32 {
+										fuelUsed += 3
+										stepCount++
+										pc++
+										vm.stack[n-1] = value.Int32(int32(s))
+										continue
+									}
+								}
+							}
+						}
+						fuelUsed += 2
+						vm.stack = append(vm.stack, value.Int32(int32(p)))
+					} else {
+						fuelUsed += 2
+						vm.stack = append(vm.stack, value.Number(float64(p)))
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpBitAndLocalInt32:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
+				pc += 6
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 2 {
+						return vm.failOutOfFuel(fuelUsed, 2, stepCount, f, pc)
+					}
+					fuelUsed += 2
+					vm.stack = append(vm.stack, value.Int32(v.AsInt32()&imm))
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpUShrLocalInt32:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
+				pc += 6
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 2 {
+						return vm.failOutOfFuel(fuelUsed, 2, stepCount, f, pc)
+					}
+					fuelUsed += 2
+					u := uint32(v.AsInt32()) >> (uint32(imm) & 0x1F)
+					if u <= math.MaxInt32 {
+						vm.stack = append(vm.stack, value.Int32(int32(u)))
+					} else {
+						vm.stack = append(vm.stack, value.Number(float64(u)))
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpShrLocalInt32:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				imm := int32(uint32(code[pc+5])<<24 | uint32(code[pc+4])<<16 | uint32(code[pc+3])<<8 | uint32(code[pc+2]))
+				pc += 6
+				v := locals[slot]
+				if v.IsInt32() {
+					if fuelLimit-fuelUsed < 2 {
+						return vm.failOutOfFuel(fuelUsed, 2, stepCount, f, pc)
+					}
+					r := v.AsInt32() >> (uint32(imm) & 0x1F)
+					// Guarded runtime arithmetic fusion: OpShrLocalInt32 + OpSub with exact fuel & safepoint checks.
+					if pc < len(code) && compiler.Opcode(code[pc]) == compiler.OpSub && (stepCount+1)&0x3F != 0 && fuelLimit-fuelUsed >= 3 {
+						if n := len(vm.stack); n > 0 {
+							if top := vm.stack[n-1]; top.IsInt32() {
+								d := int64(top.AsInt32()) - int64(r)
+								if d >= math.MinInt32 && d <= math.MaxInt32 {
+									fuelUsed += 3
+									stepCount++
+									pc++
+									vm.stack[n-1] = value.Int32(int32(d))
+									continue
+								}
+							}
+						}
+					}
+					fuelUsed += 2
+					vm.stack = append(vm.stack, value.Int32(r))
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				if err := vm.execLocalInt32Slow(op, v, imm); err != nil {
+					execErr = err
+				}
+
+			case compiler.OpInitLocal:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				val := vm.stack[len(vm.stack)-1]
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				if cur := locals[slot]; cur.IsInternal() && f.proto.HasCapturedLocal && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
+					vm.arena.BoxSet(cur.RefOffset(), val)
+				} else {
+					locals[slot] = val
+				}
+				continue
+			case compiler.OpCheckTDZ:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				v := locals[slot]
+				if v.IsInternal() && f.proto.HasCapturedLocal && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
+					v = vm.arena.BoxGet(v.RefOffset())
+				}
+				if v.IsTDZ() {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+				} else {
+					continue
+				}
+			case compiler.OpReboxLocal:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				if cur := locals[slot]; cur.IsInternal() && f.proto.HasCapturedLocal && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					curVal := vm.arena.BoxGet(cur.RefOffset())
+					newBox, err := vm.allocBoxCell(curVal)
+					if err != nil {
+						execErr = err
+						break
+					}
+					fuelUsed = vm.fuelUsed
+					locals[slot] = value.InternalRef(newBox)
+				}
+				continue
+			case compiler.OpResetLocal:
+				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				if f.proto.HasCapturedLocal && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					newBox, err := vm.allocBoxCell(value.TDZ())
+					if err != nil {
+						execErr = err
+						break
+					}
+					fuelUsed = vm.fuelUsed
+					locals[slot] = value.InternalRef(newBox)
+				} else {
+					locals[slot] = value.TDZ()
+				}
+				continue
+			case compiler.OpGetUpvalue:
+				idx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				boxRef := vm.arena.ValueArrayGet(f.uvOff, uint32(idx))
+				v := vm.arena.BoxGet(boxRef.RefOffset())
+				if v.IsTDZ() {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+				} else {
+					vm.stack = append(vm.stack, v)
+					continue
+				}
+			case compiler.OpSetUpvalue:
+				idx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				val := vm.stack[len(vm.stack)-1]
+				boxRef := vm.arena.ValueArrayGet(f.uvOff, uint32(idx))
+				if vm.arena.BoxGet(boxRef.RefOffset()).IsTDZ() {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					execErr = vm.throwNewError("ReferenceError", "Cannot access variable before initialization")
+				} else {
+					vm.arena.BoxSet(boxRef.RefOffset(), val)
+					continue
+				}
+			case compiler.OpInitUpvalue:
+				idx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				val := vm.stack[len(vm.stack)-1]
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				boxRef := vm.arena.ValueArrayGet(f.uvOff, uint32(idx))
+				vm.arena.BoxSet(boxRef.RefOffset(), val)
+				continue
+			case compiler.OpGetGlobal, compiler.OpGetGlobalSoft:
+				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				nameVal := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx))
+				nameOff := nameVal.RefOffset()
+				if nameOff == vm.atoms.this {
+					tv := f.thisVal
+					if (f.proto.IsDerivedCtor || f.proto.IsArrow) && f.newObj.IsInternal() {
+						tv = vm.arena.BoxGet(f.newObj.RefOffset())
+					}
+					if tv.IsTDZ() {
+						f.pc = pc
+						vm.fuelUsed = fuelUsed
+						vm.stepCount = stepCount
+						execErr = vm.throwNewError("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+					} else {
+						vm.stack = append(vm.stack, tv)
+						continue
+					}
+					break
+				}
+				globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
+				if v, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); ok {
+					if (fl & arena.PropFlagAccessor) == 0 {
+						vm.stack = append(vm.stack, v)
+						continue
+					}
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					execErr = vm.execGetGlobalAccessor(globalOff, v, fl)
+				} else if op == compiler.OpGetGlobalSoft {
+					vm.stack = append(vm.stack, value.Undefined())
+					continue
+				} else {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					execErr = vm.throwNotDefinedErr(nameOff)
+				}
+			case compiler.OpSetGlobal:
+				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+				val := vm.stack[len(vm.stack)-1]
+				globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
+				if _, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); !ok {
+					execErr = vm.throwNotDefinedErr(nameOff)
 				} else if (fl&(arena.PropFlagAccessor|arena.PropFlagWritable)) == arena.PropFlagWritable && (vm.arena.CellFlagsOf(globalOff)&objFlagFrozen) == 0 {
 					execErr = vm.objectSet(globalOff, nameOff, val)
 					if execErr == nil {
+						fuelUsed = vm.fuelUsed
 						continue
 					}
 				} else {
 					execErr = vm.setPropertyAtom(value.ObjectRef(globalOff), nameOff, val)
 				}
-			}
-
-		// ---- Properties & Elements ----
-		case compiler.OpGetProp, compiler.OpGetPropOpt:
-			nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			n := len(vm.stack)
-			obj := vm.stack[n-1]
-			if op == compiler.OpGetPropOpt && (obj.IsNull() || obj.IsUndefined()) {
-				vm.stack[n-1] = value.Undefined()
+			case compiler.OpNop:
+				pc += 2
 				continue
-			}
-			nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-			if obj.IsObject() {
-				off := obj.RefOffset()
-				ck := vm.arena.CellKindOf(off)
-				if ck == arena.KindArray && nameOff == vm.atoms.length && vm.arena.ArrayPropTable(off) == arena.NullOffset {
-					if arrLen := vm.arena.ArrayLen(off); arrLen <= math.MaxInt32 {
-						vm.stack[n-1] = value.Int32(int32(arrLen))
-						continue
-					}
-				} else if ck == arena.KindObject {
-					if v, fl, ok := vm.arena.ObjectGetEntry(off, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
-						vm.stack[n-1] = v
-						continue
-					}
-				}
-			}
-			vm.stack = vm.stack[:n-1]
-			f.pc = pc
-			res, err := vm.getPropertyAtom(obj, nameOff)
-			if err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpSetProp:
-			nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			pc += 2
-			f.pc = pc
-			val := vm.stack[len(vm.stack)-1]
-			obj := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-2]
-			nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-			var err error
-			if val.IsRef() {
-				pv := len(vm.pinVals)
-				vm.pinVals = append(vm.pinVals, val)
-				err = vm.setPropertyAtom(obj, nameOff, val)
-				val = vm.pinVals[pv]
-				vm.pinVals = vm.pinVals[:pv]
-			} else {
-				err = vm.setPropertyAtom(obj, nameOff, val)
-			}
-			if err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, val)
-			}
-		case compiler.OpGetElem, compiler.OpGetElemOpt:
-			n := len(vm.stack)
-			key := vm.stack[n-1]
-			obj := vm.stack[n-2]
-			if op == compiler.OpGetElemOpt && (obj.IsNull() || obj.IsUndefined()) {
-				vm.stack[n-2] = value.Undefined()
-				vm.stack = vm.stack[:n-1]
+			case compiler.OpCheckGlobalExists:
+				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+				globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
+				_, _, ok := vm.arena.ObjectGetEntry(globalOff, nameOff)
+				vm.stack = append(vm.stack, value.Bool(ok))
 				continue
-			}
-			if key.IsInt32() {
-				idx := key.AsInt32()
-				if idx >= 0 && obj.IsObject() {
-					off := obj.RefOffset()
-					if vm.arena.CellKindOf(off) == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset {
-						if v, has := vm.arena.ArrayHasDenseElem(off, uint32(idx)); has {
-							vm.stack[n-2] = v
-							vm.stack = vm.stack[:n-1]
-							continue
-						}
-					}
-				}
-			}
-			vm.stack = vm.stack[:n-2]
-			f.pc = pc
-			res, err := vm.getElem(obj, key)
-			if err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpGetElemMethod:
-			vm.fuelUsed += 3
-			if vm.fuelUsed > vm.fuelLimit {
+			case compiler.OpSetGlobalChecked:
+				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
 				f.pc = pc
-				return value.Undefined(), libcm.ErrOutOfFuel
-			}
-			n := len(vm.stack)
-			key := vm.stack[n-1]
-			obj := vm.stack[n-2]
-			if key.IsInt32() {
-				idx := key.AsInt32()
-				if idx >= 0 && obj.IsObject() {
-					off := obj.RefOffset()
-					if vm.arena.CellKindOf(off) == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset {
-						if v, has := vm.arena.ArrayHasDenseElem(off, uint32(idx)); has {
-							vm.stack[n-2] = v
-							vm.stack[n-1] = obj
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				n := len(vm.stack)
+				val := vm.stack[n-1]
+				resolved := vm.stack[n-2].AsBool()
+				vm.stack[n-2] = val
+				vm.stack = vm.stack[:n-1]
+				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+				if !resolved {
+					execErr = vm.throwNotDefinedErr(nameOff)
+				} else {
+					globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
+					if _, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); !ok {
+						if (vm.arena.CellFlagsOf(globalOff) & objFlagFrozen) != 0 {
+							execErr = vm.throwNonExtensiblePropErr(nameOff)
+						} else {
+							execErr = vm.objectSet(globalOff, nameOff, val)
+							if execErr == nil {
+								fuelUsed = vm.fuelUsed
+								continue
+							}
+						}
+					} else if (fl&(arena.PropFlagAccessor|arena.PropFlagWritable)) == arena.PropFlagWritable && (vm.arena.CellFlagsOf(globalOff)&objFlagFrozen) == 0 {
+						execErr = vm.objectSet(globalOff, nameOff, val)
+						if execErr == nil {
+							fuelUsed = vm.fuelUsed
 							continue
 						}
+					} else {
+						execErr = vm.setPropertyAtom(value.ObjectRef(globalOff), nameOff, val)
 					}
 				}
-			}
-			vm.stack = vm.stack[:n-2]
-			f.pc = pc
-			var res value.Value
-			var err error
-			if obj.IsObject() {
-				pv := len(vm.pinVals)
-				vm.pinVals = append(vm.pinVals, obj)
-				res, err = vm.getElem(obj, key)
-				obj = vm.pinVals[pv]
-				vm.pinVals = vm.pinVals[:pv]
-			} else {
-				res, err = vm.getElem(obj, key)
-			}
-			if err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res, obj)
-			}
-		case compiler.OpSetElem:
-			f.pc = pc
-			val := vm.stack[len(vm.stack)-1]
-			key := vm.stack[len(vm.stack)-2]
-			obj := vm.stack[len(vm.stack)-3]
-			vm.stack = vm.stack[:len(vm.stack)-3]
-			var err error
-			if val.IsRef() {
-				pv := len(vm.pinVals)
-				vm.pinVals = append(vm.pinVals, val)
-				err = vm.setElem(obj, key, val)
-				val = vm.pinVals[pv]
-				vm.pinVals = vm.pinVals[:pv]
-			} else {
-				err = vm.setElem(obj, key, val)
-			}
-			if err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, val)
-			}
-		case compiler.OpArrayPush:
-			f.pc = pc
-			val := vm.stack[len(vm.stack)-1]
-			arr := vm.stack[len(vm.stack)-2]
-			vm.stack = vm.stack[:len(vm.stack)-1] // leave arr on stack
-			if arr.IsObject() && vm.arena.CellKindOf(arr.RefOffset()) == arena.KindArray {
-				_, execErr = vm.arrayPush(arr.RefOffset(), val)
-				if execErr == nil {
+
+			// ---- Properties & Elements ----
+			case compiler.OpGetProp, compiler.OpGetPropOpt:
+				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				n := len(vm.stack)
+				obj := vm.stack[n-1]
+				if op == compiler.OpGetPropOpt && (obj.IsNull() || obj.IsUndefined()) {
+					vm.stack[n-1] = value.Undefined()
 					continue
 				}
-			} else {
-				continue
-			}
-
-		// ---- Arithmetic, Bitwise, Comparison, Logical ----
-		case compiler.OpAdd:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				s := int64(a.AsInt32()) + int64(b.AsInt32())
-				if s >= math.MinInt32 && s <= math.MaxInt32 {
-					vm.stack[n-2] = value.Int32(int32(s))
-				} else {
-					vm.stack[n-2] = value.Number(float64(s))
-				}
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.NumberOrInt32(a.AsFloat64() + b.AsFloat64())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			res, err := vm.opAddSlow(a, b)
-			if err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpSub:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				d := int64(a.AsInt32()) - int64(b.AsInt32())
-				if d >= math.MinInt32 && d <= math.MaxInt32 {
-					vm.stack[n-2] = value.Int32(int32(d))
-				} else {
-					vm.stack[n-2] = value.Number(float64(d))
-				}
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.NumberOrInt32(a.AsFloat64() - b.AsFloat64())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execArithSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpMul:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				ai, bi := a.AsInt32(), b.AsInt32()
-				p := int64(ai) * int64(bi)
-				if p == 0 {
-					if (ai | bi) < 0 {
-						vm.stack[n-2] = value.Number(math.Copysign(0, -1))
-					} else {
-						vm.stack[n-2] = value.Int32(0)
+				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+				if obj.IsObject() {
+					off := obj.RefOffset()
+					ck := vm.arena.CellKindOf(off)
+					if ck == arena.KindArray && nameOff == vm.atoms.length && vm.arena.ArrayPropTable(off) == arena.NullOffset {
+						if arrLen := vm.arena.ArrayLen(off); arrLen <= math.MaxInt32 {
+							vm.stack[n-1] = value.Int32(int32(arrLen))
+							continue
+						}
+					} else if ck == arena.KindObject {
+						if v, fl, ok := vm.arena.ObjectGetEntry(off, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
+							vm.stack[n-1] = v
+							continue
+						}
 					}
-				} else if p >= math.MinInt32 && p <= math.MaxInt32 {
-					vm.stack[n-2] = value.Int32(int32(p))
-				} else {
-					vm.stack[n-2] = value.Number(float64(p))
 				}
 				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.NumberOrInt32(a.AsFloat64() * b.AsFloat64())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execArithSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpDiv:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.NumberOrInt32(a.AsFloat64() / b.AsFloat64())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execArithSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpMod:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				ai, bi := a.AsInt32(), b.AsInt32()
-				if bi != 0 && !(ai == math.MinInt32 && bi == -1) {
-					r := ai % bi
-					if r == 0 && ai < 0 {
-						vm.stack[n-2] = value.Number(math.Copysign(0, -1))
-					} else {
-						vm.stack[n-2] = value.Int32(r)
-					}
-				} else {
-					vm.stack[n-2] = value.NumberOrInt32(math.Mod(float64(ai), float64(bi)))
-				}
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.NumberOrInt32(math.Mod(a.AsFloat64(), b.AsFloat64()))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execArithSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpNeg:
-			av := vm.stack[len(vm.stack)-1]
-			if av.IsInt32() {
-				n := av.AsInt32()
-				if n == 0 {
-					vm.stack[len(vm.stack)-1] = value.Number(math.Copysign(0, -1))
-				} else if n != math.MinInt32 {
-					vm.stack[len(vm.stack)-1] = value.Int32(-n)
-				} else {
-					vm.stack[len(vm.stack)-1] = value.Number(-float64(n))
-				}
-				continue
-			}
-			f.pc = pc
-			av, execErr = vm.toNumeric(av)
-			if execErr != nil {
-				break
-			}
-			if av.IsBigInt() {
-				res, err := vm.opBigIntNeg(av)
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				res, err := vm.getPropertyAtom(obj, nameOff)
 				if err != nil {
 					execErr = err
 				} else {
-					vm.stack[len(vm.stack)-1] = res
+					vm.stack = append(vm.stack, res)
 				}
-			} else {
-				vm.stack[len(vm.stack)-1] = value.NumberOrInt32(-av.AsFloat64())
-			}
-		case compiler.OpToNumeric:
-			av := vm.stack[len(vm.stack)-1]
-			if av.IsNumber() {
-				continue
-			}
-			f.pc = pc
-			av, execErr = vm.toNumeric(av)
-			if execErr == nil {
-				vm.stack[len(vm.stack)-1] = av
-			}
-		case compiler.OpUnitInc, compiler.OpUnitDec:
-			av := vm.stack[len(vm.stack)-1]
-			if av.IsInt32() {
-				n := av.AsInt32()
-				if op == compiler.OpUnitInc {
-					if n < math.MaxInt32 {
-						vm.stack[len(vm.stack)-1] = value.Int32(n + 1)
-					} else {
-						vm.stack[len(vm.stack)-1] = value.Number(float64(int64(n) + 1))
-					}
+			case compiler.OpSetProp:
+				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				pc += 2
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				val := vm.stack[len(vm.stack)-1]
+				obj := vm.stack[len(vm.stack)-2]
+				vm.stack = vm.stack[:len(vm.stack)-2]
+				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+				var err error
+				if val.IsRef() {
+					pv := len(vm.pinVals)
+					vm.pinVals = append(vm.pinVals, val)
+					err = vm.setPropertyAtom(obj, nameOff, val)
+					val = vm.pinVals[pv]
+					vm.pinVals = vm.pinVals[:pv]
 				} else {
-					if n > math.MinInt32 {
-						vm.stack[len(vm.stack)-1] = value.Int32(n - 1)
-					} else {
-						vm.stack[len(vm.stack)-1] = value.Number(float64(int64(n) - 1))
-					}
+					err = vm.setPropertyAtom(obj, nameOff, val)
 				}
-				continue
-			}
-			f.pc = pc
-			delta := int64(1)
-			if op == compiler.OpUnitDec {
-				delta = -1
-			}
-			if av.IsBigInt() {
-				res, err := vm.opBigIntUnit(av, delta)
 				if err != nil {
 					execErr = err
 				} else {
-					vm.stack[len(vm.stack)-1] = res
+					vm.stack = append(vm.stack, val)
 				}
-			} else {
-				vm.stack[len(vm.stack)-1] = value.NumberOrInt32(av.AsFloat64() + float64(delta))
-			}
-		case compiler.OpNot:
-			a := vm.stack[len(vm.stack)-1]
-			vm.stack[len(vm.stack)-1] = value.Bool(!vm.isTruthy(a))
-			continue
-		case compiler.OpBitAnd:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Int32(a.AsInt32() & b.AsInt32())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Int32(vm.toInt32(a) & vm.toInt32(b))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpBitOr:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Int32(a.AsInt32() | b.AsInt32())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Int32(vm.toInt32(a) | vm.toInt32(b))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpBitXor:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Int32(a.AsInt32() ^ b.AsInt32())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Int32(vm.toInt32(a) ^ vm.toInt32(b))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpShl:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Int32(a.AsInt32() << (uint32(b.AsInt32()) & 0x1F))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Int32(vm.toInt32(a) << (vm.toUint32(b) & 0x1F))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpShr:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Int32(a.AsInt32() >> (uint32(b.AsInt32()) & 0x1F))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Int32(vm.toInt32(a) >> (vm.toUint32(b) & 0x1F))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpUShr:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				u := uint32(a.AsInt32()) >> (uint32(b.AsInt32()) & 0x1F)
-				if u <= math.MaxInt32 {
-					vm.stack[n-2] = value.Int32(int32(u))
-				} else {
-					vm.stack[n-2] = value.Number(float64(u))
+			case compiler.OpGetElem, compiler.OpGetElemOpt:
+				n := len(vm.stack)
+				key := vm.stack[n-1]
+				obj := vm.stack[n-2]
+				if op == compiler.OpGetElemOpt && (obj.IsNull() || obj.IsUndefined()) {
+					vm.stack[n-2] = value.Undefined()
+					vm.stack = vm.stack[:n-1]
+					continue
 				}
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.NumberOrInt32(float64(vm.toUint32(a) >> (vm.toUint32(b) & 0x1F)))
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, res)
-			}
-		case compiler.OpStrictEq:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			vm.stack[n-2] = value.Bool(vm.strictEqual(a, b))
-			vm.stack = vm.stack[:n-1]
-			continue
-		case compiler.OpStrictNeq:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			vm.stack[n-2] = value.Bool(!vm.strictEqual(a, b))
-			vm.stack = vm.stack[:n-1]
-			continue
-		case compiler.OpEq:
-			f.pc = pc
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			vm.stack = vm.stack[:n-2]
-			if eq, err := vm.abstractEqual(a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.Bool(eq))
-			}
-		case compiler.OpNeq:
-			f.pc = pc
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			vm.stack = vm.stack[:n-2]
-			if eq, err := vm.abstractEqual(a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.Bool(!eq))
-			}
-		case compiler.OpLt:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Bool(a.AsInt32() < b.AsInt32())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Bool(a.AsFloat64() < b.AsFloat64())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.compareLtSlow(a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.Bool(res))
-			}
-		case compiler.OpLte:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Bool(a.AsInt32() <= b.AsInt32())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Bool(a.AsFloat64() <= b.AsFloat64())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.compareLteSlow(a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.Bool(res))
-			}
-		case compiler.OpGt:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Bool(a.AsInt32() > b.AsInt32())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Bool(a.AsFloat64() > b.AsFloat64())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.compareGtSlow(a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.Bool(res))
-			}
-		case compiler.OpGte:
-			n := len(vm.stack)
-			a, b := vm.stack[n-2], vm.stack[n-1]
-			if a.IsInt32() && b.IsInt32() {
-				vm.stack[n-2] = value.Bool(a.AsInt32() >= b.AsInt32())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			if a.IsNumber() && b.IsNumber() {
-				vm.stack[n-2] = value.Bool(a.AsFloat64() >= b.AsFloat64())
-				vm.stack = vm.stack[:n-1]
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:n-2]
-			if res, err := vm.compareGteSlow(a, b); err != nil {
-				execErr = err
-			} else {
-				vm.stack = append(vm.stack, value.Bool(res))
-			}
-
-		// ---- Control Flow ----
-		case compiler.OpJump:
-			rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
-			pc += 4 + int(rel)
-			continue
-		case compiler.OpJumpIfFalse:
-			rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
-			pc += 4
-			cond := vm.stack[len(vm.stack)-1]
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			if !vm.isTruthy(cond) {
-				pc += int(rel)
-			}
-			continue
-		case compiler.OpJumpIfTrue:
-			rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
-			pc += 4
-			cond := vm.stack[len(vm.stack)-1]
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			if vm.isTruthy(cond) {
-				pc += int(rel)
-			}
-			continue
-		case compiler.OpJumpIfNullish:
-			rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
-			pc += 4
-			v := vm.stack[len(vm.stack)-1]
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			if v.IsNull() || v.IsUndefined() {
-				pc += int(rel)
-			}
-			continue
-		case compiler.OpJumpIfNotNullish:
-			rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
-			pc += 4
-			v := vm.stack[len(vm.stack)-1]
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			if !v.IsNull() && !v.IsUndefined() {
-				pc += int(rel)
-			}
-			continue
-		case compiler.OpThrow:
-			f.pc = pc
-			thrown := vm.stack[len(vm.stack)-1]
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			execErr = jsThrowSignal{val: thrown}
-		case compiler.OpReturn:
-			retVal := vm.stack[len(vm.stack)-1]
-			if !f.isNew && f.suspendID < 0 &&
-				(len(vm.tryStack) == 0 || vm.tryStack[len(vm.tryStack)-1].frameIdx != frameIdx) &&
-				(len(vm.pending) == 0 || vm.pending[len(vm.pending)-1].frameIdx != frameIdx) {
-				if f.baseLP >= 0 {
-					vm.localsBuf = vm.localsBuf[:f.baseLP]
-				}
-				baseSP := f.baseSP
-				vm.frames = vm.frames[:frameIdx]
-				vm.stack = vm.stack[:baseSP]
-				if frameIdx == stopDepth {
-					return retVal, nil
-				}
-				vm.stack = append(vm.stack, retVal)
-				frameDirty = true
-				continue
-			}
-			f.pc = pc
-			vm.stack = vm.stack[:len(vm.stack)-1]
-			done, val, err := vm.handleReturn(stopDepth, retVal)
-			if err != nil {
-				execErr = err
-			} else if done {
-				return val, nil
-			}
-		case compiler.OpReturnUndef:
-			if !f.isNew && f.suspendID < 0 &&
-				(len(vm.tryStack) == 0 || vm.tryStack[len(vm.tryStack)-1].frameIdx != frameIdx) &&
-				(len(vm.pending) == 0 || vm.pending[len(vm.pending)-1].frameIdx != frameIdx) {
-				if f.baseLP >= 0 {
-					vm.localsBuf = vm.localsBuf[:f.baseLP]
-				}
-				baseSP := f.baseSP
-				vm.frames = vm.frames[:frameIdx]
-				vm.stack = vm.stack[:baseSP]
-				if frameIdx == stopDepth {
-					return value.Undefined(), nil
-				}
-				vm.stack = append(vm.stack, value.Undefined())
-				frameDirty = true
-				continue
-			}
-			f.pc = pc
-			done, val, err := vm.handleReturn(stopDepth, value.Undefined())
-			if err != nil {
-				execErr = err
-			} else if done {
-				return val, nil
-			}
-
-		// ---- Calls ----
-		case compiler.OpCall:
-			argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
-			pc += 2
-			f.pc = pc
-			base := len(vm.stack) - argc - 1
-			callee := vm.stack[base]
-			var args []value.Value
-			natBase := -1
-			if argc > 0 {
-				if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
-					natBase = vm.nativeArgTop
-					copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+1:])
-					vm.nativeArgTop = natBase + argc
-					args = vm.nativeArgBuf[natBase : natBase+argc]
-				} else {
-					args = make([]value.Value, argc)
-					copy(args, vm.stack[base+1:])
-				}
-			}
-			vm.stack = vm.stack[:base]
-			if callee.IsObject() {
-				cOff := callee.RefOffset()
-				ck := vm.arena.CellKindOf(cOff)
-				if ck == arena.KindClosure {
-					execErr = vm.invokeJSClosure(cOff, value.Undefined(), args)
-					if natBase >= 0 {
-						vm.nativeArgTop = natBase
+				if key.IsInt32() {
+					idx := key.AsInt32()
+					if idx >= 0 && obj.IsObject() {
+						off := obj.RefOffset()
+						if vm.arena.CellKindOf(off) == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset {
+							if v, has := vm.arena.ArrayHasDenseElem(off, uint32(idx)); has {
+								vm.stack[n-2] = v
+								vm.stack = vm.stack[:n-1]
+								continue
+							}
+						}
 					}
-					break
 				}
-				if ck == arena.KindObject && (vm.arena.CellFlagsOf(cOff)&objFlagNativeFn) != 0 && (natBase >= 0 || argc == 0) {
-					execErr = vm.invokeNativePinned(cOff, callee, value.Undefined(), args)
-					if natBase >= 0 {
-						vm.nativeArgTop = natBase
+				vm.stack = vm.stack[:n-2]
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				res, err := vm.getElem(obj, key)
+				if err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpGetElemMethod:
+				if fuelLimit-fuelUsed < 3 {
+					return vm.failOutOfFuel(fuelUsed, 3, stepCount, f, pc)
+				}
+				fuelUsed += 3
+				n := len(vm.stack)
+				key := vm.stack[n-1]
+				obj := vm.stack[n-2]
+				if key.IsInt32() {
+					idx := key.AsInt32()
+					if idx >= 0 && obj.IsObject() {
+						off := obj.RefOffset()
+						if vm.arena.CellKindOf(off) == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset {
+							if v, has := vm.arena.ArrayHasDenseElem(off, uint32(idx)); has {
+								vm.stack[n-2] = v
+								vm.stack[n-1] = obj
+								continue
+							}
+						}
 					}
-					if execErr == nil && len(vm.frames) == frameIdx+1 {
-						f = &vm.frames[frameIdx]
-						locals = f.locals
+				}
+				vm.stack = vm.stack[:n-2]
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				var res value.Value
+				var err error
+				if obj.IsObject() {
+					pv := len(vm.pinVals)
+					vm.pinVals = append(vm.pinVals, obj)
+					res, err = vm.getElem(obj, key)
+					obj = vm.pinVals[pv]
+					vm.pinVals = vm.pinVals[:pv]
+				} else {
+					res, err = vm.getElem(obj, key)
+				}
+				if err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res, obj)
+				}
+			case compiler.OpSetElem:
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				val := vm.stack[len(vm.stack)-1]
+				key := vm.stack[len(vm.stack)-2]
+				obj := vm.stack[len(vm.stack)-3]
+				vm.stack = vm.stack[:len(vm.stack)-3]
+				var err error
+				if val.IsRef() {
+					pv := len(vm.pinVals)
+					vm.pinVals = append(vm.pinVals, val)
+					err = vm.setElem(obj, key, val)
+					val = vm.pinVals[pv]
+					vm.pinVals = vm.pinVals[:pv]
+				} else {
+					err = vm.setElem(obj, key, val)
+				}
+				if err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, val)
+				}
+			case compiler.OpArrayPush:
+				val := vm.stack[len(vm.stack)-1]
+				arr := vm.stack[len(vm.stack)-2]
+				vm.stack = vm.stack[:len(vm.stack)-1] // leave arr on stack
+				if arr.IsObject() && vm.arena.CellKindOf(arr.RefOffset()) == arena.KindArray {
+					f.pc = pc
+					vm.fuelUsed = fuelUsed
+					vm.stepCount = stepCount
+					_, execErr = vm.arrayPush(arr.RefOffset(), val)
+					if execErr == nil {
+						fuelUsed = vm.fuelUsed
 						continue
 					}
-					break
-				}
-			}
-			execErr = vm.invokeCallable(callee, value.Undefined(), args, false)
-			if natBase >= 0 {
-				vm.nativeArgTop = natBase
-			}
-		case compiler.OpCallWithThis:
-			argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
-			pc += 2
-			f.pc = pc
-			base := len(vm.stack) - argc - 2
-			callee := vm.stack[base]
-			thisVal := vm.stack[base+1]
-			var args []value.Value
-			natBase := -1
-			if argc > 0 {
-				if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
-					natBase = vm.nativeArgTop
-					copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+2:])
-					vm.nativeArgTop = natBase + argc
-					args = vm.nativeArgBuf[natBase : natBase+argc]
 				} else {
-					args = make([]value.Value, argc)
-					copy(args, vm.stack[base+2:])
+					continue
 				}
-			}
-			vm.stack = vm.stack[:base]
-			if callee.IsObject() {
-				cOff := callee.RefOffset()
-				ck := vm.arena.CellKindOf(cOff)
-				if ck == arena.KindClosure {
-					execErr = vm.invokeJSClosure(cOff, thisVal, args)
-					if natBase >= 0 {
-						vm.nativeArgTop = natBase
+
+			// ---- Arithmetic, Bitwise, Comparison, Logical ----
+			case compiler.OpAdd:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					s := int64(a.AsInt32()) + int64(b.AsInt32())
+					if s >= math.MinInt32 && s <= math.MaxInt32 {
+						vm.stack[n-2] = value.Int32(int32(s))
+					} else {
+						vm.stack[n-2] = value.Number(float64(s))
 					}
-					break
+					vm.stack = vm.stack[:n-1]
+					continue
 				}
-				if ck == arena.KindObject && (vm.arena.CellFlagsOf(cOff)&objFlagNativeFn) != 0 && (natBase >= 0 || argc == 0) {
-					execErr = vm.invokeNativePinned(cOff, callee, thisVal, args)
-					if natBase >= 0 {
-						vm.nativeArgTop = natBase
-					}
-					if execErr == nil && len(vm.frames) == frameIdx+1 {
-						f = &vm.frames[frameIdx]
-						locals = f.locals
-						continue
-					}
-					break
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.NumberOrInt32(a.AsFloat64() + b.AsFloat64())
+					vm.stack = vm.stack[:n-1]
+					continue
 				}
-			}
-			execErr = vm.invokeCallable(callee, thisVal, args, false)
-			if natBase >= 0 {
-				vm.nativeArgTop = natBase
-			}
-		case compiler.OpCallMethod:
-			nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
-			argc := int(uint16(code[pc+3])<<8 | uint16(code[pc+2]))
-			pc += 4
-			f.pc = pc
-			base := len(vm.stack) - argc - 1
-			recv := vm.stack[base]
-			var args []value.Value
-			natBase := -1
-			if argc > 0 {
-				if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
-					natBase = vm.nativeArgTop
-					copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+1:])
-					vm.nativeArgTop = natBase + argc
-					args = vm.nativeArgBuf[natBase : natBase+argc]
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				res, err := vm.opAddSlow(a, b)
+				if err != nil {
+					execErr = err
 				} else {
-					args = make([]value.Value, argc)
-					copy(args, vm.stack[base+1:])
+					vm.stack = append(vm.stack, res)
 				}
-			}
-			vm.stack = vm.stack[:base]
-			nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-			var callee value.Value
-			var resolved bool
-			if recv.IsObject() {
-				off := recv.RefOffset()
-				ck := vm.arena.CellKindOf(off)
-				if ck == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset && nameOff != vm.atoms.length {
-					if proto := vm.arena.ArrayProto(off); proto != arena.NullOffset {
-						if c, fl, ok := vm.arena.ObjectGetEntry(proto, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
+			case compiler.OpSub:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					d := int64(a.AsInt32()) - int64(b.AsInt32())
+					if d >= math.MinInt32 && d <= math.MaxInt32 {
+						vm.stack[n-2] = value.Int32(int32(d))
+					} else {
+						vm.stack[n-2] = value.Number(float64(d))
+					}
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.NumberOrInt32(a.AsFloat64() - b.AsFloat64())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execArithSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpMul:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					ai, bi := a.AsInt32(), b.AsInt32()
+					p := int64(ai) * int64(bi)
+					if p == 0 {
+						if (ai | bi) < 0 {
+							vm.stack[n-2] = value.Number(math.Copysign(0, -1))
+						} else {
+							vm.stack[n-2] = value.Int32(0)
+						}
+					} else if p >= math.MinInt32 && p <= math.MaxInt32 {
+						vm.stack[n-2] = value.Int32(int32(p))
+					} else {
+						vm.stack[n-2] = value.Number(float64(p))
+					}
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.NumberOrInt32(a.AsFloat64() * b.AsFloat64())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execArithSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpDiv:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.NumberOrInt32(a.AsFloat64() / b.AsFloat64())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execArithSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpMod:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					ai, bi := a.AsInt32(), b.AsInt32()
+					if bi != 0 && !(ai == math.MinInt32 && bi == -1) {
+						r := ai % bi
+						if r == 0 && ai < 0 {
+							vm.stack[n-2] = value.Number(math.Copysign(0, -1))
+						} else {
+							vm.stack[n-2] = value.Int32(r)
+						}
+					} else {
+						vm.stack[n-2] = value.NumberOrInt32(math.Mod(float64(ai), float64(bi)))
+					}
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.NumberOrInt32(math.Mod(a.AsFloat64(), b.AsFloat64()))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execArithSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpNeg:
+				av := vm.stack[len(vm.stack)-1]
+				if av.IsInt32() {
+					n := av.AsInt32()
+					if n == 0 {
+						vm.stack[len(vm.stack)-1] = value.Number(math.Copysign(0, -1))
+					} else if n != math.MinInt32 {
+						vm.stack[len(vm.stack)-1] = value.Int32(-n)
+					} else {
+						vm.stack[len(vm.stack)-1] = value.Number(-float64(n))
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				av, execErr = vm.toNumeric(av)
+				if execErr != nil {
+					break
+				}
+				if av.IsBigInt() {
+					res, err := vm.opBigIntNeg(av)
+					if err != nil {
+						execErr = err
+					} else {
+						vm.stack[len(vm.stack)-1] = res
+					}
+				} else {
+					vm.stack[len(vm.stack)-1] = value.NumberOrInt32(-av.AsFloat64())
+				}
+			case compiler.OpToNumeric:
+				av := vm.stack[len(vm.stack)-1]
+				if av.IsNumber() {
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				av, execErr = vm.toNumeric(av)
+				if execErr == nil {
+					vm.stack[len(vm.stack)-1] = av
+				}
+			case compiler.OpUnitInc, compiler.OpUnitDec:
+				av := vm.stack[len(vm.stack)-1]
+				if av.IsInt32() {
+					n := av.AsInt32()
+					if op == compiler.OpUnitInc {
+						if n < math.MaxInt32 {
+							vm.stack[len(vm.stack)-1] = value.Int32(n + 1)
+						} else {
+							vm.stack[len(vm.stack)-1] = value.Number(float64(int64(n) + 1))
+						}
+					} else {
+						if n > math.MinInt32 {
+							vm.stack[len(vm.stack)-1] = value.Int32(n - 1)
+						} else {
+							vm.stack[len(vm.stack)-1] = value.Number(float64(int64(n) - 1))
+						}
+					}
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				delta := int64(1)
+				if op == compiler.OpUnitDec {
+					delta = -1
+				}
+				if av.IsBigInt() {
+					res, err := vm.opBigIntUnit(av, delta)
+					if err != nil {
+						execErr = err
+					} else {
+						vm.stack[len(vm.stack)-1] = res
+					}
+				} else {
+					vm.stack[len(vm.stack)-1] = value.NumberOrInt32(av.AsFloat64() + float64(delta))
+				}
+			case compiler.OpNot:
+				a := vm.stack[len(vm.stack)-1]
+				vm.stack[len(vm.stack)-1] = value.Bool(!vm.isTruthy(a))
+				continue
+			case compiler.OpBitAnd:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Int32(a.AsInt32() & b.AsInt32())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Int32(vm.toInt32(a) & vm.toInt32(b))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpBitOr:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Int32(a.AsInt32() | b.AsInt32())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Int32(vm.toInt32(a) | vm.toInt32(b))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpBitXor:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Int32(a.AsInt32() ^ b.AsInt32())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Int32(vm.toInt32(a) ^ vm.toInt32(b))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpShl:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Int32(a.AsInt32() << (uint32(b.AsInt32()) & 0x1F))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Int32(vm.toInt32(a) << (vm.toUint32(b) & 0x1F))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpShr:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Int32(a.AsInt32() >> (uint32(b.AsInt32()) & 0x1F))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Int32(vm.toInt32(a) >> (vm.toUint32(b) & 0x1F))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpUShr:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					u := uint32(a.AsInt32()) >> (uint32(b.AsInt32()) & 0x1F)
+					if u <= math.MaxInt32 {
+						vm.stack[n-2] = value.Int32(int32(u))
+					} else {
+						vm.stack[n-2] = value.Number(float64(u))
+					}
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.NumberOrInt32(float64(vm.toUint32(a) >> (vm.toUint32(b) & 0x1F)))
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.execBitwiseSlow(op, a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, res)
+				}
+			case compiler.OpStrictEq:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				vm.stack[n-2] = value.Bool(vm.strictEqual(a, b))
+				vm.stack = vm.stack[:n-1]
+				continue
+			case compiler.OpStrictNeq:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				vm.stack[n-2] = value.Bool(!vm.strictEqual(a, b))
+				vm.stack = vm.stack[:n-1]
+				continue
+			case compiler.OpEq:
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				vm.stack = vm.stack[:n-2]
+				if eq, err := vm.abstractEqual(a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, value.Bool(eq))
+				}
+			case compiler.OpNeq:
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				vm.stack = vm.stack[:n-2]
+				if eq, err := vm.abstractEqual(a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, value.Bool(!eq))
+				}
+			case compiler.OpLt:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Bool(a.AsInt32() < b.AsInt32())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Bool(a.AsFloat64() < b.AsFloat64())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.compareLtSlow(a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, value.Bool(res))
+				}
+			case compiler.OpLte:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Bool(a.AsInt32() <= b.AsInt32())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Bool(a.AsFloat64() <= b.AsFloat64())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.compareLteSlow(a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, value.Bool(res))
+				}
+			case compiler.OpGt:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Bool(a.AsInt32() > b.AsInt32())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Bool(a.AsFloat64() > b.AsFloat64())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.compareGtSlow(a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, value.Bool(res))
+				}
+			case compiler.OpGte:
+				n := len(vm.stack)
+				a, b := vm.stack[n-2], vm.stack[n-1]
+				if a.IsInt32() && b.IsInt32() {
+					vm.stack[n-2] = value.Bool(a.AsInt32() >= b.AsInt32())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				if a.IsNumber() && b.IsNumber() {
+					vm.stack[n-2] = value.Bool(a.AsFloat64() >= b.AsFloat64())
+					vm.stack = vm.stack[:n-1]
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:n-2]
+				if res, err := vm.compareGteSlow(a, b); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, value.Bool(res))
+				}
+
+			// ---- Control Flow ----
+			case compiler.OpJump:
+				rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
+				pc += 4 + int(rel)
+				continue
+			case compiler.OpJumpIfFalse:
+				rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
+				pc += 4
+				cond := vm.stack[len(vm.stack)-1]
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				if !vm.isTruthy(cond) {
+					pc += int(rel)
+				}
+				continue
+			case compiler.OpJumpIfTrue:
+				rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
+				pc += 4
+				cond := vm.stack[len(vm.stack)-1]
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				if vm.isTruthy(cond) {
+					pc += int(rel)
+				}
+				continue
+			case compiler.OpJumpIfNullish:
+				rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
+				pc += 4
+				v := vm.stack[len(vm.stack)-1]
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				if v.IsNull() || v.IsUndefined() {
+					pc += int(rel)
+				}
+				continue
+			case compiler.OpJumpIfNotNullish:
+				rel := int32(uint32(code[pc+3])<<24 | uint32(code[pc+2])<<16 | uint32(code[pc+1])<<8 | uint32(code[pc]))
+				pc += 4
+				v := vm.stack[len(vm.stack)-1]
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				if !v.IsNull() && !v.IsUndefined() {
+					pc += int(rel)
+				}
+				continue
+			case compiler.OpThrow:
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				thrown := vm.stack[len(vm.stack)-1]
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				execErr = jsThrowSignal{val: thrown}
+			case compiler.OpReturn:
+				retVal := vm.stack[len(vm.stack)-1]
+				if !f.isNew && f.suspendID < 0 &&
+					(len(vm.tryStack) == 0 || vm.tryStack[len(vm.tryStack)-1].frameIdx != frameIdx) &&
+					(len(vm.pending) == 0 || vm.pending[len(vm.pending)-1].frameIdx != frameIdx) {
+					if f.baseLP >= 0 {
+						vm.localsBuf = vm.localsBuf[:f.baseLP]
+					}
+					baseSP := f.baseSP
+					vm.frames = vm.frames[:frameIdx]
+					vm.stack = vm.stack[:baseSP]
+					if frameIdx == stopDepth {
+						vm.fuelUsed = fuelUsed
+						vm.stepCount = stepCount
+						return retVal, nil
+					}
+					vm.stack = append(vm.stack, retVal)
+					continue frames
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				vm.stack = vm.stack[:len(vm.stack)-1]
+				done, val, err := vm.handleReturn(stopDepth, retVal)
+				if err != nil {
+					execErr = err
+				} else if done {
+					return val, nil
+				}
+			case compiler.OpReturnUndef:
+				if !f.isNew && f.suspendID < 0 &&
+					(len(vm.tryStack) == 0 || vm.tryStack[len(vm.tryStack)-1].frameIdx != frameIdx) &&
+					(len(vm.pending) == 0 || vm.pending[len(vm.pending)-1].frameIdx != frameIdx) {
+					if f.baseLP >= 0 {
+						vm.localsBuf = vm.localsBuf[:f.baseLP]
+					}
+					baseSP := f.baseSP
+					vm.frames = vm.frames[:frameIdx]
+					vm.stack = vm.stack[:baseSP]
+					if frameIdx == stopDepth {
+						vm.fuelUsed = fuelUsed
+						vm.stepCount = stepCount
+						return value.Undefined(), nil
+					}
+					vm.stack = append(vm.stack, value.Undefined())
+					continue frames
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				done, val, err := vm.handleReturn(stopDepth, value.Undefined())
+				if err != nil {
+					execErr = err
+				} else if done {
+					return val, nil
+				}
+
+			// ---- Calls ----
+			case compiler.OpCall:
+				argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
+				pc += 2
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				base := len(vm.stack) - argc - 1
+				callee := vm.stack[base]
+				var args []value.Value
+				natBase := -1
+				if argc > 0 {
+					if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
+						natBase = vm.nativeArgTop
+						copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+1:])
+						vm.nativeArgTop = natBase + argc
+						args = vm.nativeArgBuf[natBase : natBase+argc]
+					} else {
+						args = make([]value.Value, argc)
+						copy(args, vm.stack[base+1:])
+					}
+				}
+				vm.stack = vm.stack[:base]
+				if callee.IsObject() {
+					cOff := callee.RefOffset()
+					ck := vm.arena.CellKindOf(cOff)
+					if ck == arena.KindClosure {
+						execErr = vm.invokeJSClosure(cOff, value.Undefined(), args)
+						if natBase >= 0 {
+							vm.nativeArgTop = natBase
+						}
+						break
+					}
+					if ck == arena.KindObject && (vm.arena.CellFlagsOf(cOff)&objFlagNativeFn) != 0 && (natBase >= 0 || argc == 0) {
+						execErr = vm.invokeNativePinned(cOff, callee, value.Undefined(), args)
+						if natBase >= 0 {
+							vm.nativeArgTop = natBase
+						}
+						break
+					}
+				}
+				execErr = vm.invokeCallable(callee, value.Undefined(), args, false)
+				if natBase >= 0 {
+					vm.nativeArgTop = natBase
+				}
+			case compiler.OpCallWithThis:
+				argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
+				pc += 2
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				base := len(vm.stack) - argc - 2
+				callee := vm.stack[base]
+				thisVal := vm.stack[base+1]
+				var args []value.Value
+				natBase := -1
+				if argc > 0 {
+					if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
+						natBase = vm.nativeArgTop
+						copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+2:])
+						vm.nativeArgTop = natBase + argc
+						args = vm.nativeArgBuf[natBase : natBase+argc]
+					} else {
+						args = make([]value.Value, argc)
+						copy(args, vm.stack[base+2:])
+					}
+				}
+				vm.stack = vm.stack[:base]
+				if callee.IsObject() {
+					cOff := callee.RefOffset()
+					ck := vm.arena.CellKindOf(cOff)
+					if ck == arena.KindClosure {
+						execErr = vm.invokeJSClosure(cOff, thisVal, args)
+						if natBase >= 0 {
+							vm.nativeArgTop = natBase
+						}
+						break
+					}
+					if ck == arena.KindObject && (vm.arena.CellFlagsOf(cOff)&objFlagNativeFn) != 0 && (natBase >= 0 || argc == 0) {
+						execErr = vm.invokeNativePinned(cOff, callee, thisVal, args)
+						if natBase >= 0 {
+							vm.nativeArgTop = natBase
+						}
+						break
+					}
+				}
+				execErr = vm.invokeCallable(callee, thisVal, args, false)
+				if natBase >= 0 {
+					vm.nativeArgTop = natBase
+				}
+			case compiler.OpCallMethod:
+				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				argc := int(uint16(code[pc+3])<<8 | uint16(code[pc+2]))
+				pc += 4
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				base := len(vm.stack) - argc - 1
+				recv := vm.stack[base]
+				var args []value.Value
+				natBase := -1
+				if argc > 0 {
+					if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
+						natBase = vm.nativeArgTop
+						copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+1:])
+						vm.nativeArgTop = natBase + argc
+						args = vm.nativeArgBuf[natBase : natBase+argc]
+					} else {
+						args = make([]value.Value, argc)
+						copy(args, vm.stack[base+1:])
+					}
+				}
+				vm.stack = vm.stack[:base]
+				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+				var callee value.Value
+				var resolved bool
+				if recv.IsObject() {
+					off := recv.RefOffset()
+					ck := vm.arena.CellKindOf(off)
+					if ck == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset && nameOff != vm.atoms.length {
+						if proto := vm.arena.ArrayProto(off); proto != arena.NullOffset {
+							if c, fl, ok := vm.arena.ObjectGetEntry(proto, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
+								callee = c
+								resolved = true
+							}
+						}
+					} else if ck == arena.KindObject {
+						if c, fl, ok := vm.arena.ObjectGetEntry(off, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
 							callee = c
 							resolved = true
 						}
 					}
-				} else if ck == arena.KindObject {
-					if c, fl, ok := vm.arena.ObjectGetEntry(off, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
-						callee = c
-						resolved = true
+				}
+				if !resolved {
+					pv := len(vm.pinVals)
+					vm.pinVals = append(vm.pinVals, recv)
+					if argc > 0 && natBase < 0 {
+						vm.pinVals = append(vm.pinVals, args...)
+					}
+					var err error
+					callee, err = vm.getPropertyAtom(recv, nameOff)
+					recv = vm.pinVals[pv]
+					if argc > 0 && natBase < 0 {
+						copy(args, vm.pinVals[pv+1:pv+1+argc])
+					}
+					vm.pinVals = vm.pinVals[:pv]
+					if err != nil {
+						if natBase >= 0 {
+							vm.nativeArgTop = natBase
+						}
+						execErr = err
+						break
 					}
 				}
-			}
-			if !resolved {
-				pv := len(vm.pinVals)
-				vm.pinVals = append(vm.pinVals, recv)
-				if argc > 0 && natBase < 0 {
-					vm.pinVals = append(vm.pinVals, args...)
-				}
-				var err error
-				callee, err = vm.getPropertyAtom(recv, nameOff)
-				recv = vm.pinVals[pv]
-				if argc > 0 && natBase < 0 {
-					copy(args, vm.pinVals[pv+1:pv+1+argc])
-				}
-				vm.pinVals = vm.pinVals[:pv]
-				if err != nil {
-					if natBase >= 0 {
-						vm.nativeArgTop = natBase
+				if callee.IsObject() {
+					cOff := callee.RefOffset()
+					ck := vm.arena.CellKindOf(cOff)
+					if ck == arena.KindClosure {
+						execErr = vm.invokeJSClosure(cOff, recv, args)
+						if natBase >= 0 {
+							vm.nativeArgTop = natBase
+						}
+						break
 					}
-					execErr = err
-					break
-				}
-			}
-			if callee.IsObject() {
-				cOff := callee.RefOffset()
-				ck := vm.arena.CellKindOf(cOff)
-				if ck == arena.KindClosure {
-					execErr = vm.invokeJSClosure(cOff, recv, args)
-					if natBase >= 0 {
-						vm.nativeArgTop = natBase
+					if ck == arena.KindObject && (vm.arena.CellFlagsOf(cOff)&objFlagNativeFn) != 0 && (natBase >= 0 || argc == 0) {
+						execErr = vm.invokeNativePinned(cOff, callee, recv, args)
+						if natBase >= 0 {
+							vm.nativeArgTop = natBase
+						}
+						break
 					}
-					break
 				}
-				if ck == arena.KindObject && (vm.arena.CellFlagsOf(cOff)&objFlagNativeFn) != 0 && (natBase >= 0 || argc == 0) {
-					execErr = vm.invokeNativePinned(cOff, callee, recv, args)
-					if natBase >= 0 {
-						vm.nativeArgTop = natBase
+				execErr = vm.invokeCallable(callee, recv, args, false)
+				if natBase >= 0 {
+					vm.nativeArgTop = natBase
+				}
+			case compiler.OpNew:
+				argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
+				pc += 2
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				base := len(vm.stack) - argc - 1
+				ctor := vm.stack[base]
+				var args []value.Value
+				natBase := -1
+				if argc > 0 {
+					if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
+						natBase = vm.nativeArgTop
+						copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+1:])
+						vm.nativeArgTop = natBase + argc
+						args = vm.nativeArgBuf[natBase : natBase+argc]
+					} else {
+						args = make([]value.Value, argc)
+						copy(args, vm.stack[base+1:])
 					}
-					if execErr == nil && len(vm.frames) == frameIdx+1 {
-						f = &vm.frames[frameIdx]
-						locals = f.locals
-						continue
-					}
-					break
+				}
+				vm.stack = vm.stack[:base]
+				execErr = vm.invokeCallable(ctor, value.Undefined(), args, true)
+				if natBase >= 0 {
+					vm.nativeArgTop = natBase
+				}
+			default:
+				f.pc = pc
+				vm.fuelUsed = fuelUsed
+				vm.stepCount = stepCount
+				var done bool
+				var val value.Value
+				done, val, execErr = vm.execColdOp(op, stopDepth, frameIdx, f, code)
+				if done {
+					return val, execErr
 				}
 			}
-			execErr = vm.invokeCallable(callee, recv, args, false)
-			if natBase >= 0 {
-				vm.nativeArgTop = natBase
-			}
-		case compiler.OpNew:
-			argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
-			pc += 2
-			f.pc = pc
-			base := len(vm.stack) - argc - 1
-			ctor := vm.stack[base]
-			var args []value.Value
-			natBase := -1
-			if argc > 0 {
-				if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
-					natBase = vm.nativeArgTop
-					copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+1:])
-					vm.nativeArgTop = natBase + argc
-					args = vm.nativeArgBuf[natBase : natBase+argc]
-				} else {
-					args = make([]value.Value, argc)
-					copy(args, vm.stack[base+1:])
-				}
-			}
-			vm.stack = vm.stack[:base]
-			execErr = vm.invokeCallable(ctor, value.Undefined(), args, true)
-			if natBase >= 0 {
-				vm.nativeArgTop = natBase
-			}
-		default:
-			f.pc = pc
-			var done bool
-			var val value.Value
-			done, val, execErr = vm.execColdOp(op, stopDepth, frameIdx, f, code)
-			if done {
-				return val, execErr
-			}
-		}
 
-		frameDirty = true
-		if execErr != nil {
-			// Fatal budget & exit errors (ErrOutOfFuel, ErrOutOfMemory, exitSignal) ALWAYS bypass JS try/catch!
-			if isFatalVMError(execErr) {
-				return value.Undefined(), execErr
-			}
-			var sig jsThrowSignal
-			if errors.As(execErr, &sig) {
-				caught, settled, settledVal := vm.handleThrowEx(stopDepth, sig.val)
+			if execErr != nil {
+				caught, settled, settledVal, outErr := vm.resolveExecError(stopDepth, execErr)
 				if settled {
 					return settledVal, nil
 				}
-				if caught {
-					continue
+				if !caught {
+					return value.Undefined(), outErr
 				}
-				return value.Undefined(), sig
 			}
-			return value.Undefined(), execErr
+			fuelUsed = vm.fuelUsed
+			fuelLimit = vm.fuelLimit
+			stepCount = vm.stepCount
+			continue frames
 		}
 	}
+	vm.fuelUsed = fuelUsed
+	vm.stepCount = stepCount
 	return value.Undefined(), nil
+}
+
+//go:noinline
+func corruptPCErr(pc int) error {
+	return fmt.Errorf("%w: negative bytecode PC %d", libcm.ErrSnapshotCorrupt, pc)
+}
+
+//go:noinline
+func corruptOpErr(pc int, op compiler.Opcode, codeLen int) error {
+	return fmt.Errorf("%w: invalid bytecode instruction at PC %d (op=%s len=%d)", libcm.ErrSnapshotCorrupt, pc, op, codeLen)
+}
+
+//go:noinline
+func (vm *VM) validateFrameCode(protoIdx int, code []byte) error {
+	if err := validateProtoCode(code); err != nil {
+		return err
+	}
+	if protoIdx >= 0 {
+		if protoIdx >= len(vm.codeValidated) {
+			grown := make([]bool, protoIdx+1)
+			copy(grown, vm.codeValidated)
+			vm.codeValidated = grown
+		}
+		vm.codeValidated[protoIdx] = true
+	}
+	return nil
+}
+
+//go:noinline
+func (vm *VM) failOutOfFuel(fuelUsed, extra uint64, stepCount uint32, f *callFrame, pc int) (value.Value, error) {
+	if next := fuelUsed + extra; next > fuelUsed {
+		fuelUsed = next
+	} else {
+		fuelUsed = math.MaxUint64
+	}
+	vm.fuelUsed = fuelUsed
+	vm.stepCount = stepCount
+	if f != nil {
+		f.pc = pc
+	}
+	return value.Undefined(), libcm.ErrOutOfFuel
+}
+
+//go:noinline
+func (vm *VM) resolveExecError(stopDepth int, execErr error) (caught, settled bool, settledVal value.Value, outErr error) {
+	// Fatal budget & exit errors (ErrOutOfFuel, ErrOutOfMemory, exitSignal) ALWAYS bypass JS try/catch!
+	if isFatalVMError(execErr) {
+		return false, false, value.Undefined(), execErr
+	}
+	var sig jsThrowSignal
+	if errors.As(execErr, &sig) {
+		caught, settled, settledVal = vm.handleThrowEx(stopDepth, sig.val)
+		if settled {
+			return false, true, settledVal, nil
+		}
+		if caught {
+			return true, false, value.Undefined(), nil
+		}
+		return false, false, value.Undefined(), sig
+	}
+	return false, false, value.Undefined(), execErr
+}
+
+//go:noinline
+func (vm *VM) throwNotDefinedErr(nameOff uint32) error {
+	return vm.throwNewError("ReferenceError", fmt.Sprintf("%s is not defined", vm.arena.ReadString(nameOff)))
+}
+
+//go:noinline
+func (vm *VM) throwNonExtensiblePropErr(nameOff uint32) error {
+	return vm.throwNewError("TypeError", fmt.Sprintf("Cannot add property %s, object is not extensible", vm.arena.ReadString(nameOff)))
 }
 
 //go:noinline
@@ -3186,10 +3356,15 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 	// O(1) lookup via compile-time pre-order ProtoID + unit base offset.
 	childProtoID := uint16(f.protoBaseID + childProto.ProtoID)
 
+	hot := vm.hot
+	te := &hot.tmplCache[childProtoID&63]
+
 	uvCount := uint32(len(childProto.Upvalues))
 	extraArrowSlots := uint32(0)
 	if childProto.IsArrow && childProto.NeedsArrowEnv {
-		if f.proto.IsDerivedCtor && f.newObj.IsInternal() {
+		if te.epoch == vm.gcEpoch && te.id == childProtoID && te.extraSlots != 0xFF {
+			extraArrowSlots = uint32(te.extraSlots)
+		} else if f.proto.IsDerivedCtor && f.newObj.IsInternal() {
 			extraArrowSlots = 3
 		} else if f.proto.IsArrow && f.uvOff != arena.NullOffset && vm.arena.ValueArrayLen(f.uvOff) >= uint32(len(f.proto.Upvalues))+3 {
 			extraArrowSlots = 3
@@ -3199,7 +3374,14 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 	}
 
 	var uvOff uint32
-	if uvCount+extraArrowSlots > 0 {
+	if uvCount == 1 && extraArrowSlots == 0 && childProto.Upvalues[0].IsLocal {
+		var err error
+		uvOff, err = vm.allocValueArray(1)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		vm.arena.ValueArraySet(uvOff, 0, vm.frames[frameIdx].locals[childProto.Upvalues[0].Index])
+	} else if uvCount+extraArrowSlots > 0 {
 		var err error
 		uvOff, err = vm.allocValueArray(uvCount + extraArrowSlots)
 		if err != nil {
@@ -3231,38 +3413,40 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 		}
 	}
 
-	hot := vm.hot
-	if hot == nil {
-		hot = &vmHotCaches{}
-		vm.hot = hot
-	}
 	epoch := vm.gcEpoch
-	te := &hot.tmplCache[childProtoID&63]
-	var tmplOff uint32
-	if te.epoch == epoch && te.id == childProtoID && te.tmplOff != arena.NullOffset {
+	var tmplOff, fnProto uint32
+	if te.epoch == epoch && te.id == childProtoID && te.tmplOff != arena.NullOffset && te.fnProto != arena.NullOffset {
 		tmplOff = te.tmplOff
+		fnProto = te.fnProto
 	} else {
-		tmplOff = vm.getTemplateOff(childProtoID)
+		if te.epoch == epoch && te.id == childProtoID && te.tmplOff != arena.NullOffset {
+			tmplOff = te.tmplOff
+		} else {
+			tmplOff = vm.getTemplateOff(childProtoID)
+		}
+		if childProto.IsAsync && childProto.IsGenerator {
+			fnProto = vm.getWellKnown(wkAsyncGeneratorFunctionProto)
+		} else if childProto.IsGenerator {
+			fnProto = vm.getWellKnown(wkGeneratorFunctionProto)
+		} else if childProto.IsAsync {
+			fnProto = vm.getWellKnown(wkAsyncFunctionProto)
+		} else if hot.fnProtoEpoch == epoch && hot.fnProtoCache != arena.NullOffset {
+			fnProto = hot.fnProtoCache
+		} else {
+			fnProto = vm.arena.GetRoot(arena.RootFunctionProto)
+			hot.fnProtoCache = fnProto
+			hot.fnProtoEpoch = epoch
+		}
 		if tmplOff != arena.NullOffset {
+			if te.epoch != epoch || te.id != childProtoID {
+				te.constsOff = arena.NullOffset
+			}
 			te.id = childProtoID
 			te.epoch = epoch
 			te.tmplOff = tmplOff
-			te.constsOff = arena.NullOffset
+			te.fnProto = fnProto
+			te.extraSlots = uint8(extraArrowSlots)
 		}
-	}
-	var fnProto uint32
-	if childProto.IsAsync && childProto.IsGenerator {
-		fnProto = vm.getWellKnown(wkAsyncGeneratorFunctionProto)
-	} else if childProto.IsGenerator {
-		fnProto = vm.getWellKnown(wkGeneratorFunctionProto)
-	} else if childProto.IsAsync {
-		fnProto = vm.getWellKnown(wkAsyncFunctionProto)
-	} else if hot.fnProtoEpoch == epoch && hot.fnProtoCache != arena.NullOffset {
-		fnProto = hot.fnProtoCache
-	} else {
-		fnProto = vm.arena.GetRoot(arena.RootFunctionProto)
-		hot.fnProtoCache = fnProto
-		hot.fnProtoEpoch = epoch
 	}
 	clOff, err := vm.allocClosure(tmplOff, uvOff, fnProto)
 	if err != nil {
@@ -3278,8 +3462,7 @@ func (vm *VM) invokeJSClosure(off uint32, thisVal value.Value, args []value.Valu
 	tmplOff, uvOff, _ := vm.arena.ClosureHandles(off)
 	protoID := vm.arena.CellFlagsOf(tmplOff)
 	proto := vm.protos[protoID]
-	if proto.IsClassCtor || proto.IsAsync || proto.IsGenerator ||
-		proto.LocalCount > 0 || proto.HasRestParam || proto.ArgumentsSlot >= 0 || proto.HasCapturedLocal {
+	if !proto.FastInvoke {
 		return vm.invokeJSClosureSlow(proto, protoID, off, tmplOff, thisVal, args)
 	}
 	if len(vm.frames) >= int(vm.cfg.MaxCallDepth) {
@@ -3288,16 +3471,16 @@ func (vm *VM) invokeJSClosure(off uint32, thisVal value.Value, args []value.Valu
 	constsOff := uint32(arena.NullOffset)
 	if len(proto.Consts) > 0 {
 		hot := vm.hot
-		if hot == nil {
-			hot = &vmHotCaches{}
-			vm.hot = hot
-		}
 		epoch := vm.gcEpoch
 		te := &hot.tmplCache[protoID&63]
 		if te.epoch == epoch && te.id == protoID && te.constsOff != arena.NullOffset {
 			constsOff = te.constsOff
 		} else {
 			_, _, constsOff, _ = vm.arena.FuncTemplateHandles(tmplOff)
+			if te.epoch != epoch || te.id != protoID {
+				te.fnProto = arena.NullOffset
+				te.extraSlots = 0xFF
+			}
 			te.id = protoID
 			te.epoch = epoch
 			te.tmplOff = tmplOff
@@ -3411,10 +3594,6 @@ func (vm *VM) invokeJSClosureSlow(proto *compiler.FuncProto, protoID uint16, off
 
 func (vm *VM) invokeNativePinned(off uint32, callee, thisVal value.Value, pinnedArgs []value.Value) error {
 	hot := vm.hot
-	if hot == nil {
-		hot = &vmHotCaches{}
-		vm.hot = hot
-	}
 	epoch := vm.gcEpoch
 	ne := &hot.nativeCache[(off>>4)&63]
 	var nid int

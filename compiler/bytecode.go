@@ -554,6 +554,7 @@ type FuncProto struct {
 	IsDerivedCtor     bool
 	HasParamInit      bool
 	HasCapturedLocal  bool
+	FastInvoke        bool   // derived dispatch flag (not serialized/hashed); computed via ComputeFastInvoke
 	ArgumentsSlot     int32  // local slot for `arguments` object, or -1 if unused
 	ModuleID          string // logical referrer ID for modules (used by dynamic import())
 	Code              []byte
@@ -587,6 +588,13 @@ type FuncProto struct {
 	inlineTDZ        [8]bool
 	inlineReboxes    [2]reboxSite
 	inlineChildFuncs [4]*FuncProto
+}
+
+// ComputeFastInvoke computes the derived FastInvoke dispatch flag from finalized FuncProto metadata.
+// It is never serialized or hashed, and must be recomputed on compile finish and restore.
+func (p *FuncProto) ComputeFastInvoke() {
+	p.FastInvoke = !p.IsClassCtor && !p.IsAsync && !p.IsGenerator &&
+		p.LocalCount == 0 && !p.HasRestParam && p.ArgumentsSlot < 0 && !p.HasCapturedLocal
 }
 
 // ImportKind classifies a static ES import binding.

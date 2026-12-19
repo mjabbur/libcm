@@ -332,7 +332,11 @@ func resolveFuncTree(fn *FuncProto, s *resolveScratch, depth int) error {
 			fn.NeedsArrowEnv = true
 		}
 	}
-	return rewriteFuncBytecode(fn, s)
+	if err := rewriteFuncBytecode(fn, s); err != nil {
+		return err
+	}
+	fn.ComputeFastInvoke()
+	return nil
 }
 
 func lookupInFuncScopes(fn *FuncProto, scopeID int, name string) *varDecl {

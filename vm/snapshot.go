@@ -3,6 +3,7 @@ package vm
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -46,6 +47,12 @@ func compileOrCachedProtos(scriptHash [32]byte, scriptSource string, opts compil
 	var protos []*compiler.FuncProto
 	if unit != nil && unit.Main != nil {
 		flattenProtos(unit.Main, &protos)
+	}
+	for i, p := range protos {
+		if err := validateProtoCode(p.Code); err != nil {
+			return nil, fmt.Errorf("%w: proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, err)
+		}
+		p.ComputeFastInvoke()
 	}
 	restoreProtoMu.Lock()
 	if len(restoreProtoCache) >= 32 {
@@ -566,11 +573,19 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 	rebuiltProtos, err := compileOrCachedProtos(gotHash, scriptSource, opts)
 	if err != nil {
+		if errors.Is(err, libcm.ErrSnapshotCorrupt) {
+			return err
+		}
 		return fmt.Errorf("%w: compile script for restore: %v", libcm.ErrSnapshotMismatch, err)
 	}
 	if uint32(len(vm.protos))+uint32(len(rebuiltProtos)) != state.ProtoCount {
 		return fmt.Errorf("%w: total proto count %d != snapshot proto count %d",
 			libcm.ErrSnapshotMismatch, len(vm.protos)+len(rebuiltProtos), state.ProtoCount)
+	}
+	for i, p := range vm.protos {
+		if err := validateProtoCode(p.Code); err != nil {
+			return fmt.Errorf("%w: pre-existing proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, err)
+		}
 	}
 	var allProtos []*compiler.FuncProto
 	if len(vm.protos) == 0 {
@@ -1250,6 +1265,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.fuelUsed = state.FuelUsed
 	vm.fuelLimit = effectiveFuelLimit
 	vm.stepCount = state.StepCount
+	vm.codeValidated = vm.codeValidated[:0]
 	vm.restoredFromSnapshot = true
 
 	if len(vm.unitCache) > 0 {
@@ -1491,7 +1507,7 @@ func validateProtoCode(code []byte) error {
 		op := compiler.Opcode(code[pos])
 		sz := op.InstSize()
 		if sz <= 0 || pos+sz > n {
-			return fmt.Errorf("truncated instruction at PC %d (op=%s sz=%d len=%d)", pos, op, sz, n)
+			return corruptOpErr(pos, op, n)
 		}
 		pos += sz
 	}
