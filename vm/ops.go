@@ -2091,6 +2091,73 @@ frames:
 				if natBase >= 0 {
 					vm.nativeArgTop = natBase
 				}
+			case compiler.OpGetIter:
+				f.pc = pc
+				vm.fuelUsed = fuelLimit - fuelRem
+				vm.stepCount = stepCount
+				n := len(vm.stack) - 1
+				iterable := vm.stack[n]
+				vm.stack = vm.stack[:n]
+				if itVal, err := vm.createIterator(iterable); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, itVal)
+					fuelLimit, fuelRem = vm.syncFuelRem()
+					stepCount = vm.stepCount
+					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
+						continue
+					}
+				}
+			case compiler.OpIterNext:
+				f.pc = pc
+				vm.fuelUsed = fuelLimit - fuelRem
+				vm.stepCount = stepCount
+				n := len(vm.stack) - 1
+				itVal := vm.stack[n]
+				vm.stack = vm.stack[:n]
+				if val, done, err := vm.iterNext(itVal); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, val, value.Bool(done))
+					fuelLimit, fuelRem = vm.syncFuelRem()
+					stepCount = vm.stepCount
+					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
+						continue
+					}
+				}
+			case compiler.OpIterResult:
+				f.pc = pc
+				vm.fuelUsed = fuelLimit - fuelRem
+				vm.stepCount = stepCount
+				n := len(vm.stack) - 1
+				resObj := vm.stack[n]
+				vm.stack = vm.stack[:n]
+				if val, done, err := vm.unpackIterResult(resObj); err != nil {
+					execErr = err
+				} else {
+					vm.stack = append(vm.stack, val, value.Bool(done))
+					fuelLimit, fuelRem = vm.syncFuelRem()
+					stepCount = vm.stepCount
+					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
+						continue
+					}
+				}
+			case compiler.OpIterClose:
+				f.pc = pc
+				vm.fuelUsed = fuelLimit - fuelRem
+				vm.stepCount = stepCount
+				n := len(vm.stack) - 1
+				iterVal := vm.stack[n]
+				vm.stack = vm.stack[:n]
+				if err := vm.iterClose(iterVal, false); err != nil {
+					execErr = err
+				} else {
+					fuelLimit, fuelRem = vm.syncFuelRem()
+					stepCount = vm.stepCount
+					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
+						continue
+					}
+				}
 			default:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
@@ -2755,15 +2822,6 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 		} else {
 			vm.stack = append(vm.stack, promVal)
 		}
-	case compiler.OpIterResult:
-		resObj := vm.stack[len(vm.stack)-1]
-		vm.stack = vm.stack[:len(vm.stack)-1]
-		val, done, err := vm.unpackIterResult(resObj)
-		if err != nil {
-			execErr = err
-		} else {
-			vm.stack = append(vm.stack, val, value.Bool(done))
-		}
 	case compiler.OpToString:
 		v := vm.stack[len(vm.stack)-1]
 		vm.stack = vm.stack[:len(vm.stack)-1]
@@ -2802,24 +2860,6 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 		} else {
 			vm.stack = append(vm.stack, metaVal)
 		}
-	case compiler.OpGetIter:
-		iterable := vm.stack[len(vm.stack)-1]
-		vm.stack = vm.stack[:len(vm.stack)-1]
-		itVal, err := vm.createIterator(iterable)
-		if err != nil {
-			execErr = err
-		} else {
-			vm.stack = append(vm.stack, itVal)
-		}
-	case compiler.OpIterNext:
-		itVal := vm.stack[len(vm.stack)-1]
-		vm.stack = vm.stack[:len(vm.stack)-1]
-		val, done, err := vm.iterNext(itVal)
-		if err != nil {
-			execErr = err
-		} else {
-			vm.stack = append(vm.stack, val, value.Bool(done))
-		}
 	case compiler.OpForInInit:
 		obj := vm.stack[len(vm.stack)-1]
 		vm.stack = vm.stack[:len(vm.stack)-1]
@@ -2855,10 +2895,6 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 		return true, value.Undefined(), vm.execYield(yieldedVal)
 	case compiler.OpGenStart:
 		return true, value.Undefined(), genStartSignal{}
-	case compiler.OpIterClose:
-		iterVal := vm.stack[len(vm.stack)-1]
-		vm.stack = vm.stack[:len(vm.stack)-1]
-		execErr = vm.iterClose(iterVal, false)
 	case compiler.OpIterCloseAbrupt:
 		iterVal := vm.stack[len(vm.stack)-1]
 		vm.stack = vm.stack[:len(vm.stack)-1]
@@ -5022,6 +5058,59 @@ func (vm *VM) opAddSlow(a, b value.Value) (value.Value, error) {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert a Symbol value to a string")
 	}
 	if a.IsString() || b.IsString() {
+		if a.IsString() && b.IsString() {
+			totalLen := uint64(vm.arena.StringLen(a.RefOffset())) + uint64(vm.arena.StringLen(b.RefOffset()))
+			if err := vm.chargeFuel(1 + totalLen/32); err != nil {
+				return value.Undefined(), err
+			}
+			off, err := vm.arena.AllocStringConcat(a.RefOffset(), b.RefOffset())
+			if errors.Is(err, libcm.ErrOutOfMemory) {
+				vm.collectGC()
+				a = vm.pinVals[pv]
+				b = vm.pinVals[pv+1]
+				off, err = vm.arena.AllocStringConcat(a.RefOffset(), b.RefOffset())
+			}
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		if a.IsString() && b.IsInt32() {
+			var numBuf [20]byte
+			nb := strconv.AppendInt(numBuf[:0], int64(b.AsInt32()), 10)
+			totalLen := uint64(vm.arena.StringLen(a.RefOffset())) + uint64(len(nb))
+			if err := vm.chargeFuel(1 + totalLen/32); err != nil {
+				return value.Undefined(), err
+			}
+			off, err := vm.arena.AllocStringConcatBytes(a.RefOffset(), nb, true)
+			if errors.Is(err, libcm.ErrOutOfMemory) {
+				vm.collectGC()
+				a = vm.pinVals[pv]
+				off, err = vm.arena.AllocStringConcatBytes(a.RefOffset(), nb, true)
+			}
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
+		if a.IsInt32() && b.IsString() {
+			var numBuf [20]byte
+			nb := strconv.AppendInt(numBuf[:0], int64(a.AsInt32()), 10)
+			totalLen := uint64(len(nb)) + uint64(vm.arena.StringLen(b.RefOffset()))
+			if err := vm.chargeFuel(1 + totalLen/32); err != nil {
+				return value.Undefined(), err
+			}
+			off, err := vm.arena.AllocStringConcatBytes(b.RefOffset(), nb, false)
+			if errors.Is(err, libcm.ErrOutOfMemory) {
+				vm.collectGC()
+				b = vm.pinVals[pv+1]
+				off, err = vm.arena.AllocStringConcatBytes(b.RefOffset(), nb, false)
+			}
+			if err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(off), nil
+		}
 		s := concatWTF8(vm.toStringNoAlloc(a), vm.toStringNoAlloc(b))
 		off, err := vm.allocString(s)
 		if err != nil {
@@ -7297,6 +7386,62 @@ func (vm *VM) createIterator(iterable value.Value) (value.Value, error) {
 	if iterable.IsString() {
 		return vm.newIteratorObject(iterKindString, iterable, 0, value.Undefined())
 	}
+	if iterable.IsObject() {
+		off := iterable.RefOffset()
+		ck := vm.arena.CellKindOf(off)
+		symIter := vm.getWellKnown(wkSymIterator)
+		if ck == arena.KindArray {
+			if symIter != arena.NullOffset && vm.arrayIterNativeID >= 0 {
+				arrProto := vm.arena.GetRoot(arena.RootArrayProto)
+				if vm.arena.ArrayProto(off) == arrProto &&
+					(vm.arena.ArrayPropTable(off) == arena.NullOffset || !vm.arena.ObjectHas(off, symIter)) {
+					if imVal, imFlags, imOk := vm.arena.ObjectGetEntry(arrProto, symIter); imOk &&
+						(imFlags&arena.PropFlagAccessor) == 0 &&
+						imVal.IsObject() &&
+						(imVal.RefOffset() == vm.getWellKnown(wkArrayValuesFn) || vm.isNativeWithID(imVal.RefOffset(), vm.arrayIterNativeID)) {
+						return vm.newIteratorObject(iterKindArray, iterable, 0, value.Undefined())
+					}
+				}
+			}
+		} else if ck == arena.KindObject {
+			fl := vm.arena.CellFlagsOf(off)
+			if fl&(objFlagIter|objFlagGenerator) != 0 {
+				return iterable, nil
+			}
+			if fl&objFlagMap != 0 {
+				if symIter == arena.NullOffset {
+					return vm.newIteratorObject(iterKindMapEntries, iterable, 0, value.Undefined())
+				}
+				if vm.mapIterNativeID >= 0 {
+					mapProto := vm.getWellKnown(wkMapProto)
+					if vm.arena.ObjectProto(off) == mapProto && !vm.arena.ObjectHas(off, symIter) {
+						if imVal, imFlags, imOk := vm.arena.ObjectGetEntry(mapProto, symIter); imOk &&
+							(imFlags&arena.PropFlagAccessor) == 0 &&
+							imVal.IsObject() &&
+							vm.isNativeWithID(imVal.RefOffset(), vm.mapIterNativeID) {
+							return vm.newIteratorObject(iterKindMapEntries, iterable, 0, value.Undefined())
+						}
+					}
+				}
+			} else if fl&objFlagSet != 0 {
+				if symIter == arena.NullOffset {
+					return vm.newIteratorObject(iterKindSetValues, iterable, 0, value.Undefined())
+				}
+				if vm.setIterNativeID >= 0 {
+					setProto := vm.getWellKnown(wkSetProto)
+					if vm.arena.ObjectProto(off) == setProto && !vm.arena.ObjectHas(off, symIter) {
+						if imVal, imFlags, imOk := vm.arena.ObjectGetEntry(setProto, symIter); imOk &&
+							(imFlags&arena.PropFlagAccessor) == 0 &&
+							imVal.IsObject() &&
+							vm.isNativeWithID(imVal.RefOffset(), vm.setIterNativeID) {
+							return vm.newIteratorObject(iterKindSetValues, iterable, 0, value.Undefined())
+						}
+					}
+				}
+			}
+		}
+	}
+
 	pv := len(vm.pinVals)
 	vm.pinVals = append(vm.pinVals, iterable, value.Undefined())
 	defer func() { vm.pinVals = vm.pinVals[:pv] }()
@@ -7343,12 +7488,6 @@ func (vm *VM) createIterator(iterable value.Value) (value.Value, error) {
 				fl := vm.arena.CellFlagsOf(off)
 				if fl&(objFlagIter|objFlagGenerator) != 0 {
 					return iterable, nil
-				}
-				if fl&objFlagMap != 0 {
-					return vm.newIteratorObject(iterKindMapEntries, iterable, 0, value.Undefined())
-				}
-				if fl&objFlagSet != 0 {
-					return vm.newIteratorObject(iterKindSetValues, iterable, 0, value.Undefined())
 				}
 			}
 			// Check [Symbol.iterator] protocol first (including inherited class [Symbol.iterator]()).
@@ -7430,10 +7569,6 @@ func (vm *VM) createIterator(iterable value.Value) (value.Value, error) {
 }
 
 func (vm *VM) newIteratorObject(kind int32, target value.Value, idx int32, extra value.Value) (value.Value, error) {
-	pv := len(vm.pinVals)
-	vm.pinVals = append(vm.pinVals, target, extra)
-	defer func() { vm.pinVals = vm.pinVals[:pv] }()
-
 	var proto uint32
 	var nextWK uint32 = wkIterNextFn
 	hasOwnNext := true
@@ -7469,31 +7604,28 @@ func (vm *VM) newIteratorObject(kind int32, target value.Value, idx int32, extra
 	if proto == arena.NullOffset {
 		proto = vm.arena.GetRoot(arena.RootObjectProto)
 	}
-	objOff, err := vm.allocObject(proto)
-	target = vm.pinVals[pv]
-	extra = vm.pinVals[pv+1]
+
+	if extra.IsUndefined() && !hasOwnNext && kind != iterKindCustom {
+		objOff, err := vm.allocIterObject(proto, 4, kind, target, idx)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		return value.ObjectRef(objOff), nil
+	}
+
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, extra)
+	defer func() { vm.pinVals = vm.pinVals[:pv] }()
+
+	objOff, err := vm.allocIterObject(proto, 8, kind, target, idx)
+	extra = vm.pinVals[pv]
 	if err != nil {
 		return value.Undefined(), err
 	}
-	vm.arena.SetCellFlags(objOff, objFlagIter)
 	po := len(vm.pinOffs)
 	vm.pinOffs = append(vm.pinOffs, objOff)
 	defer func() { vm.pinOffs = vm.pinOffs[:po] }()
 
-	if err := vm.objectSet(objOff, vm.atoms.slotIterKind, value.Int32(kind)); err != nil {
-		return value.Undefined(), err
-	}
-	objOff = vm.pinOffs[po]
-	target = vm.pinVals[pv]
-	if err := vm.objectSet(objOff, vm.atoms.slotIterTarget, target); err != nil {
-		return value.Undefined(), err
-	}
-	objOff = vm.pinOffs[po]
-	if err := vm.objectSet(objOff, vm.atoms.slotIterIndex, value.Int32(idx)); err != nil {
-		return value.Undefined(), err
-	}
-	objOff = vm.pinOffs[po]
-	extra = vm.pinVals[pv+1]
 	if !extra.IsUndefined() {
 		if err := vm.objectSetName(objOff, slotIterExtra, extra); err != nil {
 			return value.Undefined(), err
@@ -7815,9 +7947,7 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		return value.Undefined(), true, vm.throwNewError("TypeError", "invalid iterator")
 	}
 	off := itVal.RefOffset()
-	kindVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotIterKind)
-	target, _ := vm.arena.ObjectGet(off, vm.atoms.slotIterTarget)
-	idxVal, _ := vm.arena.ObjectGet(off, vm.atoms.slotIterIndex)
+	kindVal, target, idxVal, idxEntryOff, _ := vm.arena.IterStateGet(off, vm.atoms.slotIterKind, vm.atoms.slotIterTarget, vm.atoms.slotIterIndex)
 	var idx64 int64
 	if idxVal.IsInt32() {
 		idx64 = int64(idxVal.AsInt32())
@@ -7845,7 +7975,9 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			return value.Undefined(), true, nil
 		}
 		nextIdxVal := value.NumberOrInt32(float64(idx64 + 1))
-		if !vm.arena.ObjectUpdateWritable(off, vm.atoms.slotIterIndex, nextIdxVal) {
+		if idxEntryOff != arena.NullOffset {
+			vm.arena.SetPropEntryValue(idxEntryOff, nextIdxVal)
+		} else if !vm.arena.ObjectUpdateWritable(off, vm.atoms.slotIterIndex, nextIdxVal) {
 			pv := len(vm.pinVals)
 			vm.pinVals = append(vm.pinVals, target)
 			err := vm.objectSet(off, vm.atoms.slotIterIndex, nextIdxVal)
@@ -7881,7 +8013,9 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			if k.IsHole() {
 				continue
 			}
-			if !vm.arena.ObjectUpdateWritable(off, vm.atoms.slotIterIndex, value.Int32(idx)) {
+			if idxEntryOff != arena.NullOffset {
+				vm.arena.SetPropEntryValue(idxEntryOff, value.Int32(idx))
+			} else if !vm.arena.ObjectUpdateWritable(off, vm.atoms.slotIterIndex, value.Int32(idx)) {
 				pv := len(vm.pinVals)
 				vm.pinVals = append(vm.pinVals, itVal, k, v)
 				err := vm.objectSet(off, vm.atoms.slotIterIndex, value.Int32(idx))
@@ -7899,24 +8033,10 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			case iterKindMapValues:
 				return v, false, nil
 			default:
-				pv := len(vm.pinVals)
-				vm.pinVals = append(vm.pinVals, k, v)
-				pairOff, err := vm.allocArray(2)
-				k = vm.pinVals[pv]
-				v = vm.pinVals[pv+1]
+				pairOff, err := vm.allocPairArray(k, v)
 				if err != nil {
-					vm.pinVals = vm.pinVals[:pv]
 					return value.Undefined(), true, err
 				}
-				po := len(vm.pinOffs)
-				vm.pinOffs = append(vm.pinOffs, pairOff)
-				_ = vm.arraySet(pairOff, 0, k)
-				pairOff = vm.pinOffs[po]
-				v = vm.pinVals[pv+1]
-				_ = vm.arraySet(pairOff, 1, v)
-				pairOff = vm.pinOffs[po]
-				vm.pinOffs = vm.pinOffs[:po]
-				vm.pinVals = vm.pinVals[:pv]
 				return value.ObjectRef(pairOff), false, nil
 			}
 		}
@@ -7937,7 +8057,9 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 			if v.IsHole() {
 				continue
 			}
-			if !vm.arena.ObjectUpdateWritable(off, vm.atoms.slotIterIndex, value.Int32(idx)) {
+			if idxEntryOff != arena.NullOffset {
+				vm.arena.SetPropEntryValue(idxEntryOff, value.Int32(idx))
+			} else if !vm.arena.ObjectUpdateWritable(off, vm.atoms.slotIterIndex, value.Int32(idx)) {
 				pv := len(vm.pinVals)
 				vm.pinVals = append(vm.pinVals, itVal, v)
 				err := vm.objectSet(off, vm.atoms.slotIterIndex, value.Int32(idx))
@@ -7949,23 +8071,10 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 				}
 			}
 			if kind == iterKindSetEntries {
-				pv := len(vm.pinVals)
-				vm.pinVals = append(vm.pinVals, v)
-				pairOff, err := vm.allocArray(2)
-				v = vm.pinVals[pv]
+				pairOff, err := vm.allocPairArray(v, v)
 				if err != nil {
-					vm.pinVals = vm.pinVals[:pv]
 					return value.Undefined(), true, err
 				}
-				po := len(vm.pinOffs)
-				vm.pinOffs = append(vm.pinOffs, pairOff)
-				_ = vm.arraySet(pairOff, 0, v)
-				pairOff = vm.pinOffs[po]
-				v = vm.pinVals[pv]
-				_ = vm.arraySet(pairOff, 1, v)
-				pairOff = vm.pinOffs[po]
-				vm.pinOffs = vm.pinOffs[:po]
-				vm.pinVals = vm.pinVals[:pv]
 				return value.ObjectRef(pairOff), false, nil
 			}
 			return v, false, nil

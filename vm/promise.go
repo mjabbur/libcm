@@ -2504,7 +2504,12 @@ func (vm *VM) combinatorAbruptReject(pid int32, pVal, capReject value.Value, e e
 			vm.rejectPromise(pid, sig.val)
 			return pVal, nil
 		}
-		if _, rejErr := vm.callValue1(capReject, value.Undefined(), sig.val); rejErr != nil {
+		pv := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, pVal)
+		_, rejErr := vm.callValue1(capReject, value.Undefined(), sig.val)
+		pVal = vm.pinVals[pv]
+		vm.pinVals = vm.pinVals[:pv]
+		if rejErr != nil {
 			return value.Undefined(), rejErr
 		}
 		return pVal, nil
@@ -3205,6 +3210,8 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 					if pid >= 0 {
 						vm.rejectPromise(pid, aggErr)
 					} else if _, err := vm.callValue1(capReject, value.Undefined(), aggErr); err != nil {
+						pVal = vm.pinVals[pv+2]
+						capReject = vm.pinVals[pv+4]
 						return vm.combinatorAbruptReject(pid, pVal, capReject, err)
 					}
 				} else {
@@ -3213,6 +3220,8 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 							return value.Undefined(), err
 						}
 					} else if _, err := vm.callValue1(capResolve, value.Undefined(), resultsArrVal); err != nil {
+						pVal = vm.pinVals[pv+2]
+						capReject = vm.pinVals[pv+4]
 						return vm.combinatorAbruptReject(pid, pVal, capReject, err)
 					}
 				}

@@ -167,21 +167,33 @@ func matchBuiltinClass(b BuiltinClassKind, cp uint32, ignoreCase, unicodeMode bo
 	return false
 }
 
+type startCharFilter struct {
+	ascii         [2]uint64
+	matchNonASCII bool
+	enabled       bool
+}
+
 // Program is a compiled, immutable, goroutine-safe ECMAScript RegExp bytecode program.
 type Program struct {
-	NumCaptures     int
-	GroupNames      []string       // 0-indexed over capture groups 1..NumCaptures ("" if unnamed); nil if no named groups
-	GroupIndex      map[string]int // group name -> 1-based capture index; nil if no named groups
-	Flags           string
-	ParsedFlags     Flags
-	Instructions    []inst
-	CanFastLinear   bool
-	classes         []compiledClass
-	numLoops        int
-	mustStartZero   bool
-	pureLiteral     []uint32
-	pureLiteralMods Modifiers
-	hasPureLiteral  bool
+	NumCaptures      int
+	GroupNames       []string       // 0-indexed over capture groups 1..NumCaptures ("" if unnamed); nil if no named groups
+	GroupIndex       map[string]int // group name -> 1-based capture index; nil if no named groups
+	Flags            string
+	ParsedFlags      Flags
+	Instructions     []inst
+	CanFastLinear    bool
+	classes          []compiledClass
+	numLoops         int
+	mustStartZero    bool
+	pureLiteral      []uint32
+	pureLiteralMods  Modifiers
+	hasPureLiteral   bool
+	pureLiteralASCII bool
+	startFilter      startCharFilter
+	simpleGreedyRun  bool
+	simpleGreedyMin  uint64
+	simpleGreedyMax  int64
+	simpleGreedyAtom inst
 }
 
 // ApproxBytes estimates the Go-heap memory footprint of this compiled Program
@@ -238,8 +250,126 @@ func Compile(pattern, flags string) (*Program, error) {
 		prog.pureLiteralMods = mods
 		prog.hasPureLiteral = true
 		prog.CanFastLinear = true
+		ascii := true
+		for _, cp := range lit {
+			if cp >= 128 {
+				ascii = false
+				break
+			}
+		}
+		prog.pureLiteralASCII = ascii
+	}
+	prog.startFilter = computeStartFilter(prog)
+	if prog.NumCaptures == 0 && len(prog.Instructions) == 5 &&
+		prog.Instructions[0].op == opSaveStart && prog.Instructions[0].arg == 0 &&
+		prog.Instructions[1].op == opRepeatAtomGreedy && prog.Instructions[1].minQ >= 1 &&
+		(prog.Instructions[2].op == opChar || prog.Instructions[2].op == opClass || prog.Instructions[2].op == opDot) &&
+		prog.Instructions[3].op == opSaveEnd && prog.Instructions[3].arg == 0 &&
+		prog.Instructions[4].op == opMatch {
+		prog.simpleGreedyRun = true
+		prog.simpleGreedyMin = prog.Instructions[1].minQ
+		prog.simpleGreedyMax = prog.Instructions[1].maxQ
+		prog.simpleGreedyAtom = prog.Instructions[2]
 	}
 	return prog, nil
+}
+
+// computeStartFilter derives a conservative first-code-unit filter from the
+// compiled bytecode's first mandatory consuming atom (skipping leading
+// opSaveStart only). Returns a disabled filter for any nullable, anchored,
+// alternating, lookaround, or backreference start.
+func computeStartFilter(prog *Program) startCharFilter {
+	insts := prog.Instructions
+	pc := 0
+	for pc < len(insts) && insts[pc].op == opSaveStart {
+		pc++
+	}
+	if pc >= len(insts) {
+		return startCharFilter{}
+	}
+	var atom inst
+	switch insts[pc].op {
+	case opChar, opClass, opDot:
+		atom = insts[pc]
+	case opRepeatAtomGreedy:
+		if insts[pc].minQ < 1 || pc+1 >= len(insts) {
+			return startCharFilter{}
+		}
+		atom = insts[pc+1]
+		if atom.op != opChar && atom.op != opClass && atom.op != opDot {
+			return startCharFilter{}
+		}
+	default:
+		return startCharFilter{}
+	}
+
+	unicodeMode := prog.ParsedFlags.Unicode
+	var f startCharFilter
+	switch atom.op {
+	case opChar:
+		if !atom.mods.IgnoreCase {
+			if atom.cp < 128 {
+				f.ascii[atom.cp>>6] |= 1 << (atom.cp & 63)
+				f.matchNonASCII = false
+			} else {
+				f.matchNonASCII = true
+			}
+		} else {
+			want := Canonicalize(atom.cp, unicodeMode)
+			for c := uint32(0); c < 128; c++ {
+				if Canonicalize(c, unicodeMode) == want {
+					f.ascii[c>>6] |= 1 << (c & 63)
+				}
+			}
+			// Under /ui, non-ASCII code points (e.g. U+212A, U+017F) can fold to ASCII.
+			if unicodeMode || atom.cp >= 128 {
+				f.matchNonASCII = true
+			}
+		}
+		f.enabled = true
+	case opDot:
+		if atom.mods.DotAll {
+			return startCharFilter{}
+		}
+		f.ascii = [2]uint64{^uint64(0), ^uint64(0)}
+		f.ascii['\n'>>6] &^= 1 << ('\n' & 63)
+		f.ascii['\r'>>6] &^= 1 << ('\r' & 63)
+		f.matchNonASCII = true
+		f.enabled = true
+	case opClass:
+		cc := &prog.classes[atom.arg]
+		f.ascii = cc.asciiBitmap
+		matchNonASCII := cc.invert || (unicodeMode && cc.ignoreCase) || len(cc.props) > 0
+		if !matchNonASCII {
+			for _, b := range cc.builtins {
+				switch b {
+				case ClassDigit:
+					// ASCII '0'..'9' only.
+				case ClassWord:
+					// Non-ASCII \w matches only exist under /ui (handled above).
+				default:
+					matchNonASCII = true
+				}
+				if matchNonASCII {
+					break
+				}
+			}
+		}
+		if !matchNonASCII {
+			for _, r := range cc.ranges {
+				if r.Hi >= 128 {
+					matchNonASCII = true
+					break
+				}
+			}
+		}
+		f.matchNonASCII = matchNonASCII
+		if f.ascii[0] == ^uint64(0) && f.ascii[1] == ^uint64(0) && f.matchNonASCII {
+			return startCharFilter{}
+		}
+		f.enabled = true
+	}
+	return f
 }
 
 type compiler struct {

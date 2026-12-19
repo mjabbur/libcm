@@ -370,14 +370,19 @@ const (
 	collIndexMinEntries = 8
 	collIndexMaxBytes   = 1 << 20 // 1 MiB hard cap
 	collSlabPoolMaxLen  = 64
+	collBucketTombstone = uint64(0xFFFFFFFF)
+	collBucketHashMask  = uint64(0xFFFFFFFF00000000)
 )
 
 type collHashIdx struct {
-	buckets   []int32 // power-of-2 len; 0 = empty, -1 = tombstone, pos+1 = backing slot index pos
-	vaOff     uint32  // backing KindValueArray offset
-	stride    uint32  // 2 for Map, 1 for Set
-	used      uint32  // live + tombstone entries in buckets
-	liveCount int32   // active non-hole entries (for O(1) .size)
+	// power-of-2 len; each packed uint64 stores:
+	//   high 32 bits: full hashSameValueZero(key)
+	//   low  32 bits: 0 = empty, 0xFFFFFFFF (-1) = tombstone, pos+1 = backing slot index pos
+	buckets   []uint64
+	vaOff     uint32 // backing KindValueArray offset
+	stride    uint32 // 2 for Map, 1 for Set
+	used      uint32 // live + tombstone entries in buckets
+	liveCount int32  // active non-hole entries (for O(1) .size)
 }
 
 func (vm *VM) collIndexByteLimit() int {
@@ -395,8 +400,8 @@ func (vm *VM) collIndexByteLimit() int {
 	return limit
 }
 
-func (vm *VM) allocCollBuckets(size int) []int32 {
-	needBytes := size * 4
+func (vm *VM) allocCollBuckets(size int) []uint64 {
+	needBytes := size * 8
 	limit := vm.collIndexByteLimit()
 	if vm.collIndexBytes+needBytes > limit {
 		return nil
@@ -417,22 +422,22 @@ func (vm *VM) allocCollBuckets(size int) []int32 {
 		vm.collSlabPool[bestIdx] = vm.collSlabPool[last]
 		vm.collSlabPool[last] = nil
 		vm.collSlabPool = vm.collSlabPool[:last]
-		vm.collPoolBytes -= cap(slab) * 4
+		vm.collPoolBytes -= cap(slab) * 8
 		b := slab[:size]
 		clear(b)
-		vm.collIndexBytes += cap(b) * 4
+		vm.collIndexBytes += cap(b) * 8
 		return b
 	}
-	b := make([]int32, size)
-	vm.collIndexBytes += cap(b) * 4
+	b := make([]uint64, size)
+	vm.collIndexBytes += cap(b) * 8
 	return b
 }
 
-func (vm *VM) releaseCollBuckets(b []int32) {
+func (vm *VM) releaseCollBuckets(b []uint64) {
 	if b == nil {
 		return
 	}
-	bBytes := cap(b) * 4
+	bBytes := cap(b) * 8
 	vm.collIndexBytes -= bBytes
 	if vm.collIndexBytes < 0 {
 		vm.collIndexBytes = 0
@@ -444,15 +449,34 @@ func (vm *VM) releaseCollBuckets(b []int32) {
 	}
 }
 
+func (vm *VM) allocCollIdxMeta() *collHashIdx {
+	if vm.collIdxFreeLen > 0 {
+		vm.collIdxFreeLen--
+		idx := vm.collIdxFree[vm.collIdxFreeLen]
+		vm.collIdxFree[vm.collIdxFreeLen] = nil
+		return idx
+	}
+	return &collHashIdx{}
+}
+
+func (vm *VM) releaseCollIdxMeta(idx *collHashIdx) {
+	if idx == nil {
+		return
+	}
+	vm.releaseCollBuckets(idx.buckets)
+	*idx = collHashIdx{}
+	if vm.collIdxFreeLen < len(vm.collIdxFree) {
+		vm.collIdxFree[vm.collIdxFreeLen] = idx
+		vm.collIdxFreeLen++
+	}
+}
+
 func (vm *VM) clearCollIndex() {
 	if len(vm.collIndex) == 0 {
 		return
 	}
 	for k, idx := range vm.collIndex {
-		if idx != nil {
-			vm.releaseCollBuckets(idx.buckets)
-			idx.buckets = nil
-		}
+		vm.releaseCollIdxMeta(idx)
 		delete(vm.collIndex, k)
 	}
 	vm.collIndexBytes = 0
@@ -462,7 +486,7 @@ func (vm *VM) trimCollSlabPool() {
 	limit := vm.collIndexByteLimit()
 	for len(vm.collSlabPool) > 0 && vm.collPoolBytes > limit {
 		last := len(vm.collSlabPool) - 1
-		vm.collPoolBytes -= cap(vm.collSlabPool[last]) * 4
+		vm.collPoolBytes -= cap(vm.collSlabPool[last]) * 8
 		vm.collSlabPool[last] = nil
 		vm.collSlabPool = vm.collSlabPool[:last]
 	}
@@ -476,10 +500,7 @@ func (vm *VM) invalidateCollIndex(objOff uint32) {
 		return
 	}
 	if idx, ok := vm.collIndex[objOff]; ok {
-		if idx != nil {
-			vm.releaseCollBuckets(idx.buckets)
-			idx.buckets = nil
-		}
+		vm.releaseCollIdxMeta(idx)
 		delete(vm.collIndex, objOff)
 	}
 }
@@ -552,13 +573,14 @@ func nextPow2AtLeast(n, minVal int) int {
 	return capVal
 }
 
-func (vm *VM) collIndexInsertFresh(buckets []int32, key value.Value, pos uint32) {
+func (vm *VM) collIndexInsertFresh(buckets []uint64, key value.Value, pos uint32) {
+	h := vm.hashSameValueZero(key)
 	mask := uint32(len(buckets) - 1)
-	b := vm.hashSameValueZero(key) & mask
+	b := h & mask
 	for buckets[b] != 0 {
 		b = (b + 1) & mask
 	}
-	buckets[b] = int32(pos + 1)
+	buckets[b] = (uint64(h) << 32) | uint64(pos+1)
 }
 
 func (vm *VM) getOrBuildCollIndex(objOff, va, n, stride uint32) *collHashIdx {
@@ -591,13 +613,12 @@ func (vm *VM) getOrBuildCollIndex(objOff, va, n, stride uint32) *collHashIdx {
 		}
 		vm.collIndexInsertFresh(buckets, k, i)
 	}
-	idx := &collHashIdx{
-		buckets:   buckets,
-		vaOff:     va,
-		stride:    stride,
-		used:      uint32(live),
-		liveCount: live,
-	}
+	idx := vm.allocCollIdxMeta()
+	idx.buckets = buckets
+	idx.vaOff = va
+	idx.stride = stride
+	idx.used = uint32(live)
+	idx.liveCount = live
 	if vm.collIndex == nil {
 		vm.collIndex = make(map[uint32]*collHashIdx, 4)
 	}
@@ -605,25 +626,28 @@ func (vm *VM) getOrBuildCollIndex(objOff, va, n, stride uint32) *collHashIdx {
 	return idx
 }
 
-func (vm *VM) collIndexFind(idx *collHashIdx, va uint32, key value.Value) (pos uint32, bucket uint32, firstTomb int32, found bool) {
+func (vm *VM) collIndexFind(idx *collHashIdx, va uint32, key value.Value) (pos uint32, bucket uint32, firstTomb int32, keyHash uint32, found bool) {
 	buckets := idx.buckets
 	mask := uint32(len(buckets) - 1)
-	b := vm.hashSameValueZero(key) & mask
+	keyHash = vm.hashSameValueZero(key)
+	hHi := uint64(keyHash) << 32
+	b := keyHash & mask
 	firstTomb = -1
 	for {
 		entry := buckets[b]
 		if entry == 0 {
-			return 0, b, firstTomb, false
+			return 0, b, firstTomb, keyHash, false
 		}
-		if entry < 0 {
+		slot := int32(entry)
+		if slot < 0 {
 			if firstTomb < 0 {
 				firstTomb = int32(b)
 			}
-		} else {
-			p := uint32(entry - 1)
+		} else if (entry & collBucketHashMask) == hHi {
+			p := uint32(slot - 1)
 			k := vm.arena.ValueArrayGet(va, p)
 			if !k.IsHole() && vm.sameValueZero(k, key) {
-				return p, b, firstTomb, true
+				return p, b, firstTomb, keyHash, true
 			}
 		}
 		b = (b + 1) & mask
@@ -634,7 +658,7 @@ func (vm *VM) collIndexRehash(objOff uint32, idx *collHashIdx, va, n uint32) boo
 	newSize := nextPow2AtLeast(int(idx.liveCount)*2+1, 16)
 	oldBuckets := idx.buckets
 	// Temporarily release old buckets accounting so rehash within budget can succeed.
-	oldBytes := cap(oldBuckets) * 4
+	oldBytes := cap(oldBuckets) * 8
 	vm.collIndexBytes -= oldBytes
 	if vm.collIndexBytes < 0 {
 		vm.collIndexBytes = 0
@@ -669,16 +693,17 @@ func (vm *VM) collIndexRehash(objOff uint32, idx *collHashIdx, va, n uint32) boo
 	return true
 }
 
-func (vm *VM) collIndexPutNew(objOff uint32, idx *collHashIdx, va, n uint32, key value.Value, pos uint32, emptyBucket uint32, firstTomb int32) {
+func (vm *VM) collIndexPutNew(objOff uint32, idx *collHashIdx, va, n uint32, keyHash uint32, pos uint32, emptyBucket uint32, firstTomb int32) {
 	if (idx.used+1)*4 > uint32(len(idx.buckets))*3 {
 		// Rehash directly from the updated ValueArray (which already includes pos at n-stride).
 		vm.collIndexRehash(objOff, idx, va, n)
 		return
 	}
+	packed := (uint64(keyHash) << 32) | uint64(pos+1)
 	if firstTomb >= 0 {
-		idx.buckets[firstTomb] = int32(pos + 1)
+		idx.buckets[firstTomb] = packed
 	} else {
-		idx.buckets[emptyBucket] = int32(pos + 1)
+		idx.buckets[emptyBucket] = packed
 		idx.used++
 	}
 	idx.liveCount++
@@ -737,7 +762,7 @@ func (vm *VM) mapGetEntry(mapOff uint32, key value.Value) (value.Value, bool, er
 	}
 	if n >= collIndexMinEntries*2 {
 		if idx := vm.getOrBuildCollIndex(mapOff, va, n, 2); idx != nil {
-			pos, _, _, found := vm.collIndexFind(idx, va, key)
+			pos, _, _, _, found := vm.collIndexFind(idx, va, key)
 			if found {
 				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
 					return value.Undefined(), false, err
@@ -776,14 +801,14 @@ func (vm *VM) mapDeleteEntry(mapOff uint32, key value.Value) (bool, error) {
 	}
 	if n >= collIndexMinEntries*2 {
 		if idx := vm.getOrBuildCollIndex(mapOff, va, n, 2); idx != nil {
-			pos, b, _, found := vm.collIndexFind(idx, va, key)
+			pos, b, _, _, found := vm.collIndexFind(idx, va, key)
 			if found {
 				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
 					return false, err
 				}
 				vm.arena.ValueArraySet(va, pos, value.Hole())
 				vm.arena.ValueArraySet(va, pos+1, value.Hole())
-				idx.buckets[b] = -1
+				idx.buckets[b] = collBucketTombstone
 				idx.liveCount--
 				return true, nil
 			}
@@ -843,11 +868,12 @@ func (vm *VM) mapSetEntryVal(mapVal, key, val value.Value) (value.Value, error) 
 	var idx *collHashIdx
 	var emptyBucket uint32
 	var firstTomb int32 = -1
+	var keyHash uint32
 	if n >= collIndexMinEntries*2 {
 		idx = vm.getOrBuildCollIndex(mapOff, va, n, 2)
 	}
 	if idx != nil {
-		pos, b, ft, found := vm.collIndexFind(idx, va, key)
+		pos, b, ft, kh, found := vm.collIndexFind(idx, va, key)
 		if found {
 			if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
 				return mapVal, err
@@ -860,6 +886,7 @@ func (vm *VM) mapSetEntryVal(mapVal, key, val value.Value) (value.Value, error) 
 		}
 		emptyBucket = b
 		firstTomb = ft
+		keyHash = kh
 	} else {
 		for i := uint32(0); i < n; i += 2 {
 			if (i & 63) == 0 {
@@ -918,7 +945,7 @@ func (vm *VM) mapSetEntryVal(mapVal, key, val value.Value) (value.Value, error) 
 			if curIdx := vm.collIndex[mapOff]; curIdx != nil {
 				if curIdx == idx {
 					curIdx.vaOff = newVA
-					vm.collIndexPutNew(mapOff, curIdx, newVA, n+2, key, n, emptyBucket, firstTomb)
+					vm.collIndexPutNew(mapOff, curIdx, newVA, n+2, keyHash, n, emptyBucket, firstTomb)
 				} else {
 					vm.invalidateCollIndex(mapOff)
 				}
@@ -930,7 +957,7 @@ func (vm *VM) mapSetEntryVal(mapVal, key, val value.Value) (value.Value, error) 
 	vm.arena.ValueArraySet(va, n, key)
 	vm.arena.ValueArraySet(va, n+1, val)
 	if idx != nil {
-		vm.collIndexPutNew(mapOff, idx, va, n+2, key, n, emptyBucket, firstTomb)
+		vm.collIndexPutNew(mapOff, idx, va, n+2, keyHash, n, emptyBucket, firstTomb)
 	}
 	return mapVal, nil
 }
@@ -1039,6 +1066,7 @@ func (vm *VM) initMapStdlib() error {
 		}
 		return vm.newIteratorObject(iterKindMapEntries, thisVal, 0, value.Undefined())
 	})
+	vm.mapIterNativeID = int32(vm.nativeCount() - 1)
 	_ = vm.setMethodLen(mp, "getOrInsert", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireMap(thisVal, "getOrInsert")
 		if err != nil {
@@ -1409,7 +1437,7 @@ func (vm *VM) setHasValue(setOff uint32, val value.Value) (bool, error) {
 	}
 	if n >= collIndexMinEntries {
 		if idx := vm.getOrBuildCollIndex(setOff, va, n, 1); idx != nil {
-			pos, _, _, found := vm.collIndexFind(idx, va, val)
+			pos, _, _, _, found := vm.collIndexFind(idx, va, val)
 			if found {
 				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
 					return false, err
@@ -1448,13 +1476,13 @@ func (vm *VM) setRemoveValue(setOff uint32, val value.Value) (bool, error) {
 	}
 	if n >= collIndexMinEntries {
 		if idx := vm.getOrBuildCollIndex(setOff, va, n, 1); idx != nil {
-			pos, b, _, found := vm.collIndexFind(idx, va, val)
+			pos, b, _, _, found := vm.collIndexFind(idx, va, val)
 			if found {
 				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
 					return false, err
 				}
 				vm.arena.ValueArraySet(va, pos, value.Hole())
-				idx.buckets[b] = -1
+				idx.buckets[b] = collBucketTombstone
 				idx.liveCount--
 				return true, nil
 			}
@@ -1641,11 +1669,12 @@ func (vm *VM) setAddEntryVal(setVal, val value.Value) (value.Value, error) {
 	var idx *collHashIdx
 	var emptyBucket uint32
 	var firstTomb int32 = -1
+	var valHash uint32
 	if n >= collIndexMinEntries {
 		idx = vm.getOrBuildCollIndex(setOff, va, n, 1)
 	}
 	if idx != nil {
-		pos, b, ft, found := vm.collIndexFind(idx, va, val)
+		pos, b, ft, vh, found := vm.collIndexFind(idx, va, val)
 		if found {
 			if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
 				return setVal, err
@@ -1657,6 +1686,7 @@ func (vm *VM) setAddEntryVal(setVal, val value.Value) (value.Value, error) {
 		}
 		emptyBucket = b
 		firstTomb = ft
+		valHash = vh
 	} else {
 		for i := uint32(0); i < n; i++ {
 			if (i & 63) == 0 {
@@ -1712,7 +1742,7 @@ func (vm *VM) setAddEntryVal(setVal, val value.Value) (value.Value, error) {
 			if curIdx := vm.collIndex[setOff]; curIdx != nil {
 				if curIdx == idx {
 					curIdx.vaOff = newVA
-					vm.collIndexPutNew(setOff, curIdx, newVA, n+1, val, n, emptyBucket, firstTomb)
+					vm.collIndexPutNew(setOff, curIdx, newVA, n+1, valHash, n, emptyBucket, firstTomb)
 				} else {
 					vm.invalidateCollIndex(setOff)
 				}
@@ -1723,7 +1753,7 @@ func (vm *VM) setAddEntryVal(setVal, val value.Value) (value.Value, error) {
 	vm.arena.SetValueArrayLen(va, n+1)
 	vm.arena.ValueArraySet(va, n, val)
 	if idx != nil {
-		vm.collIndexPutNew(setOff, idx, va, n+1, val, n, emptyBucket, firstTomb)
+		vm.collIndexPutNew(setOff, idx, va, n+1, valHash, n, emptyBucket, firstTomb)
 	}
 	return setVal, nil
 }
@@ -1831,6 +1861,7 @@ func (vm *VM) initSetStdlib() error {
 		}
 		return vm.newIteratorObject(iterKindSetValues, thisVal, 0, value.Undefined())
 	})
+	vm.setIterNativeID = int32(vm.nativeCount() - 1)
 	if valsFn, ok := vm.objectGetName(sp, "values"); ok {
 		keysAtom, err := vm.internString("keys")
 		if err != nil {
@@ -2411,7 +2442,7 @@ func unsafeBytesString(b []byte) string {
 func (vm *VM) acquireRegExpScratch() (*jsregexp.MatchScratch, int) {
 	rs := vm.reScratch
 	if rs == nil {
-		rs = new(vmRegExpScratch)
+		rs = &vmRegExpScratch{chargeFuel: vm.chargeFuel}
 		vm.reScratch = rs
 	}
 	if !rs.inUse[0] {
@@ -2425,12 +2456,48 @@ func (vm *VM) acquireRegExpScratch() (*jsregexp.MatchScratch, int) {
 	return &jsregexp.MatchScratch{}, -1
 }
 
-func (vm *VM) releaseRegExpScratch(idx int) {
+func (vm *VM) releaseRegExpScratchWithCache(idx int, relCache bool) {
 	rs := vm.reScratch
-	if rs != nil && idx >= 0 && idx < len(rs.scratch) {
-		rs.scratch[idx].Reset()
-		rs.inUse[idx] = false
+	if rs != nil {
+		if relCache {
+			rs.u16CacheInUse = false
+		}
+		if idx >= 0 && idx < len(rs.scratch) {
+			rs.scratch[idx].Reset()
+			rs.inUse[idx] = false
+		}
 	}
+}
+
+// decodeRegExpUTF16 decodes inputSlice (sourced from arena string strOff when
+// hasStrOff is true) into UTF-16 code units, serving from the 1-slot
+// epoch-keyed cache on vm.reScratch when eligible and non-reentrant.
+// Callers MUST NOT mutate the returned slice and must pass releaseCache to
+// releaseRegExpScratchWithCache.
+func (vm *VM) decodeRegExpUTF16(strOff uint32, hasStrOff bool, inputSlice string, sc *jsregexp.MatchScratch) (u16 []uint16, releaseCache bool) {
+	rs := vm.reScratch
+	if hasStrOff && rs != nil && len(inputSlice) <= maxRegExpU16CacheLen {
+		byteLen := uint32(len(inputSlice))
+		if rs.u16CacheEpoch == vm.gcEpoch && rs.u16CacheOff == strOff && rs.u16CacheLen == byteLen {
+			if !rs.u16CacheInUse {
+				rs.u16CacheInUse = true
+				return rs.u16CacheBuf, true
+			}
+			return rs.u16CacheBuf, false
+		}
+		if !rs.u16CacheInUse {
+			buf, _ := jsregexp.DecodeWTF8ToUTF16Into(inputSlice, rs.u16CacheBuf[:0])
+			rs.u16CacheBuf = buf
+			rs.u16CacheOff = strOff
+			rs.u16CacheLen = byteLen
+			rs.u16CacheEpoch = vm.gcEpoch
+			rs.u16CacheInUse = true
+			return buf, true
+		}
+	}
+	buf, _ := jsregexp.DecodeWTF8ToUTF16Into(inputSlice, sc.U16[:0])
+	sc.U16 = buf
+	return buf, false
 }
 
 func (vm *VM) findHotAtom(atomPtr, epochPtr *uint32, name string) (uint32, bool) {
@@ -2575,6 +2642,210 @@ func (vm *VM) isUnmodifiedRegExp(reOff uint32, checkFlags bool) (value.Value, bo
 		}
 	}
 	return liVal, true
+}
+
+func (vm *VM) isUnmodifiedRegExpForStringReplace(reOff uint32) (value.Value, bool) {
+	liVal, ok := vm.isUnmodifiedRegExp(reOff, true)
+	if !ok || vm.reSymReplaceNativeID < 0 {
+		return value.Undefined(), false
+	}
+	symReplace := vm.getWellKnown(wkSymReplace)
+	if symReplace == arena.NullOffset {
+		return value.Undefined(), false
+	}
+	rp := vm.getWellKnown(wkRegExpProto)
+	rv, rf, hasR := vm.arena.ObjectGetEntry(rp, symReplace)
+	if !hasR || (rf&arena.PropFlagAccessor) != 0 || !rv.IsObject() || !vm.isNativeWithID(rv.RefOffset(), vm.reSymReplaceNativeID) {
+		return value.Undefined(), false
+	}
+	fastOwnClean := vm.arena.ObjectCount(reOff) == 3 &&
+		vm.arena.ObjectHas(reOff, vm.atoms.lastIndex) &&
+		vm.arena.ObjectHas(reOff, vm.atoms.slotRegexSource) &&
+		vm.arena.ObjectHas(reOff, vm.atoms.slotRegexFlags)
+	if !fastOwnClean && vm.arena.ObjectHas(reOff, symReplace) {
+		return value.Undefined(), false
+	}
+	return liVal, true
+}
+
+func (vm *VM) regExpSymbolReplaceUnmodified(thisVal, sVal, replArg value.Value, replStr string, liVal value.Value) (value.Value, error) {
+	reOff := thisVal.RefOffset()
+	prog, err := vm.getCompiledRegExpProg(reOff)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	global := prog.ParsedFlags.Global
+	sticky := prog.ParsedFlags.Sticky
+	fullUnicode := prog.ParsedFlags.Unicode
+	useLastIndex := global || sticky
+
+	srcOff := sVal.RefOffset()
+	srcBytes := vm.arena.StringBytes(srcOff)
+	srcUnsafe := unsafeBytesString(srcBytes)
+	var replUnsafe string
+	if replArg.IsString() {
+		replUnsafe = unsafeBytesString(vm.arena.StringBytes(replArg.RefOffset()))
+	} else {
+		replUnsafe = replStr
+	}
+	if err := vm.chargeFuel(1 + uint64(len(srcBytes))/32); err != nil {
+		return value.Undefined(), err
+	}
+
+	sc, scIdx := vm.acquireRegExpScratch()
+	u16, relCache := vm.decodeRegExpUTF16(srcOff, true, srcUnsafe, sc)
+	defer vm.releaseRegExpScratchWithCache(scIdx, relCache)
+
+	srcLenU16 := len(u16)
+	isASCII := len(srcBytes) == srcLenU16
+	replIsASCII := isASCIIWTF8(replUnsafe)
+
+	curPos := 0
+	if global {
+		vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
+	} else if sticky {
+		li := toLengthFromNumber(liVal)
+		if li > int64(srcLenU16) {
+			vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
+			return sVal, nil
+		}
+		curPos = int(li)
+	}
+
+	maxBytes := vm.maxGoAllocBytes()
+	rs := vm.reScratch
+	buf := rs.replaceBuf[:0]
+	rs.replaceBuf = nil
+
+	nextSrcPos := 0
+	matchedAny := false
+	for {
+		if err := vm.chargeFuel(1); err != nil {
+			if cap(buf) <= 64*1024 {
+				rs.replaceBuf = buf[:0]
+			}
+			return value.Undefined(), err
+		}
+		if curPos > srcLenU16 {
+			if useLastIndex {
+				vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
+			}
+			break
+		}
+		caps, matched, err := prog.FindIndexInto(u16, curPos, sticky, sc, rs.chargeFuel)
+		if err != nil {
+			if cap(buf) <= 64*1024 {
+				rs.replaceBuf = buf[:0]
+			}
+			if err == jsregexp.ErrOutOfFuel || err == libcm.ErrOutOfFuel || errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
+				return value.Undefined(), libcm.ErrOutOfFuel
+			}
+			if err == jsregexp.ErrBacktrackLimit || errors.Is(err, jsregexp.ErrBacktrackLimit) {
+				return value.Undefined(), vm.throwNewError("RangeError", "Regular expression backtrack limit exceeded")
+			}
+			return value.Undefined(), err
+		}
+		if !matched {
+			if useLastIndex {
+				vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
+			}
+			break
+		}
+		matchedAny = true
+		mStart, mEnd := caps[0], caps[1]
+		if mStart >= nextSrcPos {
+			if mStart-nextSrcPos > maxBytes-len(buf) {
+				if cap(buf) <= 64*1024 {
+					rs.replaceBuf = buf[:0]
+				}
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if !isASCII && mStart > nextSrcPos {
+				if err := vm.chargeFuel(1 + uint64(mStart)/64); err != nil {
+					if cap(buf) <= 64*1024 {
+						rs.replaceBuf = buf[:0]
+					}
+					return value.Undefined(), err
+				}
+			}
+			span := sliceWTF8ByUTF16Fast(srcUnsafe, srcLenU16, nextSrcPos, mStart)
+			if len(span) > maxBytes-len(buf) || len(replUnsafe) > maxBytes-len(buf)-len(span) {
+				if cap(buf) <= 64*1024 {
+					rs.replaceBuf = buf[:0]
+				}
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			if err := vm.chargeFuel(1 + uint64(len(span)+len(replUnsafe))/32); err != nil {
+				if cap(buf) <= 64*1024 {
+					rs.replaceBuf = buf[:0]
+				}
+				return value.Undefined(), err
+			}
+			if isASCII && replIsASCII {
+				buf = append(buf, span...)
+				buf = append(buf, replUnsafe...)
+			} else {
+				buf = appendWTF8(buf, span)
+				buf = appendWTF8(buf, replUnsafe)
+			}
+			nextSrcPos = mEnd
+		}
+		if !global {
+			if sticky {
+				vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.NumberOrInt32(float64(mEnd)))
+			}
+			break
+		}
+		if mEnd == mStart {
+			if mEnd >= srcLenU16 {
+				curPos = mEnd + 1
+			} else {
+				curPos = jsregexp.AdvanceStringIndex(u16, mEnd, fullUnicode)
+			}
+		} else {
+			curPos = mEnd
+		}
+	}
+	if !matchedAny {
+		if cap(buf) <= 64*1024 {
+			rs.replaceBuf = buf[:0]
+		}
+		return sVal, nil
+	}
+	if nextSrcPos < srcLenU16 {
+		if srcLenU16-nextSrcPos > maxBytes-len(buf) {
+			if cap(buf) <= 64*1024 {
+				rs.replaceBuf = buf[:0]
+			}
+			return value.Undefined(), libcm.ErrOutOfMemory
+		}
+		tail := sliceWTF8ByUTF16Fast(srcUnsafe, srcLenU16, nextSrcPos, srcLenU16)
+		if len(tail) > maxBytes-len(buf) {
+			if cap(buf) <= 64*1024 {
+				rs.replaceBuf = buf[:0]
+			}
+			return value.Undefined(), libcm.ErrOutOfMemory
+		}
+		if err := vm.chargeFuel(1 + uint64(len(tail))/32); err != nil {
+			if cap(buf) <= 64*1024 {
+				rs.replaceBuf = buf[:0]
+			}
+			return value.Undefined(), err
+		}
+		if isASCII && replIsASCII {
+			buf = append(buf, tail...)
+		} else {
+			buf = appendWTF8(buf, tail)
+		}
+	}
+	outOff, err := vm.AllocStringBytes(buf)
+	if cap(buf) <= 64*1024 {
+		rs.replaceBuf = buf[:0]
+	}
+	if err != nil {
+		return value.Undefined(), err
+	}
+	return value.StringRef(outOff), nil
 }
 
 func (vm *VM) regexCacheByteLimit() int {
@@ -2974,10 +3245,12 @@ func (vm *VM) regExpBuiltinExecVal(thisVal, inputVal value.Value, input string) 
 		return value.Undefined(), err
 	}
 	sc, scIdx := vm.acquireRegExpScratch()
-	defer vm.releaseRegExpScratch(scIdx)
-
-	u16, _ := jsregexp.DecodeWTF8ToUTF16Into(inputSlice, sc.U16[:0])
-	sc.U16 = u16
+	var inOff uint32
+	if inputVal.IsString() {
+		inOff = inputVal.RefOffset()
+	}
+	u16, relCache := vm.decodeRegExpUTF16(inOff, inputVal.IsString(), inputSlice, sc)
+	defer vm.releaseRegExpScratchWithCache(scIdx, relCache)
 	if lastIndex > int64(len(u16)) {
 		if useLastIndex {
 			if !vm.arena.ObjectUpdateWritable(thisVal.RefOffset(), vm.atoms.lastIndex, value.Int32(0)) {
@@ -2988,12 +3261,12 @@ func (vm *VM) regExpBuiltinExecVal(thisVal, inputVal value.Value, input string) 
 		}
 		return value.Null(), nil
 	}
-	caps, matched, err := prog.FindIndexInto(u16, int(lastIndex), isSticky, sc, vm.chargeFuel)
+	caps, matched, err := prog.FindIndexInto(u16, int(lastIndex), isSticky, sc, vm.reScratch.chargeFuel)
 	if err != nil {
-		if errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
+		if err == jsregexp.ErrOutOfFuel || err == libcm.ErrOutOfFuel || errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
 			return value.Undefined(), libcm.ErrOutOfFuel
 		}
-		if errors.Is(err, jsregexp.ErrBacktrackLimit) {
+		if err == jsregexp.ErrBacktrackLimit || errors.Is(err, jsregexp.ErrBacktrackLimit) {
 			return value.Undefined(), vm.throwNewError("RangeError", "Regular expression backtrack limit exceeded")
 		}
 		return value.Undefined(), err
@@ -3417,22 +3690,24 @@ func (vm *VM) initRegExpStdlib() error {
 				return value.Undefined(), err
 			}
 			sc, scIdx := vm.acquireRegExpScratch()
-			defer vm.releaseRegExpScratch(scIdx)
-
-			u16, _ := jsregexp.DecodeWTF8ToUTF16Into(inputSlice, sc.U16[:0])
-			sc.U16 = u16
+			var inOff uint32
+			if inVal.IsString() {
+				inOff = inVal.RefOffset()
+			}
+			u16, relCache := vm.decodeRegExpUTF16(inOff, inVal.IsString(), inputSlice, sc)
+			defer vm.releaseRegExpScratchWithCache(scIdx, relCache)
 			if lastIndex > int64(len(u16)) {
 				if useLastIndex {
 					vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
 				}
 				return value.Bool(false), nil
 			}
-			caps, matched, err := prog.FindIndexInto(u16, int(lastIndex), isSticky, sc, vm.chargeFuel)
+			caps, matched, err := prog.FindIndexInto(u16, int(lastIndex), isSticky, sc, vm.reScratch.chargeFuel)
 			if err != nil {
-				if errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
+				if err == jsregexp.ErrOutOfFuel || err == libcm.ErrOutOfFuel || errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
 					return value.Undefined(), libcm.ErrOutOfFuel
 				}
-				if errors.Is(err, jsregexp.ErrBacktrackLimit) {
+				if err == jsregexp.ErrBacktrackLimit || errors.Is(err, jsregexp.ErrBacktrackLimit) {
 					return value.Undefined(), vm.throwNewError("RangeError", "Regular expression backtrack limit exceeded")
 				}
 				return value.Undefined(), err
@@ -3852,162 +4127,7 @@ func (vm *VM) initRegExpStdlib() error {
 			// Strictly-guarded unmodified RegExp fast path (non-functional, no '$' substitution).
 			if !functionalReplace && !replHasDollar {
 				if liVal, ok := vm.isUnmodifiedRegExp(thisVal.RefOffset(), true); ok {
-					reOff := thisVal.RefOffset()
-					prog, err := vm.getCompiledRegExpProg(reOff)
-					if err != nil {
-						return value.Undefined(), err
-					}
-					global := prog.ParsedFlags.Global
-					sticky := prog.ParsedFlags.Sticky
-					fullUnicode := prog.ParsedFlags.Unicode
-					useLastIndex := global || sticky
-
-					srcBytes := vm.arena.StringBytes(sVal.RefOffset())
-					srcUnsafe := unsafeBytesString(srcBytes)
-					var replUnsafe string
-					if replArg.IsString() {
-						replUnsafe = unsafeBytesString(vm.arena.StringBytes(replArg.RefOffset()))
-					} else {
-						replUnsafe = replStr
-					}
-					if err := vm.chargeFuel(1 + uint64(len(srcBytes))/32); err != nil {
-						return value.Undefined(), err
-					}
-
-					sc, scIdx := vm.acquireRegExpScratch()
-					defer vm.releaseRegExpScratch(scIdx)
-
-					u16, _ := jsregexp.DecodeWTF8ToUTF16Into(srcUnsafe, sc.U16[:0])
-					sc.U16 = u16
-					srcLenU16 := len(u16)
-					isASCII := len(srcBytes) == srcLenU16
-					replIsASCII := isASCIIWTF8(replUnsafe)
-
-					curPos := 0
-					if global {
-						vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
-					} else if sticky {
-						li := toLengthFromNumber(liVal)
-						if li > int64(srcLenU16) {
-							vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
-							return sVal, nil
-						}
-						curPos = int(li)
-					}
-
-					maxBytes := vm.maxGoAllocBytes()
-					rs := vm.reScratch
-					if rs == nil {
-						rs = new(vmRegExpScratch)
-						vm.reScratch = rs
-					}
-					buf := rs.replaceBuf[:0]
-					rs.replaceBuf = nil
-					defer func() {
-						if cap(buf) <= 64*1024 {
-							rs.replaceBuf = buf[:0]
-						}
-					}()
-
-					nextSrcPos := 0
-					matchedAny := false
-					for {
-						if err := vm.chargeFuel(1); err != nil {
-							return value.Undefined(), err
-						}
-						if curPos > srcLenU16 {
-							if useLastIndex {
-								vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
-							}
-							break
-						}
-						caps, matched, err := prog.FindIndexInto(u16, curPos, sticky, sc, vm.chargeFuel)
-						if err != nil {
-							if errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
-								return value.Undefined(), libcm.ErrOutOfFuel
-							}
-							if errors.Is(err, jsregexp.ErrBacktrackLimit) {
-								return value.Undefined(), vm.throwNewError("RangeError", "Regular expression backtrack limit exceeded")
-							}
-							return value.Undefined(), err
-						}
-						if !matched {
-							if useLastIndex {
-								vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
-							}
-							break
-						}
-						matchedAny = true
-						mStart, mEnd := caps[0], caps[1]
-						if mStart >= nextSrcPos {
-							if mStart-nextSrcPos > maxBytes-len(buf) {
-								return value.Undefined(), libcm.ErrOutOfMemory
-							}
-							if !isASCII && mStart > nextSrcPos {
-								if err := vm.chargeFuel(1 + uint64(mStart)/64); err != nil {
-									return value.Undefined(), err
-								}
-							}
-							span := sliceWTF8ByUTF16Fast(srcUnsafe, srcLenU16, nextSrcPos, mStart)
-							if len(span) > maxBytes-len(buf) {
-								return value.Undefined(), libcm.ErrOutOfMemory
-							}
-							if len(replUnsafe) > maxBytes-len(buf)-len(span) {
-								return value.Undefined(), libcm.ErrOutOfMemory
-							}
-							if err := vm.chargeFuel(1 + uint64(len(span)+len(replUnsafe))/32); err != nil {
-								return value.Undefined(), err
-							}
-							if isASCII && replIsASCII {
-								buf = append(buf, span...)
-								buf = append(buf, replUnsafe...)
-							} else {
-								buf = appendWTF8(buf, span)
-								buf = appendWTF8(buf, replUnsafe)
-							}
-							nextSrcPos = mEnd
-						}
-						if !global {
-							if sticky {
-								vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.NumberOrInt32(float64(mEnd)))
-							}
-							break
-						}
-						if mEnd == mStart {
-							if mEnd >= srcLenU16 {
-								curPos = mEnd + 1
-							} else {
-								curPos = jsregexp.AdvanceStringIndex(u16, mEnd, fullUnicode)
-							}
-						} else {
-							curPos = mEnd
-						}
-					}
-					if !matchedAny {
-						return sVal, nil
-					}
-					if nextSrcPos < srcLenU16 {
-						if srcLenU16-nextSrcPos > maxBytes-len(buf) {
-							return value.Undefined(), libcm.ErrOutOfMemory
-						}
-						tail := sliceWTF8ByUTF16Fast(srcUnsafe, srcLenU16, nextSrcPos, srcLenU16)
-						if len(tail) > maxBytes-len(buf) {
-							return value.Undefined(), libcm.ErrOutOfMemory
-						}
-						if err := vm.chargeFuel(1 + uint64(len(tail))/32); err != nil {
-							return value.Undefined(), err
-						}
-						if isASCII && replIsASCII {
-							buf = append(buf, tail...)
-						} else {
-							buf = appendWTF8(buf, tail)
-						}
-					}
-					outOff, err := vm.AllocStringBytes(buf)
-					if err != nil {
-						return value.Undefined(), err
-					}
-					return value.StringRef(outOff), nil
+					return vm.regExpSymbolReplaceUnmodified(thisVal, sVal, replArg, replStr, liVal)
 				}
 			}
 
@@ -4376,6 +4496,7 @@ func (vm *VM) initRegExpStdlib() error {
 		if err != nil {
 			return err
 		}
+		vm.reSymReplaceNativeID = int32(vm.nativeCount() - 1)
 		if err := vm.objectDefineProp(rp, symReplace, value.ObjectRef(replaceFn), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 			return err
 		}

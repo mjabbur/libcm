@@ -154,6 +154,48 @@ func fnv1aString(s string) uint32 {
 	return h
 }
 
+// fnv1aStringContinue continues a 32-bit FNV-1a hash from state h over b.
+// Bit-identical to fnv1aString(a+string(b)) when h == fnv1aString(a).
+func fnv1aStringContinue(h uint32, b []byte) uint32 {
+	const prime uint32 = 16777619
+	for len(b) >= 4 {
+		h = (h ^ uint32(b[0])) * prime
+		h = (h ^ uint32(b[1])) * prime
+		h = (h ^ uint32(b[2])) * prime
+		h = (h ^ uint32(b[3])) * prime
+		b = b[4:]
+	}
+	for i := 0; i < len(b); i++ {
+		h = (h ^ uint32(b[i])) * prime
+	}
+	return h
+}
+
+// hasWTF8SurrogateBoundary reports whether concatenating a and b forms a
+// UTF-16 surrogate pair across the boundary (a ends with high surrogate
+// 0xED 0xA0..0xAF 0x80..0xBF and b starts with low surrogate
+// 0xED 0xB0..0xBF 0x80..0xBF).
+func hasWTF8SurrogateBoundary(a, b []byte) bool {
+	return len(a) >= 3 && len(b) >= 3 &&
+		a[len(a)-3] == 0xED && b[0] == 0xED &&
+		a[len(a)-2] >= 0xA0 && a[len(a)-2] <= 0xAF && a[len(a)-1] >= 0x80 && a[len(a)-1] <= 0xBF &&
+		b[1] >= 0xB0 && b[1] <= 0xBF && b[2] >= 0x80 && b[2] <= 0xBF
+}
+
+func encodeWTF8MergedSurrogate(a, b []byte) [4]byte {
+	a1, a2 := a[len(a)-2], a[len(a)-1]
+	b1, b2 := b[1], b[2]
+	hi := uint32(0xD000 | (uint32(a1&0x3F) << 6) | uint32(a2&0x3F))
+	lo := uint32(0xD000 | (uint32(b1&0x3F) << 6) | uint32(b2&0x3F))
+	cp := uint32(0x10000) + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+	return [4]byte{
+		byte(0xF0 | (cp >> 18)),
+		byte(0x80 | ((cp >> 12) & 0x3F)),
+		byte(0x80 | ((cp >> 6) & 0x3F)),
+		byte(0x80 | (cp & 0x3F)),
+	}
+}
+
 // ---- Strings & Interned Atom Table ----
 
 // AllocString allocates a KindString cell storing the UTF-8 bytes of s.
@@ -174,6 +216,177 @@ func (a *Arena) allocStringWithHash(s string, h uint32) (uint32, error) {
 	binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], byteLen)
 	binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
 	copy(buf[off+strDataOff:off+strDataOff+byteLen], s)
+	return off, nil
+}
+
+// AllocStringConcat allocates a KindString cell storing the WTF-8 concatenation
+// of two existing KindString cells directly arena-to-arena without Go heap
+// string allocations.
+func (a *Arena) AllocStringConcat(aOff, bOff uint32) (uint32, error) {
+	aLen := a.getU32(aOff + strLenOff)
+	bLen := a.getU32(bOff + strLenOff)
+	if aLen == 0 {
+		return bOff, nil
+	}
+	if bLen == 0 {
+		return aOff, nil
+	}
+	aData := a.buf[aOff+strDataOff : aOff+strDataOff+aLen]
+	bData := a.buf[bOff+strDataOff : bOff+strDataOff+bLen]
+	if hasWTF8SurrogateBoundary(aData, bData) {
+		merged := encodeWTF8MergedSurrogate(aData, bData)
+		totalLen64 := uint64(aLen-3) + 4 + uint64(bLen-3)
+		if totalLen64 > uint64(math.MaxUint32-strBaseSize-7) {
+			return NullOffset, libcm.ErrOutOfMemory
+		}
+		totalLen := uint32(totalLen64)
+		off, err := a.allocRaw(KindString, strBaseSize+totalLen)
+		if err != nil {
+			return NullOffset, err
+		}
+		// Re-read a.buf after allocRaw since buffer growth may reallocate it.
+		buf := a.buf
+		dst := buf[off+strDataOff : off+strDataOff+totalLen]
+		prefixLen := aLen - 3
+		copy(dst[:prefixLen], buf[aOff+strDataOff:aOff+strDataOff+prefixLen])
+		copy(dst[prefixLen:prefixLen+4], merged[:])
+		copy(dst[prefixLen+4:], buf[bOff+strDataOff+3:bOff+strDataOff+bLen])
+		h := fnv1aStringContinue(2166136261, dst)
+		binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
+		binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+		return off, nil
+	}
+
+	totalLen64 := uint64(aLen) + uint64(bLen)
+	if totalLen64 > uint64(math.MaxUint32-strBaseSize-7) {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+	totalLen := uint32(totalLen64)
+	aHash := a.getU32(aOff + strHashOff)
+	off, err := a.allocRaw(KindString, strBaseSize+totalLen)
+	if err != nil {
+		return NullOffset, err
+	}
+	// Re-read a.buf after allocRaw since buffer growth may reallocate it.
+	buf := a.buf
+	dst := buf[off+strDataOff : off+strDataOff+totalLen]
+	copy(dst[:aLen], buf[aOff+strDataOff:aOff+strDataOff+aLen])
+	copy(dst[aLen:], buf[bOff+strDataOff:bOff+strDataOff+bLen])
+	h := fnv1aStringContinue(aHash, dst[aLen:])
+	binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
+	binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+	return off, nil
+}
+
+// AllocStringConcatBytes allocates a KindString cell storing the WTF-8
+// concatenation of an existing KindString cell and extra bytes (in order
+// str+extra when strFirst is true, or extra+str when false) without Go heap
+// string allocations.
+func (a *Arena) AllocStringConcatBytes(strOff uint32, extra []byte, strFirst bool) (uint32, error) {
+	if len(extra) == 0 {
+		return strOff, nil
+	}
+	sLen := a.getU32(strOff + strLenOff)
+	if sLen == 0 {
+		if uint64(len(extra)) > uint64(math.MaxUint32-strBaseSize-7) {
+			return NullOffset, libcm.ErrOutOfMemory
+		}
+		byteLen := uint32(len(extra))
+		off, err := a.allocRaw(KindString, strBaseSize+byteLen)
+		if err != nil {
+			return NullOffset, err
+		}
+		buf := a.buf
+		dst := buf[off+strDataOff : off+strDataOff+byteLen]
+		copy(dst, extra)
+		h := fnv1aStringContinue(2166136261, dst)
+		binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], byteLen)
+		binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+		return off, nil
+	}
+
+	sData := a.buf[strOff+strDataOff : strOff+strDataOff+sLen]
+	if strFirst {
+		if hasWTF8SurrogateBoundary(sData, extra) {
+			merged := encodeWTF8MergedSurrogate(sData, extra)
+			totalLen64 := uint64(sLen-3) + 4 + uint64(len(extra)-3)
+			if totalLen64 > uint64(math.MaxUint32-strBaseSize-7) {
+				return NullOffset, libcm.ErrOutOfMemory
+			}
+			totalLen := uint32(totalLen64)
+			off, err := a.allocRaw(KindString, strBaseSize+totalLen)
+			if err != nil {
+				return NullOffset, err
+			}
+			buf := a.buf
+			dst := buf[off+strDataOff : off+strDataOff+totalLen]
+			prefixLen := sLen - 3
+			copy(dst[:prefixLen], buf[strOff+strDataOff:strOff+strDataOff+prefixLen])
+			copy(dst[prefixLen:prefixLen+4], merged[:])
+			copy(dst[prefixLen+4:], extra[3:])
+			h := fnv1aStringContinue(2166136261, dst)
+			binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
+			binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+			return off, nil
+		}
+		totalLen64 := uint64(sLen) + uint64(len(extra))
+		if totalLen64 > uint64(math.MaxUint32-strBaseSize-7) {
+			return NullOffset, libcm.ErrOutOfMemory
+		}
+		totalLen := uint32(totalLen64)
+		sHash := a.getU32(strOff + strHashOff)
+		off, err := a.allocRaw(KindString, strBaseSize+totalLen)
+		if err != nil {
+			return NullOffset, err
+		}
+		buf := a.buf
+		dst := buf[off+strDataOff : off+strDataOff+totalLen]
+		copy(dst[:sLen], buf[strOff+strDataOff:strOff+strDataOff+sLen])
+		copy(dst[sLen:], extra)
+		h := fnv1aStringContinue(sHash, extra)
+		binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
+		binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+		return off, nil
+	}
+
+	if hasWTF8SurrogateBoundary(extra, sData) {
+		merged := encodeWTF8MergedSurrogate(extra, sData)
+		totalLen64 := uint64(len(extra)-3) + 4 + uint64(sLen-3)
+		if totalLen64 > uint64(math.MaxUint32-strBaseSize-7) {
+			return NullOffset, libcm.ErrOutOfMemory
+		}
+		totalLen := uint32(totalLen64)
+		off, err := a.allocRaw(KindString, strBaseSize+totalLen)
+		if err != nil {
+			return NullOffset, err
+		}
+		buf := a.buf
+		dst := buf[off+strDataOff : off+strDataOff+totalLen]
+		prefixLen := len(extra) - 3
+		copy(dst[:prefixLen], extra[:prefixLen])
+		copy(dst[prefixLen:prefixLen+4], merged[:])
+		copy(dst[prefixLen+4:], buf[strOff+strDataOff+3:strOff+strDataOff+sLen])
+		h := fnv1aStringContinue(2166136261, dst)
+		binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
+		binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+		return off, nil
+	}
+	totalLen64 := uint64(len(extra)) + uint64(sLen)
+	if totalLen64 > uint64(math.MaxUint32-strBaseSize-7) {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+	totalLen := uint32(totalLen64)
+	off, err := a.allocRaw(KindString, strBaseSize+totalLen)
+	if err != nil {
+		return NullOffset, err
+	}
+	buf := a.buf
+	dst := buf[off+strDataOff : off+strDataOff+totalLen]
+	copy(dst[:len(extra)], extra)
+	copy(dst[len(extra):], buf[strOff+strDataOff:strOff+strDataOff+sLen])
+	h := fnv1aStringContinue(2166136261, dst)
+	binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
+	binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
 	return off, nil
 }
 
@@ -607,11 +820,25 @@ func (a *Arena) SetValueArrayLen(off, newLen uint32) {
 // Returns value.Undefined() if off is invalid or idx is out of bounds.
 func (a *Arena) ValueArrayGet(off, idx uint32) value.Value {
 	buf := a.buf
-	elemOff := uint64(off) + uint64(vaDataOff) + uint64(idx)*8
-	if off == NullOffset || elemOff+8 > uint64(len(buf)) || idx >= binary.LittleEndian.Uint32(buf[off+vaCapOff:]) {
+	if off == NullOffset || uint64(off) >= uint64(len(buf)) {
 		return value.Undefined()
 	}
-	return value.Value(binary.LittleEndian.Uint64(buf[elemOff:]))
+	cell := buf[off:]
+	if len(cell) < int(vaDataOff) {
+		return value.Undefined()
+	}
+	if idx >= binary.LittleEndian.Uint32(cell[vaCapOff:vaCapOff+4]) {
+		return value.Undefined()
+	}
+	rel := uint64(vaDataOff) + uint64(idx)*8
+	if rel > uint64(len(cell)) {
+		return value.Undefined()
+	}
+	elem := cell[rel:]
+	if len(elem) < 8 {
+		return value.Undefined()
+	}
+	return value.Value(binary.LittleEndian.Uint64(elem[:8]))
 }
 
 // ValueArraySet writes element idx in a KindValueArray cell.
@@ -750,6 +977,32 @@ func (a *Arena) AllocArray(initialCap uint32) (uint32, error) {
 	if elems != NullOffset {
 		binary.LittleEndian.PutUint32(buf[off+arrElemsOff:off+arrElemsOff+4], elems)
 	}
+	return off, nil
+}
+
+// AllocPairArray allocates a fresh 2-element dense KindArray initialized with [a0, a1].
+func (a *Arena) AllocPairArray(a0, a1 value.Value) (uint32, error) {
+	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
+	elems, err := a.AllocValueArrayCap(2, 2)
+	if err != nil {
+		return NullOffset, err
+	}
+	if zealRetry {
+		a.gcZealSkip = 1
+	}
+	off, err := a.allocRaw(KindArray, arrCellSize)
+	if err != nil {
+		return NullOffset, err
+	}
+	buf := a.buf
+	if proto := a.GetRoot(RootArrayProto); proto != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+arrProtoOff:off+arrProtoOff+4], proto)
+	}
+	binary.LittleEndian.PutUint32(buf[off+arrElemsOff:off+arrElemsOff+4], elems)
+	binary.LittleEndian.PutUint32(buf[off+arrLenOff:off+arrLenOff+4], 2)
+	data := buf[elems+vaDataOff : elems+vaDataOff+16]
+	binary.LittleEndian.PutUint64(data[0:8], uint64(a0))
+	binary.LittleEndian.PutUint64(data[8:16], uint64(a1))
 	return off, nil
 }
 
@@ -994,6 +1247,80 @@ func (a *Arena) AllocObjectWithSingleProp(proto, propCap, keyAtom uint32, val va
 	return off, nil
 }
 
+// AllocIterObject allocates a KindObject cell with header flags objFlags and a
+// pre-sized KindPropTable (power-of-two propCap >= 4) initialized with the three
+// internal iterator slots (kind, target, index) in canonical probe positions.
+func (a *Arena) AllocIterObject(
+	proto, propCap, kindAtom, targetAtom, idxAtom uint32,
+	kindVal, targetVal, idxVal value.Value,
+	objFlags uint16,
+) (uint32, error) {
+	if propCap < 4 {
+		propCap = 4
+	}
+	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
+	ptOff, err := a.allocPropTable(propCap)
+	if err != nil {
+		return NullOffset, err
+	}
+	if zealRetry {
+		a.gcZealSkip = 1
+	}
+	off, err := a.allocRaw(KindObject, objCellSize)
+	if err != nil {
+		return NullOffset, err
+	}
+	buf := a.buf
+	if objFlags != 0 {
+		binary.LittleEndian.PutUint16(buf[off+2:off+4], objFlags)
+	}
+	if proto != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+objProtoOff:off+objProtoOff+4], proto)
+	}
+	binary.LittleEndian.PutUint32(buf[off+objPropTableOff:off+objPropTableOff+4], ptOff)
+
+	mask := propCap - 1
+	h1 := a.propKeyHash(kindAtom)
+	h2 := a.propKeyHash(targetAtom)
+	h3 := a.propKeyHash(idxAtom)
+	s1 := h1 & mask
+	s2 := h2 & mask
+	if s2 == s1 {
+		s2 = (s2 + 1) & mask
+	}
+	s3 := h3 & mask
+	for s3 == s1 || s3 == s2 {
+		s3 = (s3 + 1) & mask
+	}
+
+	const baseFlags = (PropFlagDefault & 0xFF) | propFlagLive
+	base := ptOff + ptEntriesOff
+	entries := buf[base : base+propCap*ptEntrySize]
+
+	o1 := s1 * ptEntrySize
+	e1 := entries[o1 : o1+ptEntrySize]
+	binary.LittleEndian.PutUint32(e1[ptEntryKeyOff:ptEntryKeyOff+4], kindAtom)
+	binary.LittleEndian.PutUint32(e1[ptEntryFlgOff:ptEntryFlgOff+4], baseFlags|(1<<propOrderShift))
+	binary.LittleEndian.PutUint64(e1[ptEntryValOff:ptEntryValOff+8], uint64(kindVal))
+
+	o2 := s2 * ptEntrySize
+	e2 := entries[o2 : o2+ptEntrySize]
+	binary.LittleEndian.PutUint32(e2[ptEntryKeyOff:ptEntryKeyOff+4], targetAtom)
+	binary.LittleEndian.PutUint32(e2[ptEntryFlgOff:ptEntryFlgOff+4], baseFlags|(2<<propOrderShift))
+	binary.LittleEndian.PutUint64(e2[ptEntryValOff:ptEntryValOff+8], uint64(targetVal))
+
+	o3 := s3 * ptEntrySize
+	e3 := entries[o3 : o3+ptEntrySize]
+	binary.LittleEndian.PutUint32(e3[ptEntryKeyOff:ptEntryKeyOff+4], idxAtom)
+	binary.LittleEndian.PutUint32(e3[ptEntryFlgOff:ptEntryFlgOff+4], baseFlags|(3<<propOrderShift))
+	binary.LittleEndian.PutUint64(e3[ptEntryValOff:ptEntryValOff+8], uint64(idxVal))
+
+	hdr := buf[ptOff : ptOff+ptEntriesOff]
+	binary.LittleEndian.PutUint32(hdr[ptCountOff:ptCountOff+4], 3)
+	binary.LittleEndian.PutUint32(hdr[ptNextOrderOff:ptNextOrderOff+4], 3)
+	return off, nil
+}
+
 // ObjectProto returns the prototype offset of a KindObject cell.
 func (a *Arena) ObjectProto(objOff uint32) uint32 {
 	return a.getU32(objOff + objProtoOff)
@@ -1070,36 +1397,70 @@ func (a *Arena) propKeysEqual(keyA, keyB uint32) bool {
 
 func (a *Arena) propTableFind(tableOff, keyAtom uint32) (slot uint32, found bool) {
 	buf := a.buf
-	capVal := binary.LittleEndian.Uint32(buf[tableOff+ptCapOff : tableOff+ptCapOff+4])
-	mask := capVal - 1
-	isSym := CellKind(buf[keyAtom]) == KindSymbol
+	if uint64(tableOff) >= uint64(len(buf)) {
+		return 0, false
+	}
+	pt := buf[tableOff:]
+	if len(pt) < int(ptEntriesOff) {
+		return 0, false
+	}
+	capVal := binary.LittleEndian.Uint32(pt[ptCapOff : ptCapOff+4])
+	if capVal == 0 || (capVal&(capVal-1)) != 0 {
+		return 0, false
+	}
+	entriesBytes := uint64(capVal) * uint64(ptEntrySize)
+	entries := pt[ptEntriesOff:]
+	if entriesBytes > uint64(len(entries)) {
+		return 0, false
+	}
+	entries = entries[:entriesBytes]
+	if uint64(keyAtom) >= uint64(len(buf)) {
+		return 0, false
+	}
+	keyHdr := buf[keyAtom:]
+	if len(keyHdr) < int(strDataOff) {
+		return 0, false
+	}
+	isSym := CellKind(keyHdr[0]) == KindSymbol
 	var h uint32
 	if isSym {
-		h = binary.LittleEndian.Uint32(buf[keyAtom+symIDOff:keyAtom+symIDOff+4]) * 2654435761
+		h = binary.LittleEndian.Uint32(keyHdr[symIDOff:symIDOff+4]) * 2654435761
 	} else {
-		h = binary.LittleEndian.Uint32(buf[keyAtom+strHashOff : keyAtom+strHashOff+4])
+		h = binary.LittleEndian.Uint32(keyHdr[strHashOff : strHashOff+4])
 	}
-	base := tableOff + ptEntriesOff
+	mask := capVal - 1
 	for i := uint32(0); i < capVal; i++ {
 		idx := (h + i) & mask
-		eOff := base + idx*ptEntrySize
-		k := binary.LittleEndian.Uint32(buf[eOff+ptEntryKeyOff : eOff+ptEntryKeyOff+4])
+		o := uint64(idx) * uint64(ptEntrySize)
+		if o+4 > uint64(len(entries)) {
+			return 0, false
+		}
+		k := binary.LittleEndian.Uint32(entries[o : o+4])
 		if k == NullOffset {
 			return idx, false
 		}
 		if k == keyAtom {
 			return idx, true
 		}
-		if !isSym && CellKind(buf[k]) == KindString {
-			if binary.LittleEndian.Uint32(buf[k+strHashOff:k+strHashOff+4]) != h {
+		if !isSym && uint64(k) < uint64(len(buf)) {
+			kHdr := buf[k:]
+			if len(kHdr) >= int(strDataOff) && CellKind(kHdr[0]) == KindString {
+				if binary.LittleEndian.Uint32(kHdr[strHashOff:strHashOff+4]) != h {
+					continue
+				}
+				lenA := binary.LittleEndian.Uint32(kHdr[strLenOff : strLenOff+4])
+				lenB := binary.LittleEndian.Uint32(keyHdr[strLenOff : strLenOff+4])
+				if lenA == lenB {
+					dataA := kHdr[strDataOff:]
+					dataB := keyHdr[strDataOff:]
+					if uint64(lenA) <= uint64(len(dataA)) && uint64(lenB) <= uint64(len(dataB)) && bytes.Equal(dataA[:lenA], dataB[:lenB]) {
+						return idx, true
+					}
+				}
 				continue
 			}
-			lenA := binary.LittleEndian.Uint32(buf[k+strLenOff : k+strLenOff+4])
-			lenB := binary.LittleEndian.Uint32(buf[keyAtom+strLenOff : keyAtom+strLenOff+4])
-			if lenA == lenB && bytes.Equal(buf[k+strDataOff:k+strDataOff+lenA], buf[keyAtom+strDataOff:keyAtom+strDataOff+lenB]) {
-				return idx, true
-			}
-		} else if a.propKeysEqual(k, keyAtom) {
+		}
+		if a.propKeysEqual(k, keyAtom) {
 			return idx, true
 		}
 	}
@@ -1169,28 +1530,171 @@ func (a *Arena) ObjectGetEntry(objOff, keyAtom uint32) (value.Value, uint32, boo
 		return value.Undefined(), 0, false
 	}
 	buf := a.buf
-	var ptField uint32
-	switch CellKind(buf[objOff]) {
+	if uint64(objOff) >= uint64(len(buf)) {
+		return value.Undefined(), 0, false
+	}
+	obj := buf[objOff:]
+	var tableOff uint32
+	switch CellKind(obj[0]) {
 	case KindObject:
-		ptField = objOff + objPropTableOff
+		if len(obj) < int(objCellSize) {
+			return value.Undefined(), 0, false
+		}
+		tableOff = binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
 	case KindArray:
-		ptField = objOff + arrPropTableOff
+		if len(obj) < int(arrCellSize) {
+			return value.Undefined(), 0, false
+		}
+		tableOff = binary.LittleEndian.Uint32(obj[arrPropTableOff : arrPropTableOff+4])
 	case KindClosure:
-		ptField = objOff + clPropTableOff
+		if len(obj) < int(clCellSize) {
+			return value.Undefined(), 0, false
+		}
+		tableOff = binary.LittleEndian.Uint32(obj[clPropTableOff : clPropTableOff+4])
 	default:
 		return value.Undefined(), 0, false
 	}
-	tableOff := binary.LittleEndian.Uint32(buf[ptField : ptField+4])
-	if tableOff == NullOffset || CellKind(buf[tableOff]) != KindPropTable {
+	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) || CellKind(buf[tableOff]) != KindPropTable {
 		return value.Undefined(), 0, false
 	}
 	slot, found := a.propTableFind(tableOff, keyAtom)
 	if !found {
 		return value.Undefined(), 0, false
 	}
-	eOff := tableOff + ptEntriesOff + slot*ptEntrySize
-	return value.Value(binary.LittleEndian.Uint64(buf[eOff+ptEntryValOff : eOff+ptEntryValOff+8])),
-		binary.LittleEndian.Uint32(buf[eOff+ptEntryFlgOff : eOff+ptEntryFlgOff+4]) & 0xFF, true
+	eOff := uint64(tableOff) + uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	if eOff > uint64(len(buf)) {
+		return value.Undefined(), 0, false
+	}
+	e := buf[eOff:]
+	if len(e) < int(ptEntrySize) {
+		return value.Undefined(), 0, false
+	}
+	return value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8])),
+		binary.LittleEndian.Uint32(e[ptEntryFlgOff:ptEntryFlgOff+4]) & 0xFF, true
+}
+
+// IterStateGet reads the three internal iterator slots (kind, target, index) from a
+// KindObject cell in one pass. When the index slot is a writable, non-accessor data
+// property, idxEntryOff returns its byte offset in the arena for direct in-place updates
+// via SetPropEntryValue (valid only until the next allocation/GC); otherwise NullOffset.
+func (a *Arena) IterStateGet(objOff, kindAtom, targetAtom, idxAtom uint32) (kindVal, targetVal, idxVal value.Value, idxEntryOff uint32, ok bool) {
+	if objOff == NullOffset {
+		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
+	}
+	buf := a.buf
+	if uint64(objOff) >= uint64(len(buf)) {
+		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
+	}
+	objHdr := buf[objOff:]
+	if len(objHdr) < int(objCellSize) || CellKind(objHdr[0]) != KindObject {
+		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
+	}
+	tableOff := binary.LittleEndian.Uint32(objHdr[objPropTableOff : objPropTableOff+4])
+	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) {
+		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
+	}
+	pt := buf[tableOff:]
+	if len(pt) < int(ptEntriesOff) || CellKind(pt[0]) != KindPropTable {
+		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
+	}
+	capVal := binary.LittleEndian.Uint32(pt[ptCapOff : ptCapOff+4])
+	if capVal == 0 || (capVal&(capVal-1)) != 0 {
+		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
+	}
+	entries := pt[ptEntriesOff:]
+	entriesBytes := uint64(capVal) * uint64(ptEntrySize)
+	if entriesBytes > uint64(len(entries)) {
+		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
+	}
+	entries = entries[:entriesBytes]
+	hdrEnd := uint64(tableOff) + uint64(ptEntriesOff)
+	mask := capVal - 1
+
+	// Canonical direct-slot fast path (matches AllocIterObject layout).
+	if uint64(kindAtom) < uint64(len(buf)) && uint64(targetAtom) < uint64(len(buf)) && uint64(idxAtom) < uint64(len(buf)) {
+		kh1 := buf[kindAtom:]
+		kh2 := buf[targetAtom:]
+		kh3 := buf[idxAtom:]
+		if len(kh1) >= int(strDataOff) && len(kh2) >= int(strDataOff) && len(kh3) >= int(strDataOff) &&
+			CellKind(kh1[0]) == KindString && CellKind(kh2[0]) == KindString && CellKind(kh3[0]) == KindString {
+			h1 := binary.LittleEndian.Uint32(kh1[strHashOff : strHashOff+4])
+			h2 := binary.LittleEndian.Uint32(kh2[strHashOff : strHashOff+4])
+			h3 := binary.LittleEndian.Uint32(kh3[strHashOff : strHashOff+4])
+			s1 := h1 & mask
+			s2 := h2 & mask
+			if s2 == s1 {
+				s2 = (s2 + 1) & mask
+			}
+			s3 := h3 & mask
+			for s3 == s1 || s3 == s2 {
+				s3 = (s3 + 1) & mask
+			}
+			o1 := uint64(s1) * uint64(ptEntrySize)
+			o2 := uint64(s2) * uint64(ptEntrySize)
+			o3 := uint64(s3) * uint64(ptEntrySize)
+			if o1 < uint64(len(entries)) && o2 < uint64(len(entries)) && o3 < uint64(len(entries)) {
+				e1 := entries[o1:]
+				e2 := entries[o2:]
+				e3 := entries[o3:]
+				if len(e1) >= int(ptEntrySize) && len(e2) >= int(ptEntrySize) && len(e3) >= int(ptEntrySize) &&
+					binary.LittleEndian.Uint32(e1[ptEntryKeyOff:ptEntryKeyOff+4]) == kindAtom &&
+					binary.LittleEndian.Uint32(e2[ptEntryKeyOff:ptEntryKeyOff+4]) == targetAtom &&
+					binary.LittleEndian.Uint32(e3[ptEntryKeyOff:ptEntryKeyOff+4]) == idxAtom {
+					kindVal = value.Value(binary.LittleEndian.Uint64(e1[ptEntryValOff : ptEntryValOff+8]))
+					targetVal = value.Value(binary.LittleEndian.Uint64(e2[ptEntryValOff : ptEntryValOff+8]))
+					idxVal = value.Value(binary.LittleEndian.Uint64(e3[ptEntryValOff : ptEntryValOff+8]))
+					fl3 := binary.LittleEndian.Uint32(e3[ptEntryFlgOff : ptEntryFlgOff+4])
+					if (fl3 & (PropFlagWritable | PropFlagAccessor)) == PropFlagWritable {
+						idxEntryOff = uint32(hdrEnd + o3)
+					} else {
+						idxEntryOff = NullOffset
+					}
+					return kindVal, targetVal, idxVal, idxEntryOff, true
+				}
+			}
+		}
+	}
+
+	// Fallback: full open-addressed lookup for reordered/rehashed/mutated iterators.
+	kindVal = value.Undefined()
+	targetVal = value.Undefined()
+	idxVal = value.Undefined()
+	idxEntryOff = NullOffset
+	if slot, found := a.propTableFind(tableOff, kindAtom); found {
+		o := uint64(slot) * uint64(ptEntrySize)
+		if o < uint64(len(entries)) {
+			if e := entries[o:]; len(e) >= int(ptEntrySize) {
+				kindVal = value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8]))
+			}
+		}
+	}
+	if slot, found := a.propTableFind(tableOff, targetAtom); found {
+		o := uint64(slot) * uint64(ptEntrySize)
+		if o < uint64(len(entries)) {
+			if e := entries[o:]; len(e) >= int(ptEntrySize) {
+				targetVal = value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8]))
+			}
+		}
+	}
+	if slot, found := a.propTableFind(tableOff, idxAtom); found {
+		o := uint64(slot) * uint64(ptEntrySize)
+		if o < uint64(len(entries)) {
+			if e := entries[o:]; len(e) >= int(ptEntrySize) {
+				idxVal = value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8]))
+				fl := binary.LittleEndian.Uint32(e[ptEntryFlgOff : ptEntryFlgOff+4])
+				if (fl & (PropFlagWritable | PropFlagAccessor)) == PropFlagWritable {
+					idxEntryOff = uint32(hdrEnd + o)
+				}
+			}
+		}
+	}
+	return kindVal, targetVal, idxVal, idxEntryOff, true
+}
+
+// SetPropEntryValue overwrites the value stored in a verified writable, non-accessor
+// property entry at byte offset eOff (returned by IterStateGet) with write-barrier safety.
+func (a *Arena) SetPropEntryValue(eOff uint32, val value.Value) {
+	a.putVal(eOff+ptEntryValOff, val)
 }
 
 // ObjectHas reports whether objOff has an own property matching keyAtom.
@@ -1248,23 +1752,34 @@ func (a *Arena) ObjectUpdateWritable(objOff, keyAtom uint32, val value.Value) bo
 		return false
 	}
 	buf := a.buf
-	if CellKind(buf[objOff]) != KindObject {
+	if uint64(objOff) >= uint64(len(buf)) {
 		return false
 	}
-	tableOff := binary.LittleEndian.Uint32(buf[objOff+objPropTableOff : objOff+objPropTableOff+4])
-	if tableOff == NullOffset || CellKind(buf[tableOff]) != KindPropTable {
+	objHdr := buf[objOff:]
+	if len(objHdr) < int(objCellSize) || CellKind(objHdr[0]) != KindObject {
+		return false
+	}
+	tableOff := binary.LittleEndian.Uint32(objHdr[objPropTableOff : objPropTableOff+4])
+	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) || CellKind(buf[tableOff]) != KindPropTable {
 		return false
 	}
 	slot, found := a.propTableFind(tableOff, keyAtom)
 	if !found {
 		return false
 	}
-	eOff := tableOff + ptEntriesOff + slot*ptEntrySize
-	fl := binary.LittleEndian.Uint32(buf[eOff+ptEntryFlgOff : eOff+ptEntryFlgOff+4])
+	eOff := uint64(tableOff) + uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	if eOff > uint64(len(buf)) {
+		return false
+	}
+	e := buf[eOff:]
+	if len(e) < int(ptEntrySize) {
+		return false
+	}
+	fl := binary.LittleEndian.Uint32(e[ptEntryFlgOff : ptEntryFlgOff+4])
 	if (fl & (PropFlagWritable | PropFlagAccessor)) != PropFlagWritable {
 		return false
 	}
-	a.putVal(eOff+ptEntryValOff, val)
+	a.putVal(uint32(eOff)+ptEntryValOff, val)
 	return true
 }
 

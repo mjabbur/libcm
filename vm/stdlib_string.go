@@ -1924,6 +1924,12 @@ func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (
 			}
 		}
 		if searchVal.IsObject() {
+			if thisVal.IsString() && replVal.IsString() &&
+				bytes.IndexByte(vm.arena.StringBytes(replVal.RefOffset()), '$') < 0 {
+				if liVal, ok := vm.isUnmodifiedRegExpForStringReplace(searchVal.RefOffset()); ok {
+					return vm.regExpSymbolReplaceUnmodified(searchVal, thisVal, replVal, "", liVal)
+				}
+			}
 			if res, handled, err := vm.callSymbolMethod2IfPresent(searchVal, wkSymReplace, "Symbol.replace", thisVal, replVal); handled {
 				return res, err
 			}

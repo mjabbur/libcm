@@ -540,10 +540,18 @@ type vmHotCaches struct {
 	nativeCache      [64]nativeIDCacheEntry
 }
 
+const maxRegExpU16CacheLen = 16384
+
 type vmRegExpScratch struct {
-	scratch    [2]jsregexp.MatchScratch
-	inUse      [2]bool
-	replaceBuf []byte
+	scratch       [2]jsregexp.MatchScratch
+	inUse         [2]bool
+	replaceBuf    []byte
+	chargeFuel    func(uint64) error
+	u16CacheOff   uint32
+	u16CacheLen   uint32
+	u16CacheEpoch uint32
+	u16CacheInUse bool
+	u16CacheBuf   []uint16
 }
 
 type jsonKeyCacheEntry struct {
@@ -584,8 +592,10 @@ type VM struct {
 	// Ephemeral GC-aware open-addressed hash indices for Map/Set (cleared on every bumpGCEpoch).
 	collIndex      map[uint32]*collHashIdx
 	collIndexBytes int
-	collSlabPool   [][]int32
+	collSlabPool   [][]uint64
 	collPoolBytes  int
+	collIdxFree    [8]*collHashIdx
+	collIdxFreeLen int
 
 	// Lazily-allocated reentrant 2-deep RegExp scratch and persistent JSON key-atom cache.
 	reScratch *vmRegExpScratch
@@ -660,6 +670,10 @@ type VM struct {
 	reExecNativeID         int32
 	reFlagsGetNativeID     int32
 	reFlagGetNativeIDs     [8]int32
+	reSymReplaceNativeID   int32
+	arrayIterNativeID      int32
+	mapIterNativeID        int32
+	setIterNativeID        int32
 	scriptHash             [32]byte
 	lastSrc                string
 	scriptHashValid        bool
@@ -728,6 +742,10 @@ func getDefaultStdlibTemplate() (*BaseImage, error) {
 			reExecNativeID:         v.reExecNativeID,
 			reFlagsGetNativeID:     v.reFlagsGetNativeID,
 			reFlagGetNativeIDs:     v.reFlagGetNativeIDs,
+			reSymReplaceNativeID:   v.reSymReplaceNativeID,
+			arrayIterNativeID:      v.arrayIterNativeID,
+			mapIterNativeID:        v.mapIterNativeID,
+			setIterNativeID:        v.setIterNativeID,
 		}
 	})
 	return defaultStdlibTmpl, defaultStdlibErr
@@ -800,6 +818,10 @@ func newRawVM(cfg libcm.Config, opts ...Option) (*VM, error) {
 		reExecNativeID:         -1,
 		reFlagsGetNativeID:     -1,
 		reFlagGetNativeIDs:     [8]int32{-1, -1, -1, -1, -1, -1, -1, -1},
+		reSymReplaceNativeID:   -1,
+		arrayIterNativeID:      -1,
+		mapIterNativeID:        -1,
+		setIterNativeID:        -1,
 		lastResult:             value.Undefined(),
 	}
 	v.hot = &v.hotBuf
@@ -1920,6 +1942,9 @@ func (vm *VM) bumpGCEpoch() {
 		if vm.jsonKeys != nil {
 			*vm.jsonKeys = jsonKeyCache{}
 		}
+		if vm.reScratch != nil {
+			vm.reScratch.u16CacheEpoch = 0
+		}
 	}
 }
 
@@ -1935,6 +1960,15 @@ func (vm *VM) resetRegExpScratch() {
 		rs.replaceBuf = nil
 	} else {
 		rs.replaceBuf = rs.replaceBuf[:0]
+	}
+	rs.u16CacheOff = 0
+	rs.u16CacheLen = 0
+	rs.u16CacheEpoch = 0
+	rs.u16CacheInUse = false
+	if cap(rs.u16CacheBuf)*2 > 64*1024 {
+		rs.u16CacheBuf = nil
+	} else {
+		rs.u16CacheBuf = rs.u16CacheBuf[:0]
 	}
 }
 
@@ -2109,6 +2143,53 @@ func (vm *VM) allocArray(initialCap uint32) (uint32, error) {
 	if errors.Is(err, libcm.ErrOutOfMemory) {
 		vm.collectGC()
 		off, err = vm.arena.AllocArray(initialCap)
+	}
+	return off, err
+}
+
+func (vm *VM) allocPairArray(a0, a1 value.Value) (uint32, error) {
+	if err := vm.chargeFuel(2); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocPairArray(a0, a1)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		pv := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, a0, a1)
+		vm.collectGC()
+		a0 = vm.pinVals[pv]
+		a1 = vm.pinVals[pv+1]
+		vm.pinVals = vm.pinVals[:pv]
+		off, err = vm.arena.AllocPairArray(a0, a1)
+	}
+	return off, err
+}
+
+func (vm *VM) allocIterObject(proto, propCap uint32, kind int32, target value.Value, idx int32) (uint32, error) {
+	if err := vm.chargeFuel(2); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocIterObject(
+		proto, propCap,
+		vm.atoms.slotIterKind, vm.atoms.slotIterTarget, vm.atoms.slotIterIndex,
+		value.Int32(kind), target, value.Int32(idx),
+		objFlagIter,
+	)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, proto)
+		vm.pinVals = append(vm.pinVals, target)
+		vm.collectGC()
+		proto = vm.pinOffs[po]
+		target = vm.pinVals[pv]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
+		off, err = vm.arena.AllocIterObject(
+			proto, propCap,
+			vm.atoms.slotIterKind, vm.atoms.slotIterTarget, vm.atoms.slotIterIndex,
+			value.Int32(kind), target, value.Int32(idx),
+			objFlagIter,
+		)
 	}
 	return off, err
 }

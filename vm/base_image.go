@@ -35,6 +35,10 @@ type BaseImage struct {
 	reExecNativeID         int32
 	reFlagsGetNativeID     int32
 	reFlagGetNativeIDs     [8]int32
+	reSymReplaceNativeID   int32
+	arrayIterNativeID      int32
+	mapIterNativeID        int32
+	setIterNativeID        int32
 }
 
 // ArenaBytes returns the size in bytes of the sealed base-image arena prefix.
@@ -86,6 +90,10 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 		reExecNativeID:         v.reExecNativeID,
 		reFlagsGetNativeID:     v.reFlagsGetNativeID,
 		reFlagGetNativeIDs:     v.reFlagGetNativeIDs,
+		reSymReplaceNativeID:   v.reSymReplaceNativeID,
+		arrayIterNativeID:      v.arrayIterNativeID,
+		mapIterNativeID:        v.mapIterNativeID,
+		setIterNativeID:        v.setIterNativeID,
 	}, nil
 }
 
@@ -139,6 +147,10 @@ func (vm *VM) applyBaseImageFields(img *BaseImage, cfg libcm.Config) {
 	vm.reExecNativeID = img.reExecNativeID
 	vm.reFlagsGetNativeID = img.reFlagsGetNativeID
 	vm.reFlagGetNativeIDs = img.reFlagGetNativeIDs
+	vm.reSymReplaceNativeID = img.reSymReplaceNativeID
+	vm.arrayIterNativeID = img.arrayIterNativeID
+	vm.mapIterNativeID = img.mapIterNativeID
+	vm.setIterNativeID = img.setIterNativeID
 }
 
 // NewFromBase creates a new VM by cloning the sealed BaseImage arena and copying
@@ -259,6 +271,10 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.bumpGCEpoch()
 	vm.resetRegExpScratch()
 	vm.trimCollSlabPool()
+	if vm.collIdxFreeLen > 0 {
+		clear(vm.collIdxFree[:vm.collIdxFreeLen])
+		vm.collIdxFreeLen = 0
+	}
 	vm.codeValidated = vm.codeValidated[:0]
 	vm.arrayProtoIndexDirty = false
 	vm.hasNonExtensible = false

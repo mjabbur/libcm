@@ -2847,6 +2847,7 @@ func (vm *VM) initArrayStdlib() error {
 	}); err != nil {
 		return err
 	}
+	vm.arrayIterNativeID = int32(vm.nativeCount() - 1)
 	if err := vm.setMethodLen(ap, "entries", 0, func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot convert undefined or null to object")
