@@ -562,8 +562,8 @@ func (vm *VM) initFunctionProto() error {
 		if thisVal.IsObject() && vm.arena.CellKindOf(thisVal.RefOffset()) == arena.KindClosure {
 			tmplOff, _, _ := vm.arena.ClosureHandles(thisVal.RefOffset())
 			pid := int(vm.arena.CellFlagsOf(tmplOff))
-			if pid < len(vm.protos) && vm.protos[pid] != nil && vm.protos[pid].SourceText != "" {
-				off, err := vm.allocString(vm.protos[pid].SourceText)
+			if p, ok := vm.protoAt(pid); ok && p != nil && p.SourceText != "" {
+				off, err := vm.allocString(p.SourceText)
 				if err != nil {
 					return value.Undefined(), err
 				}

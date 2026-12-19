@@ -184,7 +184,7 @@ type SnapshotState struct {
 // ABI: bytecode ISA/opcode table + compiler version tag, compile mode, stdlib
 // native identities/count, and pre-bound prelude proto bytecode layouts.
 func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProtoCount uint32) [32]byte {
-	if preludeProtoCount == 0 && vm.hasBaseABIFP && int(scriptMode) < len(vm.baseABIFP) {
+	if preludeProtoCount == uint32(len(vm.baseProtos)) && vm.hasBaseABIFP && int(scriptMode) < len(vm.baseABIFP) {
 		return vm.baseABIFP[scriptMode]
 	}
 	isa := compiler.BytecodeABIDigest()
@@ -195,8 +195,8 @@ func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProt
 		limit = nTotal
 	}
 	pCount := int(preludeProtoCount)
-	if pCount > len(vm.protos) {
-		pCount = len(vm.protos)
+	if totalProtos := vm.protoCount(); pCount > totalProtos {
+		pCount = totalProtos
 	}
 
 	if pCount == 0 {
@@ -248,7 +248,7 @@ func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProt
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(pCount))
 	h.Write(buf[:4])
 	for i := 0; i < pCount; i++ {
-		compiler.HashFuncProto(h, vm.protos[i])
+		compiler.HashFuncProto(h, vm.protoByID(uint32(i)))
 	}
 
 	var sum [32]byte
@@ -476,7 +476,7 @@ func (vm *VM) exportIdleState(copyArena bool) (*SnapshotState, error) {
 		ScriptHash:        vm.scriptHash,
 		ABIFingerprint:    vm.computeABIFingerprint(vm.scriptMode, vm.scriptProtoBase),
 		ScriptMode:        vm.scriptMode,
-		ProtoCount:        uint32(len(vm.protos)),
+		ProtoCount:        uint32(vm.protoCount()),
 		ScriptProtoBase:   vm.scriptProtoBase,
 		StdlibNativeCount: vm.stdlibNativeCount,
 		HostFuncs:         hostFuncs,
@@ -493,7 +493,7 @@ func (vm *VM) exportIdleState(copyArena bool) (*SnapshotState, error) {
 		ExitCode:          int32(vm.exitCode),
 		FuelUsed:          vm.fuelUsed,
 		FuelLimit:         vm.fuelLimit,
-		StepCount:         vm.stepCount,
+		StepCount:         uint32(vm.stepCount),
 	}, nil
 }
 
@@ -558,11 +558,12 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		return fmt.Errorf("%w: stdlib native count %d != expected %d",
 			libcm.ErrSnapshotMismatch, state.StdlibNativeCount, vm.stdlibNativeCount)
 	}
-	if uint32(len(vm.protos)) != state.ScriptProtoBase {
+	preProtos := vm.protoCount()
+	if uint32(preProtos) != state.ScriptProtoBase {
 		return fmt.Errorf("%w: pre-existing proto count %d != snapshot scriptProtoBase %d",
-			libcm.ErrSnapshotMismatch, len(vm.protos), state.ScriptProtoBase)
+			libcm.ErrSnapshotMismatch, preProtos, state.ScriptProtoBase)
 	}
-	gotABI := vm.computeABIFingerprint(state.ScriptMode, uint32(len(vm.protos)))
+	gotABI := vm.computeABIFingerprint(state.ScriptMode, uint32(preProtos))
 	if gotABI != state.ABIFingerprint {
 		return fmt.Errorf("%w: executable ABI fingerprint mismatch", libcm.ErrSnapshotMismatch)
 	}
@@ -579,22 +580,35 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		}
 		return fmt.Errorf("%w: compile script for restore: %v", libcm.ErrSnapshotMismatch, err)
 	}
-	if uint32(len(vm.protos))+uint32(len(rebuiltProtos)) != state.ProtoCount {
+	if uint32(preProtos)+uint32(len(rebuiltProtos)) != state.ProtoCount {
 		return fmt.Errorf("%w: total proto count %d != snapshot proto count %d",
-			libcm.ErrSnapshotMismatch, len(vm.protos)+len(rebuiltProtos), state.ProtoCount)
+			libcm.ErrSnapshotMismatch, preProtos+len(rebuiltProtos), state.ProtoCount)
 	}
-	for i, p := range vm.protos {
+	for i := 0; i < preProtos; i++ {
+		p := vm.protoByID(uint32(i))
 		if err := validateProtoCode(p.Code); err != nil {
 			return fmt.Errorf("%w: pre-existing proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, err)
 		}
 	}
 	var allProtos []*compiler.FuncProto
-	if len(vm.protos) == 0 {
+	var newLocalProtos []*compiler.FuncProto
+	if preProtos == 0 {
 		allProtos = slices.Clone(rebuiltProtos)
+		newLocalProtos = allProtos
 	} else {
-		allProtos = make([]*compiler.FuncProto, 0, len(vm.protos)+len(rebuiltProtos))
+		allProtos = make([]*compiler.FuncProto, 0, preProtos+len(rebuiltProtos))
+		allProtos = append(allProtos, vm.baseProtos...)
 		allProtos = append(allProtos, vm.protos...)
 		allProtos = append(allProtos, rebuiltProtos...)
+		if len(vm.baseProtos) == 0 {
+			newLocalProtos = allProtos
+		} else if len(vm.protos) == 0 {
+			newLocalProtos = slices.Clone(rebuiltProtos)
+		} else {
+			newLocalProtos = make([]*compiler.FuncProto, 0, len(vm.protos)+len(rebuiltProtos))
+			newLocalProtos = append(newLocalProtos, vm.protos...)
+			newLocalProtos = append(newLocalProtos, rebuiltProtos...)
+		}
 	}
 
 	// 4. Match & remap host functions by (name, kind) into their exact snapshot NativeID slots.
@@ -1197,7 +1211,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 	newArena = vm.arena
 	vm.natives = newNatives
-	vm.protos = allProtos
+	vm.protos = newLocalProtos
 	vm.scriptHash = state.ScriptHash
 	vm.lastSrc = scriptSource
 	vm.scriptHashValid = true
@@ -1265,7 +1279,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.exitCode = int(state.ExitCode)
 	vm.fuelUsed = state.FuelUsed
 	vm.fuelLimit = effectiveFuelLimit
-	vm.stepCount = state.StepCount
+	vm.stepCount = uint64(state.StepCount)
 	vm.codeValidated = vm.codeValidated[:0]
 	vm.restoredFromSnapshot = true
 

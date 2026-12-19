@@ -370,6 +370,7 @@ type nativeEntry struct {
 	isCtor           bool
 	handlesNewTarget bool
 	length           int32
+	slotIDPlus1      uint32 // 0 = regular native; slotID+1 = HostSlotID trampoline
 	fn               nativeFn
 }
 
@@ -611,8 +612,16 @@ type VM struct {
 
 	baseNatives []nativeEntry // immutable stdlib native table shared with BaseImage (nil when created via New)
 	natives     []nativeEntry // VM-local natives (all entries when baseNatives==nil, or post-base entries at id >= len(baseNatives))
-	protos      []*compiler.FuncProto
+	baseProtos  []*compiler.FuncProto // immutable proto table shared with BaseImage (nil when created via New)
+	protos      []*compiler.FuncProto // VM-local protos (all entries when baseProtos==nil, or post-base entries at id >= len(baseProtos))
 	atoms       hotAtoms
+
+	// Per-VM host-slot dispatch table (cleared on ResetFromBase so slots fail closed).
+	hostSlots     []HostFunc
+	hostSlotNames []string
+
+	// Optional VM profiler (nil when never enabled; reused across ResetFromBase).
+	prof *vmProfiler
 
 	unitCache       map[unitCacheKey]cachedUnit
 	regexCache      map[regexCacheKey]regexCacheEntry
@@ -647,8 +656,8 @@ type VM struct {
 	gcRemapCombinators map[*promiseCombinator]struct{}
 	gcPinnedPIDs       map[int32]struct{}
 
-	// Instruction counter for periodic safepoint GC checks.
-	stepCount            uint32
+	// Instruction counter for periodic safepoint GC checks and profiling.
+	stepCount            uint64
 	gcEpoch              uint32
 	hot                  *vmHotCaches
 	codeValidated        []bool
@@ -897,6 +906,46 @@ func (vm *VM) appendNative(entry nativeEntry) int32 {
 	return id
 }
 
+func (vm *VM) protoCount() int {
+	return len(vm.baseProtos) + len(vm.protos)
+}
+
+func (vm *VM) protoByID(id uint32) *compiler.FuncProto {
+	nBase := uint32(len(vm.baseProtos))
+	if id < nBase {
+		return vm.baseProtos[id]
+	}
+	return vm.protos[id-nBase]
+}
+
+func (vm *VM) protoAt(id int) (*compiler.FuncProto, bool) {
+	if id < 0 {
+		return nil, false
+	}
+	nBase := len(vm.baseProtos)
+	if id < nBase {
+		return vm.baseProtos[id], true
+	}
+	idx := id - nBase
+	if idx < len(vm.protos) {
+		return vm.protos[idx], true
+	}
+	return nil, false
+}
+
+func (vm *VM) addProto(fn *compiler.FuncProto) (uint16, error) {
+	total := len(vm.baseProtos) + len(vm.protos)
+	if total >= 65535 {
+		return 0, libcm.ErrOutOfMemory
+	}
+	if cap(vm.protos) == 0 {
+		vm.protos = make([]*compiler.FuncProto, 0, 8)
+	}
+	id := uint16(total)
+	vm.protos = append(vm.protos, fn)
+	return id, nil
+}
+
 func (vm *VM) initHotAtoms() error {
 	ptrs := vm.hotAtomPtrs()
 	for i, p := range ptrs {
@@ -1126,6 +1175,9 @@ func (vm *VM) resetAfterPanic(savedFrames, savedPV, savedPO, savedPPV, savedPPO 
 		vm.status = StatusDone
 		vm.nestingDepth = 0
 		vm.nativeArgTop = 0
+		if vm.prof != nil {
+			vm.prof.stack = vm.prof.stackBuf[:0]
+		}
 	} else if len(vm.frames) > savedFrames {
 		vm.popFramesTo(savedFrames)
 	}
@@ -1267,14 +1319,10 @@ func (vm *VM) registerProtoTreeDepth(fn *compiler.FuncProto, depth int) (uint16,
 	if depth > maxProtoTreeDepth {
 		return 0, fmt.Errorf("%w: maximum function nesting depth exceeded", libcm.ErrSyntax)
 	}
-	if len(vm.protos) >= 65535 {
-		return 0, libcm.ErrOutOfMemory
+	id, err := vm.addProto(fn)
+	if err != nil {
+		return 0, err
 	}
-	if cap(vm.protos) == 0 {
-		vm.protos = make([]*compiler.FuncProto, 0, 8)
-	}
-	id := uint16(len(vm.protos))
-	vm.protos = append(vm.protos, fn)
 
 	// Materialize constants into a KindValueArray so OpPushConst is O(1) and GC-traced.
 	var constsOff uint32

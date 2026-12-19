@@ -17,11 +17,16 @@ import (
 // NewFromBase, which clones the sealed arena prefix in microseconds without
 // re-initializing the JS standard library.
 type BaseImage struct {
-	arena               *arena.Arena
-	atoms               hotAtoms
-	natives             []nativeEntry
-	abiFingerprints     [3][32]byte
-	stdlibNativeCount   uint32
+	arena                *arena.Arena
+	atoms                hotAtoms
+	natives              []nativeEntry
+	protos               []*compiler.FuncProto
+	hostSlotCount        uint32
+	hostSlotNames        []string
+	hasNonExtensible     bool
+	arrayProtoIndexDirty bool
+	abiFingerprints      [3][32]byte
+	stdlibNativeCount    uint32
 	boundNativeID       int32
 	resolveNativeID     int32
 	rejectNativeID      int32
@@ -53,11 +58,38 @@ func (img *BaseImage) ArenaBytes() uint32 {
 // pre-interned hot atoms, and well-known prototypes/constructors, then seals
 // its arena via SealBaseImage() for fast cloning via NewFromBase.
 func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
+	return BuildBaseImageWithInit(cfg, nil)
+}
+
+// BuildBaseImageWithInit initializes a fresh VM with the core JS standard library,
+// runs optional custom initialization (e.g., registering stateless HostSlotIDs,
+// pre-evaluating static JS preludes, or freezing built-in prototypes), verifies the
+// VM has no pending execution or async state, collects garbage, and seals the
+// resulting arena and proto/native tables into an immutable BaseImage.
+func BuildBaseImageWithInit(cfg libcm.Config, initFn func(*VM) error) (*BaseImage, error) {
 	v, err := New(cfg)
 	if err != nil {
 		return nil, err
 	}
+	if initFn != nil {
+		if err := initFn(v); err != nil {
+			return nil, err
+		}
+		if err := v.validateSealableBaseState(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Ensure no pending or live promises survive into the sealed image because
+	// ResetFromBase clears per-VM promise tables.
+	v.topPromiseID = -1
+	v.lastResult = value.Undefined()
 	v.collectGC()
+	for _, pr := range v.promises {
+		if pr != nil && (pr.state == promisePending || pr.objOff != arena.NullOffset) {
+			return nil, fmt.Errorf("libcm: base image init left live promise (id=%d state=%d)", pr.id, pr.state)
+		}
+	}
 	v.arena.SealBaseImage()
 
 	nCount := v.nativeCount()
@@ -65,23 +97,47 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 	for i := 0; i < nCount; i++ {
 		nativesCopy[i], _ = v.nativeAt(i)
 	}
+	v.stdlibNativeCount = uint32(nCount)
 
+	pCount := v.protoCount()
+	var protosCopy []*compiler.FuncProto
+	if pCount > 0 {
+		protosCopy = make([]*compiler.FuncProto, pCount)
+		for i := 0; i < pCount; i++ {
+			protosCopy[i] = v.protoByID(uint32(i))
+		}
+	}
+
+	var slotNamesCopy []string
+	if len(v.hostSlotNames) > 0 {
+		slotNamesCopy = make([]string, len(v.hostSlotNames))
+		copy(slotNamesCopy, v.hostSlotNames)
+	}
+
+	// Clear any cached base ABI fingerprints from defaultStdlibTemplate before
+	// computing this image's exact ABI fingerprints (including base protos & slots).
+	v.hasBaseABIFP = false
 	var abiFPs [3][32]byte
 	for m := compiler.CompileMode(0); int(m) < len(abiFPs); m++ {
-		abiFPs[m] = v.computeABIFingerprint(m, 0)
+		abiFPs[m] = v.computeABIFingerprint(m, uint32(pCount))
 	}
 
 	return &BaseImage{
-		arena:               v.arena,
-		atoms:               v.atoms,
-		natives:             nativesCopy,
-		abiFingerprints:     abiFPs,
-		stdlibNativeCount:   v.stdlibNativeCount,
-		boundNativeID:       v.boundNativeID,
-		resolveNativeID:     v.resolveNativeID,
-		rejectNativeID:      v.rejectNativeID,
-		finallyPassNativeID: v.finallyPassNativeID,
-		revokeProxyNativeID: v.revokeProxyNativeID,
+		arena:                  v.arena,
+		atoms:                  v.atoms,
+		natives:                nativesCopy,
+		protos:                 protosCopy,
+		hostSlotCount:          uint32(len(slotNamesCopy)),
+		hostSlotNames:          slotNamesCopy,
+		hasNonExtensible:       v.hasNonExtensible,
+		arrayProtoIndexDirty:   v.arrayProtoIndexDirty,
+		abiFingerprints:        abiFPs,
+		stdlibNativeCount:      v.stdlibNativeCount,
+		boundNativeID:          v.boundNativeID,
+		resolveNativeID:        v.resolveNativeID,
+		rejectNativeID:         v.rejectNativeID,
+		finallyPassNativeID:    v.finallyPassNativeID,
+		revokeProxyNativeID:    v.revokeProxyNativeID,
 		capExecNativeID:        v.capExecNativeID,
 		combElemNativeID:       v.combElemNativeID,
 		promiseThenNativeID:    v.promiseThenNativeID,
@@ -95,6 +151,21 @@ func BuildBaseImage(cfg libcm.Config) (*BaseImage, error) {
 		mapIterNativeID:        v.mapIterNativeID,
 		setIterNativeID:        v.setIterNativeID,
 	}, nil
+}
+
+func (vm *VM) validateSealableBaseState() error {
+	if (vm.status != StatusReady && vm.status != StatusDone) ||
+		vm.exited ||
+		len(vm.frames) != 0 ||
+		len(vm.stack) != 0 ||
+		len(vm.suspended) != 0 ||
+		len(vm.pendingHostCalls) != 0 ||
+		vm.PendingMicrotaskCount() != 0 ||
+		vm.nestingDepth != 0 {
+		return fmt.Errorf("libcm: base image init left VM in non-sealable state (status=%s frames=%d stack=%d pendingHostCalls=%d suspended=%d microtasks=%d exited=%v)",
+			vm.status, len(vm.frames), len(vm.stack), len(vm.pendingHostCalls), len(vm.suspended), vm.PendingMicrotaskCount(), vm.exited)
+	}
+	return nil
 }
 
 func validateBaseImageConfig(img *BaseImage, cfg libcm.Config) (uint32, error) {
@@ -127,6 +198,25 @@ func (vm *VM) applyBaseImageFields(img *BaseImage, cfg libcm.Config) {
 		clear(vm.natives)
 		vm.natives = vm.natives[:0]
 	}
+	vm.baseProtos = img.protos
+	if len(vm.protos) > 0 {
+		clear(vm.protos)
+		vm.protos = vm.protos[:0]
+	}
+	vm.hostSlotNames = img.hostSlotNames
+	if nSlots := int(img.hostSlotCount); nSlots > 0 {
+		if cap(vm.hostSlots) >= nSlots {
+			vm.hostSlots = vm.hostSlots[:nSlots]
+			clear(vm.hostSlots)
+		} else {
+			vm.hostSlots = make([]HostFunc, nSlots)
+		}
+	} else if len(vm.hostSlots) > 0 {
+		clear(vm.hostSlots)
+		vm.hostSlots = vm.hostSlots[:0]
+	}
+	vm.hasNonExtensible = img.hasNonExtensible
+	vm.arrayProtoIndexDirty = img.arrayProtoIndexDirty
 	vm.atoms = img.atoms
 	vm.baseABIFP = img.abiFingerprints
 	vm.hasBaseABIFP = true
@@ -265,6 +355,9 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.gcRootsBuf = vm.gcRootsBuf[:0]
 
 	vm.stepCount = 0
+	if vm.prof != nil {
+		vm.prof.reset()
+	}
 	if vm.hot == nil {
 		vm.hot = &vm.hotBuf
 	}

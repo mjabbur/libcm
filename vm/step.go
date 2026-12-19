@@ -49,6 +49,20 @@ func (s Status) String() string {
 // HostFunc is a synchronous @leaf Go host function exposed to guest JS/TS code.
 type HostFunc func(vm *VM, args []value.Value) (value.Value, error)
 
+// AsyncHostFunc is an optional handler for an asynchronous HostSlotID.
+// When nil is passed to BindAsyncHostSlot, the slot uses the standard async
+// PendingHostCall queue (identical to NewAsyncHostFunc).
+type AsyncHostFunc = HostFunc
+
+// HostSlotID identifies a stateless host-function slot registered on a VM or BaseImage.
+// Every slot starts unbound after ResetFromBase and fails closed with ErrUnboundHostSlot
+// until explicitly bound for the current run.
+type HostSlotID uint32
+
+// ErrUnboundHostSlot is returned when guest code invokes a HostSlotID that has not been
+// bound on the current VM instance. It is a fatal VM error and bypasses JS try/catch.
+var ErrUnboundHostSlot = errors.New("libcm: unbound host slot")
+
 // PendingHostCall records an in-flight asynchronous host call awaiting resolution
 // from the Go host while the VM is paused at StatusIdle.
 type PendingHostCall struct {
@@ -74,6 +88,10 @@ func (vm *VM) RequestExit(code int) error {
 	vm.exitCode = code
 	return exitSignal{code: code}
 }
+
+// StepCount returns the total number of bytecode dispatch steps executed by the VM
+// since creation or the last ResetFromBase.
+func (vm *VM) StepCount() uint64 { return vm.stepCount }
 
 // Status returns the current lifecycle status of the VM.
 func (vm *VM) Status() Status { return vm.status }
@@ -156,6 +174,110 @@ func (vm *VM) RegisterAsyncHostFunc(name string) error {
 		return err
 	}
 	return vm.SetGlobal(name, v)
+}
+
+// NewHostSlot allocates a stateless synchronous host-function slot on vm and returns
+// its HostSlotID together with a callable JS function value backed by that slot.
+// The slot starts unbound (invoking it fails closed with ErrUnboundHostSlot) until
+// BindHostSlot is called. Slots created inside BuildBaseImageWithInit survive
+// ResetFromBase with zero allocations while their bindings are cleared on every reset.
+func (vm *VM) NewHostSlot(name string) (HostSlotID, value.Value, error) {
+	return vm.newHostSlotKind(name, NativeHostSync)
+}
+
+// NewAsyncHostSlot allocates a stateless asynchronous host-function slot on vm.
+// Like NewHostSlot, it starts unbound (failing closed with ErrUnboundHostSlot) until
+// BindAsyncHostSlot (or BindHostSlot) is called on the active VM.
+func (vm *VM) NewAsyncHostSlot(name string) (HostSlotID, value.Value, error) {
+	return vm.newHostSlotKind(name, NativeHostAsync)
+}
+
+func (vm *VM) newHostSlotKind(name string, kind NativeKind) (HostSlotID, value.Value, error) {
+	slotID := HostSlotID(len(vm.hostSlotNames))
+	vm.hostSlotNames = append(vm.hostSlotNames, name)
+	vm.hostSlots = append(vm.hostSlots, nil)
+
+	id := vm.appendNative(nativeEntry{
+		name:        name,
+		kind:        kind,
+		slotIDPlus1: uint32(slotID) + 1,
+		fn: func(v *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
+			if int(slotID) >= len(v.hostSlots) {
+				return value.Undefined(), fmt.Errorf("%w: %s", ErrUnboundHostSlot, name)
+			}
+			fn := v.hostSlots[slotID]
+			if fn == nil {
+				return value.Undefined(), fmt.Errorf("%w: %s", ErrUnboundHostSlot, name)
+			}
+			return fn(v, args)
+		},
+	})
+	off, err := vm.newNativeObjectLen(name, id, 0)
+	if err != nil {
+		return 0, value.Undefined(), err
+	}
+	return slotID, value.ObjectRef(off), nil
+}
+
+// BindHostSlot binds a per-run HostFunc into slot id on vm in O(1) with zero arena allocations.
+func (vm *VM) BindHostSlot(id HostSlotID, fn HostFunc) error {
+	if int(id) >= len(vm.hostSlots) {
+		return fmt.Errorf("libcm: invalid host slot id %d (count=%d)", id, len(vm.hostSlots))
+	}
+	if fn == nil {
+		return fmt.Errorf("libcm: nil host function for slot %d", id)
+	}
+	vm.hostSlots[id] = fn
+	return nil
+}
+
+// BindAsyncHostSlot binds an async handler into slot id on vm.
+// If fn is nil, the slot is bound to the standard async PendingHostCall queue
+// (recording a PendingHostCall under the slot's registered name and returning a Promise).
+func (vm *VM) BindAsyncHostSlot(id HostSlotID, fn AsyncHostFunc) error {
+	if int(id) >= len(vm.hostSlots) {
+		return fmt.Errorf("libcm: invalid host slot id %d (count=%d)", id, len(vm.hostSlots))
+	}
+	if fn != nil {
+		vm.hostSlots[id] = fn
+		return nil
+	}
+	name := ""
+	if int(id) < len(vm.hostSlotNames) {
+		name = vm.hostSlotNames[id]
+	}
+	vm.hostSlots[id] = func(v *VM, args []value.Value) (value.Value, error) {
+		savedVals := len(v.pinnedVals)
+		argsCopy := make([]value.Value, len(args))
+		copy(argsCopy, args)
+		for i := range argsCopy {
+			v.pinnedVals = append(v.pinnedVals, &argsCopy[i])
+		}
+		defer func() { v.pinnedVals = v.pinnedVals[:savedVals] }()
+
+		pid, pVal, err := v.newPromise()
+		if err != nil {
+			return value.Undefined(), err
+		}
+		v.nextHostCallID++
+		v.pendingHostCalls = append(v.pendingHostCalls, PendingHostCall{
+			ID:        v.nextHostCallID,
+			Name:      name,
+			Args:      argsCopy,
+			PromiseID: pid,
+		})
+		return pVal, nil
+	}
+	return nil
+}
+
+// UnbindHostSlot clears slot id back to unbound (fail-closed ErrUnboundHostSlot).
+func (vm *VM) UnbindHostSlot(id HostSlotID) error {
+	if int(id) >= len(vm.hostSlots) {
+		return fmt.Errorf("libcm: invalid host slot id %d (count=%d)", id, len(vm.hostSlots))
+	}
+	vm.hostSlots[id] = nil
+	return nil
 }
 
 // HasPendingHostCalls reports whether any asynchronous host calls remain unresolved.
@@ -482,7 +604,7 @@ func (vm *VM) StartCall(fn, thisVal value.Value, args ...value.Value) (retErr er
 	if kind == arena.KindClosure {
 		tmplOff, _, _ := vm.arena.ClosureHandles(off)
 		protoID := vm.arena.CellFlagsOf(tmplOff)
-		proto := vm.protos[protoID]
+		proto := vm.protoByID(uint32(protoID))
 		if proto.IsClassCtor {
 			name := proto.Name
 			if name == "" {
@@ -712,16 +834,16 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	}
 
 	if unit == nil || unit.Main == nil {
-		vm.scriptProtoBase = uint32(len(vm.protos))
+		vm.scriptProtoBase = uint32(vm.protoCount())
 		return 0, false, nil
 	}
 
 	var protoID uint16
-	if cu.registered && int(cu.protoID) < len(vm.protos) && vm.protos[cu.protoID] == unit.Main && vm.getTemplateOff(cu.protoID) != arena.NullOffset {
+	if cu.registered && int(cu.protoID) < vm.protoCount() && vm.protoByID(uint32(cu.protoID)) == unit.Main && vm.getTemplateOff(cu.protoID) != arena.NullOffset {
 		protoID = cu.protoID
 		vm.scriptProtoBase = uint32(protoID)
 	} else {
-		vm.scriptProtoBase = uint32(len(vm.protos))
+		vm.scriptProtoBase = uint32(vm.protoCount())
 		var err error
 		protoID, err = vm.registerProtoTree(unit.Main)
 		if err != nil {

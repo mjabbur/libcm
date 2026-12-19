@@ -41,7 +41,7 @@ func (vm *VM) isConstructor(v value.Value) bool {
 		switch vm.arena.CellKindOf(off) {
 		case arena.KindClosure:
 			tmplOff, _, _ := vm.arena.ClosureHandles(off)
-			proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+			proto := vm.protoByID(uint32(vm.arena.CellFlagsOf(tmplOff)))
 			return !proto.IsArrow && !proto.IsAsync && !proto.IsGenerator && !proto.IsMethod
 		case arena.KindObject:
 			if (vm.arena.CellFlagsOf(off) & objFlagNativeFn) == 0 {

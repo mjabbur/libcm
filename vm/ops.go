@@ -267,6 +267,9 @@ func (vm *VM) allocArgumentsObjectPinned(argsPinBase, argsLen int) (value.Value,
 // runLoop executes bytecode iteratively until len(vm.frames) == stopDepth.
 // JS->JS calls push frames onto vm.frames with ZERO Go stack recursion.
 func (vm *VM) runLoop(stopDepth int) (value.Value, error) {
+	if vm.prof != nil && vm.prof.mode != ProfileOff {
+		return vm.runLoopWithProf(stopDepth)
+	}
 	if vm.restoredFromSnapshot {
 		return vm.runLoopGuarded(stopDepth)
 	}
@@ -2301,7 +2304,7 @@ func (vm *VM) syncFuelRem() (uint64, uint64) {
 }
 
 //go:noinline
-func (vm *VM) failOutOfFuel(used, extra uint64, stepCount uint32, f *callFrame, pc int) (value.Value, error) {
+func (vm *VM) failOutOfFuel(used, extra uint64, stepCount uint64, f *callFrame, pc int) (value.Value, error) {
 	if next := used + extra; next > used {
 		used = next
 	} else {
@@ -3680,7 +3683,7 @@ func (vm *VM) makeClosure(frameIdx int, childIdx uint16) (value.Value, error) {
 func (vm *VM) invokeJSClosure(off uint32, thisVal value.Value, args []value.Value) error {
 	tmplOff, uvOff, _ := vm.arena.ClosureHandles(off)
 	protoID := vm.arena.CellFlagsOf(tmplOff)
-	proto := vm.protos[protoID]
+	proto := vm.protoByID(uint32(protoID))
 	if !proto.FastInvoke {
 		return vm.invokeJSClosureSlow(proto, protoID, off, tmplOff, thisVal, args)
 	}
@@ -3855,7 +3858,7 @@ func (vm *VM) invokeNativePinned(off uint32, callee, thisVal value.Value, pinned
 	if !ok {
 		return vm.throwNewError("TypeError", "unknown native function")
 	}
-	res, err := entry.fn(vm, thisVal, pinnedArgs, false)
+	res, err := vm.invokeHostEntry(entry, thisVal, pinnedArgs, false)
 	if err != nil {
 		return err
 	}
@@ -3983,7 +3986,7 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 		}
 		tmplOff, _, _ := vm.arena.ClosureHandles(off)
 		protoID := vm.arena.CellFlagsOf(tmplOff)
-		proto := vm.protos[protoID]
+		proto := vm.protoByID(uint32(protoID))
 		if proto.IsClassCtor && !isNew {
 			name := proto.Name
 			if name == "" {
@@ -4167,7 +4170,7 @@ func (vm *VM) invokeCallableWithNewTarget(callee, thisVal, newTarget value.Value
 				callThis = callee
 			}
 		}
-		res, err := entry.fn(vm, callThis, pinnedArgs, isNew)
+		res, err := vm.invokeHostEntry(entry, callThis, pinnedArgs, isNew)
 		if natBase >= 0 {
 			vm.nativeArgTop = natBase
 		} else if savedVals >= 0 {
@@ -4218,7 +4221,7 @@ func (vm *VM) callValue1(callee, thisVal, arg0 value.Value) (value.Value, error)
 			stopDepth := len(vm.frames)
 			tmplOff, _, _ := vm.arena.ClosureHandles(off)
 			protoID := vm.arena.CellFlagsOf(tmplOff)
-			proto := vm.protos[protoID]
+			proto := vm.protoByID(uint32(protoID))
 			if !proto.IsClassCtor && !proto.IsAsync && !proto.IsGenerator {
 				_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
 				var one [1]value.Value
@@ -4263,7 +4266,7 @@ func (vm *VM) prepareSimpleCallback(cbVal, cbThis value.Value) simpleCallback {
 	}
 	tmplOff, uvOff, _ := vm.arena.ClosureHandles(off)
 	protoID := vm.arena.CellFlagsOf(tmplOff)
-	proto := vm.protos[protoID]
+	proto := vm.protoByID(uint32(protoID))
 	if proto.IsClassCtor || proto.IsAsync || proto.IsGenerator ||
 		proto.HasRestParam || proto.ArgumentsSlot >= 0 || proto.HasCapturedLocal ||
 		proto.LocalCount > 8 || proto.ParamCount > proto.LocalCount {
@@ -4477,7 +4480,7 @@ func (vm *VM) callValue3(callee, thisVal, arg0, arg1, arg2 value.Value) (value.V
 			stopDepth := len(vm.frames)
 			tmplOff, _, _ := vm.arena.ClosureHandles(off)
 			protoID := vm.arena.CellFlagsOf(tmplOff)
-			proto := vm.protos[protoID]
+			proto := vm.protoByID(uint32(protoID))
 			if !proto.IsClassCtor && !proto.IsAsync && !proto.IsGenerator {
 				_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
 				var three [3]value.Value
@@ -4505,7 +4508,7 @@ func (vm *VM) callValue4(callee, thisVal, arg0, arg1, arg2, arg3 value.Value) (v
 			stopDepth := len(vm.frames)
 			tmplOff, _, _ := vm.arena.ClosureHandles(off)
 			protoID := vm.arena.CellFlagsOf(tmplOff)
-			proto := vm.protos[protoID]
+			proto := vm.protoByID(uint32(protoID))
 			if !proto.IsClassCtor && !proto.IsAsync && !proto.IsGenerator {
 				_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
 				var four [4]value.Value
@@ -4547,7 +4550,7 @@ func (vm *VM) callValue(callee, thisVal value.Value, args []value.Value) (value.
 		stopDepth := len(vm.frames)
 		tmplOff, _, _ := vm.arena.ClosureHandles(off)
 		protoID := vm.arena.CellFlagsOf(tmplOff)
-		proto := vm.protos[protoID]
+		proto := vm.protoByID(uint32(protoID))
 		if proto.IsClassCtor {
 			name := proto.Name
 			if name == "" {
@@ -4632,7 +4635,7 @@ func (vm *VM) callValue(callee, thisVal value.Value, args []value.Value) (value.
 			popCallPins()
 			return res, err
 		}
-		res, err := entry.fn(vm, thisVal, pinnedArgs, false)
+		res, err := vm.invokeHostEntry(entry, thisVal, pinnedArgs, false)
 		popCallPins()
 		return res, err
 	}
@@ -5119,8 +5122,8 @@ func (vm *VM) toStringNoAllocInto(v value.Value, b *strings.Builder, st *toStrin
 	case arena.KindClosure:
 		tmplOff, _, _ := vm.arena.ClosureHandles(off)
 		pid := int(vm.arena.CellFlagsOf(tmplOff))
-		if pid < len(vm.protos) && vm.protos[pid] != nil && vm.protos[pid].SourceText != "" {
-			writeBoundedString(b, vm.protos[pid].SourceText, st.maxBytes)
+		if p, ok := vm.protoAt(pid); ok && p != nil && p.SourceText != "" {
+			writeBoundedString(b, p.SourceText, st.maxBytes)
 			return
 		}
 		writeBoundedString(b, "function () { [native code] }", st.maxBytes)
@@ -6259,7 +6262,7 @@ func (vm *VM) ensureClosureMeta(clOff uint32) (uint32, error) {
 	uCl := vm.pinOff(&clOff)
 	defer uCl()
 	tmplOff, _, _ := vm.arena.ClosureHandles(clOff)
-	proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+	proto := vm.protoByID(uint32(vm.arena.CellFlagsOf(tmplOff)))
 	nameAtom := vm.closureOwnNameAtom(clOff)
 	uName := vm.pinOff(&nameAtom)
 	defer uName()
@@ -6377,7 +6380,7 @@ func (vm *VM) getPropertyAtomWithReceiver(obj value.Value, keyAtom uint32, recei
 			if (vm.arena.CellFlagsOf(off) & closureFlagMetaInit) == 0 {
 				if keyAtom == vm.atoms.length {
 					tmplOff, _, _ := vm.arena.ClosureHandles(off)
-					proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+					proto := vm.protoByID(uint32(vm.arena.CellFlagsOf(tmplOff)))
 					return value.Int32(int32(proto.ExpectedArgs)), nil
 				}
 				if keyAtom == vm.atoms.name {
@@ -6386,7 +6389,7 @@ func (vm *VM) getPropertyAtomWithReceiver(obj value.Value, keyAtom uint32, recei
 			}
 			if keyAtom == vm.atoms.prototype {
 				tmplOff, _, _ := vm.arena.ClosureHandles(off)
-				proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+				proto := vm.protoByID(uint32(vm.arena.CellFlagsOf(tmplOff)))
 				if proto.IsGenerator {
 					pv := len(vm.pinVals)
 					vm.pinVals = append(vm.pinVals, receiver)

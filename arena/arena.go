@@ -125,6 +125,7 @@ type Arena struct {
 	buf         []byte
 	limit       uint32
 	top         uint32
+	peakTop     uint32
 	baseEnd     uint32
 	gcThreshold uint32
 	gcPending   bool
@@ -184,6 +185,7 @@ func NewWithInitialCap(memoryLimit, initialCap uint32) (*Arena, error) {
 		buf:         make([]byte, initLen),
 		limit:       limit,
 		top:         rootsCellSize,
+		peakTop:     rootsCellSize,
 		baseEnd:     rootsCellSize,
 		gcThreshold: computeInitialThreshold(rootsCellSize, limit),
 	}
@@ -228,6 +230,7 @@ func (a *Arena) Clone() *Arena {
 		buf:               cloneBuf,
 		limit:             a.limit,
 		top:               a.top,
+		peakTop:           a.top,
 		baseEnd:           a.baseEnd,
 		gcThreshold:       a.gcThreshold,
 		gcPending:         a.gcPending,
@@ -277,6 +280,7 @@ func (a *Arena) CloneWithLimitAndMinCap(limit, minCap uint32) (*Arena, error) {
 		buf:               cloneBuf,
 		limit:             targetLimit,
 		top:               a.top,
+		peakTop:           a.top,
 		baseEnd:           a.baseEnd,
 		gcThreshold:       threshold,
 		gcPending:         a.top >= threshold,
@@ -404,6 +408,7 @@ func (a *Arena) ResetFromBase(src *Arena, newLimit uint32) error {
 	}
 
 	a.limit = limit
+	a.peakTop = a.top
 	if a != src && limit == src.limit {
 		a.gcThreshold = src.gcThreshold
 		a.gcPending = src.gcPending
@@ -426,6 +431,7 @@ func (a *Arena) SealBaseImage() {
 		a.baseEnd = a.top
 	}
 	a.rebuildBaseCards()
+	a.peakTop = a.top
 	a.gcCount = 0
 	a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
 	a.gcPending = a.top >= a.gcThreshold
@@ -478,6 +484,10 @@ func (a *Arena) markBaseDirty(off uint32) {
 
 // UsedBytes returns the number of bytes currently allocated in the arena.
 func (a *Arena) UsedBytes() uint32 { return a.top }
+
+// PeakBytes returns the high-water mark of bytes allocated in the arena since
+// creation, SealBaseImage, ResetFromBase, or RestoreSnapshot/CommitSnapshot.
+func (a *Arena) PeakBytes() uint32 { return max(a.peakTop, a.top) }
 
 // LimitBytes returns the hard arena memory limit in bytes.
 func (a *Arena) LimitBytes() uint32 { return a.limit }

@@ -3459,7 +3459,7 @@ func (vm *VM) ensureClosurePrototype(clOff uint32) error {
 		return nil
 	}
 	tmplOff, _, _ := vm.arena.ClosureHandles(clOff)
-	proto := vm.protos[vm.arena.CellFlagsOf(tmplOff)]
+	proto := vm.protoByID(uint32(vm.arena.CellFlagsOf(tmplOff)))
 	if proto.IsGenerator {
 		_, err := vm.ensureClosureMeta(clOff)
 		return err

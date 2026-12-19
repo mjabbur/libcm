@@ -555,6 +555,9 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	} else {
 		a.slideZealPad(fwd, compactStart, top, dst, zealPad)
 	}
+	if a.top > a.peakTop {
+		a.peakTop = a.top
+	}
 	a.top = dst
 	a.gcFwd = fwd[:0]
 	a.gcCount++

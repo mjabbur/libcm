@@ -132,10 +132,7 @@ func (r *Runtime) Config() Config { return r.cfg }
 // WorkspaceRoot returns the canonicalized workspace root path (or "" if none was configured).
 func (r *Runtime) WorkspaceRoot() string { return r.resolvedRoot }
 
-// Bind installs the global `lib` object (pure context-reduction helpers, sandbox-confined
-// FS/Docs/Search helpers, read-only `lib.git.*`, XML-legend-stripped `lib.rw.*`, and the
-// thin JS composition prelude) onto v.
-func Bind(v *vm.VM, cfg Config) (*Runtime, error) {
+func newRuntime(cfg Config) (*Runtime, error) {
 	norm := normalizeConfig(cfg)
 	rt := &Runtime{cfg: norm}
 
@@ -176,6 +173,19 @@ func Bind(v *vm.VM, cfg Config) (*Runtime, error) {
 		}
 	}
 
+	rt.initStaged()
+	return rt, nil
+}
+
+// Bind installs the global `lib` object (pure context-reduction helpers, sandbox-confined
+// FS/Docs/Search helpers, read-only `lib.git.*`, XML-legend-stripped `lib.rw.*`, and the
+// thin JS composition prelude) onto v.
+func Bind(v *vm.VM, cfg Config) (*Runtime, error) {
+	rt, err := newRuntime(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	libObj, err := v.NewObjectWithCap(48)
 	if err != nil {
 		return nil, err
@@ -202,7 +212,6 @@ func Bind(v *vm.VM, cfg Config) (*Runtime, error) {
 		v.PopPinOff(poLib)
 		return nil, err
 	}
-	rt.initStaged()
 
 	libVal := value.ObjectRef(v.PopPinOff(poLib))
 	if err := v.SetGlobal("lib", libVal); err != nil {

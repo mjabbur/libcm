@@ -382,9 +382,18 @@ func (r *Runtime) resolveScanTargets(v *vm.VM, targetVal value.Value, cwd string
 }
 
 // lib.scanFiles(patternOrPaths, opts?)
+// When opts is a plain object containing a `pattern` property (string or RegExp),
+// executes a pure-Go declarative filter scan without JS callbacks, returning
+// {scanned, matched, totalMatches, truncated, results: [{path, count, matches: [{line, text}]}]}.
+// Otherwise preserves the metadata scan returning {files, totalFiles, truncated}.
 func (r *Runtime) opScanFiles(v *vm.VM, args []value.Value) (value.Value, error) {
 	if len(args) < 1 {
 		return value.Undefined(), v.ThrowTypeError("lib.scanFiles requires a glob pattern or path array")
+	}
+	if len(args) >= 2 && args[1].IsObject() {
+		if patVal, ok := v.ObjectGet(args[1], "pattern"); ok && !patVal.IsUndefined() && !patVal.IsNull() {
+			return r.opScanFilesDeclarative(v, args[0], args[1], patVal)
+		}
 	}
 	so, err := r.parseScanOpts(v, args, 1)
 	if err != nil {
@@ -402,6 +411,150 @@ func (r *Runtime) opScanFiles(v *vm.VM, args []value.Value) (value.Value, error)
 		{Key: "files", Value: entries},
 		{Key: "totalFiles", Value: total},
 		{Key: "truncated", Value: truncated || flag},
+	})
+}
+
+type declarativeScanOpts struct {
+	scanOpts
+	maxMatches    int
+	caseSensitive bool
+	forceRegex    bool
+}
+
+func (r *Runtime) parseDeclarativeScanOpts(v *vm.VM, optsVal value.Value) declarativeScanOpts {
+	d := declarativeScanOpts{
+		scanOpts: scanOpts{
+			cwd:      ".",
+			maxFiles: r.cfg.MaxFiles,
+			maxBytes: r.cfg.MaxBytes,
+		},
+		maxMatches:    r.cfg.MaxMatches,
+		caseSensitive: true,
+	}
+	if s, ok := v.ObjectGet(optsVal, "cwd"); ok && s.IsString() {
+		if trimmed := strings.TrimSpace(v.Arena().ReadString(s.RefOffset())); trimmed != "" {
+			d.cwd = trimmed
+		}
+	}
+	if n, ok := v.ObjectGet(optsVal, "maxFiles"); ok && n.IsNumber() {
+		if iv := int(n.AsFloat64()); iv > 0 && iv < d.maxFiles {
+			d.maxFiles = iv
+		}
+	}
+	if n, ok := v.ObjectGet(optsVal, "limit"); ok && n.IsNumber() {
+		if iv := int(n.AsFloat64()); iv > 0 && iv < d.maxFiles {
+			d.maxFiles = iv
+		}
+	}
+	if n, ok := v.ObjectGet(optsVal, "maxBytes"); ok && n.IsNumber() {
+		if iv := int(n.AsFloat64()); iv > 0 && iv < d.maxBytes {
+			d.maxBytes = iv
+		}
+	}
+	if n, ok := v.ObjectGet(optsVal, "maxMatches"); ok && n.IsNumber() {
+		if iv := int(n.AsFloat64()); iv > 0 && iv < d.maxMatches {
+			d.maxMatches = iv
+		}
+	}
+	if b, ok := v.ObjectGet(optsVal, "caseSensitive"); ok && b.IsBool() {
+		d.caseSensitive = b.AsBool()
+	}
+	if b, ok := v.ObjectGet(optsVal, "regex"); ok && b.IsBool() {
+		d.forceRegex = b.AsBool()
+	}
+	return d
+}
+
+func (r *Runtime) scanFileMatchingLines(data []byte, matchLine func(string) bool, remaining int) ([]any, bool) {
+	text := string(data)
+	var fileMatches []any
+	lineNum := 0
+	pos := 0
+	for pos <= len(text) {
+		lineNum++
+		nl := strings.IndexByte(text[pos:], '\n')
+		var line string
+		if nl < 0 {
+			line = text[pos:]
+			pos = len(text) + 1
+		} else {
+			line = text[pos : pos+nl]
+			pos += nl + 1
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 && pos > len(text) && len(data) > 0 && data[len(data)-1] == '\n' {
+			break
+		}
+		if matchLine(line) {
+			if len(fileMatches) >= remaining {
+				return fileMatches, true
+			}
+			fileMatches = append(fileMatches, host.OrderedObject{
+				{Key: "line", Value: lineNum},
+				{Key: "text", Value: r.clampOutput(line)},
+			})
+		}
+	}
+	return fileMatches, false
+}
+
+func (r *Runtime) opScanFilesDeclarative(v *vm.VM, targetVal, optsVal, patVal value.Value) (value.Value, error) {
+	d := r.parseDeclarativeScanOpts(v, optsVal)
+	matchLine, err := buildMatcher(v, patVal, d.forceRegex, d.caseSensitive)
+	if err != nil {
+		return value.Undefined(), v.ThrowTypeError(err.Error())
+	}
+
+	relPaths, truncated, err := r.resolveScanTargets(v, targetVal, d.cwd, d.maxFiles, "lib.scanFiles")
+	if err != nil {
+		return value.Undefined(), err
+	}
+
+	results := make([]any, 0, min(len(relPaths), 32))
+	scanned := 0
+	totalMatches := 0
+	for _, rel := range relPaths {
+		if totalMatches >= d.maxMatches {
+			truncated = true
+			break
+		}
+		data, tr, _, rerr := r.readFileBounded(rel, d.maxBytes)
+		if rerr != nil {
+			if errors.Is(rerr, ErrSandboxEscape) || errors.Is(rerr, ErrDisabled) {
+				return value.Undefined(), v.ThrowError(rerr.Error())
+			}
+			continue
+		}
+		if tr || bytes.IndexByte(data, 0) >= 0 {
+			continue
+		}
+		if err := v.ChargeFuel(1 + uint64(len(data))/256); err != nil {
+			return value.Undefined(), err
+		}
+		scanned++
+
+		fileMatches, fileTrunc := r.scanFileMatchingLines(data, matchLine, d.maxMatches-totalMatches)
+		if fileTrunc {
+			truncated = true
+		}
+		if len(fileMatches) > 0 {
+			totalMatches += len(fileMatches)
+			results = append(results, host.OrderedObject{
+				{Key: "path", Value: rel},
+				{Key: "count", Value: len(fileMatches)},
+				{Key: "matches", Value: fileMatches},
+			})
+		}
+	}
+
+	return r.toValue(v, host.OrderedObject{
+		{Key: "scanned", Value: scanned},
+		{Key: "matched", Value: len(results)},
+		{Key: "totalMatches", Value: totalMatches},
+		{Key: "truncated", Value: truncated},
+		{Key: "results", Value: results},
 	})
 }
 

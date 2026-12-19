@@ -197,7 +197,7 @@ func (vm *VM) captureFrame(frameIdx int, sf *SuspendedFrame) {
 func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 	baseSP := len(vm.stack)
 	frameIdx := len(vm.frames)
-	proto := vm.protos[sf.ProtoID]
+	proto := vm.protoByID(uint32(sf.ProtoID))
 	constsOff := sf.ConstsOff
 	if constsOff == arena.NullOffset {
 		tmplOff := vm.getTemplateOff(sf.ProtoID)

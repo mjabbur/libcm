@@ -394,7 +394,7 @@ func TestWave3B_FuelAndStepDeterminism_ResetFromBase_And_ConcurrentRace(t *testi
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
-	runCompiled := func(vmInst *VM) (string, uint64, uint32, error) {
+	runCompiled := func(vmInst *VM) (string, uint64, uint64, error) {
 		if err := vmInst.StartCompiled(unit); err != nil {
 			return "", 0, 0, err
 		}

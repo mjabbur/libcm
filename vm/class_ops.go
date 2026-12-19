@@ -401,7 +401,7 @@ func (vm *VM) constructValue(callee, newTarget value.Value, args []value.Value) 
 		if newTarget.IsObject() {
 			callThis = newTarget
 		}
-		res, err := entry.fn(vm, callThis, args, true)
+		res, err := vm.invokeHostEntry(entry, callThis, args, true)
 		if err != nil {
 			return value.Undefined(), err
 		}

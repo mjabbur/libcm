@@ -1732,7 +1732,7 @@ func (vm *VM) attachFinallyContinuation(finPID, childPID int32, origState promis
 }
 
 func isFatalVMError(err error) bool {
-	if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) || errors.Is(err, libcm.ErrInterrupted) || errors.Is(err, libcm.ErrUnsupportedSyntax) || errors.Is(err, libcm.ErrSnapshotCorrupt) {
+	if errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfMemory) || errors.Is(err, libcm.ErrInterrupted) || errors.Is(err, libcm.ErrUnsupportedSyntax) || errors.Is(err, libcm.ErrSnapshotCorrupt) || errors.Is(err, ErrUnboundHostSlot) {
 		return true
 	}
 	var es exitSignal

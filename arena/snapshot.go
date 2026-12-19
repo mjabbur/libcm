@@ -149,6 +149,7 @@ func ValidateSnapshotForRestore(s Snapshot, startsBuf []uint64) (*Arena, []uint6
 		buf:         s.LiveBytes,
 		limit:       s.Limit,
 		top:         s.Top,
+		peakTop:     s.Top,
 		baseEnd:     s.BaseEnd,
 		gcThreshold: s.GCThreshold,
 		gcPending:   s.GCPending,
@@ -180,6 +181,7 @@ func (a *Arena) CommitSnapshot(s Snapshot, targetLimit uint32) {
 	}
 	a.limit = targetLimit
 	a.top = s.Top
+	a.peakTop = s.Top
 	a.baseEnd = s.BaseEnd
 	if targetLimit == s.Limit {
 		threshold := s.GCThreshold
