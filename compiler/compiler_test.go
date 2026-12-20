@@ -120,8 +120,6 @@ func TestFailClosedRejections(t *testing.T) {
 	}{
 
 		{"with_stmt", `with ({ a: 1 }) { a; }`},
-		{"using_decl", `using res = getResource();`},
-		{"await_using_decl", `async function f() { await using res = getResource(); }`},
 		{"decorator", `@sealed const x = 1;`},
 		{"ts_namespace", `namespace Foo { export const x = 1; }`},
 		{"ts_enum", `enum Color { Red, Green }`},

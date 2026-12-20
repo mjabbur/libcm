@@ -299,6 +299,23 @@ func (vm *VM) newImmutableArrayBuffer(byteLen uint32) (uint32, error) {
 	return objOff, nil
 }
 
+func (vm *VM) newImmutableArrayBufferFromBytes(b []byte) (uint32, error) {
+	objOff, err := vm.newArrayBufferFromBytes(b)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+	immAtom, err := vm.ensureAtom(slotBufImmutable)
+	if err != nil {
+		return arena.NullOffset, err
+	}
+	if err := vm.setSlotNoFuel(objOff, immAtom, value.Bool(true)); err != nil {
+		return arena.NullOffset, err
+	}
+	return objOff, nil
+}
+
 func (vm *VM) arrayBufferCopyAndDetach(thisVal value.Value, args []value.Value, preserveResizability, makeImmutable bool) (value.Value, error) {
 	if !vm.isArrayBuffer(thisVal) {
 		return value.Undefined(), vm.throwNewError("TypeError", "ArrayBuffer transfer called on incompatible receiver")

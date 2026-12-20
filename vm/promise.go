@@ -5,6 +5,7 @@ import (
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
+	"github.com/mjabbur/libcm/compiler"
 	"github.com/mjabbur/libcm/value"
 )
 
@@ -34,6 +35,7 @@ const (
 	reactFromAsync
 	reactModuleEval
 	reactImportDynamic
+	reactDisposeResources
 )
 
 type promiseCombinator struct {
@@ -76,15 +78,17 @@ const (
 )
 
 type microtask struct {
-	kind      microtaskKind
-	reaction  promiseReaction
-	state     promiseState
-	val       value.Value
-	thenable  value.Value
-	thenFn    value.Value
-	promiseID int32
-	specStr   string
-	referrer  string
+	kind        microtaskKind
+	reaction    promiseReaction
+	state       promiseState
+	val         value.Value
+	thenable    value.Value
+	thenFn      value.Value
+	promiseID   int32
+	specStr     string
+	referrer    string
+	importPhase compiler.ImportPhase
+	importAttrs []compiler.ImportAttribute
 }
 
 func (vm *VM) enqueueMicrotask(mt microtask) {
@@ -884,7 +888,14 @@ func (vm *VM) executeMicrotask(mt microtask) error {
 		return vm.executeReaction(mt.reaction, mt.state, mt.val)
 
 	case mtImportDynamic:
-		return vm.finishImportDynamic(mt.promiseID, mt.specStr, mt.referrer)
+		switch mt.importPhase {
+		case compiler.ImportPhaseDefer:
+			return vm.finishImportDefer(mt.promiseID, mt.specStr, mt.referrer, mt.importAttrs)
+		case compiler.ImportPhaseSource:
+			return vm.finishImportSource(mt.promiseID, mt.specStr, mt.referrer, mt.importAttrs)
+		default:
+			return vm.finishImportDynamic(mt.promiseID, mt.specStr, mt.referrer, mt.importAttrs)
+		}
 	}
 	return nil
 }
@@ -911,6 +922,9 @@ func (vm *VM) settleThenReaction(childPID int32, capPair value.Value, isFul bool
 
 func (vm *VM) executeReaction(r promiseReaction, state promiseState, val value.Value) error {
 	switch r.kind {
+	case reactDisposeResources:
+		return vm.continueDisposeResources(r, state, val)
+
 	case reactAdopt:
 		if state == promiseFulfilled {
 			return vm.resolvePromise(r.childPID, val)

@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -12,22 +13,83 @@ func (p *parser) ensureModule() *ModuleMeta {
 	return p.module
 }
 
-func (p *parser) addModuleDep(spec string) {
-	p.addModuleRequest(spec, false)
-}
-
-func (p *parser) addModuleRequest(spec string, isDeferred bool) {
+func (p *parser) addModuleRequest(spec string, phase ImportPhase, attrs []ImportAttribute) int {
 	m := p.ensureModule()
+	idx := len(m.Requests)
 	m.Requests = append(m.Requests, ModuleRequest{
 		Specifier:  spec,
-		IsDeferred: isDeferred,
+		IsDeferred: phase == ImportPhaseDefer,
+		Phase:      phase,
+		Attributes: attrs,
 	})
 	for _, existing := range m.Dependencies {
 		if existing == spec {
-			return
+			return idx
 		}
 	}
 	m.Dependencies = append(m.Dependencies, spec)
+	return idx
+}
+
+// parseWithClause parses an optional ES2025 import attributes clause:
+//   WithClause : with { } | with { WithEntries ,_opt }
+// LineTerminators are allowed before `with` and inside `{ ... }`.
+// Duplicate attribute keys (after Unicode escape decoding) are an early SyntaxError.
+func (p *parser) parseWithClause() ([]ImportAttribute, error) {
+	if p.cur.Kind != TokWith {
+		return nil, nil
+	}
+	if err := p.advance(); err != nil { // consume 'with'
+		return nil, err
+	}
+	if err := p.expect(TokLBrace); err != nil {
+		return nil, err
+	}
+	var attrs []ImportAttribute
+	var seen map[string]struct{}
+	for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+		if !p.isModuleExportNameToken() {
+			return nil, p.syntaxErr(fmt.Sprintf("expected import attribute key, got %q", p.cur.Lit))
+		}
+		key := p.cur.Lit
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[key]; dup {
+			return nil, p.syntaxErr(fmt.Sprintf("duplicate import attribute key %q", key))
+		}
+		seen[key] = struct{}{}
+		if err := p.advance(); err != nil {
+			return nil, err
+		}
+		if err := p.expect(TokColon); err != nil {
+			return nil, err
+		}
+		if p.cur.Kind != TokString {
+			return nil, p.syntaxErr("import attribute value must be a string literal")
+		}
+		val := p.cur.Lit
+		if err := p.advance(); err != nil {
+			return nil, err
+		}
+		attrs = append(attrs, ImportAttribute{Key: key, Value: val})
+		if p.cur.Kind == TokComma {
+			if err := p.advance(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		break
+	}
+	if err := p.expect(TokRBrace); err != nil {
+		return nil, err
+	}
+	if len(attrs) > 1 {
+		sort.Slice(attrs, func(i, j int) bool {
+			return attrs[i].Key < attrs[j].Key
+		})
+	}
+	return attrs, nil
 }
 
 // isModuleNameToken returns true if the current token is an identifier or keyword
@@ -42,15 +104,16 @@ func (p *parser) isModuleExportNameToken() bool {
 	return p.isModuleNameToken() || p.cur.Kind == TokString
 }
 
-// parseDynamicImportExpr parses `import(specifierExpr)` (emitting OpImportDynamic),
-// `import.defer(specifierExpr)` (emitting OpImportDefer),
-// or `import.meta` (emitting OpImportMeta in module mode).
+// parseDynamicImportExpr parses `import(specifierExpr [, optionsExpr])` (OpImportDynamic),
+// `import.defer(specifierExpr [, optionsExpr])` (OpImportDefer),
+// `import.source(specifierExpr [, optionsExpr])` (OpImportSource),
+// or `import.meta` (OpImportMeta in module mode).
 func (p *parser) parseDynamicImportExpr() error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'import'
 		return err
 	}
-	isDeferred := false
+	phase := ImportPhaseEval
 	if p.cur.Kind == TokDot {
 		if err := p.advance(); err != nil { // consume '.'
 			return err
@@ -66,12 +129,17 @@ func (p *parser) parseDynamicImportExpr() error {
 			return nil
 		}
 		if p.cur.Kind == TokIdent && !p.cur.Escaped && p.cur.Lit == "defer" {
-			isDeferred = true
+			phase = ImportPhaseDefer
 			if err := p.advance(); err != nil { // consume 'defer'
 				return err
 			}
+		} else if p.cur.Kind == TokIdent && !p.cur.Escaped && p.cur.Lit == "source" {
+			phase = ImportPhaseSource
+			if err := p.advance(); err != nil { // consume 'source'
+				return err
+			}
 		} else {
-			return p.syntaxErr("expected 'meta' or 'defer' after 'import.'")
+			return p.syntaxErr("expected 'meta', 'defer', or 'source' after 'import.'")
 		}
 	}
 	if err := p.expect(TokLParen); err != nil {
@@ -80,16 +148,17 @@ func (p *parser) parseDynamicImportExpr() error {
 	if err := p.parseAssignExpr(true); err != nil {
 		return err
 	}
+	hasOpts := false
 	if p.cur.Kind == TokComma {
 		if err := p.advance(); err != nil {
 			return err
 		}
-		// Optional second argument (import options/attributes); evaluate and discard if present.
+		// Optional second argument (import options/attributes); evaluated left-to-right and passed on stack.
 		if p.cur.Kind != TokRParen {
 			if err := p.parseAssignExpr(true); err != nil {
 				return err
 			}
-			p.fn.emitOp(OpPop, p.cur.Line)
+			hasOpts = true
 			if p.cur.Kind == TokComma {
 				if err := p.advance(); err != nil {
 					return err
@@ -100,9 +169,15 @@ func (p *parser) parseDynamicImportExpr() error {
 	if err := p.expect(TokRParen); err != nil {
 		return err
 	}
-	if isDeferred {
+	if !hasOpts {
+		p.fn.emitOp(OpPushUndef, line)
+	}
+	switch phase {
+	case ImportPhaseDefer:
 		p.fn.emitOp(OpImportDefer, line)
-	} else {
+	case ImportPhaseSource:
+		p.fn.emitOp(OpImportSource, line)
+	default:
 		p.fn.emitOp(OpImportDynamic, line)
 	}
 	return nil
@@ -146,6 +221,9 @@ func (p *parser) parseImportDecl() error {
 					if err := p.advance(); err != nil {
 						return err
 					}
+					if _, err := p.parseWithClause(); err != nil {
+						return err
+					}
 					return p.consumeOptionalSemi()
 				}
 				if err := p.advance(); err != nil {
@@ -161,17 +239,17 @@ func (p *parser) parseImportDecl() error {
 		return p.syntaxErr("'import' declarations may only appear in modules")
 	}
 
-	// `import defer * as ns from "spec";`
+	// `import defer * as ns from "spec" [with {...}];`
 	// Distinguish `import defer from "m"` / `import defer, ...` (default import named `defer`)
 	// from `import defer * as ns from "m"` and reject `import defer x` / `import defer { a }`.
-	isDeferred := false
+	phase := ImportPhaseEval
 	if p.isContextual("defer") {
 		cp := p.checkpoint()
 		if err := p.advance(); err != nil {
 			return err
 		}
 		if p.cur.Kind == TokStar {
-			isDeferred = true
+			phase = ImportPhaseDefer
 		} else if p.isContextual("from") || p.cur.Kind == TokComma {
 			p.restore(cp)
 		} else {
@@ -179,145 +257,196 @@ func (p *parser) parseImportDecl() error {
 		}
 	}
 
-	// Side-effect import: `import "spec";`
-	if !isDeferred && p.cur.Kind == TokString {
+	// `import source <ImportedBinding> from "spec" [with {...}];`
+	// Exact 2-token lookahead so `import source from "m"`, `import source, ... from "m"`,
+	// `import source source from "m"`, `import source from from "m"`, and LineTerminators
+	// between `import`/`source`/`binding` all parse per ES262.
+	if phase == ImportPhaseEval && p.isContextual("source") {
+		cp := p.checkpoint()
+		if err := p.advance(); err != nil {
+			return err
+		}
+		if p.cur.Kind == TokComma {
+			p.restore(cp)
+		} else if p.isContextual("from") {
+			afterSource := p.checkpoint()
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if p.isContextual("from") {
+				p.restore(afterSource)
+				phase = ImportPhaseSource
+			} else {
+				p.restore(cp)
+			}
+		} else if p.isValidIdent() {
+			phase = ImportPhaseSource
+		} else {
+			return p.syntaxErr("expected identifier after 'import source'")
+		}
+	}
+
+	// Side-effect import: `import "spec" [with {...}];`
+	if phase == ImportPhaseEval && p.cur.Kind == TokString {
 		spec := p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err
 		}
-		p.addModuleRequest(spec, false)
+		attrs, err := p.parseWithClause()
+		if err != nil {
+			return err
+		}
+		reqIdx := p.addModuleRequest(spec, ImportPhaseEval, attrs)
 		m := p.ensureModule()
 		m.Imports = append(m.Imports, ImportEntry{
 			Specifier: spec,
 			Kind:      ImportSideEffect,
+			ReqIdx:    reqIdx,
 		})
 		return p.requireSemi()
 	}
 
 	var entries []ImportEntry
 
-	// Optional default import: `import defaultName ...`
-	if !isDeferred && p.cur.Kind == TokIdent {
-		localName := p.cur.Lit
-		if err := p.advance(); err != nil {
-			return err
-		}
-		entries = append(entries, ImportEntry{
-			Kind:       ImportNamed,
-			ImportName: "default",
-			LocalName:  localName,
-		})
-		if p.cur.Kind == TokComma {
-			if err := p.advance(); err != nil {
-				return err
-			}
-		}
-	}
-
-	// Namespace import: `* as ns`
-	if p.cur.Kind == TokStar {
-		if err := p.advance(); err != nil {
-			return err
-		}
-		if !p.isContextual("as") {
-			return p.syntaxErr("expected 'as' after '*' in import declaration")
-		}
-		if err := p.advance(); err != nil {
-			return err
-		}
+	if phase == ImportPhaseSource {
 		if !p.isValidIdent() {
-			return p.syntaxErr("expected identifier after 'as' in namespace import")
+			return p.syntaxErr("expected identifier after 'import source'")
 		}
 		localName := p.cur.Lit
+		if isStrictBindingForbidden(localName) {
+			return p.syntaxErr(fmt.Sprintf("invalid import binding %q in strict mode", localName))
+		}
 		if err := p.advance(); err != nil {
 			return err
 		}
 		entries = append(entries, ImportEntry{
-			Kind:       ImportNamespace,
-			LocalName:  localName,
-			IsDeferred: isDeferred,
+			Kind:      ImportSource,
+			LocalName: localName,
 		})
-	} else if !isDeferred && p.cur.Kind == TokLBrace {
-		// Named imports: `{ a, b as c, type T }`
-		if err := p.advance(); err != nil {
-			return err
-		}
-		for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
-			// Support inline TS `import { type Foo, bar } from "..."`
-			if p.isContextual("type") {
-				cp := p.checkpoint()
-				if err := p.advance(); err != nil {
-					return err
-				}
-				if p.isModuleNameToken() && !p.isContextual("as") {
-					// Type-only specifier: skip optional `as Alias` and comma.
-					if err := p.advance(); err != nil {
-						return err
-					}
-					if p.isContextual("as") {
-						if err := p.advance(); err != nil {
-							return err
-						}
-						if err := p.advance(); err != nil {
-							return err
-						}
-					}
-					if p.cur.Kind == TokComma {
-						if err := p.advance(); err != nil {
-							return err
-						}
-					}
-					continue
-				}
-				p.restore(cp)
-			}
-
-			if !p.isModuleExportNameToken() {
-				return p.syntaxErr(fmt.Sprintf("expected import binding name, got %q", p.cur.Lit))
-			}
-			isStrName := p.cur.Kind == TokString
-			impName := p.cur.Lit
-			if isStrName && p.cur.HasLoneSurrogate {
-				return p.syntaxErr("module export name string must not contain lone surrogates")
-			}
-			localName := impName
-			localValidIdent := !isStrName && p.isValidIdent()
+	} else {
+		// Optional default import: `import defaultName ...`
+		if phase == ImportPhaseEval && p.cur.Kind == TokIdent {
+			localName := p.cur.Lit
 			if err := p.advance(); err != nil {
 				return err
-			}
-			if p.isContextual("as") {
-				if err := p.advance(); err != nil {
-					return err
-				}
-				if !p.isValidIdent() {
-					return p.syntaxErr("expected local identifier after 'as' in import")
-				}
-				localName = p.cur.Lit
-				localValidIdent = true
-				if err := p.advance(); err != nil {
-					return err
-				}
-			} else if isStrName {
-				return p.syntaxErr("string literal import name requires 'as' binding")
-			}
-			if !localValidIdent {
-				return p.syntaxErr(fmt.Sprintf("unexpected reserved word %q in import binding", localName))
 			}
 			entries = append(entries, ImportEntry{
 				Kind:       ImportNamed,
-				ImportName: impName,
+				ImportName: "default",
 				LocalName:  localName,
 			})
 			if p.cur.Kind == TokComma {
 				if err := p.advance(); err != nil {
 					return err
 				}
-				continue
 			}
-			break
 		}
-		if err := p.expect(TokRBrace); err != nil {
-			return err
+
+		// Namespace import: `* as ns`
+		if p.cur.Kind == TokStar {
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if !p.isContextual("as") {
+				return p.syntaxErr("expected 'as' after '*' in import declaration")
+			}
+			if err := p.advance(); err != nil {
+				return err
+			}
+			if !p.isValidIdent() {
+				return p.syntaxErr("expected identifier after 'as' in namespace import")
+			}
+			localName := p.cur.Lit
+			if err := p.advance(); err != nil {
+				return err
+			}
+			entries = append(entries, ImportEntry{
+				Kind:       ImportNamespace,
+				LocalName:  localName,
+				IsDeferred: phase == ImportPhaseDefer,
+			})
+		} else if phase == ImportPhaseEval && p.cur.Kind == TokLBrace {
+			// Named imports: `{ a, b as c, type T }`
+			if err := p.advance(); err != nil {
+				return err
+			}
+			for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
+				// Support inline TS `import { type Foo, bar } from "..."`
+				if p.isContextual("type") {
+					cp := p.checkpoint()
+					if err := p.advance(); err != nil {
+						return err
+					}
+					if p.isModuleNameToken() && !p.isContextual("as") {
+						// Type-only specifier: skip optional `as Alias` and comma.
+						if err := p.advance(); err != nil {
+							return err
+						}
+						if p.isContextual("as") {
+							if err := p.advance(); err != nil {
+								return err
+							}
+							if err := p.advance(); err != nil {
+								return err
+							}
+						}
+						if p.cur.Kind == TokComma {
+							if err := p.advance(); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					p.restore(cp)
+				}
+
+				if !p.isModuleExportNameToken() {
+					return p.syntaxErr(fmt.Sprintf("expected import binding name, got %q", p.cur.Lit))
+				}
+				isStrName := p.cur.Kind == TokString
+				impName := p.cur.Lit
+				if isStrName && p.cur.HasLoneSurrogate {
+					return p.syntaxErr("module export name string must not contain lone surrogates")
+				}
+				localName := impName
+				localValidIdent := !isStrName && p.isValidIdent()
+				if err := p.advance(); err != nil {
+					return err
+				}
+				if p.isContextual("as") {
+					if err := p.advance(); err != nil {
+						return err
+					}
+					if !p.isValidIdent() {
+						return p.syntaxErr("expected local identifier after 'as' in import")
+					}
+					localName = p.cur.Lit
+					localValidIdent = true
+					if err := p.advance(); err != nil {
+						return err
+					}
+				} else if isStrName {
+					return p.syntaxErr("string literal import name requires 'as' binding")
+				}
+				if !localValidIdent {
+					return p.syntaxErr(fmt.Sprintf("unexpected reserved word %q in import binding", localName))
+				}
+				entries = append(entries, ImportEntry{
+					Kind:       ImportNamed,
+					ImportName: impName,
+					LocalName:  localName,
+				})
+				if p.cur.Kind == TokComma {
+					if err := p.advance(); err != nil {
+						return err
+					}
+					continue
+				}
+				break
+			}
+			if err := p.expect(TokRBrace); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -334,11 +463,16 @@ func (p *parser) parseImportDecl() error {
 	if err := p.advance(); err != nil {
 		return err
 	}
+	attrs, err := p.parseWithClause()
+	if err != nil {
+		return err
+	}
 
-	p.addModuleRequest(spec, isDeferred)
+	reqIdx := p.addModuleRequest(spec, phase, attrs)
 	m := p.ensureModule()
 	for i := range entries {
 		entries[i].Specifier = spec
+		entries[i].ReqIdx = reqIdx
 		if _, err := p.declareVar(entries[i].LocalName, varConst, 0); err != nil {
 			return err
 		}
@@ -349,6 +483,7 @@ func (p *parser) parseImportDecl() error {
 		m.Imports = append(m.Imports, ImportEntry{
 			Specifier: spec,
 			Kind:      ImportSideEffect,
+			ReqIdx:    reqIdx,
 		})
 	}
 	return p.requireSemi()
@@ -390,6 +525,9 @@ func (p *parser) parseExportDecl() error {
 						return p.syntaxErr("expected module specifier string in 'export type'")
 					}
 					if err := p.advance(); err != nil {
+						return err
+					}
+					if _, err := p.parseWithClause(); err != nil {
 						return err
 					}
 					return p.consumeOptionalSemi()
@@ -454,17 +592,23 @@ func (p *parser) parseExportDecl() error {
 		if err := p.advance(); err != nil {
 			return err
 		}
-		p.addModuleDep(spec)
+		attrs, err := p.parseWithClause()
+		if err != nil {
+			return err
+		}
+		reqIdx := p.addModuleRequest(spec, ImportPhaseEval, attrs)
 		if hasNSName {
 			m.Exports = append(m.Exports, ExportEntry{
 				Kind:       ExportStarAs,
 				ExportName: nsName,
 				Specifier:  spec,
+				ReqIdx:     reqIdx,
 			})
 		} else {
 			m.Exports = append(m.Exports, ExportEntry{
 				Kind:      ExportStar,
 				Specifier: spec,
+				ReqIdx:    reqIdx,
 			})
 		}
 		return p.requireSemi()
@@ -560,13 +704,18 @@ func (p *parser) parseExportDecl() error {
 			if err := p.advance(); err != nil {
 				return err
 			}
-			p.addModuleDep(spec)
+			attrs, err := p.parseWithClause()
+			if err != nil {
+				return err
+			}
+			reqIdx := p.addModuleRequest(spec, ImportPhaseEval, attrs)
 			for _, sp := range specs {
 				m.Exports = append(m.Exports, ExportEntry{
 					Kind:       ExportReexport,
 					ExportName: sp.export,
 					ImportName: sp.local,
 					Specifier:  spec,
+					ReqIdx:     reqIdx,
 				})
 			}
 		} else {
@@ -578,6 +727,7 @@ func (p *parser) parseExportDecl() error {
 					Kind:       ExportLocal,
 					ExportName: sp.export,
 					LocalName:  sp.local,
+					ReqIdx:     -1,
 				})
 			}
 		}

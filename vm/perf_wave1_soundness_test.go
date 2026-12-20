@@ -309,7 +309,7 @@ func TestWave1Soundness_AsyncModuleCallDepthPreservesCallerFrame(t *testing.T) {
 		t.Fatalf("vm.New: %v", err)
 	}
 
-	mod, err := v.loadModuleGraph("/tla.js", "")
+	mod, err := v.loadModuleGraph("/tla.js", "", compiler.ImportPhaseEval, nil)
 	if err != nil {
 		t.Fatalf("loadModuleGraph: %v", err)
 	}

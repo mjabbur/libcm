@@ -620,6 +620,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 						return err
 					}
 				}
+				if err := p.endDisposalScope(p.cur.Line); err != nil {
+					return err
+				}
 				return p.expect(TokRBrace)
 			}()
 
@@ -1299,6 +1302,9 @@ func (p *parser) parseClassConstructorBody(className string, hasSuper, hasInstIn
 		if err := p.parseStmt(false); err != nil {
 			return 0, err
 		}
+	}
+	if err := p.endDisposalScope(p.cur.Line); err != nil {
+		return 0, err
 	}
 	if hasNonSimpleParam {
 		p.popScope()

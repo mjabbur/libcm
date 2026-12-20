@@ -2825,10 +2825,32 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 		if len(vm.tryStack) > 0 && vm.tryStack[len(vm.tryStack)-1].frameIdx == frameIdx {
 			vm.tryStack = vm.tryStack[:len(vm.tryStack)-1]
 		}
-	case compiler.OpEndFinally:
+	case compiler.OpAddDisposableResource:
+		async := readU16(code, f.pc) != 0
+		f.pc += 2
+		execErr = vm.execAddDisposableResource(async)
+	case compiler.OpDisposeResources, compiler.OpBeginDisposeAsync, compiler.OpDisposeNext:
+		rel := readI32(code, f.pc)
+		f.pc += 4
+		execErr = vm.execScopeDisposal(op, frameIdx, f.pc+int(rel))
+	case compiler.OpDisposeRejected:
+		execErr = vm.execDisposeRejected()
+	case compiler.OpEndFinally, compiler.OpEndFinallyOverride:
 		rel := readI32(code, f.pc)
 		f.pc += 4
 		thisFinallyPC := f.pc + int(rel)
+		if op == compiler.OpEndFinallyOverride {
+			supersededPC := thisFinallyPC
+			thisFinallyPC = f.pc - op.InstSize()
+			if n := len(vm.pending); n >= 2 {
+				top, below := vm.pending[n-1], vm.pending[n-2]
+				if top.frameIdx == frameIdx && top.finallyPC == thisFinallyPC &&
+					below.frameIdx == frameIdx && below.finallyPC == supersededPC {
+					vm.pending[n-2] = top
+					vm.pending = vm.pending[:n-1]
+				}
+			}
+		}
 		if len(vm.pending) > 0 {
 			top := vm.pending[len(vm.pending)-1]
 			if top.frameIdx == frameIdx && top.finallyPC == thisFinallyPC {
@@ -2932,20 +2954,33 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 			vm.stack = append(vm.stack, value.StringRef(sOff))
 		}
 	case compiler.OpImportDynamic:
-		specVal := vm.stack[len(vm.stack)-1]
-		vm.stack = vm.stack[:len(vm.stack)-1]
+		optsVal := vm.stack[len(vm.stack)-1]
+		specVal := vm.stack[len(vm.stack)-2]
+		vm.stack = vm.stack[:len(vm.stack)-2]
 		referrer := vm.frameModuleID(f)
-		pVal, err := vm.opImportDynamic(specVal, referrer)
+		pVal, err := vm.opImportCall(specVal, optsVal, referrer, compiler.ImportPhaseEval)
 		if err != nil {
 			execErr = err
 		} else {
 			vm.stack = append(vm.stack, pVal)
 		}
 	case compiler.OpImportDefer:
-		specVal := vm.stack[len(vm.stack)-1]
-		vm.stack = vm.stack[:len(vm.stack)-1]
+		optsVal := vm.stack[len(vm.stack)-1]
+		specVal := vm.stack[len(vm.stack)-2]
+		vm.stack = vm.stack[:len(vm.stack)-2]
 		referrer := vm.frameModuleID(f)
-		pVal, err := vm.opImportDefer(specVal, referrer)
+		pVal, err := vm.opImportCall(specVal, optsVal, referrer, compiler.ImportPhaseDefer)
+		if err != nil {
+			execErr = err
+		} else {
+			vm.stack = append(vm.stack, pVal)
+		}
+	case compiler.OpImportSource:
+		optsVal := vm.stack[len(vm.stack)-1]
+		specVal := vm.stack[len(vm.stack)-2]
+		vm.stack = vm.stack[:len(vm.stack)-2]
+		referrer := vm.frameModuleID(f)
+		pVal, err := vm.opImportCall(specVal, optsVal, referrer, compiler.ImportPhaseSource)
 		if err != nil {
 			execErr = err
 		} else {

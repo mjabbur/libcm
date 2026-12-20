@@ -110,6 +110,12 @@ func (vm *VM) initSymbolStdlib() error {
 	if err != nil {
 		return err
 	}
+	if _, err := vm.allocWellKnownSymbol(wkSymDispose, "Symbol.dispose"); err != nil {
+		return err
+	}
+	if _, err := vm.allocWellKnownSymbol(wkSymAsyncDispose, "Symbol.asyncDispose"); err != nil {
+		return err
+	}
 	_ = symIter
 	_ = symAsyncIter
 	_ = symToStringTag
@@ -151,6 +157,8 @@ func (vm *VM) initSymbolStdlib() error {
 	if err != nil {
 		return err
 	}
+	uAcc := vm.pinOff(&accOff)
+	defer uAcc()
 	descKey, err := vm.internString("description")
 	if err != nil {
 		return err
@@ -257,6 +265,8 @@ func (vm *VM) initSymbolStdlib() error {
 		{"replace", wkSymReplace},
 		{"search", wkSymSearch},
 		{"split", wkSymSplit},
+		{"dispose", wkSymDispose},
+		{"asyncDispose", wkSymAsyncDispose},
 	}
 	for _, ws := range wkSyms {
 		ka, err := vm.internString(ws.name)
@@ -430,6 +440,10 @@ func (vm *VM) initIteratorStdlib() error {
 		}
 	}
 	uASelf()
+
+	if err := vm.initIteratorDisposal(); err != nil {
+		return err
+	}
 
 	if tagSym := vm.getWellKnown(wkSymToStringTag); tagSym != arena.NullOffset {
 		uTag := vm.pinOff(&tagSym)
@@ -2829,4 +2843,71 @@ func (vm *VM) iterHelperProtoReturn(itVal value.Value) (value.Value, error) {
 		}
 	}
 	return vm.makeIterResult(value.Undefined(), true)
+}
+
+func (vm *VM) initIteratorDisposal() error {
+	for _, method := range []struct {
+		name           string
+		wkProto, wkSym uint32
+		fn             nativeFn
+	}{
+		{"[Symbol.dispose]", wkIteratorProto, wkSymDispose, iteratorDispose},
+		{"[Symbol.asyncDispose]", wkAsyncIteratorProto, wkSymAsyncDispose, asyncIteratorDispose},
+	} {
+		off, err := vm.registerNative(method.name, method.fn)
+		if err != nil {
+			return err
+		}
+		if err := vm.objectDefineProp(vm.getWellKnown(method.wkProto), vm.getWellKnown(method.wkSym), value.ObjectRef(off), builtinMethodFlags); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (vm *VM) iteratorReturnMethod(receiver value.Value) (value.Value, error) {
+	defer vm.pinVal(&receiver)()
+	key, err := vm.internString("return")
+	if err != nil {
+		return value.Undefined(), err
+	}
+	return vm.getMethodAtom(receiver, key)
+}
+
+func iteratorDispose(vm *VM, receiver value.Value, _ []value.Value, _ bool) (value.Value, error) {
+	defer vm.pinVal(&receiver)()
+	method, err := vm.iteratorReturnMethod(receiver)
+	if err == nil && !method.IsUndefined() {
+		_, err = vm.callValue(method, receiver, nil)
+	}
+	return value.Undefined(), err
+}
+
+func asyncIteratorDispose(vm *VM, receiver value.Value, _ []value.Value, _ bool) (value.Value, error) {
+	defer vm.pinVal(&receiver)()
+	pid, promise, err := vm.newPromise()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	defer vm.pinVal(&promise)()
+	method, err := vm.iteratorReturnMethod(receiver)
+	if err == nil {
+		if method.IsUndefined() {
+			vm.fulfillPromise(pid, value.Undefined())
+			return promise, nil
+		}
+		var result value.Value
+		result, err = vm.callValue(method, receiver, nil)
+		if err == nil {
+			var awaited int32
+			awaited, _, err = vm.promiseResolveBuiltin(result)
+			if err == nil {
+				// The empty continuation discards fulfillment values and forwards rejection.
+				vm.attachReaction(awaited, disposalReaction(pid, value.Undefined(), disposalCompletion{val: value.Undefined()}, 0))
+				return promise, nil
+			}
+		}
+	}
+	err = vm.rejectDisposalPromise(pid, err)
+	return promise, err
 }

@@ -10,6 +10,23 @@ import (
 	"github.com/mjabbur/libcm/value"
 )
 
+const builtinMethodFlags = arena.PropFlagWritable | arena.PropFlagConfigurable
+
+func builtinArg(args []value.Value, i int) value.Value {
+	if i >= len(args) {
+		return value.Undefined()
+	}
+	return args[i]
+}
+
+func (vm *VM) linkBuiltinConstructorPrototype(ctor, wkProto uint32) error {
+	defer vm.pinOff(&ctor)()
+	if err := vm.objectDefineProp(ctor, vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkProto)), arena.PropFlagLive); err != nil {
+		return err
+	}
+	return vm.objectDefineProp(vm.getWellKnown(wkProto), vm.atoms.constructor, value.ObjectRef(ctor), builtinMethodFlags)
+}
+
 func (vm *VM) registerNative(name string, fn nativeFn) (uint32, error) {
 	return vm.registerNativeKind(name, NativeStdlib, fn)
 }
@@ -131,6 +148,7 @@ func (vm *VM) initStdlib() error {
 		slotAsyncGenQueue, slotBufData, slotViewBuf, slotViewOff, slotViewLen, slotViewKind,
 		slotURLHref, slotURLParams, slotURLParamsOwner,
 		slotWeakData, slotRevokeProxy, slotNonExtensible, slotErrorStack,
+		slotDisposableStack, slotAsyncDisposableStack,
 		"name", "message", "stack", "prototype", "length", "lastIndex", "size",
 		"value", "writable", "enumerable", "configurable", "constructor", "index", "input",
 	}
@@ -319,6 +337,9 @@ func (vm *VM) initStdlib() error {
 	if err := allocProto(wkAsyncFunctionProto, vm.arena.GetRoot(arena.RootFunctionProto)); err != nil {
 		return err
 	}
+	if err := allocProto(wkAbstractModuleSourceProto, vm.arena.GetRoot(arena.RootObjectProto)); err != nil {
+		return err
+	}
 	if err := vm.objectDefineProp(vm.getWellKnown(wkGeneratorFunctionProto), vm.atoms.prototype, value.ObjectRef(vm.getWellKnown(wkGeneratorProto)), arena.PropFlagConfigurable); err != nil {
 		return err
 	}
@@ -441,6 +462,12 @@ func (vm *VM) initStdlib() error {
 		return err
 	}
 	if err := vm.initIteratorStdlib(); err != nil {
+		return err
+	}
+	if err := vm.initDisposableStacks(); err != nil {
+		return err
+	}
+	if err := vm.initAbstractModuleSourceStdlib(); err != nil {
 		return err
 	}
 

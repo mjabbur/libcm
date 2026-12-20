@@ -851,13 +851,15 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		return false
 	}
 
+	disposal := restoredDisposal{arena: newArena, validCell: validCell, validRef: validValRef}
+
 	// 6. Validate hot atom offsets point to expected KindString cells and LastResult is a valid ref.
 	for i, off := range state.HotAtoms {
 		if !validCell(off, arena.KindString) || string(newArena.StringBytes(off)) != hotAtomNames[i] {
 			return fmt.Errorf("%w: invalid hotAtom[%d] offset %d", libcm.ErrSnapshotCorrupt, i, off)
 		}
 	}
-	if err := validateRestoredObjects(newArena, usedBytes, state.HotAtoms, bufMaxLenAtom, bufImmutableAtom, allProtos, validCell); err != nil {
+	if err := validateRestoredObjects(newArena, usedBytes, state.HotAtoms, bufMaxLenAtom, bufImmutableAtom, allProtos, validCell, &disposal); err != nil {
 		return err
 	}
 	if !validValRef(state.LastResult) {
@@ -909,14 +911,23 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				pr.reactions = make([]promiseReaction, len(ps.Reactions)-1)
 			}
 			for j, rs := range ps.Reactions {
-				if rs.Kind > uint8(reactFromAsync) {
+				kind := reactionKind(rs.Kind)
+				if kind > reactFromAsync && kind != reactDisposeResources {
 					return fmt.Errorf("%w: promise[%d].reaction[%d] invalid kind %d", libcm.ErrSnapshotCorrupt, i, j, rs.Kind)
 				}
 				if !validValRef(rs.OnFulfilled) || !validValRef(rs.OnRejected) || !validValRef(rs.OnFinally) {
 					return fmt.Errorf("%w: promise[%d].reaction[%d] invalid handler reference", libcm.ErrSnapshotCorrupt, i, j)
 				}
 				var comb *promiseCombinator
-				switch reactionKind(rs.Kind) {
+				switch kind {
+				case reactDisposeResources:
+					if ps.State != uint8(promisePending) || rs.ChildPID < 0 || int(rs.ChildPID) >= len(state.Promises) ||
+						!state.Promises[rs.ChildPID].Present || state.Promises[rs.ChildPID].State != uint8(promisePending) {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid disposal promise state", libcm.ErrSnapshotCorrupt, i, j)
+					}
+					if err := disposal.reaction(rs); err != nil {
+						return fmt.Errorf("promise[%d].reaction[%d]: %w", i, j, err)
+					}
 				case reactAll, reactAllSettled, reactRace, reactAny:
 					if rs.CombinatorRef < 0 || int(rs.CombinatorRef) >= len(combs) {
 						return fmt.Errorf("%w: promise[%d].reaction[%d] missing/invalid combinator ref %d",
@@ -1086,6 +1097,9 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 					(newArena.CellFlagsOf(sfs.DelegatedIter.RefOffset())&objFlagAsyncGen) == 0 {
 					return fmt.Errorf("%w: suspended[%d] async generator missing valid DelegatedIter object", libcm.ErrSnapshotCorrupt, i)
 				}
+			}
+			if err := disposal.frame(proto, &sfs); err != nil {
+				return fmt.Errorf("suspended[%d]: %w", i, err)
 			}
 			for j, lv := range sfs.Locals {
 				if !validValRef(lv) {
@@ -1307,6 +1321,7 @@ func validateRestoredObjects(
 	bufImmutableAtom uint32,
 	allProtos []*compiler.FuncProto,
 	validCell func(uint32, arena.CellKind) bool,
+	disposal *restoredDisposal,
 ) error {
 	asyncGenQueueAtom := hotAtoms[30]
 	bufDataAtom := hotAtoms[31]
@@ -1315,6 +1330,8 @@ func validateRestoredObjects(
 	viewLenAtom := hotAtoms[34]
 	viewKindAtom := hotAtoms[35]
 	specialKeys := newArena.NewPropKeySet3(bufDataAtom, viewBufAtom, asyncGenQueueAtom)
+	syncStackAtom, _ := newArena.FindInternedString(slotDisposableStack)
+	asyncStackAtom, _ := newArena.FindInternedString(slotAsyncDisposableStack)
 
 	readBufMaxLen := func(bufOff uint32) (maxLen uint64, resizable bool, ok bool) {
 		if bufMaxLenAtom == arena.NullOffset {
@@ -1401,6 +1418,9 @@ func validateRestoredObjects(
 				}
 			}
 		} else if kind == arena.KindObject {
+			if err := disposal.stack(off, syncStackAtom, asyncStackAtom); err != nil {
+				return fmt.Errorf("Object at %d: %w", off, err)
+			}
 			flags := newArena.CellFlagsOf(off)
 			bufDataVal, hasBufData, viewBufVal, hasViewBuf, agqVal, hasAGQ := newArena.PropTableFindAny3Hashed(off, specialKeys)
 

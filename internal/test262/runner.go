@@ -631,6 +631,16 @@ func (r *Runner) exec(c Case, fm Frontmatter, harness, script string) execResult
 	cfg.ModuleResolver = r.moduleResolver()
 
 	var vmOptions []vm.Option
+	vmOptions = append(vmOptions, vm.WithModuleSourceResolver(func(v *vm.VM, specifier, _ string) (string, value.Value, bool, error) {
+		if specifier != "<module source>" {
+			return "", value.Undefined(), false, nil
+		}
+		srcObj, err := v.NewModuleSource("ModuleSource")
+		if err != nil {
+			return "", value.Undefined(), false, err
+		}
+		return "<module source>", srcObj, true, nil
+	}))
 	if c.Path == "test/language/expressions/dynamic-import/await-import-evaluation.js" {
 		// This test's fixture spins on Date.now(). The default VM clock is
 		// intentionally frozen; use a per-test advancing clock so it can
@@ -711,6 +721,14 @@ func (r *Runner) exec(c Case, fm Frontmatter, harness, script string) execResult
 			er.vmInitErr = ferr
 			return er
 		}
+	}
+	ams := v.AbstractModuleSource()
+	uAMS := v.PinVal(&ams)
+	err = v.ObjectSet(obj, "AbstractModuleSource", ams)
+	uAMS()
+	if err != nil {
+		er.vmInitErr = err
+		return er
 	}
 	if err := v.SetGlobal("$262", obj); err != nil {
 		er.vmInitErr = err

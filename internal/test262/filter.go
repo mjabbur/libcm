@@ -44,34 +44,27 @@ var SkipFlags = []string{
 // skipFeaturesExact is the explicit feature cut-list: features libcm does not
 // implement (or cannot implement deterministically in a bounded arena).
 var skipFeaturesExact = map[string]struct{}{
-	"SharedArrayBuffer":            {},
-	"decorators":                   {},
-	"explicit-resource-management": {},
-	"source-phase-imports":         {},
-	"import-attributes":            {},
-	"import-assertions":            {},
-	"json-modules":                 {},
-	"tail-call-optimization":       {},
-	"shadow-realm":                 {},
-	"ShadowRealm":                  {},
-	"caller":                       {},
-	"legacy-regexp":                {},
-	"hashbang":                     {},
-	"FinalizationRegistry":         {},
-	"host-gc-required":             {},
-	"IsHTMLDDA":                    {},
-	"cross-realm":                  {},
+	"SharedArrayBuffer":      {},
+	"decorators":             {},
+	"import-assertions":      {},
+	"tail-call-optimization": {},
+	"shadow-realm":           {},
+	"ShadowRealm":            {},
+	"caller":                 {},
+	"legacy-regexp":          {},
+	"FinalizationRegistry":   {},
+	"host-gc-required":       {},
+	"IsHTMLDDA":              {},
+	"cross-realm":            {},
 }
 
 // skipFeaturePrefixes catches whole families (`Intl.DateTimeFormat`, `Atomics.wait`,
 // `Temporal.Duration`, ...) that would otherwise need a per-specifier entry.
 var skipFeaturePrefixes = []string{"Intl", "Atomics", "Temporal"}
 
-// Audited untagged Phase 2A fixtures, keyed by path and exact body hash.
+// Audited untagged out-of-scope fixtures, keyed by path and exact body hash.
 // Unknown revisions execute rather than being silently excluded.
-var untaggedFeatureBodies = map[string]struct{ hash, reason string }{
-	"test/language/import/import-defer/syntax/import-attributes.js": {"54d5ffd55887b56b92ebee967fefe9379d7ae76d17107797ee1883234c55d039", "feature:import-attributes-untagged"},
-}
+var untaggedFeatureBodies = map[string]struct{ hash, reason string }{}
 
 // ClassifyPath reports whether a test path is excluded by the path cut-list.
 func ClassifyPath(relPath string) (reason string, skip bool) {

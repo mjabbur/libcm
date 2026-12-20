@@ -14,7 +14,7 @@ import (
 // CompilerABIVersion identifies the compiler codegen & bytecode ISA layout
 // included in snapshot ABI fingerprints. Bump whenever codegen semantics or
 // bytecode instruction layouts change incompatibly.
-const CompilerABIVersion = "libcm-isa-v3"
+const CompilerABIVersion = "libcm-isa-v4"
 
 // CompileMode selects how the top-level source text is compiled.
 type CompileMode uint8
@@ -190,7 +190,7 @@ const (
 
 	// Phase A3.2: Well-known Symbol conversions & Dynamic ES import()
 	OpToString      // (val) -> string (invokes ToPrimitive("string"), throws on Symbol)
-	OpImportDynamic // (specifier) -> promise
+	OpImportDynamic // (specifier, options) -> promise
 	OpImportMeta    // () -> import.meta object for current module
 
 	// Wave 3C: Generator synchronous param-init boundary & destructuring helpers
@@ -234,7 +234,10 @@ const (
 	OpIncLocalInt32Jump     // [u16 slot, rel32] fuses IncLocalInt32+Jump (8 fuel)
 
 	// Wave 3 (Onda 3): import.defer()
-	OpImportDefer // (specifier) -> promise
+	OpImportDefer // (specifier, options) -> promise
+
+	// Phase 2A: import.source()
+	OpImportSource // (specifier, options) -> promise
 
 	// Wave 4: Pre-resolved global assignment check & Function.prototype.toString SourceText
 	OpNop               // [u16 unused] () -> () (3-byte no-op placeholder)
@@ -242,6 +245,16 @@ const (
 	OpCheckGlobalExists // [u16 nameIdx] () -> (bool) (records whether global property exists pre-RHS)
 	OpSetNameChecked    // [u16 refIdx] (rewritten to OpSetGlobalChecked or OpSetLocal/OpSetUpvalue)
 	OpSetGlobalChecked  // [u16 nameIdx] (resolvedBool, val) -> (val) (throws ReferenceError if !resolvedBool)
+
+	// Explicit resource management. Relative operands identify the scope's
+	// finally handler, as in OpEndFinally (not an execution jump).
+	OpAddDisposableResource // [u16 hint] (resource, capability) -> (resource, capability)
+	OpDisposeResources      // [rel32 finally] (capability) -> ()
+	OpBeginDisposeAsync     // [rel32 finally] (capability) -> (list, flags, completion)
+	OpDisposeNext           // [rel32 finally] (list, flags, completion) -> (state..., awaited, true) or (false)
+	OpDisposeRejected       // (list, flags, completion, awaited, reason) -> (list, flags, completion)
+
+	OpEndFinallyOverride // [rel32 supersededFinally] resume this guard's completion instead
 
 	opMax
 )
@@ -421,11 +434,18 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpGetElemMethod:         {"GET_ELEM_METHOD", FmtNone},
 	OpIncLocalInt32Jump:     {"INC_LOCAL_I32_JMP", FmtU16Rel32},
 	OpImportDefer:           {"IMPORT_DEFER", FmtNone},
+	OpImportSource:          {"IMPORT_SOURCE", FmtNone},
 	OpNop:                   {"NOP", FmtU16},
 	OpPreResolveSetName:     {"PRE_RESOLVE_SET_NAME", FmtU16},
 	OpCheckGlobalExists:     {"CHECK_GLOBAL_EXISTS", FmtU16},
 	OpSetNameChecked:        {"SET_NAME_CHECKED", FmtU16},
 	OpSetGlobalChecked:      {"SET_GLOBAL_CHECKED", FmtU16},
+	OpAddDisposableResource: {"ADD_DISPOSABLE_RESOURCE", FmtU16},
+	OpDisposeResources:      {"DISPOSE_RESOURCES", FmtRel32},
+	OpBeginDisposeAsync:     {"BEGIN_DISPOSE_ASYNC", FmtRel32},
+	OpDisposeNext:           {"DISPOSE_NEXT", FmtRel32},
+	OpDisposeRejected:       {"DISPOSE_REJECTED", FmtNone},
+	OpEndFinallyOverride:    {"END_FINALLY_OVERRIDE", FmtRel32},
 }
 
 var opSizeTable [256]uint8
@@ -537,6 +557,12 @@ type ParamVarCopy struct {
 	BodySlot  uint16
 }
 
+// DisposalLocal describes a compiler-owned lexical disposal capability slot.
+type DisposalLocal struct {
+	Slot  uint16
+	Async bool
+}
+
 // FuncProto is the compiled bytecode prototype for a script, function, arrow, or generator.
 type FuncProto struct {
 	ProtoID           uint32 // deterministic pre-order ID assigned at compile time
@@ -568,6 +594,10 @@ type FuncProto struct {
 	GlobalLex         []string // top-level ModeScript lexical declaration names (let/const/class)
 	SourceText        string   // ECMAScript [[SourceText]] for Function.prototype.toString()
 
+	// Derived from source when recompiling for snapshot restore; not serialized.
+	DisposalLocals   []DisposalLocal
+	DisposalAwaitPCs []int // resume PCs for compiler-generated disposal awaits
+
 	// Unexported Phase-1 metadata used by resolve.go and cleared after resolution.
 	constStrMap      map[string]uint16
 	constFloatMap    map[uint64]uint16
@@ -597,6 +627,21 @@ func (p *FuncProto) ComputeFastInvoke() {
 		p.LocalCount == 0 && !p.HasRestParam && p.ArgumentsSlot < 0 && !p.HasCapturedLocal
 }
 
+// ImportPhase identifies the evaluation phase requested for an ES module import.
+type ImportPhase uint8
+
+const (
+	ImportPhaseEval   ImportPhase = iota // default evaluation phase
+	ImportPhaseDefer                     // `import defer * as ns from ...` / `import.defer(...)`
+	ImportPhaseSource                    // `import source x from ...` / `import.source(...)`
+)
+
+// ImportAttribute records a single key/value pair from an ES import `with { ... }` clause.
+type ImportAttribute struct {
+	Key   string
+	Value string
+}
+
 // ImportKind classifies a static ES import binding.
 type ImportKind uint8
 
@@ -604,22 +649,26 @@ const (
 	ImportNamed      ImportKind = iota // import { imported as local } from "spec" (or default)
 	ImportNamespace                    // import * as local from "spec"
 	ImportSideEffect                   // import "spec"
+	ImportSource                       // import source local from "spec"
 )
 
 // ImportEntry describes a single static ES import binding or side-effect dependency.
 type ImportEntry struct {
 	Specifier  string     // module specifier string
-	Kind       ImportKind // named, namespace, or side-effect
-	ImportName string     // exported name in target ("default" for default import; "" for namespace/side-effect)
+	Kind       ImportKind // named, namespace, side-effect, or source
+	ImportName string     // exported name in target ("default" for default import; "" for namespace/side-effect/source)
 	LocalName  string     // local binding name in this module ("" for side-effect)
 	LocalSlot  uint16     // resolved local slot in Main FuncProto (populated by resolve.go)
 	IsDeferred bool       // true for `import defer * as local from "spec"`
+	ReqIdx     int        // index into ModuleMeta.Requests
 }
 
 // ModuleRequest records a static import or re-export dependency request in source order.
 type ModuleRequest struct {
 	Specifier  string
 	IsDeferred bool
+	Phase      ImportPhase
+	Attributes []ImportAttribute // canonical sorted by Key
 }
 
 // ExportKind classifies a static ES export entry.
@@ -640,6 +689,7 @@ type ExportEntry struct {
 	LocalSlot  uint16 // resolved local slot in Main FuncProto (populated by resolve.go)
 	Specifier  string // target module specifier (for re-exports)
 	ImportName string // exported name in target module (for ExportReexport)
+	ReqIdx     int    // index into ModuleMeta.Requests (-1 for ExportLocal)
 }
 
 // HoistedFuncExport records a top-level function declaration in a module so the

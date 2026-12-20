@@ -34,8 +34,10 @@ type lexScope struct {
 	id              int
 	parentID        int
 	isFuncScope     bool
+	isCaseBlock     bool
 	entryPC         int
 	hasHoisted      bool
+	disposal        *disposalScope
 	decls           map[string]*varDecl
 	declOrder       []*varDecl
 	inlineDeclOrder [4]*varDecl
@@ -266,6 +268,9 @@ func assignSlotsTree(fn *FuncProto, nextProtoID *uint32, depth int) error {
 				return fmt.Errorf("%w: too many local variables in %q", libcm.ErrSyntax, fn.Name)
 			}
 			d.slot = uint16(slot)
+			if d.name == disposeCapabilityName {
+				fn.DisposalLocals = append(fn.DisposalLocals, DisposalLocal{Slot: d.slot, Async: sc.disposal.async})
+			}
 			slot++
 		}
 	}
@@ -797,7 +802,7 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 				newCode = append(newCode, byte(OpCheckGlobalExists), byte(cidx), byte(cidx>>8))
 			}
 
-		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending:
+		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending, OpDisposeResources, OpBeginDisposeAsync, OpDisposeNext, OpEndFinallyOverride:
 			rel := readI32(oldCode, oldPC+1)
 			oldTarget := oldPC + size + int(rel)
 			newCode = append(newCode, byte(op))
@@ -867,6 +872,10 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 		}
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(catchRel))
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
+	}
+
+	for i, pc := range fn.DisposalAwaitPCs {
+		fn.DisposalAwaitPCs[i] = int(oldToNew[pc])
 	}
 
 	// Remap line table entries in-place to new bytecode offsets.
@@ -980,7 +989,7 @@ func peepholeOptimize(fn *FuncProto, s *resolveScratch) {
 		op := Opcode(code[pc])
 		sz := op.InstSize()
 		switch op {
-		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending:
+		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending, OpDisposeResources, OpBeginDisposeAsync, OpDisposeNext, OpEndFinallyOverride:
 			if t := pc + sz + int(readI32(code, pc+1)); t >= 0 && t < len(isTarget) {
 				isTarget[t] = true
 			}
@@ -1139,7 +1148,7 @@ func peepholeOptimize(fn *FuncProto, s *resolveScratch) {
 
 		// Copy non-fused instruction, recording jump/try fixups.
 		switch op {
-		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending:
+		case OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfNullish, OpJumpIfNotNullish, OpEndFinally, OpPopPending, OpDisposeResources, OpBeginDisposeAsync, OpDisposeNext, OpEndFinallyOverride:
 			rel := readI32(code, pc+1)
 			oldTarget := pc + sz + int(rel)
 			newCode = append(newCode, byte(op))
@@ -1201,6 +1210,11 @@ func peepholeOptimize(fn *FuncProto, s *resolveScratch) {
 		}
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos:f.newPatchPos+4], uint32(catchRel))
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
+	}
+
+	// Disposal await resume PCs are used to validate suspended snapshot frames.
+	for i, pc := range fn.DisposalAwaitPCs {
+		fn.DisposalAwaitPCs[i] = int(oldToNew[pc])
 	}
 
 	if len(fn.LineTable) > 0 {

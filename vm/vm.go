@@ -84,6 +84,57 @@ func (vm *VM) SetModuleResolver(fn ModuleResolver) {
 	vm.moduleResolver = fn
 }
 
+// ModuleSourceResolver resolves a source-phase ES module import (`import source x from ...`
+// or `import.source(...)`) for a specifier relative to a referrer.
+// Returning found=true with an %AbstractModuleSource% object (allocated via vm.NewModuleSource)
+// caches and binds the ModuleSource record under resolvedID; returning found=false falls through
+// to ModuleResolver (where SourceTextModule/JSON/text/bytes modules report SyntaxError per
+// ES262 GetModuleSource, and unresolvable specifiers report the resolver error).
+type ModuleSourceResolver func(v *VM, specifier, referrer string) (resolvedID string, sourceObj value.Value, found bool, err error)
+
+// WithModuleSourceResolver injects a host resolver for ES source-phase imports.
+func WithModuleSourceResolver(fn ModuleSourceResolver) Option {
+	return func(v *VM) {
+		v.moduleSourceResolver = fn
+	}
+}
+
+// SetModuleSourceResolver sets or clears the host-injected source-phase module resolver on the VM.
+func (vm *VM) SetModuleSourceResolver(fn ModuleSourceResolver) {
+	vm.moduleSourceResolver = fn
+}
+
+// AbstractModuleSource returns the realm's %AbstractModuleSource% intrinsic constructor.
+// Per ES262, it is not exposed on globalThis.
+func (vm *VM) AbstractModuleSource() value.Value {
+	off := vm.getWellKnown(wkAbstractModuleSourceCtor)
+	if off == arena.NullOffset {
+		return value.Undefined()
+	}
+	return value.ObjectRef(off)
+}
+
+// NewModuleSource allocates a new %AbstractModuleSource% instance with
+// [[Prototype]] = %AbstractModuleSource%.prototype and
+// [[ModuleSourceClassName]] = className.
+func (vm *VM) NewModuleSource(className string) (value.Value, error) {
+	protoOff := vm.getWellKnown(wkAbstractModuleSourceProto)
+	objOff, err := vm.allocObject(protoOff)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	uObj := vm.pinOff(&objOff)
+	defer uObj()
+	clsAtom, err := vm.internString(className)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSetName(objOff, slotModuleSourceClassName, value.StringRef(clsAtom)); err != nil {
+		return value.Undefined(), err
+	}
+	return value.ObjectRef(objOff), nil
+}
+
 // WithUnhandledRejectionHandler registers a callback invoked at microtask
 // checkpoints whenever a rejected Promise has no rejection handler attached.
 // Each rejected Promise is reported at most once (preserved across snapshots).
@@ -256,48 +307,61 @@ const (
 	wkSymSplit
 	// Wave 4: Lazy WeakMap for Proxy [[PrivateElements]]
 	wkProxyPrivs
+	// Phase 2A: %AbstractModuleSource% intrinsic
+	wkAbstractModuleSourceProto
+	wkAbstractModuleSourceCtor
+	// Phase 2B: explicit resource management intrinsics.
+	wkSymDispose
+	wkSymAsyncDispose
+	wkSuppressedErrorProto
+	wkSuppressedErrorCtor
+	wkDisposableStackProto
+	wkDisposableStackCtor
+	wkAsyncDisposableStackProto
+	wkAsyncDisposableStackCtor
 	wkCount
 )
 
 // Internal hidden property keys (prefixed with NUL byte so they are never enumerable or JSON-visible).
 const (
-	slotNativeID        = "\x00nid"
-	slotMapEntries      = "\x00entries"
-	slotSetEntries      = "\x00entries"
-	slotRegexSource     = "\x00source"
-	slotRegexFlags      = "\x00flags"
-	slotDateMs          = "\x00ms"
-	slotIterKind        = "\x00ikind"
-	slotIterTarget      = "\x00itarget"
-	slotIterIndex       = "\x00iidx"
-	slotIterExtra       = "\x00iextra"
-	slotIterNext        = "\x00inext"
-	slotFuncName        = "\x00fname"
-	slotFuncLength      = "\x00flen"
-	slotBoundTarget     = "\x00btarget"
-	slotBoundThis       = "\x00bthis"
-	slotBoundArgs       = "\x00bargs"
-	slotPromiseID       = "\x00pid"
-	slotPromiseObj      = "\x00pobj"
-	slotAlreadyResolved = "\x00ares"
-	slotGenID           = "\x00gid"
-	slotAsyncGenQueue   = "\x00agq"
-	slotBufData         = "\x00bdata"
-	slotBufMaxLen       = "\x00bmax"
-	slotBufImmutable    = "\x00bimm"
-	slotViewBuf         = "\x00vbuf"
-	slotViewOff         = "\x00voff"
-	slotViewLen         = "\x00vlen"
-	slotViewKind        = "\x00vkind"
-	slotURLHref         = "\x00uhref"
-	slotURLParams       = "\x00uparams"
-	slotURLParamsOwner  = "\x00uowner"
-	slotWeakData        = "\x00wdata"
-	slotRevokeProxy     = "\x00rproxy"
-	slotNonExtensible   = "\x00noext"
-	slotPrimitiveVal    = "\x00prim"
-	slotArguments       = "\x00args"
-	slotErrorStack      = "\x00estack"
+	slotNativeID              = "\x00nid"
+	slotMapEntries            = "\x00entries"
+	slotSetEntries            = "\x00entries"
+	slotRegexSource           = "\x00source"
+	slotRegexFlags            = "\x00flags"
+	slotDateMs                = "\x00ms"
+	slotIterKind              = "\x00ikind"
+	slotIterTarget            = "\x00itarget"
+	slotIterIndex             = "\x00iidx"
+	slotIterExtra             = "\x00iextra"
+	slotIterNext              = "\x00inext"
+	slotFuncName              = "\x00fname"
+	slotFuncLength            = "\x00flen"
+	slotBoundTarget           = "\x00btarget"
+	slotBoundThis             = "\x00bthis"
+	slotBoundArgs             = "\x00bargs"
+	slotPromiseID             = "\x00pid"
+	slotPromiseObj            = "\x00pobj"
+	slotAlreadyResolved       = "\x00ares"
+	slotGenID                 = "\x00gid"
+	slotAsyncGenQueue         = "\x00agq"
+	slotBufData               = "\x00bdata"
+	slotBufMaxLen             = "\x00bmax"
+	slotBufImmutable          = "\x00bimm"
+	slotViewBuf               = "\x00vbuf"
+	slotViewOff               = "\x00voff"
+	slotViewLen               = "\x00vlen"
+	slotViewKind              = "\x00vkind"
+	slotURLHref               = "\x00uhref"
+	slotURLParams             = "\x00uparams"
+	slotURLParamsOwner        = "\x00uowner"
+	slotWeakData              = "\x00wdata"
+	slotRevokeProxy           = "\x00rproxy"
+	slotNonExtensible         = "\x00noext"
+	slotPrimitiveVal          = "\x00prim"
+	slotArguments             = "\x00args"
+	slotErrorStack            = "\x00estack"
+	slotModuleSourceClassName = "\x00mscls"
 )
 
 // Iterator kinds stored in slotIterKind.
@@ -532,43 +596,43 @@ type vmHotCaches struct {
 	rootArrayProtoOff  uint32
 	rootProtosEpoch    uint32
 	toJSONAtom         uint32
-	toJSONEpoch      uint32
-	primValAtom      uint32
-	primValEpoch     uint32
-	primValAtomCount uint32
-	noExtAtom        uint32
-	noExtEpoch       uint32
-	resolveAtom      uint32
-	resolveEpoch     uint32
-	nextAtom         uint32
-	nextEpoch        uint32
-	returnAtom       uint32
-	returnEpoch      uint32
-	returnAtomCount  uint32
-	thenAtom         uint32
-	thenEpoch        uint32
-	execAtom         uint32
-	execEpoch        uint32
-	indexAtom        uint32
-	indexEpoch       uint32
-	inputAtom        uint32
-	inputEpoch       uint32
-	groupsAtom       uint32
-	groupsEpoch      uint32
-	hasIndicesAtom   uint32
-	hasIndicesEpoch  uint32
-	dotAllAtom       uint32
-	dotAllEpoch      uint32
-	unicodeAtom      uint32
-	unicodeEpoch     uint32
-	unicodeSetsAtom  uint32
-	unicodeSetsEpoch uint32
-	tmplCache        [64]tmplCacheEntry
-	nativeCache      [64]nativeIDCacheEntry
-	litPredict       [128]litPredictEntry
-	openLit          [4]openLitState
-	openLitTop       uint8
-	propIC           [256]propICEntry
+	toJSONEpoch        uint32
+	primValAtom        uint32
+	primValEpoch       uint32
+	primValAtomCount   uint32
+	noExtAtom          uint32
+	noExtEpoch         uint32
+	resolveAtom        uint32
+	resolveEpoch       uint32
+	nextAtom           uint32
+	nextEpoch          uint32
+	returnAtom         uint32
+	returnEpoch        uint32
+	returnAtomCount    uint32
+	thenAtom           uint32
+	thenEpoch          uint32
+	execAtom           uint32
+	execEpoch          uint32
+	indexAtom          uint32
+	indexEpoch         uint32
+	inputAtom          uint32
+	inputEpoch         uint32
+	groupsAtom         uint32
+	groupsEpoch        uint32
+	hasIndicesAtom     uint32
+	hasIndicesEpoch    uint32
+	dotAllAtom         uint32
+	dotAllEpoch        uint32
+	unicodeAtom        uint32
+	unicodeEpoch       uint32
+	unicodeSetsAtom    uint32
+	unicodeSetsEpoch   uint32
+	tmplCache          [64]tmplCacheEntry
+	nativeCache        [64]nativeIDCacheEntry
+	litPredict         [128]litPredictEntry
+	openLit            [4]openLitState
+	openLitTop         uint8
+	propIC             [256]propICEntry
 }
 
 const maxRegExpU16CacheLen = 16384
@@ -610,8 +674,8 @@ type VM struct {
 	tryStack  []tryHandler
 	pending   []pendingCompletion
 
-	baseNatives []nativeEntry // immutable stdlib native table shared with BaseImage (nil when created via New)
-	natives     []nativeEntry // VM-local natives (all entries when baseNatives==nil, or post-base entries at id >= len(baseNatives))
+	baseNatives []nativeEntry         // immutable stdlib native table shared with BaseImage (nil when created via New)
+	natives     []nativeEntry         // VM-local natives (all entries when baseNatives==nil, or post-base entries at id >= len(baseNatives))
 	baseProtos  []*compiler.FuncProto // immutable proto table shared with BaseImage (nil when created via New)
 	protos      []*compiler.FuncProto // VM-local protos (all entries when baseProtos==nil, or post-base entries at id >= len(baseProtos))
 	atoms       hotAtoms
@@ -720,12 +784,13 @@ type VM struct {
 	hasScript              bool
 
 	// Phase A3.2: ES Module loader, cache & live bindings.
-	moduleResolver     ModuleResolver
-	modules            map[string]*moduleRecord
-	modList            []*moduleRecord   // insertion order for deterministic GC rooting
-	modBoxGetters      []uint32          // module namespace live-binding KindBoxCell offsets indexed by getter slot
-	protoModuleIDs     map[uint32]string // VM-local module ID overrides keyed by protoBaseID
-	nextAsyncEvalOrder uint64            // monotonic counter for ES2022 [[AsyncEvaluation]] ordering
+	moduleResolver       ModuleResolver
+	moduleSourceResolver ModuleSourceResolver
+	modules              map[moduleCacheKey]*moduleRecord
+	modList              []*moduleRecord   // insertion order for deterministic GC rooting
+	modBoxGetters        []uint32          // module namespace live-binding KindBoxCell offsets indexed by getter slot
+	protoModuleIDs       map[uint32]string // VM-local module ID overrides keyed by protoBaseID
+	nextAsyncEvalOrder   uint64            // monotonic counter for ES2022 [[AsyncEvaluation]] ordering
 
 	// Inline backing storage for vm.hot placed at the end of VM so hot fields stay packed together.
 	hotBuf vmHotCaches
@@ -1617,6 +1682,8 @@ func (vm *VM) collectGC() {
 		addOff(m.nsBoxOff)
 		addOff(m.deferredNsObjOff)
 		addOff(m.deferredNsBoxOff)
+		addOff(m.sourceObjOff)
+		addOff(m.sourceBoxOff)
 		addOff(m.metaObjOff)
 		addOff(m.constsOff)
 		addVal(m.evalErrVal)
@@ -1976,6 +2043,8 @@ func (vm *VM) collectGC() {
 			remapOffSlot(&m.nsBoxOff)
 			remapOffSlot(&m.deferredNsObjOff)
 			remapOffSlot(&m.deferredNsBoxOff)
+			remapOffSlot(&m.sourceObjOff)
+			remapOffSlot(&m.sourceBoxOff)
 			remapOffSlot(&m.metaObjOff)
 			remapOffSlot(&m.constsOff)
 			remapValSlot(&m.evalErrVal)

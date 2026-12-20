@@ -200,7 +200,7 @@ func TestOnda3_ImportDeferHelpersAndFailClosed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ModuleResolver") {
 		t.Fatalf("expected ModuleResolver fail-closed error, got %v", err)
 	}
-	pVal, err := vNoRes.opImportDefer(value.Undefined(), "")
+	pVal, err := vNoRes.opImportCall(value.Undefined(), value.Undefined(), "", compiler.ImportPhaseDefer)
 	if err != nil {
 		t.Fatalf("opImportDefer returned unexpected Go error: %v", err)
 	}

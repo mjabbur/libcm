@@ -60,21 +60,16 @@ func TestClassifyTestFeatures(t *testing.T) {
 		"Temporal",
 		"SharedArrayBuffer",
 		"decorators",
-		"explicit-resource-management",
 		"tail-call-optimization",
 		"shadow-realm",
 		"ShadowRealm",
 		"caller",
 		"legacy-regexp",
-		"hashbang",
 		"FinalizationRegistry",
 		"host-gc-required",
 		"IsHTMLDDA",
 		"cross-realm",
-		"import-attributes",
 		"import-assertions",
-		"json-modules",
-		"source-phase-imports",
 	}
 	for _, feature := range cut {
 		fm := Frontmatter{Features: []string{feature}}
@@ -86,7 +81,12 @@ func TestClassifyTestFeatures(t *testing.T) {
 			t.Fatalf("reason = %q, want %q", reason, want)
 		}
 	}
-	kept := []string{"regexp-v-flag", "regexp-unicode-property-escapes", "Symbol.iterator", "BigInt", "arrow-function", "let", "class", "Promise", "Float16Array", "regexp-named-groups", "regexp-duplicate-named-groups", "regexp-match-indices", "regexp-lookbehind"}
+	kept := []string{
+		"hashbang", "import-attributes", "json-modules", "import-text", "import-bytes", "source-phase-imports",
+		"regexp-v-flag", "regexp-unicode-property-escapes", "Symbol.iterator", "BigInt", "arrow-function",
+		"let", "class", "Promise", "Float16Array", "regexp-named-groups", "regexp-duplicate-named-groups",
+		"regexp-match-indices", "regexp-lookbehind", "explicit-resource-management",
+	}
 	for _, feature := range kept {
 		fm := Frontmatter{Features: []string{feature}}
 		if reason, skip := ClassifyTest("test/built-ins/Thing/x.js", fm, "var a = 1;"); skip {

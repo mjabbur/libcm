@@ -271,6 +271,27 @@ func (l *Lexer) advance() byte {
 func (l *Lexer) skipWhitespaceAndComments() (bool, error) {
 	lineTerm := false
 	src := l.src
+	// ES262 §12.5 HashbangComment: `#!` is valid ONLY at byte offset 0 of source text
+	// (not after whitespace, comments, or BOM). Skip through (not including) the next
+	// LineTerminator or EOF.
+	if l.state.pos == 0 && len(src) >= 2 && src[0] == '#' && src[1] == '!' {
+		p := 2
+		for p < len(src) {
+			c := src[p]
+			if c == '\n' || c == '\r' {
+				break
+			}
+			if c >= 0x80 {
+				r, _ := utf8.DecodeRuneInString(src[p:])
+				if r == '\u2028' || r == '\u2029' {
+					break
+				}
+			}
+			p++
+		}
+		l.state.col += uint32(p)
+		l.state.pos = p
+	}
 	for l.state.pos < len(src) {
 		ch := src[l.state.pos]
 		if ch == ' ' || ch == '\t' {

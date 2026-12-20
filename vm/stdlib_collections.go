@@ -361,7 +361,10 @@ func (vm *VM) initErrorStdlib() error {
 		return err
 	}
 	g := vm.arena.GetRoot(arena.RootGlobalObject)
-	return vm.objectDefineProp(g, nameOff, value.ObjectRef(aggCtor), arena.PropFlagWritable|arena.PropFlagConfigurable)
+	if err := vm.objectDefineProp(g, nameOff, value.ObjectRef(aggCtor), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
+		return err
+	}
+	return vm.initSuppressedError()
 }
 
 // ---- Ephemeral GC-Aware Map/Set Open-Addressed Hash Index ----

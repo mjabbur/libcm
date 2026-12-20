@@ -871,8 +871,10 @@ func TestRegression_P1_AggregateCapsAndToValueOOM(t *testing.T) {
 	}
 
 	// Verify Runtime.toValue propagates ErrOutOfMemory instead of throwing catchable RangeError.
+	// Leave room for the current built-ins and JS prelude, while keeping the
+	// arena smaller than the single string allocated by the host result below.
 	oomVM, err := vm.New(libcm.Config{
-		MemoryLimitBytes: 96 * 1024,
+		MemoryLimitBytes: 160 * 1024,
 		FuelLimit:        1_000_000,
 		MaxCallDepth:     64,
 		MaxJSONDepth:     32,

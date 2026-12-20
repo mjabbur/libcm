@@ -85,9 +85,9 @@ func TestCorpusUntaggedFeatureEvidence(t *testing.T) {
 			}
 		}
 		if slices.Contains(fm.Features, "import-attributes") || !found {
-			t.Fatal("fixture no longer matches untagged import attributes exclusion")
+			t.Fatal("fixture is no longer an untagged import-attributes test")
 		}
-		if reason, skip := ClassifyTest(path, fm, body); !skip || reason != "feature:import-attributes-untagged" {
+		if reason, skip := ClassifyTest(path, fm, body); skip {
 			t.Fatalf("classification: %q, %v", reason, skip)
 		}
 	})

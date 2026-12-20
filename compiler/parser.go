@@ -133,6 +133,9 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 		}
 	}
 
+	if err := p.endDisposalScope(p.cur.Line); err != nil {
+		return nil, err
+	}
 	if opts.Mode == ModeScript {
 		if err := p.emitGetName("$result", 0, p.cur.Line); err != nil {
 			return nil, err
@@ -180,7 +183,6 @@ const (
 	cfLoop cfKind = iota
 	cfSwitch
 	cfTry
-	cfFinally
 	cfLabel
 )
 
@@ -191,8 +193,6 @@ type cfEntry struct {
 	continuePC    int   // >= 0 when continue jumps backward (e.g. while, for..of/in); -1 when patched forward
 	breakJumps    []int // patch positions for OpJump to loop/switch/label end
 	continueJumps []int // patch positions for OpJump to continue target
-	hasFinally    bool  // true when try block has a finally clause
-	finallyPC     int   // bytecode offset of finally block (-1 if absent)
 }
 
 func (e *cfEntry) hasLabel(name string) bool {
@@ -289,28 +289,14 @@ func (p *parser) emitUnwindTo(targetIdx int, line uint32) (uint16, uint16, error
 		}
 	}
 	if tryCount == 0 {
-		// Fast path: no intervening try/finally blocks; unwind stack slots and
-		// discard any enclosing finally blocks we are exiting directly.
+		// Fast path: no intervening try/finally blocks; unwind stack slots.
 		for i := len(p.cfStack) - 1; i > targetIdx; i-- {
 			entry := p.cfStack[i]
 			for s := 0; s < entry.stackSlots; s++ {
 				p.fn.emitOp(OpPop, line)
 			}
-			if entry.kind == cfFinally {
-				j := p.fn.emitJump(OpPopPending, line)
-				p.fn.patchJumpTo(j, entry.finallyPC)
-			}
 		}
 		return 0, 0, nil
-	}
-	// Slow path: at least one intervening try block.
-	// Discard pending completions for any finally blocks we are exiting.
-	for i := len(p.cfStack) - 1; i > targetIdx; i-- {
-		entry := p.cfStack[i]
-		if entry.kind == cfFinally {
-			j := p.fn.emitJump(OpPopPending, line)
-			p.fn.patchJumpTo(j, entry.finallyPC)
-		}
 	}
 	// Stack slots strictly below the outermost intervening try handler must be
 	// popped after all intervening try/finally handlers have unwound.
@@ -386,7 +372,7 @@ func isStrictBindingForbidden(name string) bool {
 }
 
 func (p *parser) inTopLevelModule() bool {
-	return p.opts.Mode == ModeModule && p.fn != nil && p.fn.parent == nil
+	return p.opts.Mode == ModeModule && p.fn != nil && p.fn.parent == nil && !p.inFieldInit && !p.inStaticBlock
 }
 
 func (p *parser) awaitIsKeyword() bool {
@@ -635,6 +621,27 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 	defer p.leaveNesting()
 	p.stmtDepth++
 	defer func() { p.stmtDepth-- }()
+	line := p.cur.Line
+	hint, err := p.consumeUsing(false)
+	if err != nil {
+		return err
+	}
+	if hint != noResource {
+		if !allowDecl || p.fn.scopes[p.curScopeID].isCaseBlock ||
+			(p.opts.Mode == ModeScript && p.fn.parent == nil && p.curScopeID == 0) {
+			return p.syntaxErr("using declaration not allowed in this statement context")
+		}
+		if err := p.checkUsingContext(hint); err != nil {
+			return err
+		}
+		if err := p.beginDisposalScope(line); err != nil {
+			return err
+		}
+		if err := p.parseDeclarationList(varConst, true, hint); err != nil {
+			return err
+		}
+		return p.requireSemi()
+	}
 	switch p.cur.Kind {
 	case TokSemi:
 		return p.advance()
@@ -709,20 +716,6 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 		}
 		return p.consumeOptionalSemi()
 	case TokAwait:
-		// Check for `await using x = ...` (Explicit Resource Management)
-		cp := p.checkpoint()
-		if err := p.advance(); err != nil {
-			return err
-		}
-		if p.isContextual("using") && !p.cur.LineTerminatorBefore {
-			if err := p.advance(); err != nil {
-				return err
-			}
-			if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
-				return p.unsupportedErr("'await using' declarations are not supported")
-			}
-		}
-		p.restore(cp)
 		if !p.awaitIsKeyword() {
 			if handled, err := p.tryParseLabeledStmt(captureResult); handled || err != nil {
 				return err
@@ -801,15 +794,6 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 					return p.parseClassDecl()
 				}
 				p.restore(cp)
-			case "using":
-				cp := p.checkpoint()
-				if err := p.advance(); err != nil {
-					return err
-				}
-				if p.cur.Kind == TokIdent && !p.cur.LineTerminatorBefore {
-					return p.unsupportedErr("'using' declarations are not supported")
-				}
-				p.restore(cp)
 			}
 		}
 		// Check for labeled statement: `ident: stmt` (supports stacked labels `a: b: stmt`)
@@ -819,7 +803,6 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 	}
 
 	// Expression statement
-	line := p.cur.Line
 	if err := p.parseExpr(); err != nil {
 		return err
 	}
@@ -896,7 +879,7 @@ func (p *parser) tryParseLabeledStmt(captureResult bool) (bool, error) {
 	case TokSwitch:
 		return true, p.parseSwitchStmt(labels)
 	default:
-		ctx := p.allocCF(cfEntry{kind: cfLabel, labels: labels, continuePC: -1, finallyPC: -1})
+		ctx := p.allocCF(cfEntry{kind: cfLabel, labels: labels, continuePC: -1})
 		p.pushCF(ctx)
 		err := p.parseStmtEx(captureResult, false)
 		p.popCF()
@@ -923,6 +906,9 @@ func (p *parser) parseBlockStmt() error {
 		if err := p.parseStmt(false); err != nil {
 			return err
 		}
+	}
+	if err := p.endDisposalScope(p.cur.Line); err != nil {
+		return err
 	}
 	sc := p.fn.scopes[p.curScopeID]
 	if sc.hasHoisted && len(p.fn.Code) == sc.entryPC {
@@ -953,10 +939,17 @@ func (p *parser) parseVarDeclStmt() error {
 }
 
 func (p *parser) parseVarDeclList(kind varKind, allowIn bool) error {
+	return p.parseDeclarationList(kind, allowIn, noResource)
+}
+
+func (p *parser) parseDeclarationList(kind varKind, allowIn bool, hint resourceHint) error {
 	for {
 		line := p.cur.Line
 		switch p.cur.Kind {
 		case TokLBrace, TokLBracket:
+			if hint != noResource {
+				return p.syntaxErr("using declarations require a binding identifier")
+			}
 			// Destructuring declaration: evaluate RHS first, then bind pattern.
 			// We parse the pattern spec without emitting, then evaluate `= expr`,
 			// then emit the bindings! To stay zero-AST, we save checkpoint at pattern,
@@ -973,14 +966,16 @@ func (p *parser) parseVarDeclList(kind varKind, allowIn bool) error {
 			if err := p.advance(); err != nil {
 				return err
 			}
-			// Optional TS definite assignment `!` (`let x!: number;`)
-			if p.cur.Kind == TokBang && !p.cur.LineTerminatorBefore {
-				if err := p.advance(); err != nil {
+			if hint == noResource {
+				// Optional TS definite assignment `!` (`let x!: number;`)
+				if p.cur.Kind == TokBang && !p.cur.LineTerminatorBefore {
+					if err := p.advance(); err != nil {
+						return err
+					}
+				}
+				if err := p.skipTypeAnnotation(); err != nil {
 					return err
 				}
-			}
-			if err := p.skipTypeAnnotation(); err != nil {
-				return err
 			}
 			decl, err := p.declareVar(name, kind, p.curScopeID)
 			if err != nil {
@@ -1001,6 +996,11 @@ func (p *parser) parseVarDeclList(kind varKind, allowIn bool) error {
 				}
 				if isAnon {
 					if err := p.emitSetFuncName(name, line); err != nil {
+						return err
+					}
+				}
+				if hint != noResource {
+					if err := p.emitAddDisposableResource(hint, line); err != nil {
 						return err
 					}
 				}
@@ -1971,7 +1971,7 @@ func (p *parser) parseWhileStmt(labels []string) error {
 		return err
 	}
 	loopPC := len(p.fn.Code)
-	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: loopPC, finallyPC: -1})
+	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: loopPC})
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -2003,7 +2003,7 @@ func (p *parser) parseDoWhileStmt(labels []string) error {
 		return err
 	}
 	bodyPC := len(p.fn.Code)
-	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: -1, finallyPC: -1})
+	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: -1})
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -2040,7 +2040,7 @@ func (p *parser) parseForStmt(labels []string) error {
 	}
 	isForAwait := false
 	if p.cur.Kind == TokAwait {
-		if p.inStaticBlock || p.inFieldInit || !(p.fn.IsAsync || p.inTopLevelModule()) {
+		if !(p.fn.IsAsync || p.inTopLevelModule()) {
 			return p.syntaxErr("'for await' is only valid in async functions")
 		}
 		if p.inTopLevelModule() {
@@ -2057,6 +2057,14 @@ func (p *parser) parseForStmt(labels []string) error {
 
 	p.pushScope(false)
 	defer p.popScope()
+
+	hint, err := p.consumeUsing(true)
+	if err != nil {
+		return err
+	}
+	if hint != noResource {
+		return p.parseUsingFor(labels, hint, isForAwait, line)
+	}
 
 	// Detect `for (const/let/var pattern of/in expr)` vs classic `for (init; cond; post)`.
 	if p.cur.Kind == TokConst || p.cur.Kind == TokLet || p.cur.Kind == TokVar {
@@ -2102,7 +2110,7 @@ func (p *parser) parseForStmt(labels []string) error {
 			if err := p.advance(); err != nil {
 				return err
 			}
-			return p.parseForEachLoop(labels, patCP, declKind, true, isForIn, isForAwait, line)
+			return p.parseForEachLoop(labels, patCP, declKind, true, isForIn, isForAwait, line, noResource)
 		}
 		if isForAwait {
 			return p.syntaxErr("expected 'of' in 'for await' loop")
@@ -2205,7 +2213,7 @@ func (p *parser) parseForStmt(labels []string) error {
 				if err := p.advance(); err != nil {
 					return err
 				}
-				return p.parseForEachLoop(labels, patCP, varVar, false, isForIn, isForAwait, line)
+				return p.parseForEachLoop(labels, patCP, varVar, false, isForIn, isForAwait, line, noResource)
 			}
 			if isForAwait {
 				return p.syntaxErr("expected 'of' in 'for await' loop")
@@ -2373,7 +2381,7 @@ func (p *parser) skipAssignExprInPattern() error {
 	return nil
 }
 
-func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declKind varKind, isDecl bool, isForIn bool, isForAwait bool, line uint32) error {
+func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declKind varKind, isDecl bool, isForIn bool, isForAwait bool, line uint32, hint resourceHint) error {
 	hasTDZ := isDecl && (declKind == varLet || declKind == varConst)
 	if hasTDZ {
 		p.pushScope(false)
@@ -2406,7 +2414,7 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		p.fn.emitOp(OpForInInit, line)
 
 		loopPC := len(p.fn.Code)
-		ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, stackSlots: 1, continuePC: loopPC, finallyPC: -1})
+		ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, stackSlots: 1, continuePC: loopPC})
 		p.pushCF(ctx)
 		defer p.popCF()
 
@@ -2483,11 +2491,11 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	}
 
 	tryPatch := p.fn.emitPushTry(line)
-	tryEntry := p.allocCF(cfEntry{kind: cfTry, finallyPC: -1})
+	tryEntry := p.allocCF(cfEntry{kind: cfTry})
 	p.pushCF(tryEntry)
 
 	loopPC := len(p.fn.Code)
-	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, stackSlots: 0, continuePC: loopPC, finallyPC: -1})
+	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, stackSlots: 0, continuePC: loopPC})
 	p.pushCF(ctx)
 
 	// Mark done=true before OpIterNext / OpAsyncIterNext so a throw inside .next() (or await) does not trigger IteratorClose.
@@ -2515,6 +2523,32 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 
 	// Bind iteration variable(s) in a fresh per-iteration block scope.
 	p.pushScope(false)
+	if hint != noResource {
+		// The try handler must save the stack height without the iteration
+		// value, which will be consumed while initializing the binding.
+		const iterationValue = "\x00iterationResource"
+		decl, err := p.declareVar(iterationValue, varLet, p.curScopeID)
+		if err != nil {
+			return err
+		}
+		if err := p.emitInitName(iterationValue, p.curScopeID, decl, line); err != nil {
+			return err
+		}
+		if err := p.beginDisposalScope(line); err != nil {
+			return err
+		}
+		if err := p.emitGetName(iterationValue, p.curScopeID, line); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPushUndef, line)
+		if err := p.emitSetName(iterationValue, p.curScopeID, line); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPop, line)
+		if err := p.emitAddDisposableResource(hint, line); err != nil {
+			return err
+		}
+	}
 	p.restore(patCP)
 	if !isDecl && !p.isNestedDestrPattern() {
 		dt, err := p.parseDestrTargetRef(line)
@@ -2548,6 +2582,9 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		p.popScope()
 		return err
 	}
+	if err := p.endDisposalScope(line); err != nil {
+		return err
+	}
 	p.popScope()
 
 	backJump := p.fn.emitJump(OpJump, line)
@@ -2574,6 +2611,7 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 
 	finallyPC := len(p.fn.Code)
 	p.fn.patchJump(normJump)
+	closeGuard := p.fn.emitPushTry(line)
 	if err := p.emitGetName(doneTmp, p.curScopeID, line); err != nil {
 		return err
 	}
@@ -2695,8 +2733,7 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 	}
 
 	p.fn.patchJump(skipClose)
-	endFinPatch := p.fn.emitJump(OpEndFinally, line)
-	p.fn.patchJumpTo(endFinPatch, finallyPC)
+	p.emitGuardedFinallyEnd(closeGuard, finallyPC, line)
 
 	p.fn.patchTryOffsets(tryPatch, catchPC, finallyPC)
 	p.popScope()
@@ -2748,7 +2785,7 @@ func (p *parser) parseClassicForTail(labels []string, line uint32, reboxLet, reb
 	}
 	afterRParenCP = p.checkpoint()
 
-	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: -1, finallyPC: -1})
+	ctx := p.allocCF(cfEntry{kind: cfLoop, labels: labels, continuePC: -1})
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -2809,9 +2846,10 @@ func (p *parser) parseSwitchStmt(labels []string) error {
 	}
 
 	p.pushScope(false)
+	p.fn.scopes[p.curScopeID].isCaseBlock = true
 	defer p.popScope()
 
-	ctx := p.allocCF(cfEntry{kind: cfSwitch, labels: labels, stackSlots: 1, continuePC: -1, finallyPC: -1})
+	ctx := p.allocCF(cfEntry{kind: cfSwitch, labels: labels, stackSlots: 1, continuePC: -1})
 	p.pushCF(ctx)
 	defer p.popCF()
 
@@ -3036,8 +3074,7 @@ func (p *parser) parseTryStmt() error {
 		return err
 	}
 	tryPatch := p.fn.emitPushTry(line)
-	tryEntry := p.allocCF(cfEntry{kind: cfTry, finallyPC: -1})
-	p.pushCF(tryEntry)
+	p.pushCF(p.allocCF(cfEntry{kind: cfTry}))
 	if err := p.parseBlockStmt(); err != nil {
 		p.popCF()
 		return err
@@ -3098,6 +3135,9 @@ func (p *parser) parseTryStmt() error {
 				return err
 			}
 		}
+		if err := p.endDisposalScope(p.cur.Line); err != nil {
+			return err
+		}
 		for _, d := range blockScope.declOrder {
 			if d.kind == varLet || d.kind == varConst || d.kind == varFunc {
 				if _, dup := paramScope.lookupDecl(d.name); dup {
@@ -3122,8 +3162,6 @@ func (p *parser) parseTryStmt() error {
 
 	if p.cur.Kind == TokFinally {
 		finallyPC = len(p.fn.Code)
-		tryEntry.hasFinally = true
-		tryEntry.finallyPC = finallyPC
 		finLine := p.cur.Line
 		if err := p.advance(); err != nil {
 			return err
@@ -3132,15 +3170,14 @@ func (p *parser) parseTryStmt() error {
 		if catchDoneJump >= 0 {
 			p.fn.patchJump(catchDoneJump)
 		}
-		finEntry := p.allocCF(cfEntry{kind: cfFinally, finallyPC: finallyPC})
-		p.pushCF(finEntry)
+		guard := p.fn.emitPushTry(finLine)
+		p.pushCF(p.allocCF(cfEntry{kind: cfTry}))
 		if err := p.parseBlockStmt(); err != nil {
 			p.popCF()
 			return err
 		}
 		p.popCF()
-		endFinPatch := p.fn.emitJump(OpEndFinally, finLine)
-		p.fn.patchJumpTo(endFinPatch, finallyPC)
+		p.emitGuardedFinallyEnd(guard, finallyPC, finLine)
 	} else {
 		if catchPC < 0 {
 			return p.syntaxErr("missing 'catch' or 'finally' after 'try'")
@@ -3153,6 +3190,22 @@ func (p *parser) parseTryStmt() error {
 
 	p.fn.patchTryOffsets(tryPatch, catchPC, finallyPC)
 	return nil
+}
+
+// emitGuardedFinallyEnd preserves the original completion if the finally body
+// completes normally. An abrupt exit visits the guard's handler instead and
+// replaces the original completion. In particular, do not drop a pending
+// return when a break is attempted but disposal throws and is caught inside
+// the finally body before the break can exit it.
+func (p *parser) emitGuardedFinallyEnd(guard, finallyPC int, line uint32) {
+	p.fn.emitOp(OpPopTry, line)
+	normal := p.fn.emitJump(OpJump, line)
+	p.fn.patchTryOffsets(guard, -1, len(p.fn.Code))
+	j := p.fn.emitJump(OpEndFinallyOverride, line)
+	p.fn.patchJumpTo(j, finallyPC)
+	p.fn.patchJump(normal)
+	j = p.fn.emitJump(OpEndFinally, line)
+	p.fn.patchJumpTo(j, finallyPC)
 }
 
 func (p *parser) parseFuncDecl(isAsync bool, startPos int) error {
@@ -3313,6 +3366,9 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 					return 0, err
 				}
 			}
+			if err := p.endDisposalScope(p.cur.Line); err != nil {
+				return 0, err
+			}
 			if hasNonSimpleParam {
 				p.popScope()
 			}
@@ -3343,6 +3399,9 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 			if err := p.parseStmt(false); err != nil {
 				return 0, err
 			}
+		}
+		if err := p.endDisposalScope(p.cur.Line); err != nil {
+			return 0, err
 		}
 		if hasNonSimpleParam {
 			p.popScope()

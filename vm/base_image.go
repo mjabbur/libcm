@@ -410,6 +410,7 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.modBoxGetters = vm.modBoxGetters[:0]
 	clear(vm.protoModuleIDs)
 	vm.nextAsyncEvalOrder = 0
+	vm.moduleSourceResolver = nil
 
 	vm.applyBaseImageFields(img, cfg)
 	return nil

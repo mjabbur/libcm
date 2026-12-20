@@ -2549,7 +2549,7 @@ func (p *parser) parseNewExpr() error {
 		}
 		p.restore(cp)
 		if !isMeta {
-			return p.syntaxErr("cannot use 'new' with import() or import.defer()")
+			return p.syntaxErr("cannot use 'new' with import(), import.defer(), or import.source()")
 		}
 	}
 	_, err := p.parseMemberAndCallExpr(false)
