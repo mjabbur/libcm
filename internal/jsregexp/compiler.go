@@ -18,6 +18,7 @@ const (
 	opChar
 	opDot
 	opClass
+	opStringSet
 	opAnchor
 	opSaveStart
 	opSaveEnd
@@ -36,11 +37,13 @@ const (
 )
 
 type inst struct {
+	reverse  bool
 	op       opcode
 	mods     Modifiers
 	cp       uint32
-	arg      int // target PC, group index, class index, or loop ID
-	arg2     int // second target PC, lastCap, or afterPC
+	indices  []int // named backreference candidates
+	arg      int   // target PC, group index, class index, or loop ID
+	arg2     int   // second target PC, lastCap, or afterPC
 	minQ     uint64
 	maxQ     int64
 	minWidth uint64
@@ -167,6 +170,139 @@ func matchBuiltinClass(b BuiltinClassKind, cp uint32, ignoreCase, unicodeMode bo
 	return false
 }
 
+type stringTrieEdge struct {
+	cp    uint32
+	child int32
+}
+
+type stringTrieNode struct {
+	edgeStart int32
+	edgeEnd   int32
+	terminal  bool
+}
+
+type compiledStringSet struct {
+	single     compiledClass
+	hasSingle  bool
+	hasEmpty   bool
+	ignoreCase bool
+	nodes      []stringTrieNode
+	edges      []stringTrieEdge
+}
+
+func newCompiledStringSet(n *StringSetNode, reverse bool) compiledStringSet {
+	ss := compiledStringSet{
+		ignoreCase: n.IgnoreCase,
+	}
+	if len(n.Ranges) > 0 {
+		ss.hasSingle = true
+		ss.single = newCompiledClass(&ClassNode{Ranges: n.Ranges}, true)
+	}
+	hasMulti := false
+	for _, s := range n.Strings {
+		if len(s) == 0 {
+			ss.hasEmpty = true
+		} else if len(s) >= 2 {
+			hasMulti = true
+		}
+	}
+	if !hasMulti {
+		return ss
+	}
+
+	type buildNode struct {
+		edges    []stringTrieEdge
+		terminal bool
+	}
+	buildNodes := make([]buildNode, 1, 16)
+	edgeMap := make(map[uint64]int32, len(n.Strings)*2)
+
+	for _, s := range n.Strings {
+		if len(s) < 2 {
+			continue
+		}
+		cur := int32(0)
+		if !reverse {
+			for i := 0; i < len(s); i++ {
+				cp := uint32(s[i])
+				key := (uint64(uint32(cur)) << 32) | uint64(cp)
+				child, ok := edgeMap[key]
+				if !ok {
+					child = int32(len(buildNodes))
+					buildNodes = append(buildNodes, buildNode{})
+					buildNodes[cur].edges = append(buildNodes[cur].edges, stringTrieEdge{cp: cp, child: child})
+					edgeMap[key] = child
+				}
+				cur = child
+			}
+		} else {
+			for i := len(s) - 1; i >= 0; i-- {
+				cp := uint32(s[i])
+				key := (uint64(uint32(cur)) << 32) | uint64(cp)
+				child, ok := edgeMap[key]
+				if !ok {
+					child = int32(len(buildNodes))
+					buildNodes = append(buildNodes, buildNode{})
+					buildNodes[cur].edges = append(buildNodes[cur].edges, stringTrieEdge{cp: cp, child: child})
+					edgeMap[key] = child
+				}
+				cur = child
+			}
+		}
+		buildNodes[cur].terminal = true
+	}
+
+	totalEdges := 0
+	for i := range buildNodes {
+		totalEdges += len(buildNodes[i].edges)
+	}
+	ss.nodes = make([]stringTrieNode, len(buildNodes))
+	ss.edges = make([]stringTrieEdge, 0, totalEdges)
+	for i := range buildNodes {
+		es := buildNodes[i].edges
+		if len(es) > 1 {
+			sort.Slice(es, func(a, b int) bool { return es[a].cp < es[b].cp })
+		}
+		start := int32(len(ss.edges))
+		ss.edges = append(ss.edges, es...)
+		ss.nodes[i] = stringTrieNode{
+			edgeStart: start,
+			edgeEnd:   int32(len(ss.edges)),
+			terminal:  buildNodes[i].terminal,
+		}
+	}
+	return ss
+}
+
+func (ss *compiledStringSet) lookupEdge(nodeIdx int32, cp uint32) (int32, bool) {
+	node := ss.nodes[nodeIdx]
+	edges := ss.edges[node.edgeStart:node.edgeEnd]
+	if len(edges) <= 8 {
+		for _, e := range edges {
+			if e.cp == cp {
+				return e.child, true
+			}
+			if e.cp > cp {
+				return 0, false
+			}
+		}
+		return 0, false
+	}
+	lo, hi := 0, len(edges)-1
+	for lo <= hi {
+		mid := int(uint(lo+hi) >> 1)
+		e := edges[mid]
+		if cp < e.cp {
+			hi = mid - 1
+		} else if cp > e.cp {
+			lo = mid + 1
+		} else {
+			return e.child, true
+		}
+	}
+	return 0, false
+}
+
 type startCharFilter struct {
 	ascii         [2]uint64
 	matchNonASCII bool
@@ -176,13 +312,15 @@ type startCharFilter struct {
 // Program is a compiled, immutable, goroutine-safe ECMAScript RegExp bytecode program.
 type Program struct {
 	NumCaptures      int
-	GroupNames       []string       // 0-indexed over capture groups 1..NumCaptures ("" if unnamed); nil if no named groups
+	GroupNames       []string // 0-indexed over capture groups 1..NumCaptures ("" if unnamed); nil if no named groups
+	GroupIndices     map[string][]int
 	GroupIndex       map[string]int // group name -> 1-based capture index; nil if no named groups
 	Flags            string
 	ParsedFlags      Flags
 	Instructions     []inst
 	CanFastLinear    bool
 	classes          []compiledClass
+	stringSets       []compiledStringSet
 	numLoops         int
 	mustStartZero    bool
 	pureLiteral      []uint32
@@ -202,15 +340,22 @@ func (p *Program) ApproxBytes() int {
 	if p == nil {
 		return 0
 	}
-	n := 256 + len(p.Flags) + len(p.Instructions)*48 + len(p.pureLiteral)*4
+	n := 256 + len(p.Flags) + len(p.Instructions)*80 + len(p.pureLiteral)*4
 	for i := range p.classes {
 		cc := &p.classes[i]
 		n += 96 + len(cc.ranges)*8 + len(cc.builtins)*4 + len(cc.props)*24
+	}
+	for i := range p.stringSets {
+		ss := &p.stringSets[i]
+		n += 160 + cap(ss.single.ranges)*8 + cap(ss.single.builtins)*4 + cap(ss.single.props)*24 + cap(ss.nodes)*12 + cap(ss.edges)*8
 	}
 	for _, name := range p.GroupNames {
 		n += 16 + len(name)
 	}
 	n += len(p.GroupIndex) * 48
+	for name, indices := range p.GroupIndices {
+		n += 64 + len(name) + cap(indices)*8
+	}
 	return n
 }
 
@@ -221,7 +366,7 @@ func Compile(pattern, flags string) (*Program, error) {
 		return nil, err
 	}
 	c := &compiler{
-		unicode: pat.Flags.Unicode,
+		unicode: pat.Flags.FullUnicode(),
 	}
 	c.emit(inst{op: opSaveStart, arg: 0})
 	if err := c.compileNode(pat.Root, 0); err != nil {
@@ -237,11 +382,13 @@ func Compile(pattern, flags string) (*Program, error) {
 		NumCaptures:   pat.NumCaptures,
 		GroupNames:    pat.GroupNames,
 		GroupIndex:    pat.GroupIndex,
+		GroupIndices:  pat.GroupIndices,
 		Flags:         pat.Flags.Canonical,
 		ParsedFlags:   pat.Flags,
 		Instructions:  c.insts,
 		CanFastLinear: isFastLinear(pat.Root),
 		classes:       c.classes,
+		stringSets:    c.stringSets,
 		numLoops:      c.numLoops,
 		mustStartZero: startsWithZeroAnchor(pat.Root),
 	}
@@ -289,7 +436,7 @@ func computeStartFilter(prog *Program) startCharFilter {
 	}
 	var atom inst
 	switch insts[pc].op {
-	case opChar, opClass, opDot:
+	case opChar, opClass, opDot, opStringSet:
 		atom = insts[pc]
 	case opRepeatAtomGreedy:
 		if insts[pc].minQ < 1 || pc+1 >= len(insts) {
@@ -303,7 +450,7 @@ func computeStartFilter(prog *Program) startCharFilter {
 		return startCharFilter{}
 	}
 
-	unicodeMode := prog.ParsedFlags.Unicode
+	unicodeMode := prog.ParsedFlags.FullUnicode()
 	var f startCharFilter
 	switch atom.op {
 	case opChar:
@@ -368,19 +515,70 @@ func computeStartFilter(prog *Program) startCharFilter {
 			return startCharFilter{}
 		}
 		f.enabled = true
+	case opStringSet:
+		if atom.reverse {
+			return startCharFilter{}
+		}
+		return computeStringSetStartFilter(&prog.stringSets[atom.arg])
 	}
 	return f
 }
 
+func computeStringSetStartFilter(ss *compiledStringSet) startCharFilter {
+	if ss.hasEmpty {
+		return startCharFilter{}
+	}
+	var f startCharFilter
+	matchNonASCII := ss.ignoreCase
+	if ss.hasSingle {
+		f.ascii = ss.single.asciiBitmap
+		if !matchNonASCII {
+			for _, r := range ss.single.ranges {
+				if r.Hi >= 128 {
+					matchNonASCII = true
+					break
+				}
+			}
+		}
+	}
+	if len(ss.nodes) > 0 {
+		root := ss.nodes[0]
+		for _, e := range ss.edges[root.edgeStart:root.edgeEnd] {
+			if e.cp >= 128 {
+				matchNonASCII = true
+				continue
+			}
+			f.ascii[e.cp>>6] |= 1 << (e.cp & 63)
+			if !ss.ignoreCase {
+				continue
+			}
+			for c := uint32(0); c < 128; c++ {
+				if asciiFoldTable[c] == e.cp {
+					f.ascii[c>>6] |= 1 << (c & 63)
+				}
+			}
+		}
+	}
+	f.matchNonASCII = matchNonASCII
+	if f.ascii[0] == ^uint64(0) && f.ascii[1] == ^uint64(0) && f.matchNonASCII {
+		return startCharFilter{}
+	}
+	f.enabled = true
+	return f
+}
+
 type compiler struct {
-	unicode  bool
-	insts    []inst
-	classes  []compiledClass
-	numLoops int
+	reverse    bool
+	unicode    bool
+	insts      []inst
+	classes    []compiledClass
+	stringSets []compiledStringSet
+	numLoops   int
 }
 
 func (c *compiler) emit(in inst) int {
 	idx := len(c.insts)
+	in.reverse = c.reverse
 	c.insts = append(c.insts, in)
 	return idx
 }
@@ -409,12 +607,21 @@ func (c *compiler) compileNode(n Node, depth int) error {
 		c.classes = append(c.classes, newCompiledClass(v, c.unicode))
 		c.emit(inst{op: opClass, arg: clsIdx, mods: v.Mods})
 		return nil
+	case *StringSetNode:
+		ssIdx := len(c.stringSets)
+		c.stringSets = append(c.stringSets, newCompiledStringSet(v, c.reverse))
+		c.emit(inst{op: opStringSet, arg: ssIdx})
+		return nil
 	case *BackrefNode:
-		c.emit(inst{op: opBackref, arg: v.Index, mods: v.Mods})
+		c.emit(inst{op: opBackref, arg: v.Index, indices: v.Indices, mods: v.Mods})
 		return nil
 	case *SeqNode:
-		for _, item := range v.Items {
-			if err := c.compileNode(item, depth+1); err != nil {
+		for i := range v.Items {
+			j := i
+			if c.reverse {
+				j = len(v.Items) - 1 - i
+			}
+			if err := c.compileNode(v.Items[j], depth+1); err != nil {
 				return err
 			}
 		}
@@ -448,30 +655,48 @@ func (c *compiler) compileNode(n Node, depth int) error {
 		return nil
 	case *GroupNode:
 		if v.CaptureIndex > 0 {
-			c.emit(inst{op: opSaveStart, arg: v.CaptureIndex})
+			startOp, endOp := opSaveStart, opSaveEnd
+			if c.reverse {
+				startOp, endOp = endOp, startOp
+			}
+			c.emit(inst{op: startOp, arg: v.CaptureIndex})
 			if err := c.compileNode(v.Body, depth+1); err != nil {
 				return err
 			}
-			c.emit(inst{op: opSaveEnd, arg: v.CaptureIndex})
+			c.emit(inst{op: endOp, arg: v.CaptureIndex})
 			return nil
 		}
 		return c.compileNode(v.Body, depth+1)
 	case *LookaheadNode:
-		laStartPC := c.emit(inst{op: opLookaheadStart})
-		if v.Negative {
-			c.insts[laStartPC].arg = 1
-		}
-		if err := c.compileNode(v.Body, depth+1); err != nil {
-			return err
-		}
-		c.emit(inst{op: opLookaheadEnd})
-		c.insts[laStartPC].arg2 = len(c.insts)
-		return nil
+		return c.compileAssertion(v.Body, v.Negative, false, depth)
+	case *LookbehindNode:
+		return c.compileAssertion(v.Body, v.Negative, true, depth)
 	case *QuantifierNode:
 		return c.compileQuantifier(v, depth+1)
 	default:
 		return fmt.Errorf("%w: unknown RegExp AST node", libcm.ErrSyntax)
 	}
+}
+
+// Assertion bit 0 denotes negation; bit 1 marks a backwards lookbehind.
+func (c *compiler) compileAssertion(body Node, negative, reverse bool, depth int) error {
+	pc := c.emit(inst{op: opLookaheadStart})
+	if negative {
+		c.insts[pc].arg = 1
+	}
+	if reverse {
+		c.insts[pc].arg |= 2
+	}
+	previous := c.reverse
+	c.reverse = reverse
+	err := c.compileNode(body, depth+1)
+	c.reverse = previous
+	if err != nil {
+		return err
+	}
+	c.emit(inst{op: opLookaheadEnd})
+	c.insts[pc].arg2 = len(c.insts)
+	return nil
 }
 
 func (c *compiler) compileQuantifier(q *QuantifierNode, depth int) error {
@@ -481,39 +706,43 @@ func (c *compiler) compileQuantifier(q *QuantifierNode, depth int) error {
 	if q.Min == 1 && q.Max == 1 {
 		return c.compileNode(q.Body, depth)
 	}
-	// Fast O(1)-stack repeat for single deterministic non-capturing atoms (Literal, Dot, Class).
-	if atomInst, ok := c.singleAtomInst(q.Body); ok {
-		atomPC := c.emit(atomInst) // placeholder instruction NOT executed directly; read by repeat op?
-		// Better: place opRepeatAtom* FIRST and store the atom's inst right after it, jumping over it, OR store class/cp directly on opRepeatAtom*!
-		// Even cleaner: emit opRepeatAtom*, followed by atomInst (skipped over via pc += 2)!
-		c.insts[atomPC] = inst{
-			op:   opRepeatAtomGreedy,
-			minQ: q.Min,
-			maxQ: q.Max,
+	// Forward-only repeat optimizations cannot be used for reverse execution.
+	if !c.reverse {
+		// Fast O(1)-stack repeat for single deterministic non-capturing atoms (Literal, Dot, Class).
+		if atomInst, ok := c.singleAtomInst(q.Body); ok {
+			atomPC := c.emit(atomInst) // placeholder instruction NOT executed directly; read by repeat op?
+			// Better: place opRepeatAtom* FIRST and store the atom's inst right after it, jumping over it, OR store class/cp directly on opRepeatAtom*!
+			// Even cleaner: emit opRepeatAtom*, followed by atomInst (skipped over via pc += 2)!
+			c.insts[atomPC] = inst{
+				op:   opRepeatAtomGreedy,
+				minQ: q.Min,
+				maxQ: q.Max,
+			}
+			if !q.Greedy {
+				c.insts[atomPC].op = opRepeatAtomLazy
+			}
+			c.emit(atomInst)
+			return nil
 		}
-		if !q.Greedy {
-			c.insts[atomPC].op = opRepeatAtomLazy
+		// Fast O(1)-stack repeat for fixed-length deterministic non-capturing atom sequences
+		// (e.g. /(?:,x)*/, /(?:[a-z]\d)+/), preventing unnecessary backtrack-stack exhaustion.
+		if seqInsts, ok := c.atomSeqInsts(q.Body); ok {
+			op := opRepeatSeqGreedy
+			if !q.Greedy {
+				op = opRepeatSeqLazy
+			}
+			c.emit(inst{
+				op:   op,
+				arg:  len(seqInsts),
+				minQ: q.Min,
+				maxQ: q.Max,
+			})
+			for _, ai := range seqInsts {
+				c.emit(ai)
+			}
+			return nil
 		}
-		c.emit(atomInst)
-		return nil
-	}
-	// Fast O(1)-stack repeat for fixed-length deterministic non-capturing atom sequences
-	// (e.g. /(?:,x)*/, /(?:[a-z]\d)+/), preventing unnecessary backtrack-stack exhaustion.
-	if seqInsts, ok := c.atomSeqInsts(q.Body); ok {
-		op := opRepeatSeqGreedy
-		if !q.Greedy {
-			op = opRepeatSeqLazy
-		}
-		c.emit(inst{
-			op:   op,
-			arg:  len(seqInsts),
-			minQ: q.Min,
-			maxQ: q.Max,
-		})
-		for _, ai := range seqInsts {
-			c.emit(ai)
-		}
-		return nil
+
 	}
 
 	loopID := c.numLoops
@@ -676,6 +905,8 @@ func captureRange(n Node) (first, last int) {
 			}
 		case *LookaheadNode:
 			walk(v.Body)
+		case *LookbehindNode:
+			walk(v.Body)
 		case *QuantifierNode:
 			walk(v.Body)
 		}
@@ -686,7 +917,7 @@ func captureRange(n Node) (first, last int) {
 
 func minNodeWidth(n Node) uint64 {
 	switch v := n.(type) {
-	case *EmptyNode, *AnchorNode, *LookaheadNode, *BackrefNode:
+	case *EmptyNode, *AnchorNode, *LookaheadNode, *LookbehindNode, *BackrefNode:
 		return 0
 	case *LiteralNode:
 		if v.CP > 0xFFFF {
@@ -694,6 +925,13 @@ func minNodeWidth(n Node) uint64 {
 		}
 		return 1
 	case *DotNode, *ClassNode:
+		return 1
+	case *StringSetNode:
+		for _, s := range v.Strings {
+			if len(s) == 0 {
+				return 0
+			}
+		}
 		return 1
 	case *GroupNode:
 		return minNodeWidth(v.Body)

@@ -52,7 +52,18 @@ var exhaustiveTestFuelLimits = map[string]uint64{
 	"test/built-ins/decodeURIComponent/S15.1.3.2_A2.5_T1.js": 125_000_000,
 }
 
+func isExhaustiveUnicodeRegExpTest(path string) bool {
+	return strings.HasPrefix(path, "test/built-ins/RegExp/property-escapes/generated/") ||
+		strings.HasPrefix(path, "test/built-ins/RegExp/CharacterClassEscapes/")
+}
+
 func fuelLimitForTest(path string) uint64 {
+	// Generated Unicode regexp tests construct the entire Unicode code point
+	// space in JavaScript before exercising the regexp. Keep this finite corpus
+	// workload metered, but give it room beyond the ordinary short-test budget.
+	if isExhaustiveUnicodeRegExpTest(path) {
+		return 100_000_000
+	}
 	if limit, ok := exhaustiveTestFuelLimits[path]; ok {
 		return limit
 	}
@@ -612,6 +623,9 @@ func (r *Runner) exec(c Case, fm Frontmatter, harness, script string) execResult
 
 	cfg := libcm.DefaultConfig()
 	cfg.MemoryLimitBytes = testMemoryLimitBytes
+	if isExhaustiveUnicodeRegExpTest(c.Path) {
+		cfg.MemoryLimitBytes = 64 * 1024 * 1024
+	}
 	cfg.FuelLimit = fuelLimitForTest(c.Path)
 	cfg.MaxCallDepth = testMaxCallDepth
 	cfg.ModuleResolver = r.moduleResolver()

@@ -2676,7 +2676,7 @@ func (vm *VM) regExpSymbolReplaceUnmodified(thisVal, sVal, replArg value.Value, 
 	}
 	global := prog.ParsedFlags.Global
 	sticky := prog.ParsedFlags.Sticky
-	fullUnicode := prog.ParsedFlags.Unicode
+	fullUnicode := prog.ParsedFlags.FullUnicode()
 	useLastIndex := global || sticky
 
 	srcOff := sVal.RefOffset()
@@ -2926,7 +2926,7 @@ func appendWTF8(buf []byte, s string) []byte {
 }
 
 func canonicalRegExpFlags(flags string) string {
-	const order = "dgimsuy"
+	const order = "dgimsuvy"
 	var sb strings.Builder
 	for i := 0; i < len(order); i++ {
 		if strings.IndexByte(flags, order[i]) >= 0 {
@@ -3146,14 +3146,20 @@ func (vm *VM) buildMatchArray(prog *jsregexp.Program, inputVal value.Value, inpu
 		}
 		vm.pinOffs[po+1] = grpOff
 		for i, name := range prog.GroupNames {
-			if name == "" {
+			if name == "" || prog.GroupIndex[name] != i+1 {
 				continue
 			}
-			capIdx := uint32(i + 1)
-			if int(capIdx) >= groups {
+			capIdx := i + 1
+			for _, idx := range prog.GroupIndices[name] {
+				if idx < groups && caps[2*idx] >= 0 {
+					capIdx = idx
+					break
+				}
+			}
+			if capIdx >= groups {
 				continue
 			}
-			val := vm.arena.ArrayGet(arrOff, capIdx)
+			val := vm.arena.ArrayGet(arrOff, uint32(capIdx))
 			vm.pinVals[pv+1] = val
 			nameAtom, err := vm.internString(name)
 			arrOff = vm.pinOffs[po]
@@ -3190,8 +3196,102 @@ func (vm *VM) buildMatchArray(prog *jsregexp.Program, inputVal value.Value, inpu
 	if err := vm.objectDefineProp(arrOff, grpAtom, groupsVal, arena.PropFlagDefault); err != nil {
 		return value.Undefined(), err
 	}
+	if prog != nil && prog.ParsedFlags.HasIndices {
+		if err := vm.addMatchIndices(vm.pinOffs[po], prog, caps); err != nil {
+			return value.Undefined(), err
+		}
+	}
 	arrOff = vm.pinOffs[po]
 	return value.ObjectRef(arrOff), nil
+}
+
+// addMatchIndices constructs MakeIndicesArray. Every arena object remains rooted
+// across allocations, including arrayPush, string interning and property creation.
+func (vm *VM) addMatchIndices(match uint32, prog *jsregexp.Program, caps []int) error {
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, match, arena.NullOffset, arena.NullOffset, arena.NullOffset, arena.NullOffset)
+	defer func() { vm.pinOffs = vm.pinOffs[:po] }()
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, value.Undefined())
+	defer func() { vm.pinVals = vm.pinVals[:pv] }()
+	indices, err := vm.allocArray(uint32(len(caps) / 2))
+	if err != nil {
+		return err
+	}
+	vm.pinOffs[po+1] = indices
+	for i := 0; i+1 < len(caps); i += 2 {
+		v := value.Undefined()
+		if caps[i] >= 0 {
+			pair, err := vm.allocArray(2)
+			if err != nil {
+				return err
+			}
+			vm.pinOffs[po+2] = pair
+			if _, err = vm.arrayPush(vm.pinOffs[po+2], value.NumberOrInt32(float64(caps[i]))); err != nil {
+				return err
+			}
+			if _, err = vm.arrayPush(vm.pinOffs[po+2], value.NumberOrInt32(float64(caps[i+1]))); err != nil {
+				return err
+			}
+			v = value.ObjectRef(vm.pinOffs[po+2])
+		}
+		if _, err = vm.arrayPush(vm.pinOffs[po+1], v); err != nil {
+			return err
+		}
+		vm.pinOffs[po+2] = arena.NullOffset
+	}
+	if len(prog.GroupIndex) > 0 {
+		grp, err := vm.allocObject(arena.NullOffset)
+		if err != nil {
+			return err
+		}
+		vm.pinOffs[po+3] = grp
+		// Select a participating capture for each name, falling back to undefined.
+		selected := make(map[string]int, len(prog.GroupIndex))
+		for i, name := range prog.GroupNames {
+			if name == "" || 2*(i+1)+1 >= len(caps) {
+				continue
+			}
+			prev, ok := selected[name]
+			if !ok || (caps[2*(i+1)] >= 0 && caps[2*prev] < 0) {
+				selected[name] = i + 1
+			}
+		}
+		seen := make(map[string]bool, len(selected))
+		for _, name := range prog.GroupNames {
+			idx, ok := selected[name]
+			if !ok || seen[name] {
+				continue
+			}
+			seen[name] = true
+			vm.pinVals[pv] = vm.arena.ArrayGet(vm.pinOffs[po+1], uint32(idx))
+			atom, err := vm.internString(name)
+			if err != nil {
+				return err
+			}
+			vm.pinOffs[po+4] = atom
+			if err = vm.objectDefineProp(vm.pinOffs[po+3], vm.pinOffs[po+4], vm.pinVals[pv], arena.PropFlagDefault); err != nil {
+				return err
+			}
+		}
+		vm.pinVals[pv] = value.ObjectRef(vm.pinOffs[po+3])
+	} else {
+		vm.pinVals[pv] = value.Undefined()
+	}
+	atom, err := vm.internString("groups")
+	if err != nil {
+		return err
+	}
+	vm.pinOffs[po+4] = atom
+	if err = vm.objectDefineProp(vm.pinOffs[po+1], vm.pinOffs[po+4], vm.pinVals[pv], arena.PropFlagDefault); err != nil {
+		return err
+	}
+	atom, err = vm.internString("indices")
+	if err != nil {
+		return err
+	}
+	vm.pinOffs[po+4] = atom
+	return vm.objectDefineProp(vm.pinOffs[po], vm.pinOffs[po+4], value.ObjectRef(vm.pinOffs[po+1]), arena.PropFlagDefault)
 }
 
 func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value, error) {
@@ -4305,8 +4405,11 @@ func (vm *VM) initRegExpStdlib() error {
 				if nCaptures < 0 {
 					nCaptures = 0
 				}
+				// Do not silently omit captures: that changes observable property
+				// accesses and replacer arguments. Fail explicitly before allocating
+				// the capture array when the implementation limit is exceeded.
 				if nCaptures > 10000 {
-					nCaptures = 10000
+					return value.Undefined(), vm.throwNewError("RangeError", "RegExp replacement capture limit exceeded")
 				}
 
 				m0, err := vm.getElem(res, value.Int32(0))
@@ -4416,9 +4519,12 @@ func (vm *VM) initRegExpStdlib() error {
 					}
 				} else {
 					if !namedCaps.IsUndefined() {
-						if !namedCaps.IsObject() {
-							return value.Undefined(), vm.throwNewError("TypeError", "RegExp groups must be an object")
+						namedCaps, err = vm.toObject(namedCaps)
+						if err != nil {
+							return value.Undefined(), err
 						}
+						vm.pinVals[pv+4] = namedCaps
+						capArrOff = vm.pinOffs[po+3]
 					}
 					caps := make([]string, nCaptures)
 					hasCaps := make([]bool, nCaptures)

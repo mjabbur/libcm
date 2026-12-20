@@ -10,8 +10,8 @@ import (
 	"github.com/mjabbur/libcm/compiler"
 )
 
-// This opt-in test checks the contents behind the narrowly named untagged
-// feature exclusions; it does not require a Test262 checkout for normal tests.
+// This opt-in test audits untagged fixtures and their classification; it does
+// not require a Test262 checkout for normal tests.
 func TestCorpusUntaggedFeatureEvidence(t *testing.T) {
 	opts, ok := OptionsFromEnv()
 	if !ok {
@@ -66,9 +66,9 @@ func TestCorpusUntaggedFeatureEvidence(t *testing.T) {
 					}
 				}
 				if slices.Contains(fm.Features, "regexp-v-flag") || !found {
-					t.Fatalf("fixture no longer matches untagged /v exclusion")
+					t.Fatalf("fixture is no longer an untagged /v test")
 				}
-				if reason, skip := ClassifyTest(path, fm, body); !skip || reason != "feature:regexp-v-flag-untagged" {
+				if reason, skip := ClassifyTest(path, fm, body); skip {
 					t.Fatalf("classification: %q, %v", reason, skip)
 				}
 			})
@@ -222,4 +222,39 @@ func TestCorpusEvalCodeEvidence(t *testing.T) {
 		t.Fatal("no eval-code fixtures audited")
 	}
 	t.Logf("audited %d eval-code fixtures with executable eval identifiers", count)
+}
+
+// Property matching itself should handle representative workloads under the
+// ordinary per-test limits. The exhaustive corpus generator also constructs a
+// string containing every Unicode code point in JavaScript, which is a much
+// larger workload and has separate, bounded budgets.
+func TestUnicodePropertyDefaultBudgets(t *testing.T) {
+	opts, ok := OptionsFromEnv()
+	if !ok {
+		t.Skipf("%s not set", EnvDir)
+	}
+	r, err := NewRunner(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "test/built-ins/RegExp/property-escapes/character-class.js"
+	if fuelLimitForTest(path) != testFuelLimit {
+		t.Fatal("not using the ordinary fuel limit")
+	}
+	result := r.executeCase(Case{Path: path, AbsPath: filepath.Join(opts.Root, filepath.FromSlash(path)), Category: "built-ins"})
+	if result.Outcome != OutcomePass || result.FuelUsed == 0 || result.FuelUsed > testFuelLimit {
+		t.Fatalf("ordinary corpus case: %+v", result)
+	}
+	const script = `
+		let text = "a".repeat(40000);
+		if (!/^\p{ASCII}+$/u.test(text)) throw new Error("ASCII");
+		if (!/^[\p{Lowercase_Letter}]+$/iu.test(text)) throw new Error("category");
+		if (!/^\p{scx=Latn}+$/u.test(text)) throw new Error("script extensions");
+		if (/^\P{ASCII}+$/u.test(text)) throw new Error("negation");
+	`
+	er := r.exec(Case{Path: path}, Frontmatter{}, "", script)
+	if er.vmInitErr != nil || er.compileErr != nil || er.runErr != nil || !er.compiledOK || er.fuelUsed == 0 || er.fuelUsed > testFuelLimit {
+		t.Fatalf("ordinary property workload: %+v", er)
+	}
+	t.Logf("property workload used %d/%d fuel, with a %d-byte arena", er.fuelUsed, testFuelLimit, testMemoryLimitBytes)
 }

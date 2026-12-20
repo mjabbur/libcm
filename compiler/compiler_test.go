@@ -125,8 +125,6 @@ func TestFailClosedRejections(t *testing.T) {
 		{"decorator", `@sealed const x = 1;`},
 		{"ts_namespace", `namespace Foo { export const x = 1; }`},
 		{"ts_enum", `enum Color { Red, Green }`},
-		{"regex_pos_lookbehind", `const r = /(?<=foo)bar/;`},
-		{"regex_neg_lookbehind", `const r = /(?<!foo)bar/;`},
 	}
 
 	for _, tc := range tests {

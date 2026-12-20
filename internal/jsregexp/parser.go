@@ -35,13 +35,18 @@ func ParseFlags(flags string) (Flags, error) {
 			f.DotAll = true
 		case 'u':
 			f.Unicode = true
+		case 'v':
+			f.UnicodeSets = true
 		case 'y':
 			f.Sticky = true
 		default:
 			return Flags{}, fmt.Errorf("%w: invalid regular expression flag %q", libcm.ErrSyntax, c)
 		}
 	}
-	const order = "dgimsuy"
+	if f.Unicode && f.UnicodeSets {
+		return Flags{}, fmt.Errorf("%w: regular expression flags u and v are mutually exclusive", libcm.ErrSyntax)
+	}
+	const order = "dgimsuvy"
 	var sb strings.Builder
 	for i := 0; i < len(order); i++ {
 		if seen[order[i]] {
@@ -65,7 +70,7 @@ func Parse(pattern, flags string) (*Pattern, error) {
 		return nil, err
 	}
 	u16, _ := DecodeWTF8ToUTF16(pattern)
-	numCaps, namedPre, hasNamed := prescanCaptures(u16)
+	numCaps, namedPre, hasNamed := prescanCaptures(u16, f.UnicodeSets)
 	p := &parser{
 		u16:            u16,
 		flags:          f,
@@ -87,40 +92,49 @@ func Parse(pattern, flags string) (*Pattern, error) {
 	}
 	var groupNames []string
 	var groupIndex map[string]int
+	groupIndices := p.namedPre
+	if _, err := validateCaptureNames(root); err != nil {
+		return nil, err
+	}
 	if len(p.groupIndex) > 0 {
 		groupNames = make([]string, p.nextCapture)
-		for name, idx := range p.groupIndex {
-			if idx >= 1 && idx <= len(groupNames) {
-				groupNames[idx-1] = name
+		for name, indices := range groupIndices {
+			for _, idx := range indices {
+				if idx >= 1 && idx <= len(groupNames) {
+					groupNames[idx-1] = name
+				}
 			}
 		}
 		groupIndex = p.groupIndex
 	}
 	return &Pattern{
-		Flags:       f,
-		NumCaptures: p.nextCapture,
-		GroupNames:  groupNames,
-		GroupIndex:  groupIndex,
-		Root:        root,
+		Flags:        f,
+		NumCaptures:  p.nextCapture,
+		GroupNames:   groupNames,
+		GroupIndex:   groupIndex,
+		GroupIndices: groupIndices,
+		Root:         root,
 	}, nil
 }
 
-func prescanCaptures(u16 []uint16) (count int, named map[string]int, hasNamed bool) {
-	inClass := false
+func prescanCaptures(u16 []uint16, unicodeSets bool) (count int, named map[string][]int, hasNamed bool) {
+	classDepth := 0
 	for i := 0; i < len(u16); i++ {
 		c := u16[i]
 		if c == '\\' {
 			i++
 			continue
 		}
-		if inClass {
+		if classDepth > 0 {
 			if c == ']' {
-				inClass = false
+				classDepth--
+			} else if unicodeSets && c == '[' {
+				classDepth++
 			}
 			continue
 		}
 		if c == '[' {
-			inClass = true
+			classDepth = 1
 			continue
 		}
 		if c == '(' {
@@ -130,11 +144,9 @@ func prescanCaptures(u16 []uint16) (count int, named map[string]int, hasNamed bo
 					hasNamed = true
 					if name, _, ok := parseGroupNameAt(u16, i+3); ok {
 						if named == nil {
-							named = make(map[string]int)
+							named = make(map[string][]int)
 						}
-						if _, dup := named[name]; !dup {
-							named[name] = count
-						}
+						named[name] = append(named[name], count)
 					}
 				}
 				continue
@@ -222,7 +234,7 @@ type parser struct {
 	flags          Flags
 	numCaptures    int
 	nextCapture    int
-	namedPre       map[string]int
+	namedPre       map[string][]int
 	hasNamedGroups bool
 	groupIndex     map[string]int
 }
@@ -267,7 +279,7 @@ func (p *parser) parseAlternative(depth int, mods Modifiers) (Node, error) {
 				return nil, err
 			}
 			if hasQ {
-				if !quantifiable || (isAssertion && p.flags.Unicode) {
+				if !quantifiable || (isAssertion && p.flags.FullUnicode()) {
 					return nil, fmt.Errorf("%w: quantifier on non-quantifiable RegExp atom", libcm.ErrSyntax)
 				}
 				atom = &QuantifierNode{
@@ -313,19 +325,19 @@ func (p *parser) parseAtom(depth int, mods Modifiers) (node Node, quantifiable b
 			return nil, false, false, fmt.Errorf("%w: nothing to repeat in RegExp", libcm.ErrSyntax)
 		}
 		p.pos = save
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return nil, false, false, fmt.Errorf("%w: lone '{' in unicode RegExp", libcm.ErrSyntax)
 		}
 		p.pos++
 		return &LiteralNode{CP: '{', Mods: mods}, true, false, nil
 	case '}', ']':
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return nil, false, false, fmt.Errorf("%w: lone syntax character %q in unicode RegExp", libcm.ErrSyntax, rune(c))
 		}
 		p.pos++
 		return &LiteralNode{CP: uint32(c), Mods: mods}, true, false, nil
 	case '[':
-		cls, err := p.parseClass(mods)
+		cls, err := p.parseClass(depth, mods)
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -335,7 +347,7 @@ func (p *parser) parseAtom(depth int, mods Modifiers) (node Node, quantifiable b
 	case '\\':
 		return p.parseOutsideEscape(mods)
 	default:
-		cp, width := DecodeCodePointAt(p.u16, p.pos, p.flags.Unicode)
+		cp, width := DecodeCodePointAt(p.u16, p.pos, p.flags.FullUnicode())
 		p.pos += width
 		return &LiteralNode{CP: cp, Mods: mods}, true, false, nil
 	}
@@ -380,25 +392,17 @@ func (p *parser) parseGroup(depth int, mods Modifiers) (Node, bool, bool, error)
 
 		case '<':
 			if p.pos+1 < len(p.u16) && (p.u16[p.pos+1] == '=' || p.u16[p.pos+1] == '!') {
-				// Lookbehind assertion: validate syntax & quantifier rule, fail closed with ErrUnsupportedSyntax otherwise.
+				neg := p.u16[p.pos+1] == '!'
 				p.pos += 2
-				if _, err := p.parseDisjunction(depth+1, mods); err != nil {
+				body, err := p.parseDisjunction(depth+1, mods)
+				if err != nil {
 					return nil, false, false, err
 				}
 				if p.pos >= len(p.u16) || p.u16[p.pos] != ')' {
 					return nil, false, false, fmt.Errorf("%w: unterminated lookbehind in RegExp", libcm.ErrSyntax)
 				}
 				p.pos++
-				save := p.pos
-				_, _, _, hasQ, qErr := p.tryParseQuantifier()
-				if qErr != nil {
-					return nil, false, false, qErr
-				}
-				if hasQ {
-					return nil, false, false, fmt.Errorf("%w: quantified lookbehind in RegExp", libcm.ErrSyntax)
-				}
-				p.pos = save
-				return nil, false, false, fmt.Errorf("%w: RegExp lookbehind assertions are not supported", libcm.ErrUnsupportedSyntax)
+				return &LookbehindNode{Negative: neg, Body: body}, false, true, nil
 			}
 			// Named capturing group (?<name>...)
 			p.pos++
@@ -410,12 +414,12 @@ func (p *parser) parseGroup(depth int, mods Modifiers) (Node, bool, bool, error)
 			if p.groupIndex == nil {
 				p.groupIndex = make(map[string]int)
 			}
-			if _, dup := p.groupIndex[name]; dup {
-				return nil, false, false, fmt.Errorf("%w: duplicate capture group name %q in RegExp", libcm.ErrSyntax, name)
-			}
+
 			p.nextCapture++
 			capIdx := p.nextCapture
-			p.groupIndex[name] = capIdx
+			if _, exists := p.groupIndex[name]; !exists {
+				p.groupIndex[name] = capIdx
+			}
 			body, err := p.parseDisjunction(depth+1, mods)
 			if err != nil {
 				return nil, false, false, err
@@ -551,7 +555,7 @@ func (p *parser) tryParseQuantifier() (minQ uint64, maxQ int64, greedy bool, ok 
 		save := p.pos
 		j := p.pos + 1
 		if j >= len(p.u16) || p.u16[j] < '0' || p.u16[j] > '9' {
-			if p.flags.Unicode {
+			if p.flags.FullUnicode() {
 				return 0, 0, false, false, fmt.Errorf("%w: invalid quantifier '{' in unicode RegExp", libcm.ErrSyntax)
 			}
 			p.pos = save
@@ -562,7 +566,7 @@ func (p *parser) tryParseQuantifier() (minQ uint64, maxQ int64, greedy bool, ok 
 			j++
 		}
 		if j >= len(p.u16) {
-			if p.flags.Unicode {
+			if p.flags.FullUnicode() {
 				return 0, 0, false, false, fmt.Errorf("%w: unterminated quantifier '{' in unicode RegExp", libcm.ErrSyntax)
 			}
 			p.pos = save
@@ -583,7 +587,7 @@ func (p *parser) tryParseQuantifier() (minQ uint64, maxQ int64, greedy bool, ok 
 		} else if p.u16[j] == ',' {
 			j++
 			if j >= len(p.u16) {
-				if p.flags.Unicode {
+				if p.flags.FullUnicode() {
 					return 0, 0, false, false, fmt.Errorf("%w: unterminated quantifier '{' in unicode RegExp", libcm.ErrSyntax)
 				}
 				p.pos = save
@@ -600,7 +604,7 @@ func (p *parser) tryParseQuantifier() (minQ uint64, maxQ int64, greedy bool, ok 
 					j++
 				}
 				if j >= len(p.u16) || p.u16[j] != '}' || j == maxStart {
-					if p.flags.Unicode {
+					if p.flags.FullUnicode() {
 						return 0, 0, false, false, fmt.Errorf("%w: invalid quantifier '{' in unicode RegExp", libcm.ErrSyntax)
 					}
 					p.pos = save
@@ -621,7 +625,7 @@ func (p *parser) tryParseQuantifier() (minQ uint64, maxQ int64, greedy bool, ok 
 				ok = true
 			}
 		} else {
-			if p.flags.Unicode {
+			if p.flags.FullUnicode() {
 				return 0, 0, false, false, fmt.Errorf("%w: invalid quantifier '{' in unicode RegExp", libcm.ErrSyntax)
 			}
 			p.pos = save
@@ -700,7 +704,14 @@ func (p *parser) parseOutsideEscape(mods Modifiers) (Node, bool, bool, error) {
 		p.pos++
 		return &ClassNode{Builtins: []BuiltinClassKind{ClassNonWord}, Mods: mods}, true, false, nil
 	case 'p', 'P':
-		if p.flags.Unicode {
+		if p.flags.UnicodeSets {
+			node, err := p.parseUnicodeSetsPropertyEscape(next == 'P', mods)
+			if err != nil {
+				return nil, false, false, err
+			}
+			return node, true, false, nil
+		}
+		if p.flags.FullUnicode() {
 			prop, err := p.parseUnicodePropertyEscape(next == 'P')
 			if err != nil {
 				return nil, false, false, err
@@ -723,9 +734,9 @@ func (p *parser) parseOutsideEscape(mods Modifiers) (Node, bool, bool, error) {
 				return nil, false, false, fmt.Errorf("%w: unknown named capture %q in RegExp", libcm.ErrSyntax, name)
 			}
 			p.pos = endPos
-			return &BackrefNode{Index: idx, Mods: mods}, true, false, nil
+			return &BackrefNode{Index: idx[0], Indices: idx, Mods: mods}, true, false, nil
 		}
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return nil, false, false, fmt.Errorf("%w: invalid escape '\\k' in unicode RegExp", libcm.ErrSyntax)
 		}
 		p.pos++
@@ -749,7 +760,7 @@ func (p *parser) parseOutsideEscape(mods Modifiers) (Node, bool, bool, error) {
 			p.pos = j
 			return &BackrefNode{Index: val, Mods: mods}, true, false, nil
 		}
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return nil, false, false, fmt.Errorf("%w: invalid decimal escape in unicode RegExp", libcm.ErrSyntax)
 		}
 		// Annex B legacy octal / identity fallback.
@@ -765,7 +776,7 @@ func (p *parser) parseOutsideEscape(mods Modifiers) (Node, bool, bool, error) {
 				return &LiteralNode{CP: uint32(c & 0x1F), Mods: mods}, true, false, nil
 			}
 		}
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return nil, false, false, fmt.Errorf("%w: invalid control escape in unicode RegExp", libcm.ErrSyntax)
 		}
 		// Annex B fallback: '\c' matches literal '\\' followed by 'c' (leave 'c' at p.pos).
@@ -822,7 +833,7 @@ func (p *parser) parseCharEscapeBody(inClass bool) (uint32, error) {
 		return '\r', nil
 	case '0':
 		if p.pos+1 < len(p.u16) && p.u16[p.pos+1] >= '0' && p.u16[p.pos+1] <= '9' {
-			if p.flags.Unicode {
+			if p.flags.FullUnicode() {
 				return 0, fmt.Errorf("%w: invalid escape '\\0' followed by digit in unicode RegExp", libcm.ErrSyntax)
 			}
 			return p.parseLegacyOctalOrDigit(), nil
@@ -836,13 +847,13 @@ func (p *parser) parseCharEscapeBody(inClass bool) (uint32, error) {
 				return v, nil
 			}
 		}
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return 0, fmt.Errorf("%w: invalid hex escape in unicode RegExp", libcm.ErrSyntax)
 		}
 		p.pos++
 		return 'x', nil
 	case 'u':
-		if p.flags.Unicode && p.pos+1 < len(p.u16) && p.u16[p.pos+1] == '{' {
+		if p.flags.FullUnicode() && p.pos+1 < len(p.u16) && p.u16[p.pos+1] == '{' {
 			end := p.pos + 2
 			for end < len(p.u16) && p.u16[end] != '}' {
 				end++
@@ -860,7 +871,7 @@ func (p *parser) parseCharEscapeBody(inClass bool) (uint32, error) {
 		if p.pos+4 < len(p.u16) {
 			if h1, ok := parseHexU16(p.u16[p.pos+1 : p.pos+5]); ok {
 				p.pos += 5
-				if p.flags.Unicode && h1 >= 0xD800 && h1 <= 0xDBFF &&
+				if p.flags.FullUnicode() && h1 >= 0xD800 && h1 <= 0xDBFF &&
 					p.pos+5 < len(p.u16) && p.u16[p.pos] == '\\' && p.u16[p.pos+1] == 'u' {
 					if h2, ok2 := parseHexU16(p.u16[p.pos+2 : p.pos+6]); ok2 && h2 >= 0xDC00 && h2 <= 0xDFFF {
 						p.pos += 6
@@ -870,16 +881,16 @@ func (p *parser) parseCharEscapeBody(inClass bool) (uint32, error) {
 				return h1, nil
 			}
 		}
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return 0, fmt.Errorf("%w: invalid unicode escape in RegExp", libcm.ErrSyntax)
 		}
 		p.pos++
 		return 'u', nil
 	default:
-		if p.flags.Unicode && !isUnicodeIdentityEscape(c, inClass) {
+		if p.flags.FullUnicode() && !isUnicodeIdentityEscape(c, inClass) {
 			return 0, fmt.Errorf("%w: invalid escape '\\%c' in unicode RegExp", libcm.ErrSyntax, rune(c))
 		}
-		cp, w := DecodeCodePointAt(p.u16, p.pos, p.flags.Unicode)
+		cp, w := DecodeCodePointAt(p.u16, p.pos, p.flags.FullUnicode())
 		p.pos += w
 		return cp, nil
 	}
@@ -920,31 +931,77 @@ func parseHexU16(s []uint16) (uint32, bool) {
 	return v, true
 }
 
-func (p *parser) parseUnicodePropertyEscape(invert bool) (UnicodePropMatcher, error) {
+func (p *parser) parseUnicodePropertyExpr() (string, error) {
 	// p.pos currently at 'p' or 'P'
 	if p.pos+1 >= len(p.u16) || p.u16[p.pos+1] != '{' {
-		return UnicodePropMatcher{}, fmt.Errorf("%w: invalid unicode property escape in RegExp", libcm.ErrSyntax)
+		return "", fmt.Errorf("%w: invalid unicode property escape in RegExp", libcm.ErrSyntax)
 	}
 	end := p.pos + 2
 	var buf strings.Builder
 	for end < len(p.u16) && p.u16[end] != '}' {
 		u := p.u16[end]
 		if u > 0x7F {
-			return UnicodePropMatcher{}, fmt.Errorf("%w: invalid unicode property name in RegExp", libcm.ErrSyntax)
+			return "", fmt.Errorf("%w: invalid unicode property name in RegExp", libcm.ErrSyntax)
 		}
 		buf.WriteByte(byte(u))
 		end++
 	}
 	if end >= len(p.u16) || end == p.pos+2 {
-		return UnicodePropMatcher{}, fmt.Errorf("%w: invalid unicode property escape in RegExp", libcm.ErrSyntax)
+		return "", fmt.Errorf("%w: invalid unicode property escape in RegExp", libcm.ErrSyntax)
 	}
-	expr := buf.String()
+	p.pos = end + 1
+	return buf.String(), nil
+}
+
+func (p *parser) parseUnicodePropertyEscape(invert bool) (UnicodePropMatcher, error) {
+	expr, err := p.parseUnicodePropertyExpr()
+	if err != nil {
+		return UnicodePropMatcher{}, err
+	}
 	m, ok := LookupUnicodeProperty(expr, invert)
 	if !ok {
 		return UnicodePropMatcher{}, fmt.Errorf("%w: unknown unicode property %q in RegExp", libcm.ErrSyntax, expr)
 	}
-	p.pos = end + 1
 	return m, nil
+}
+
+func (p *parser) parseUnicodeSetsPropertyEscape(invert bool, mods Modifiers) (Node, error) {
+	expr, err := p.parseUnicodePropertyExpr()
+	if err != nil {
+		return nil, err
+	}
+	if cs, ok := unicodeStringPropertyClassSet(expr); ok {
+		if invert {
+			return nil, fmt.Errorf("%w: negated Unicode property of strings %q in RegExp", libcm.ErrSyntax, expr)
+		}
+		if mods.IgnoreCase {
+			cs = cs.simpleFoldClosure()
+		}
+		return classSetToNode(cs, mods), nil
+	}
+	m, ok := LookupUnicodeProperty(expr, false)
+	if !ok {
+		return nil, fmt.Errorf("%w: unknown unicode property %q in RegExp", libcm.ErrSyntax, expr)
+	}
+	// Under /iv, outer Invert applies CharacterComplement AFTER AnyFoldMatches
+	// folds the positive property m (matching ES2024 §22.2.2.9).
+	return &ClassNode{Invert: invert, Props: []UnicodePropMatcher{m}, Mods: mods}, nil
+}
+
+func classSetToNode(cs classSet, mods Modifiers) Node {
+	if len(cs.strings) == 0 {
+		// Ranges are already closed under simple case folding when mods.IgnoreCase
+		// was active, so matching checks ranges directly without re-folding.
+		return &ClassNode{
+			Ranges: cs.ranges,
+			Mods:   Modifiers{Multiline: mods.Multiline, DotAll: mods.DotAll},
+		}
+	}
+	return &StringSetNode{
+		Ranges:     cs.ranges,
+		Strings:    cs.strings,
+		IgnoreCase: mods.IgnoreCase,
+	}
 }
 
 type classItem struct {
@@ -957,7 +1014,14 @@ type classItem struct {
 	extraCPs []uint32 // used for Annex B \c non-letter fallback inside [...]
 }
 
-func (p *parser) parseClass(mods Modifiers) (*ClassNode, error) {
+func (p *parser) parseClass(depth int, mods Modifiers) (Node, error) {
+	if p.flags.UnicodeSets {
+		cs, _, err := p.parseUnicodeSetClass(depth, mods)
+		if err != nil {
+			return nil, err
+		}
+		return classSetToNode(cs, mods), nil
+	}
 	p.pos++ // skip '['
 	cls := &ClassNode{Mods: mods}
 	if p.pos < len(p.u16) && p.u16[p.pos] == '^' {
@@ -997,7 +1061,7 @@ func (p *parser) parseClass(mods Modifiers) (*ClassNode, error) {
 				return nil, err
 			}
 			if !pending.isSingle || !right.isSingle {
-				if p.flags.Unicode {
+				if p.flags.FullUnicode() {
 					return nil, fmt.Errorf("%w: invalid character class range in unicode RegExp", libcm.ErrSyntax)
 				}
 				flushPending()
@@ -1040,7 +1104,7 @@ func (p *parser) parseClass(mods Modifiers) (*ClassNode, error) {
 func (p *parser) parseClassAtom() (classItem, error) {
 	c := p.u16[p.pos]
 	if c != '\\' {
-		cp, w := DecodeCodePointAt(p.u16, p.pos, p.flags.Unicode)
+		cp, w := DecodeCodePointAt(p.u16, p.pos, p.flags.FullUnicode())
 		p.pos += w
 		return classItem{isSingle: true, cp: cp}, nil
 	}
@@ -1055,7 +1119,7 @@ func (p *parser) parseClassAtom() (classItem, error) {
 		p.pos++
 		return classItem{isSingle: true, cp: 0x08}, nil
 	case 'B':
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return classItem{}, fmt.Errorf("%w: invalid escape '\\B' in unicode RegExp class", libcm.ErrSyntax)
 		}
 		p.pos++
@@ -1079,7 +1143,7 @@ func (p *parser) parseClassAtom() (classItem, error) {
 		p.pos++
 		return classItem{hasBuilt: true, builtin: ClassNonWord}, nil
 	case 'p', 'P':
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			prop, err := p.parseUnicodePropertyEscape(next == 'P')
 			if err != nil {
 				return classItem{}, err
@@ -1089,7 +1153,7 @@ func (p *parser) parseClassAtom() (classItem, error) {
 		p.pos++
 		return classItem{isSingle: true, cp: uint32(next)}, nil
 	case 'k':
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return classItem{}, fmt.Errorf("%w: invalid escape '\\k' in unicode RegExp class", libcm.ErrSyntax)
 		}
 		p.pos++
@@ -1101,12 +1165,12 @@ func (p *parser) parseClassAtom() (classItem, error) {
 				p.pos += 2
 				return classItem{isSingle: true, cp: uint32(ch & 0x1F)}, nil
 			}
-			if !p.flags.Unicode && ((ch >= '0' && ch <= '9') || ch == '_') {
+			if !p.flags.FullUnicode() && ((ch >= '0' && ch <= '9') || ch == '_') {
 				p.pos += 2
 				return classItem{isSingle: true, cp: uint32(ch & 0x1F)}, nil
 			}
 		}
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return classItem{}, fmt.Errorf("%w: invalid control escape in unicode RegExp class", libcm.ErrSyntax)
 		}
 		p.pos++ // consume 'c'
@@ -1114,7 +1178,7 @@ func (p *parser) parseClassAtom() (classItem, error) {
 	}
 
 	if next >= '1' && next <= '9' {
-		if p.flags.Unicode {
+		if p.flags.FullUnicode() {
 			return classItem{}, fmt.Errorf("%w: invalid decimal escape in unicode RegExp class", libcm.ErrSyntax)
 		}
 		cp := p.parseLegacyOctalOrDigit()
@@ -1126,4 +1190,443 @@ func (p *parser) parseClassAtom() (classItem, error) {
 		return classItem{}, err
 	}
 	return classItem{isSingle: true, cp: cp}, nil
+}
+
+type classSetOperand struct {
+	isChar            bool
+	cp                uint32
+	set               classSet
+	mayContainStrings bool
+}
+
+const (
+	csFlagSyntax uint8 = 1 << iota
+	csFlagDoublePunct
+	csFlagReservedPunct
+)
+
+var classSetCharMask = [128]uint8{
+	'(':  csFlagSyntax,
+	')':  csFlagSyntax,
+	'[':  csFlagSyntax,
+	']':  csFlagSyntax,
+	'{':  csFlagSyntax,
+	'}':  csFlagSyntax,
+	'/':  csFlagSyntax,
+	'-':  csFlagSyntax | csFlagReservedPunct,
+	'\\': csFlagSyntax,
+	'|':  csFlagSyntax,
+	'&':  csFlagDoublePunct | csFlagReservedPunct,
+	'!':  csFlagDoublePunct | csFlagReservedPunct,
+	'#':  csFlagDoublePunct | csFlagReservedPunct,
+	'$':  csFlagDoublePunct,
+	'%':  csFlagDoublePunct | csFlagReservedPunct,
+	'*':  csFlagDoublePunct,
+	'+':  csFlagDoublePunct,
+	',':  csFlagDoublePunct | csFlagReservedPunct,
+	'.':  csFlagDoublePunct,
+	':':  csFlagDoublePunct | csFlagReservedPunct,
+	';':  csFlagDoublePunct | csFlagReservedPunct,
+	'<':  csFlagDoublePunct | csFlagReservedPunct,
+	'=':  csFlagDoublePunct | csFlagReservedPunct,
+	'>':  csFlagDoublePunct | csFlagReservedPunct,
+	'?':  csFlagDoublePunct,
+	'@':  csFlagDoublePunct | csFlagReservedPunct,
+	'^':  csFlagDoublePunct,
+	'`':  csFlagDoublePunct | csFlagReservedPunct,
+	'~':  csFlagDoublePunct | csFlagReservedPunct,
+}
+
+func hasClassSetMask(c uint16, flag uint8) bool {
+	return c < 128 && (classSetCharMask[c]&flag) != 0
+}
+
+func (p *parser) parseUnicodeSetClass(depth int, mods Modifiers) (classSet, bool, error) {
+	if depth > maxPatternDepth {
+		return classSet{}, false, fmt.Errorf("%w: RegExp nesting depth exceeds %d", libcm.ErrSyntax, maxPatternDepth)
+	}
+	p.pos++ // skip '['
+	invert := false
+	if p.pos < len(p.u16) && p.u16[p.pos] == '^' {
+		invert = true
+		p.pos++
+	}
+	cs, mayContainStrings, err := p.parseClassSetExpression(depth, mods)
+	if err != nil {
+		return classSet{}, false, err
+	}
+	if p.pos >= len(p.u16) || p.u16[p.pos] != ']' {
+		return classSet{}, false, fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+	}
+	p.pos++ // skip ']'
+	if invert {
+		if mayContainStrings {
+			return classSet{}, false, fmt.Errorf("%w: negated character class may contain strings in RegExp", libcm.ErrSyntax)
+		}
+		comp, ok := cs.complement()
+		if !ok {
+			return classSet{}, false, fmt.Errorf("%w: negated character class contains strings in RegExp", libcm.ErrSyntax)
+		}
+		return comp, false, nil
+	}
+	return cs, mayContainStrings, nil
+}
+
+func (p *parser) parseClassSetExpression(depth int, mods Modifiers) (classSet, bool, error) {
+	if p.pos >= len(p.u16) {
+		return classSet{}, false, fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+	}
+	if p.u16[p.pos] == ']' {
+		return classSet{}, false, nil
+	}
+
+	first, err := p.parseClassSetOperand(depth, mods)
+	if err != nil {
+		return classSet{}, false, err
+	}
+	if p.pos >= len(p.u16) {
+		return classSet{}, false, fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+	}
+	if p.u16[p.pos] == ']' {
+		return first.set, first.mayContainStrings, nil
+	}
+
+	// ClassIntersection: ClassSetOperand && [lookahead != &] ClassSetOperand ...
+	if p.pos+1 < len(p.u16) && p.u16[p.pos] == '&' && p.u16[p.pos+1] == '&' {
+		acc := first.set
+		mayStr := first.mayContainStrings
+		for {
+			if p.pos >= len(p.u16) {
+				return classSet{}, false, fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+			}
+			if p.u16[p.pos] == ']' {
+				return acc, mayStr, nil
+			}
+			if p.pos+1 >= len(p.u16) || p.u16[p.pos] != '&' || p.u16[p.pos+1] != '&' {
+				return classSet{}, false, fmt.Errorf("%w: unexpected token in character class intersection", libcm.ErrSyntax)
+			}
+			if p.pos+2 < len(p.u16) && p.u16[p.pos+2] == '&' {
+				return classSet{}, false, fmt.Errorf("%w: invalid '&&&' in character class intersection", libcm.ErrSyntax)
+			}
+			p.pos += 2
+			rhs, err := p.parseClassSetOperand(depth, mods)
+			if err != nil {
+				return classSet{}, false, err
+			}
+			acc = acc.intersect(rhs.set)
+			mayStr = mayStr && rhs.mayContainStrings
+		}
+	}
+
+	// ClassSubtraction: ClassSetOperand -- ClassSetOperand ...
+	if p.pos+1 < len(p.u16) && p.u16[p.pos] == '-' && p.u16[p.pos+1] == '-' {
+		acc := first.set
+		mayStr := first.mayContainStrings
+		for {
+			if p.pos >= len(p.u16) {
+				return classSet{}, false, fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+			}
+			if p.u16[p.pos] == ']' {
+				return acc, mayStr, nil
+			}
+			if p.pos+1 >= len(p.u16) || p.u16[p.pos] != '-' || p.u16[p.pos+1] != '-' {
+				return classSet{}, false, fmt.Errorf("%w: unexpected token in character class subtraction", libcm.ErrSyntax)
+			}
+			p.pos += 2
+			rhs, err := p.parseClassSetOperand(depth, mods)
+			if err != nil {
+				return classSet{}, false, err
+			}
+			acc = acc.subtract(rhs.set)
+			// ES2024 §22.2.1.1: MayContainStrings(A -- B) is MayContainStrings(A).
+		}
+	}
+
+	// ClassUnion: (ClassSetRange | ClassSetOperand)+
+	var ranges []CodeRange
+	var strs [][]rune
+	mayStr := first.mayContainStrings
+	firstSet := first.set
+	if first.isChar && p.pos < len(p.u16) && p.u16[p.pos] == '-' {
+		p.pos++ // consume range '-'
+		hi, err := p.parseClassSetCharacter()
+		if err != nil {
+			return classSet{}, false, err
+		}
+		if first.cp > hi {
+			return classSet{}, false, fmt.Errorf("%w: character class range out of order in RegExp", libcm.ErrSyntax)
+		}
+		firstSet = normalizeClassSet([]CodeRange{{Lo: first.cp, Hi: hi}}, nil)
+		if mods.IgnoreCase {
+			firstSet = firstSet.simpleFoldClosure()
+		}
+		mayStr = false
+	}
+	ranges = append(ranges, firstSet.ranges...)
+	strs = append(strs, firstSet.strings...)
+
+	for {
+		if p.pos >= len(p.u16) {
+			return classSet{}, false, fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+		}
+		if p.u16[p.pos] == ']' {
+			return normalizeClassSet(ranges, strs), mayStr, nil
+		}
+		item, err := p.parseClassSetOperand(depth, mods)
+		if err != nil {
+			return classSet{}, false, err
+		}
+		itemSet := item.set
+		itemMayStr := item.mayContainStrings
+		if item.isChar && p.pos < len(p.u16) && p.u16[p.pos] == '-' {
+			p.pos++ // consume range '-'
+			hi, err := p.parseClassSetCharacter()
+			if err != nil {
+				return classSet{}, false, err
+			}
+			if item.cp > hi {
+				return classSet{}, false, fmt.Errorf("%w: character class range out of order in RegExp", libcm.ErrSyntax)
+			}
+			itemSet = normalizeClassSet([]CodeRange{{Lo: item.cp, Hi: hi}}, nil)
+			if mods.IgnoreCase {
+				itemSet = itemSet.simpleFoldClosure()
+			}
+			itemMayStr = false
+		}
+		ranges = append(ranges, itemSet.ranges...)
+		strs = append(strs, itemSet.strings...)
+		mayStr = mayStr || itemMayStr
+	}
+}
+
+func (p *parser) parseClassSetOperand(depth int, mods Modifiers) (classSetOperand, error) {
+	if p.pos >= len(p.u16) {
+		return classSetOperand{}, fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+	}
+	c := p.u16[p.pos]
+	if c == '[' {
+		cs, mayStr, err := p.parseUnicodeSetClass(depth+1, mods)
+		if err != nil {
+			return classSetOperand{}, err
+		}
+		return classSetOperand{set: cs, mayContainStrings: mayStr}, nil
+	}
+	if c == '\\' {
+		if p.pos+1 >= len(p.u16) {
+			return classSetOperand{}, fmt.Errorf("%w: trailing backslash in character class", libcm.ErrSyntax)
+		}
+		next := p.u16[p.pos+1]
+		switch next {
+		case 'd':
+			p.pos += 2
+			return classSetOperand{set: builtinClassSet(ClassDigit, mods.IgnoreCase)}, nil
+		case 'D':
+			p.pos += 2
+			return classSetOperand{set: builtinClassSet(ClassNonDigit, mods.IgnoreCase)}, nil
+		case 's':
+			p.pos += 2
+			return classSetOperand{set: builtinClassSet(ClassSpace, mods.IgnoreCase)}, nil
+		case 'S':
+			p.pos += 2
+			return classSetOperand{set: builtinClassSet(ClassNonSpace, mods.IgnoreCase)}, nil
+		case 'w':
+			p.pos += 2
+			return classSetOperand{set: builtinClassSet(ClassWord, mods.IgnoreCase)}, nil
+		case 'W':
+			p.pos += 2
+			return classSetOperand{set: builtinClassSet(ClassNonWord, mods.IgnoreCase)}, nil
+		case 'p', 'P':
+			invert := next == 'P'
+			p.pos++ // advance to 'p'/'P' for parseUnicodePropertyExpr
+			expr, err := p.parseUnicodePropertyExpr()
+			if err != nil {
+				return classSetOperand{}, err
+			}
+			if cs, ok := unicodeStringPropertyClassSet(expr); ok {
+				if invert {
+					return classSetOperand{}, fmt.Errorf("%w: negated Unicode property of strings %q in RegExp", libcm.ErrSyntax, expr)
+				}
+				if mods.IgnoreCase {
+					cs = cs.simpleFoldClosure()
+				}
+				return classSetOperand{set: cs, mayContainStrings: true}, nil
+			}
+			m, ok := LookupUnicodeProperty(expr, false)
+			if !ok {
+				return classSetOperand{}, fmt.Errorf("%w: unknown unicode property %q in RegExp", libcm.ErrSyntax, expr)
+			}
+			cs := m.toClassSet()
+			if mods.IgnoreCase {
+				cs = cs.simpleFoldClosure()
+			}
+			if invert {
+				cs, _ = cs.complement()
+			}
+			return classSetOperand{set: cs}, nil
+		case 'q':
+			return p.parseClassStringDisjunction(mods)
+		}
+	}
+
+	cp, err := p.parseClassSetCharacter()
+	if err != nil {
+		return classSetOperand{}, err
+	}
+	cs := classSet{ranges: []CodeRange{{Lo: cp, Hi: cp}}}
+	if mods.IgnoreCase {
+		cs = cs.simpleFoldClosure()
+	}
+	return classSetOperand{isChar: true, cp: cp, set: cs}, nil
+}
+
+func (p *parser) parseClassStringDisjunction(mods Modifiers) (classSetOperand, error) {
+	// p.pos is at '\', p.u16[p.pos+1] == 'q'
+	p.pos += 2
+	if p.pos >= len(p.u16) || p.u16[p.pos] != '{' {
+		return classSetOperand{}, fmt.Errorf("%w: invalid \\q string disjunction in RegExp", libcm.ErrSyntax)
+	}
+	p.pos++ // skip '{'
+
+	var ranges []CodeRange
+	var strs [][]rune
+	mayStr := false
+	for {
+		var cur []rune
+		for p.pos < len(p.u16) && p.u16[p.pos] != '|' && p.u16[p.pos] != '}' {
+			cp, err := p.parseClassSetCharacter()
+			if err != nil {
+				return classSetOperand{}, err
+			}
+			cur = append(cur, rune(cp))
+		}
+		if len(cur) != 1 {
+			mayStr = true
+		}
+		if len(cur) == 1 {
+			ranges = append(ranges, CodeRange{Lo: uint32(cur[0]), Hi: uint32(cur[0])})
+		} else {
+			strs = append(strs, cur)
+		}
+		if p.pos >= len(p.u16) {
+			return classSetOperand{}, fmt.Errorf("%w: unterminated \\q{...} in RegExp", libcm.ErrSyntax)
+		}
+		if p.u16[p.pos] == '|' {
+			p.pos++
+			continue
+		}
+		p.pos++ // skip '}'
+		break
+	}
+	cs := normalizeClassSet(ranges, strs)
+	if mods.IgnoreCase {
+		cs = cs.simpleFoldClosure()
+	}
+	return classSetOperand{set: cs, mayContainStrings: mayStr}, nil
+}
+
+func (p *parser) parseClassSetCharacter() (uint32, error) {
+	if p.pos >= len(p.u16) {
+		return 0, fmt.Errorf("%w: unterminated character class in RegExp", libcm.ErrSyntax)
+	}
+	c := p.u16[p.pos]
+	if c == '\\' {
+		p.pos++ // skip '\'
+		if p.pos >= len(p.u16) {
+			return 0, fmt.Errorf("%w: trailing backslash in character class", libcm.ErrSyntax)
+		}
+		next := p.u16[p.pos]
+		switch {
+		case next == 'b':
+			p.pos++
+			return 0x08, nil
+		case next == 'c':
+			if p.pos+1 < len(p.u16) {
+				ch := p.u16[p.pos+1]
+				if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+					p.pos += 2
+					return uint32(ch & 0x1F), nil
+				}
+			}
+			return 0, fmt.Errorf("%w: invalid control escape in unicodeSets RegExp class", libcm.ErrSyntax)
+		case hasClassSetMask(next, csFlagReservedPunct):
+			p.pos++
+			return uint32(next), nil
+		default:
+			return p.parseCharEscapeBody(false)
+		}
+	}
+	if hasClassSetMask(c, csFlagSyntax) {
+		return 0, fmt.Errorf("%w: unescaped syntax character %q in unicodeSets RegExp class", libcm.ErrSyntax, rune(c))
+	}
+	if hasClassSetMask(c, csFlagDoublePunct) && p.pos+1 < len(p.u16) && p.u16[p.pos+1] == c {
+		return 0, fmt.Errorf("%w: reserved double punctuator %q in unicodeSets RegExp class", libcm.ErrSyntax, string([]rune{rune(c), rune(c)}))
+	}
+	cp, w := DecodeCodePointAt(p.u16, p.pos, true)
+	p.pos += w
+	return cp, nil
+}
+
+// validateCaptureNames checks syntactic exclusivity: alternatives may share a
+// name, but names contributed by concatenated terms or enclosing groups may not.
+func validateCaptureNames(n Node) (map[string]struct{}, error) {
+	merge := func(dst, src map[string]struct{}, exclusive bool) (map[string]struct{}, error) {
+		if len(dst) < len(src) {
+			dst, src = src, dst
+		}
+		if dst == nil && len(src) > 0 {
+			dst = make(map[string]struct{})
+		}
+		for name := range src {
+			if _, ok := dst[name]; ok && !exclusive {
+				return nil, fmt.Errorf("%w: duplicate capture group name %q in RegExp", libcm.ErrSyntax, name)
+			}
+			dst[name] = struct{}{}
+		}
+		return dst, nil
+	}
+	switch v := n.(type) {
+	case *SeqNode:
+		var names map[string]struct{}
+		for _, child := range v.Items {
+			sub, err := validateCaptureNames(child)
+			if err != nil {
+				return nil, err
+			}
+			names, err = merge(names, sub, false)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return names, nil
+	case *DisjunctionNode:
+		var names map[string]struct{}
+		for _, child := range v.Alts {
+			sub, err := validateCaptureNames(child)
+			if err != nil {
+				return nil, err
+			}
+			names, err = merge(names, sub, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return names, nil
+	case *GroupNode:
+		names, err := validateCaptureNames(v.Body)
+		if err != nil {
+			return nil, err
+		}
+		if v.Name != "" {
+			return merge(names, map[string]struct{}{v.Name: {}}, false)
+		}
+		return names, nil
+	case *LookaheadNode:
+		return validateCaptureNames(v.Body)
+	case *LookbehindNode:
+		return validateCaptureNames(v.Body)
+	case *QuantifierNode:
+		return validateCaptureNames(v.Body)
+	default:
+		return nil, nil
+	}
 }

@@ -5,7 +5,7 @@ import "errors"
 // ErrOutOfFuel is returned when matching exhausts the caller-provided fuel budget.
 var ErrOutOfFuel = errors.New("regexp out of fuel")
 
-// ErrBacktrackLimit is returned when matching exceeds internal backtrack or undo safety caps.
+// ErrBacktrackLimit is returned when matching exceeds internal work, backtrack, or undo safety caps.
 var ErrBacktrackLimit = errors.New("regexp backtrack limit exceeded")
 
 const (
@@ -13,19 +13,26 @@ const (
 	maxCompiledInsts      = 131072
 	maxBacktrackFrames    = 16384
 	maxCaptureUndoEntries = 65536
+	// Bound total work inside lookbehind, including nested lookaheads, even
+	// when no caller fuel callback is supplied.
+	maxLookbehindSteps = 1 << 20
 )
 
 // Flags represents validated ECMAScript RegExp flags.
 type Flags struct {
-	Global     bool
-	IgnoreCase bool
-	Multiline  bool
-	DotAll     bool
-	Unicode    bool
-	Sticky     bool
-	HasIndices bool
-	Canonical  string
+	Global      bool
+	IgnoreCase  bool
+	Multiline   bool
+	DotAll      bool
+	Unicode     bool
+	UnicodeSets bool
+	Sticky      bool
+	HasIndices  bool
+	Canonical   string
 }
+
+// FullUnicode reports whether matching uses Unicode code points rather than UTF-16 code units.
+func (f Flags) FullUnicode() bool { return f.Unicode || f.UnicodeSets }
 
 // Modifiers represents lexically scoped RegExp modifiers (i, m, s).
 type Modifiers struct {
@@ -64,11 +71,12 @@ type CodeRange struct {
 
 // Pattern is the parsed ECMAScript RegExp AST.
 type Pattern struct {
-	Flags       Flags
-	NumCaptures int
-	GroupNames  []string       // 0-indexed over capture groups 1..NumCaptures ("" if unnamed); nil if no named groups
-	GroupIndex  map[string]int // group name -> 1-based capture index; nil if no named groups
-	Root        Node
+	Flags        Flags
+	NumCaptures  int
+	GroupNames   []string         // 0-indexed over capture groups 1..NumCaptures ("" if unnamed); nil if no named groups
+	GroupIndices map[string][]int // group name -> ordered capture indices
+	GroupIndex   map[string]int   // group name -> 1-based capture index; nil if no named groups
+	Root         Node
 }
 
 // Node is a marker interface implemented by all AST nodes.
@@ -129,6 +137,19 @@ type ClassNode struct {
 
 func (*ClassNode) isNode() {}
 
+// StringSetNode matches a resolved ES2024 Unicode Sets class or string property
+// that contains multi-code-point strings and/or the empty string (in addition
+// to optional single-code-point ranges). When IgnoreCase is true, Ranges is
+// already closed under simple case folding and each code point in Strings is
+// already canonicalized via Canonicalize(cp, true).
+type StringSetNode struct {
+	Ranges     []CodeRange
+	Strings    [][]rune
+	IgnoreCase bool
+}
+
+func (*StringSetNode) isNode() {}
+
 // GroupNode represents (...), (?<name>...), (?:...), or (?mods:...).
 type GroupNode struct {
 	CaptureIndex int    // 0 for non-capturing, >=1 for capturing
@@ -146,10 +167,20 @@ type LookaheadNode struct {
 
 func (*LookaheadNode) isNode() {}
 
+// LookbehindNode represents (?<=...) or (?<!...). Its body is evaluated
+// backwards; the assertion itself consumes no input.
+type LookbehindNode struct {
+	Negative bool
+	Body     Node
+}
+
+func (*LookbehindNode) isNode() {}
+
 // BackrefNode represents a numeric backreference \1, \2, ...
 type BackrefNode struct {
-	Index int
-	Mods  Modifiers
+	Index   int
+	Indices []int // named backreference candidates, nil for numeric
+	Mods    Modifiers
 }
 
 func (*BackrefNode) isNode() {}

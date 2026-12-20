@@ -49,22 +49,6 @@ func TestWave8B_RegExpEarlyErrorClassification(t *testing.T) {
 		})
 	}
 
-	unsupportedCases := []struct {
-		name    string
-		pattern string
-		flags   string
-	}{
-		{"lookbehind", `(?<=a)b`, ""},
-	}
-	for _, tc := range unsupportedCases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := compiler.TranslateRegExpPattern(tc.pattern, tc.flags)
-			if !errors.Is(err, libcm.ErrUnsupportedSyntax) {
-				t.Fatalf("TranslateRegExpPattern(%q, %q): expected ErrUnsupportedSyntax, got %v", tc.pattern, tc.flags, err)
-			}
-		})
-	}
-
 	validCases := []struct {
 		name    string
 		pattern string
@@ -74,6 +58,7 @@ func TestWave8B_RegExpEarlyErrorClassification(t *testing.T) {
 		{"valid_backref_unicode", `(a)\1`, "u"},
 		{"valid_named_group_backref", `(?<w>a)\k<w>`, ""},
 		{"valid_lookahead", `foo(?=bar)`, ""},
+		{"valid_lookbehind", `(?<=a)b`, ""},
 		{"valid_neg_lookahead", `foo(?!bar)`, "u"},
 		{"u_syntax_char_escapes", `\^\$\\\.\*\+\?\(\)\[\]\{\}\|\/`, "u"},
 		{"u_escaped_dash_in_class", `[\-]`, "u"},

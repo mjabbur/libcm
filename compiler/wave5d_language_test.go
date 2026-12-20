@@ -102,21 +102,6 @@ func TestWave5D_ParserAndRegExpEarlyErrors(t *testing.T) {
 		})
 	}
 
-	unsupported := []struct {
-		name string
-		src  string
-	}{
-		{"regexp_lookbehind", `/(?<!a)b/;`},
-	}
-	for _, tc := range unsupported {
-		t.Run("unsupported/"+tc.name, func(t *testing.T) {
-			_, err := compiler.Compile(tc.src, compiler.CompileOptions{Mode: compiler.ModeScript})
-			if !errors.Is(err, libcm.ErrUnsupportedSyntax) {
-				t.Fatalf("expected ErrUnsupportedSyntax for %s (%q), got: %v", tc.name, tc.src, err)
-			}
-		})
-	}
-
 	valid := []struct {
 		name string
 		src  string
@@ -127,6 +112,7 @@ func TestWave5D_ParserAndRegExpEarlyErrors(t *testing.T) {
 		{"zwnbsp_whitespace", "/a/\uFEFF;"},
 		{"regexp_valid_mod", `/(?i:a)/;`},
 		{"regexp_lookahead", `/(?=a)b/;`},
+		{"regexp_lookbehind", `/(?<!a)b/;`},
 		{"new_target_nested_fn_arrow", `function f() { return () => new.target; }`},
 	}
 	for _, tc := range valid {

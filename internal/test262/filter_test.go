@@ -61,12 +61,6 @@ func TestClassifyTestFeatures(t *testing.T) {
 		"SharedArrayBuffer",
 		"decorators",
 		"explicit-resource-management",
-		"regexp-lookbehind",
-		"regexp-named-groups",
-		"regexp-unicode-property-escapes",
-		"regexp-v-flag",
-		"regexp-match-indices",
-		"regexp-duplicate-named-groups",
 		"tail-call-optimization",
 		"shadow-realm",
 		"ShadowRealm",
@@ -92,7 +86,7 @@ func TestClassifyTestFeatures(t *testing.T) {
 			t.Fatalf("reason = %q, want %q", reason, want)
 		}
 	}
-	kept := []string{"Symbol.iterator", "BigInt", "arrow-function", "let", "class", "Promise", "Float16Array"}
+	kept := []string{"regexp-v-flag", "regexp-unicode-property-escapes", "Symbol.iterator", "BigInt", "arrow-function", "let", "class", "Promise", "Float16Array", "regexp-named-groups", "regexp-duplicate-named-groups", "regexp-match-indices", "regexp-lookbehind"}
 	for _, feature := range kept {
 		fm := Frontmatter{Features: []string{feature}}
 		if reason, skip := ClassifyTest("test/built-ins/Thing/x.js", fm, "var a = 1;"); skip {

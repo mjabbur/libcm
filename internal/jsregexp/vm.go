@@ -47,6 +47,7 @@ type loopState struct {
 }
 
 type lookaheadFrame struct {
+	lookbehind   bool
 	negative     bool
 	savedPos     int
 	savedUndoLen int
@@ -55,12 +56,20 @@ type lookaheadFrame struct {
 }
 
 type fuelMeter struct {
-	consume func(uint64) error
-	pending uint64
-	charged bool
+	lookbehindDepth int
+	lookbehindSteps uint64
+	consume         func(uint64) error
+	pending         uint64
+	charged         bool
 }
 
 func (m *fuelMeter) charge(n uint64) error {
+	if m.lookbehindDepth > 0 {
+		if n > maxLookbehindSteps-m.lookbehindSteps {
+			return ErrBacktrackLimit
+		}
+		m.lookbehindSteps += n
+	}
 	if m.consume == nil {
 		return nil
 	}
@@ -138,6 +147,11 @@ func (p *Program) FindIndexInto(
 ) (caps []int, matched bool, err error) {
 	if startPos < 0 {
 		startPos = 0
+	}
+	// ES262 RegExpBuiltinExec: under /u, a UTF-16 startPos pointing at the trail
+	// surrogate of a surrogate pair aligns to the lead surrogate (code-point boundary).
+	if p.ParsedFlags.FullUnicode() && startPos > 0 && startPos < len(u16) && IsLeadSurrogate(u16[startPos-1]) && IsTrailSurrogate(u16[startPos]) {
+		startPos--
 	}
 	if startPos > len(u16) || (p.mustStartZero && startPos > 0) {
 		if consumeFuel != nil {
@@ -220,7 +234,7 @@ func (p *Program) findPureLiteralRange(u16 []uint16, startPos int, sticky bool, 
 	if startPos+len(lit) > len(u16) {
 		return 0, 0, false, nil
 	}
-	unicodeMode := p.ParsedFlags.Unicode
+	unicodeMode := p.ParsedFlags.FullUnicode()
 	ignoreCase := p.pureLiteralMods.IgnoreCase
 
 	if !unicodeMode && !ignoreCase && p.pureLiteralASCII {
@@ -316,7 +330,7 @@ func (p *Program) findSimpleGreedyRun(u16 []uint16, startPos int, sticky bool, f
 	atom := p.simpleGreedyAtom
 	minQ := p.simpleGreedyMin
 	maxQ := p.simpleGreedyMax
-	unicodeMode := p.ParsedFlags.Unicode
+	unicodeMode := p.ParsedFlags.FullUnicode()
 	fastASCII := !unicodeMode && !atom.mods.IgnoreCase
 	var cc *compiledClass
 	if atom.op == opClass {
@@ -483,7 +497,7 @@ func (p *Program) findVMInto(u16 []uint16, startPos int, sticky bool, scratch *M
 	if cap(scratch.LA) < 8 {
 		scratch.LA = make([]lookaheadFrame, 0, 8)
 	}
-	unicodeMode := p.ParsedFlags.Unicode
+	unicodeMode := p.ParsedFlags.FullUnicode()
 
 	st := runState{
 		p:           p,
@@ -628,6 +642,9 @@ func (st *runState) rollbackUndo(targetLen int) {
 }
 
 func (st *runState) pushBranch(frame backtrackFrame) error {
+	if err := st.fuel.charge(1); err != nil {
+		return err
+	}
 	if len(st.scratch.BT) >= maxBacktrackFrames {
 		return ErrBacktrackLimit
 	}
@@ -696,6 +713,9 @@ func (st *runState) doBacktrack() (cont bool, err error) {
 			top := sc.LA[len(sc.LA)-1]
 			if len(sc.BT) == top.savedBackLen {
 				sc.LA = sc.LA[:len(sc.LA)-1]
+				if top.lookbehind {
+					st.fuel.lookbehindDepth--
+				}
 				st.rollbackUndo(top.savedUndoLen)
 				if top.negative {
 					// Negative lookahead inner failed -> assertion succeeded!
@@ -826,6 +846,98 @@ func (st *runState) doBacktrack() (cont bool, err error) {
 	}
 }
 
+func (st *runState) execStringSet(ss *compiledStringSet, reverse bool) (bool, error) {
+	u16 := st.u16
+	var matchBuf [16]int
+	matches := matchBuf[:0]
+	if ss.hasEmpty {
+		matches = append(matches, st.pos)
+	}
+	var cp uint32
+	var w int
+	canRead := false
+	if reverse {
+		if st.pos > 0 && !(st.pos < len(u16) && IsLeadSurrogate(u16[st.pos-1]) && IsTrailSurrogate(u16[st.pos])) {
+			cp, w = DecodeCodePointBefore(u16, st.pos, true)
+			canRead = true
+		}
+	} else if st.pos < len(u16) && !(st.pos > 0 && IsTrailSurrogate(u16[st.pos]) && IsLeadSurrogate(u16[st.pos-1])) {
+		cp, w = DecodeCodePointAt(u16, st.pos, true)
+		canRead = true
+	}
+
+	if canRead {
+		if ss.hasSingle && ss.single.matches(cp) {
+			if reverse {
+				matches = append(matches, st.pos-w)
+			} else {
+				matches = append(matches, st.pos+w)
+			}
+		}
+		if len(ss.nodes) > 0 {
+			nodeIdx := int32(0)
+			curPos := st.pos
+			for {
+				if err := st.fuel.charge(1); err != nil {
+					return false, err
+				}
+				key := cp
+				if ss.ignoreCase {
+					key = Canonicalize(cp, true)
+				}
+				child, ok := ss.lookupEdge(nodeIdx, key)
+				if !ok {
+					break
+				}
+				nodeIdx = child
+				if reverse {
+					curPos -= w
+				} else {
+					curPos += w
+				}
+				node := ss.nodes[nodeIdx]
+				if node.terminal {
+					matches = append(matches, curPos)
+				}
+				if node.edgeStart == node.edgeEnd {
+					break
+				}
+				if reverse {
+					if curPos <= 0 {
+						break
+					}
+					cp, w = DecodeCodePointBefore(u16, curPos, true)
+				} else {
+					if curPos >= len(u16) {
+						break
+					}
+					cp, w = DecodeCodePointAt(u16, curPos, true)
+				}
+			}
+		}
+	}
+
+	if len(matches) == 0 {
+		return st.doBacktrack()
+	}
+	// Try longest match first; push shorter matches onto the backtrack stack
+	// in ascending length order so LIFO pops them in descending length order.
+	undoLen := len(st.scratch.Undo)
+	for i := 0; i < len(matches)-1; i++ {
+		if err := st.pushBranch(backtrackFrame{
+			kind:    btBranch,
+			pc:      st.pc + 1,
+			pos:     matches[i],
+			undoLen: undoLen,
+		}); err != nil {
+			return false, err
+		}
+	}
+	st.pos = matches[len(matches)-1]
+	st.pc++
+	return true, nil
+}
+
 func (st *runState) runAt(startPos int) (bool, error) {
 	st.pc = 0
 	st.pos = startPos
@@ -869,7 +981,27 @@ func (st *runState) runAt(startPos int) (bool, error) {
 			st.pc = in.arg
 
 		case opChar, opDot, opClass:
-			w, ok := st.matchAtomAt(in, st.pos)
+			var w int
+			var ok bool
+			if in.reverse {
+				if st.pos > 0 {
+					cp, width := DecodeCodePointBefore(u16, st.pos, unicodeMode)
+					w = width
+					switch in.op {
+					case opChar:
+						ok = cp == in.cp
+						if in.mods.IgnoreCase {
+							ok = Canonicalize(cp, unicodeMode) == Canonicalize(in.cp, unicodeMode)
+						}
+					case opDot:
+						ok = in.mods.DotAll || !IsLineTerminator(cp)
+					case opClass:
+						ok = st.p.classes[in.arg].matches(cp)
+					}
+				}
+			} else {
+				w, ok = st.matchAtomAt(in, st.pos)
+			}
 			if !ok {
 				cont, err := st.doBacktrack()
 				if err != nil {
@@ -880,8 +1012,21 @@ func (st *runState) runAt(startPos int) (bool, error) {
 				}
 				continue
 			}
-			st.pos += w
+			if in.reverse {
+				st.pos -= w
+			} else {
+				st.pos += w
+			}
 			st.pc++
+
+		case opStringSet:
+			cont, err := st.execStringSet(&st.p.stringSets[in.arg], in.reverse)
+			if err != nil {
+				return false, err
+			}
+			if !cont {
+				return false, nil
+			}
 
 		case opAnchor:
 			ok := false
@@ -945,6 +1090,17 @@ func (st *runState) runAt(startPos int) (bool, error) {
 
 		case opBackref:
 			g := in.arg
+			if len(in.indices) > 0 {
+				for _, candidate := range in.indices {
+					if err := st.fuel.charge(1); err != nil {
+						return false, err
+					}
+					if caps[2*candidate] >= 0 && caps[2*candidate+1] >= 0 {
+						g = candidate
+						break
+					}
+				}
+			}
 			s, e := caps[2*g], caps[2*g+1]
 			if s < 0 || e < 0 {
 				st.pc++
@@ -953,7 +1109,31 @@ func (st *runState) runAt(startPos int) (bool, error) {
 			ci := s
 			pi := st.pos
 			matched := true
-			for ci < e {
+			if in.reverse {
+				ci = e
+				for ci > s {
+					if err := st.fuel.charge(1); err != nil {
+						return false, err
+					}
+					if pi <= 0 {
+						matched = false
+						break
+					}
+					c1, w1 := DecodeCodePointBefore(u16[s:e], ci-s, unicodeMode)
+					c2, w2 := DecodeCodePointBefore(u16, pi, unicodeMode)
+					if in.mods.IgnoreCase {
+						c1 = Canonicalize(c1, unicodeMode)
+						c2 = Canonicalize(c2, unicodeMode)
+					}
+					if c1 != c2 {
+						matched = false
+						break
+					}
+					ci -= w1
+					pi -= w2
+				}
+			}
+			for !in.reverse && ci < e {
 				if err := st.fuel.charge(1); err != nil {
 					return false, err
 				}
@@ -995,6 +1175,9 @@ func (st *runState) runAt(startPos int) (bool, error) {
 		case opLoopInit:
 			if in.minWidth > 0 && in.minQ > 0 {
 				rem := uint64(len(u16) - st.pos)
+				if in.reverse {
+					rem = uint64(st.pos)
+				}
 				if in.minQ > rem || (in.minWidth > 1 && in.minQ > rem/in.minWidth) {
 					cont, err := st.doBacktrack()
 					if err != nil {
@@ -1351,11 +1534,18 @@ func (st *runState) runAt(startPos int) (bool, error) {
 			st.pc += 1 + seqLen
 
 		case opLookaheadStart:
+			if err := st.fuel.charge(1); err != nil {
+				return false, err
+			}
 			if len(sc.LA) >= maxBacktrackFrames {
 				return false, ErrBacktrackLimit
 			}
+			if in.arg&2 != 0 {
+				st.fuel.lookbehindDepth++
+			}
 			sc.LA = append(sc.LA, lookaheadFrame{
-				negative:     in.arg != 0,
+				lookbehind:   in.arg&2 != 0,
+				negative:     in.arg&1 != 0,
 				savedPos:     st.pos,
 				savedUndoLen: len(sc.Undo),
 				savedBackLen: len(sc.BT),
@@ -1366,6 +1556,9 @@ func (st *runState) runAt(startPos int) (bool, error) {
 		case opLookaheadEnd:
 			la := sc.LA[len(sc.LA)-1]
 			sc.LA = sc.LA[:len(sc.LA)-1]
+			if la.lookbehind {
+				st.fuel.lookbehindDepth--
+			}
 			sc.BT = sc.BT[:la.savedBackLen]
 			if la.negative {
 				st.rollbackUndo(la.savedUndoLen)

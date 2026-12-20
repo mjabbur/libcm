@@ -127,7 +127,6 @@ func TestFlagsAndEarlyErrors(t *testing.T) {
 		pattern string
 		flags   string
 	}{
-		{"a", "v"},
 		{"a", "gg"},
 		{"a", "z"},
 		{`(?<=a)+`, ""},
@@ -168,16 +167,6 @@ func TestFlagsAndEarlyErrors(t *testing.T) {
 		}
 	}
 
-	unsupportedCases := []string{
-		`(?<=a)b`,
-		`(?<!a)b`,
-	}
-	for _, pat := range unsupportedCases {
-		_, err := Compile(pat, "")
-		if !errors.Is(err, libcm.ErrUnsupportedSyntax) {
-			t.Fatalf("Compile(%q) expected ErrUnsupportedSyntax, got %v", pat, err)
-		}
-	}
 }
 
 func TestSemanticsBackrefsLookaheadsModifiers(t *testing.T) {
