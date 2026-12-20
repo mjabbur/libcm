@@ -13,6 +13,7 @@ func TestClassifyPathCutList(t *testing.T) {
 		"test/built-ins/SharedArrayBuffer/prototype/slice.js",
 		"test/built-ins/Temporal/Now/instant.js",
 		"test/built-ins/FinalizationRegistry/prototype/register.js",
+		"test/built-ins/ShadowRealm/prototype/evaluate.js",
 	}
 	for _, p := range skipped {
 		if _, ok := ClassifyPath(p); !ok {
@@ -68,6 +69,7 @@ func TestClassifyTestFeatures(t *testing.T) {
 		"regexp-duplicate-named-groups",
 		"tail-call-optimization",
 		"shadow-realm",
+		"ShadowRealm",
 		"caller",
 		"legacy-regexp",
 		"hashbang",
@@ -95,38 +97,6 @@ func TestClassifyTestFeatures(t *testing.T) {
 		fm := Frontmatter{Features: []string{feature}}
 		if reason, skip := ClassifyTest("test/built-ins/Thing/x.js", fm, "var a = 1;"); skip {
 			t.Fatalf("feature %q should not skip (reason %q)", feature, reason)
-		}
-	}
-}
-
-func TestClassifyTestSyntaxCutList(t *testing.T) {
-	cases := []struct {
-		body   string
-		reason string
-	}{
-		{"var f = eval('1');", "syntax:eval("},
-		{"var f = new Function('return 1');", "syntax:new Function("},
-		{"with (Math) { PI; }", "syntax:with ("},
-	}
-	for _, tc := range cases {
-		reason, skip := ClassifyTest("test/language/x.js", Frontmatter{}, tc.body)
-		if !skip {
-			t.Fatalf("expected %q to be cut", tc.body)
-		}
-		if reason != tc.reason {
-			t.Fatalf("reason = %q, want %q", reason, tc.reason)
-		}
-	}
-	// False-positive guards: substrings that must not trip the cut-list.
-	benign := []string{
-		"var retrieval = 1; retrieval(1);",
-		"var s = 'every(';",
-		"function f() { return $DONOTEVALUATE(); }",
-		"/* evaluation( */ var a = 1;",
-	}
-	for _, body := range benign {
-		if reason, skip := ClassifyTest("test/language/x.js", Frontmatter{}, body); skip {
-			t.Fatalf("body %q should not be cut (reason %q)", body, reason)
 		}
 	}
 }
@@ -178,5 +148,41 @@ func TestFormatReason(t *testing.T) {
 	}
 	if got := reasonLabel("path:test/annexB/"); got != "test/annexB/" {
 		t.Fatalf("reasonLabel = %q", got)
+	}
+}
+
+func TestDynamicClassifierBindingAndPropertyAlias(t *testing.T) {
+	for _, body := range []string{
+		`const { Function } = obj; Function();`,
+		`const { x: Function } = obj; Function();`,
+		`const [Function] = obj; Function();`,
+		`function f({Function}) { Function(); }`,
+		`const x = 1; const {x, Function} = obj; Function();`,
+		`obj.e = eval; e("x");`,
+		`obj?.e = eval; e("x");`,
+	} {
+		if reason, skip := ClassifyTest("test/language/x.js", Frontmatter{}, body); skip {
+			t.Errorf("%s: unexpected skip %s", body, reason)
+		}
+	}
+}
+
+func TestDynamicSyntaxIsNotPrefiltered(t *testing.T) {
+	for _, body := range []string{
+		`eval("1")`, `new Function;`, `with ({}) {}`, `$262.evalScript("1")`,
+		`if (true) /eval()/.test("eval()")`, `factory(1, eval)()`,
+		`let $262 = { evalScript() {} }; $262.evalScript()`,
+	} {
+		if reason, skip := ClassifyTest("test/language/example.js", Frontmatter{}, body); skip {
+			t.Errorf("%q was prefiltered: %s", body, reason)
+		}
+	}
+}
+
+func TestUntaggedFeatureChecksFailOpenOnChangedSource(t *testing.T) {
+	for path := range untaggedFeatureBodies {
+		if reason, skip := ClassifyTest(path, Frontmatter{}, `const vflag = /[a]/v;`); skip {
+			t.Errorf("%s: different body incorrectly skipped: %s", path, reason)
+		}
 	}
 }

@@ -196,6 +196,13 @@ func (vm *VM) frameModuleID(f *callFrame) string {
 	return ""
 }
 
+// ModuleCompileError identifies a compiler failure while loading a dependency.
+// Unwrap preserves the underlying error for errors.Is and errors.As.
+type ModuleCompileError struct{ Err error }
+
+func (e *ModuleCompileError) Error() string { return e.Err.Error() }
+func (e *ModuleCompileError) Unwrap() error { return e.Err }
+
 // loadModuleGraph resolves, compiles, and caches a module and all of its static
 // transitive dependencies without executing any module bodies.
 func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error) {
@@ -216,7 +223,7 @@ func (vm *VM) loadModuleGraph(specifier, referrer string) (*moduleRecord, error)
 		MaxSourceBytes: vm.cfg.EffectiveMaxSourceBytes(),
 	})
 	if err != nil {
-		return nil, err
+		return nil, &ModuleCompileError{Err: err}
 	}
 	protoID, err := vm.registerProtoTree(unit.Main)
 	if err != nil {

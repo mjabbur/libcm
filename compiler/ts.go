@@ -640,18 +640,86 @@ func (p *parser) skipTupleType() error {
 // token of kind prevKind (with literal prevLit) begins a RegExp literal rather
 // than a division operator. Used by lookahead scanners like skipBalanced so
 // delimiters such as `)` or `}` inside `/[)]/` do not prematurely terminate
-// balanced delimiter scanning while template-tail divisions like `` `8` / 2 ``
+// balanced delimiter scanning while template-tail divisions like “ `8` / 2 “
 // remain division tokens.
 func prevTokenAllowsRegExp(prevKind TokenKind, prevLit string) bool {
 	switch prevKind {
 	case TokIdent:
-		return prevLit == "of"
+		return false
 	case TokNumber, TokBigInt, TokString, TokNoSubTemplate, TokTemplateTail, TokRegExp,
 		TokTrue, TokFalse, TokNull, TokThis, TokSuper, TokPrivateIdent,
 		TokRParen, TokRBracket, TokRBrace, TokPlusPlus, TokMinusMinus:
 		return false
 	default:
 		return true
+	}
+}
+
+// lookaheadBraces tracks braces that unambiguously begin statement blocks.
+// A closing block permits a following expression statement, unlike the closing
+// brace of an object literal. Ambiguous braces retain the expression goal.
+type lookaheadBraces struct {
+	blocks []bool
+	parens []bool
+	fors   []bool
+}
+
+func (b *lookaheadBraces) token(tok Token, prev TokenKind) TokenKind {
+	if (prev == TokDot || prev == TokOptChain) && (tok.Kind == TokIf || tok.Kind == TokWhile || tok.Kind == TokFor || tok.Kind == TokWith) {
+		return TokIdent
+	}
+	switch tok.Kind {
+	case TokAwait:
+		if prev == TokFor {
+			return TokFor
+		}
+	case TokIdent:
+		if tok.Lit == "of" && len(b.fors) > 0 && b.fors[len(b.fors)-1] && (prev == TokIdent || prev == TokRBracket || prev == TokRBrace) {
+			return TokSemi
+		}
+	case TokSemi:
+		if len(b.fors) > 0 {
+			b.fors[len(b.fors)-1] = false
+		}
+	case TokLParen:
+		b.fors = append(b.fors, prev == TokFor)
+		b.parens = append(b.parens, prev == TokIf || prev == TokWhile || prev == TokFor || prev == TokWith)
+	case TokRParen:
+		if n := len(b.parens); n > 0 {
+			header := b.parens[n-1]
+			b.fors = b.fors[:n-1]
+			b.parens = b.parens[:n-1]
+			if header {
+				return TokSemi
+			}
+		}
+	case TokLBrace:
+		block := prev == TokLBrace || prev == TokSemi || prev == TokArrow ||
+			prev == TokElse || prev == TokTry || prev == TokFinally || prev == TokDo
+		b.blocks = append(b.blocks, block)
+	case TokRBrace:
+		if n := len(b.blocks); n > 0 {
+			block := b.blocks[n-1]
+			b.blocks = b.blocks[:n-1]
+			if block {
+				return TokSemi
+			}
+		}
+	}
+	return tok.Kind
+}
+
+// scanLookaheadRegExp prevents delimiters inside a regexp from confusing
+// speculative token scans. Restore the lexer if the heuristic was wrong.
+func (p *parser) scanLookaheadRegExp(prevKind TokenKind, prevLit string) {
+	if (p.cur.Kind != TokSlash && p.cur.Kind != TokSlashAssign) || !prevTokenAllowsRegExp(prevKind, prevLit) {
+		return
+	}
+	cp := p.lex.Checkpoint()
+	if tok, err := p.lex.ScanRegExp(p.cur); err == nil {
+		p.cur = tok
+	} else {
+		p.lex.Restore(cp)
 	}
 }
 
@@ -664,12 +732,10 @@ func (p *parser) skipBalanced(open, close TokKindAlias) error {
 	depth := 0
 	prevKind := open
 	prevLit := p.cur.Lit
+	var braces lookaheadBraces
 	for p.cur.Kind != TokEOF {
-		if (p.cur.Kind == TokSlash || p.cur.Kind == TokSlashAssign) && prevTokenAllowsRegExp(prevKind, prevLit) {
-			if reTok, err := p.lex.ScanRegExp(p.cur); err == nil {
-				p.cur = reTok
-			}
-		}
+		p.scanLookaheadRegExp(prevKind, prevLit)
+		nextPrevKind := braces.token(p.cur, prevKind)
 		if p.cur.Kind == open {
 			depth++
 		} else if p.cur.Kind == close {
@@ -680,11 +746,11 @@ func (p *parser) skipBalanced(open, close TokKindAlias) error {
 			if depth == 0 {
 				return nil
 			}
-			prevKind = close
+			prevKind = nextPrevKind
 			prevLit = ""
 			continue
 		}
-		prevKind = p.cur.Kind
+		prevKind = nextPrevKind
 		prevLit = p.cur.Lit
 		if err := p.advance(); err != nil {
 			return err

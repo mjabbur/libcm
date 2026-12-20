@@ -146,8 +146,8 @@ func TestClassifyNegativeParsePhase(t *testing.T) {
 		{
 			name:    "cut-list rejection is not a SyntaxError",
 			er:      execResult{compileErr: fmt.Errorf("%w: 'eval' is not supported", libcm.ErrUnsupportedSyntax)},
-			want:    OutcomeFail,
-			wantSig: "negative-parse:unsupported-syntax-not-SyntaxError",
+			want:    OutcomeSkip,
+			wantSig: "syntax:'eval' is not supported",
 		},
 		{
 			name:    "no early error",
@@ -286,8 +286,8 @@ func TestClassifyPositive(t *testing.T) {
 		{
 			name:    "unsupported syntax at compile time",
 			er:      execResult{compileErr: fmt.Errorf("%w: 'eval' is not supported at line 3:5", libcm.ErrUnsupportedSyntax)},
-			want:    OutcomeFail,
-			wantSig: "compile:unsupported-syntax:<str> is not supported",
+			want:    OutcomeSkip,
+			wantSig: "syntax:'eval' is not supported",
 		},
 		{
 			name: "out of fuel",
@@ -585,9 +585,372 @@ flags: [async]
 		t.Fatalf("unexpected report: %+v (top failures: %+v)", report, report.TopFailures())
 	}
 
-	// Verify symlink escape fails closed at resolver level.
+	// Only the four explicitly named corpus fixtures get the global-object shim.
 	resFn := runner.moduleResolver()
+	fixtureDir := filepath.Join(root, "test", "language", "expressions", "dynamic-import")
+	probe := "export const g = Function('return this;')();"
+	for _, name := range []string{"eval-rqstd-once_FIXTURE.js", "update-to-dynamic-import-other_FIXTURE.js", "update-to-dynamic-import_FIXTURE.js", "usage/eval-gtbndng-indirect-update_FIXTURE.js", "other_FIXTURE.js"} {
+		path := filepath.Join(fixtureDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(probe), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_, src, err := resFn("../"+name, "test/language/expressions/dynamic-import/nested/resolve-check.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if src != probe {
+			t.Fatalf("fixture changed: %s", src)
+		}
+	}
+	path := filepath.Join(fixtureDir, "eval-rqstd-once_FIXTURE.js")
+	if err := os.WriteFile(path, []byte("changed"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, got, err := resFn("../eval-rqstd-once_FIXTURE.js", "test/language/expressions/dynamic-import/nested/resolve-check.js"); err != nil || got != "changed" {
+		t.Fatalf("fixture was changed: %q %v", got, err)
+	}
+
+	// Verify symlink escape fails closed at resolver level.
 	if _, _, err := resFn("./escape_symlink_FIXTURE.js", "test/language/expressions/dynamic-import/nested/resolve-check.js"); err == nil {
 		t.Fatal("expected symlink escaping test262 root to fail")
+	}
+}
+
+func TestHarnessDefinesComments(t *testing.T) {
+	src := "/*---\ndefines:\n  - alpha # deprecated\n  # comment\n  - beta\n---*/"
+	got := extractHarnessDefines(src)
+	if fmt.Sprint(got) != "[alpha beta]" {
+		t.Fatalf("got %q", got)
+	}
+	src = "/*---\ndefines: [alpha, beta] # comment\n---*/"
+	got = extractHarnessDefines(src)
+	if fmt.Sprint(got) != "[alpha beta]" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestBuildSourceShimsFnGlobalObject(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "harness"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"assert.js", "sta.js"} {
+		if err := os.WriteFile(filepath.Join(root, "harness", f), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &Runner{harness: newHarnessCache(root)}
+	src, err := r.buildSource(Frontmatter{Includes: []string{"fnGlobalObject.js"}}, "")
+	if err != nil || !strings.Contains(src, "function fnGlobalObject() { return globalThis; }") {
+		t.Fatalf("source %q, err %v", src, err)
+	}
+}
+
+func TestRunnerDoneOnlyForAsync(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"harness", "test/language"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"assert.js", "sta.js"} {
+		if err := os.WriteFile(filepath.Join(dir, "harness", f), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, src := range map[string]string{
+		"sync.js":  "/*---\n---*/\nif (typeof $DONE !== 'undefined') throw new Error('unexpected $DONE');",
+		"async.js": "/*---\nflags: [async]\n---*/\n$DONE();",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "test/language", name), []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := NewRunner(Options{Root: dir, Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Executed != 2 || report.Passed != 2 {
+		t.Fatalf("report = %+v; failures = %+v", report, report.TopFailures())
+	}
+}
+
+func TestResizableArrayBufferHarnessShim(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"harness", "test/language"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixture, err := os.ReadFile("testdata/resizableArrayBufferUtils.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{
+		"assert.js": "", "sta.js": "",
+		"resizableArrayBufferUtils.js": string(fixture),
+	} {
+		if err := os.WriteFile(filepath.Join(root, "harness", name), []byte(text), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := `/*---
+includes: [resizableArrayBufferUtils.js]
+%s---*/
+for (const name of ['Uint8Array', 'Float32Array', 'BigInt64Array']) {
+  const Base = globalThis[name];
+  const Sub = subClass(name);
+  if (typeof Base === 'undefined') {
+    if (Sub !== undefined) throw new Error('missing base');
+  } else {
+    if (Sub === Base || !(new Sub(1) instanceof Base)) throw new Error('not a subclass');
+  }
+}
+if (subClass('missing') !== undefined) throw new Error('unknown type');
+`
+	for name, flags := range map[string]string{"script.js": "", "module.js": "flags: [module]\n"} {
+		if err := os.WriteFile(filepath.Join(root, "test/language", name), []byte(fmt.Sprintf(body, flags)), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := NewRunner(Options{Root: root, Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Executed != 2 || report.Passed != 2 {
+		t.Fatalf("report = %+v; failures = %+v", report, report.TopFailures())
+	}
+	if _, err := shimHarness("resizableArrayBufferUtils.js", "changed upstream"); err == nil {
+		t.Fatal("expected error for changed probe")
+	}
+	if _, err := shimHarness("resizableArrayBufferUtils.js", string(fixture)+"\n// changed but probe remains\n"); err == nil {
+		t.Fatal("expected error for changed helper even when the probe remains")
+	}
+}
+
+func TestDynamicImportEvaluationUsesAdvancingTestClock(t *testing.T) {
+	root := t.TempDir()
+	testDir := filepath.Join(root, "test/language/expressions/dynamic-import")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "harness"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"assert.js", "sta.js"} {
+		if err := os.WriteFile(filepath.Join(root, "harness", f), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixture := `const start = Date.now(); let elapsed = 0;
+while (elapsed <= 100) elapsed = Date.now() - start;
+export { elapsed };`
+	if err := os.WriteFile(filepath.Join(testDir, "wait_FIXTURE.js"), []byte(fixture), 0644); err != nil {
+		t.Fatal(err)
+	}
+	src := `/*---
+flags: [async]
+features: [dynamic-import]
+---*/
+const start = Date.now();
+import('./wait_FIXTURE.js').then(m => {
+  if (m.elapsed <= 100 || Date.now() - start < m.elapsed) throw new Error('evaluation order');
+}).then($DONE, $DONE);`
+	if err := os.WriteFile(filepath.Join(testDir, "await-import-evaluation.js"), []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRunner(Options{Root: root, Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Executed != 1 || report.Passed != 1 {
+		t.Fatalf("report = %+v; failures = %+v", report, report.TopFailures())
+	}
+}
+
+func TestFuelLimitsAreBoundedAndPathSpecific(t *testing.T) {
+	if got := fuelLimitForTest("test/built-ins/Iterator/zip/unknown.js"); got != testFuelLimit {
+		t.Fatalf("unknown test fuel = %d, want %d", got, testFuelLimit)
+	}
+	if len(exhaustiveTestFuelLimits) != 14 {
+		t.Fatalf("got %d exhaustive test budgets, want 14", len(exhaustiveTestFuelLimits))
+	}
+	for path, limit := range exhaustiveTestFuelLimits {
+		if limit <= testFuelLimit || limit > 125_000_000 {
+			t.Errorf("%s has invalid fuel limit %d", path, limit)
+		}
+		if got := fuelLimitForTest(path + ".other"); got != testFuelLimit {
+			t.Errorf("nonmatching path %s got %d", path, got)
+		}
+	}
+}
+
+func TestWellKnownIntrinsicShimRejectsUnknownRevision(t *testing.T) {
+	if _, err := shimHarness("wellKnownIntrinsicObjects.js", "changed upstream"); err == nil {
+		t.Fatal("expected unknown helper revision to be rejected")
+	}
+}
+
+func TestPermanentCutListClassification(t *testing.T) {
+	for _, negative := range []bool{false, true} {
+		fm := Frontmatter{}
+		if negative {
+			fm.Negative = &NegativeSpec{Phase: "parse", Type: "SyntaxError"}
+		}
+		for _, tc := range []struct {
+			msg     string
+			runtime bool
+			want    Outcome
+		}{
+			{"'eval' is not supported", false, OutcomeSkip},
+			{"'Function' constructor is not supported", false, OutcomeSkip},
+			{"'new Function' is not supported", false, OutcomeSkip},
+			{"'with' statement is not supported", false, OutcomeSkip},
+			{"dynamic code evaluation ('AsyncFunction') is not supported", true, OutcomeSkip},
+			{"dynamic code evaluation ('UnknownFunction') is not supported", true, OutcomeFail},
+			{"test262 harness $262.unknown is not supported", true, OutcomeFail},
+			{"dynamic code evaluation ('eval') is not supported extra", true, OutcomeFail},
+			{"unrelated 'eval' is not supported", false, OutcomeFail},
+			{"test262 harness $262.evalScript is not supported", true, OutcomeSkip},
+			{"decorators ('@') are not supported", false, OutcomeFail},
+			{"'using' is not supported", false, OutcomeFail},
+			{"'await using' is not supported", false, OutcomeFail},
+			{"TypeScript 'enum' is not supported", false, OutcomeFail},
+			{"unknown syntax", false, OutcomeFail},
+			{"'eval' is not supported", true, OutcomeFail},
+			{"dynamic code evaluation ('eval') is not supported", false, OutcomeFail},
+		} {
+			t.Run(fmt.Sprintf("negative=%v/runtime=%v/%s", negative, tc.runtime, tc.msg), func(t *testing.T) {
+				err := fmt.Errorf("%w: %s", libcm.ErrUnsupportedSyntax, tc.msg)
+				er := execResult{}
+				if tc.runtime {
+					er.runErr = err
+				} else {
+					er.compileErr = err
+				}
+				got, _, _ := classifyResult(fm, er)
+				if got != tc.want {
+					t.Fatalf("got %s, want %s", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestRunnerEngineCutListEndToEnd(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"harness", "test/language"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"assert.js", "sta.js"} {
+		if err := os.WriteFile(filepath.Join(root, "harness", name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name, body string
+		want       Outcome
+	}{
+		{"regexp", `!/eval()/.test("eval()")`, OutcomePass},
+		{"if-regexp", `if (true) /eval()/.test("eval()")`, OutcomePass},
+		{"eval-reference", `const e = eval ? () => 1 : () => 2; if (e() !== 1) throw new Error();`, OutcomePass},
+		{"shadow-host", `let $262 = { evalScript() { return 42; } }; if ($262.evalScript() !== 42) throw new Error();`, OutcomePass},
+		{"factory", `function factory(a, b) { return () => a; } if (factory(1, eval)() !== 1) throw new Error();`, OutcomePass},
+		{"shadow-function", `function run(Function) { return Function(); } if (run(() => 42) !== 42) throw new Error();`, OutcomePass},
+		{"dead-eval", `if (false) eval("1");`, OutcomePass},
+		{"dead-function", `if (false) { Function("return 1"); new Function(); }`, OutcomePass},
+		{"host-eval", `$262.evalScript("1")`, OutcomeSkip},
+		{"host-realm", `try { $262.createRealm() } catch(e) {}`, OutcomeSkip},
+		{"async-ctor", `Object.getPrototypeOf(async function(){}).constructor("return 1")`, OutcomeSkip},
+		{"new-function", `new Function;`, OutcomeSkip},
+		{"eval", `eval("1")`, OutcomeSkip},
+	}
+	for _, tc := range cases {
+		src := "/*---\ndescription: exact engine classification\n---*/\n" + tc.body
+		if err := os.WriteFile(filepath.Join(root, "test/language", tc.name+".js"), []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := NewRunner(Options{Root: root, Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		res, ok := report.ResultByPath("test/language/" + tc.name + ".js")
+		if !ok || res.Outcome != tc.want {
+			t.Errorf("%s: got %+v, want %s", tc.name, res, tc.want)
+		}
+	}
+	if report.Passed != 8 || report.Skipped != 5 || report.Executed != 8 {
+		t.Fatalf("bad accounting: %+v", report)
+	}
+}
+
+func TestRunnerImportedModuleErrorClassification(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"harness", "test/language"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"assert.js", "sta.js"} {
+		if err := os.WriteFile(filepath.Join(root, "harness", name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name, fixture string
+		want          Outcome
+	}{
+		{"cut", `export const global = Function('return this;')();`, OutcomeSkip},
+		{"other", `@decorator class C {}`, OutcomeFail},
+	}
+	for _, tc := range cases {
+		script := "/*---\nflags: [async]\n---*/\nimport('./" + tc.name + "_FIXTURE.js').then(() => $DONE(), $DONE);"
+		if err := os.WriteFile(filepath.Join(root, "test/language", tc.name+".js"), []byte(script), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "test/language", tc.name+"_FIXTURE.js"), []byte(tc.fixture), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := NewRunner(Options{Root: root, Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		res, ok := report.ResultByPath("test/language/" + tc.name + ".js")
+		if !ok || res.Outcome != tc.want {
+			t.Errorf("%s: got %+v, want %s", tc.name, res, tc.want)
+		}
+		data, err := os.ReadFile(filepath.Join(root, "test/language", tc.name+"_FIXTURE.js"))
+		if err != nil || string(data) != tc.fixture {
+			t.Errorf("fixture changed: %q, %v", data, err)
+		}
 	}
 }

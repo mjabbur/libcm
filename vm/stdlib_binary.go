@@ -2375,6 +2375,11 @@ func (vm *VM) initTypedArrayStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
+			// Resizing or detaching during an earlier callback can make a
+			// later element undefined; the captured iteration length remains.
+			if el.IsUndefined() || el.IsNull() {
+				continue
+			}
 			uEl := vm.pinVal(&el)
 			m, err := vm.getProp(el, "toLocaleString")
 			if err != nil {
@@ -2997,26 +3002,29 @@ func (vm *VM) initTypedArrayStdlib() error {
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()
 		kind, _, _, n := vm.typedArrayInfo(thisVal.RefOffset())
-		var idxF float64
-		if len(args) > 0 && !args[0].IsUndefined() {
-			idxF = vm.toNumber(args[0])
-		}
-		var idx int64
-		if math.IsInf(idxF, 1) {
-			idx = int64(n)
-		} else if math.IsInf(idxF, -1) {
-			idx = -1
-		} else if !math.IsNaN(idxF) {
-			idx = int64(math.Trunc(idxF))
-		}
-		if idx < 0 {
-			idx += int64(n)
-		}
-		var replaceVal value.Value
-		var argVal value.Value = value.Undefined()
+		argVal := value.Undefined()
 		if len(args) > 1 {
 			argVal = args[1]
 		}
+		uArg := vm.pinVal(&argVal)
+		defer uArg()
+		idxF := float64(0)
+		if len(args) > 0 {
+			var err error
+			idxF, err = vm.toNumberVal(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+		}
+		if math.IsNaN(idxF) {
+			idxF = 0
+		} else {
+			idxF = math.Trunc(idxF)
+		}
+		if idxF < 0 {
+			idxF += float64(n)
+		}
+		var replaceVal value.Value
 		if isBigIntTypedArray(kind) {
 			var err error
 			replaceVal, err = vm.toBigIntVal(argVal)
@@ -3032,22 +3040,31 @@ func (vm *VM) initTypedArrayStdlib() error {
 		}
 		uReplace := vm.pinVal(&replaceVal)
 		defer uReplace()
-		if idx < 0 || idx >= int64(n) {
+		_, _, _, currentLen, oob := vm.typedArrayOutOfBounds(thisVal.RefOffset())
+		if oob || idxF < 0 || idxF >= float64(currentLen) {
 			return value.Undefined(), vm.throwNewError("RangeError", "Invalid index")
 		}
+		idx := uint32(idxF)
 		spec := taSpecByKind(kind)
 		newBuf, err := vm.newArrayBuffer(n * spec.elemSize)
 		if err != nil {
 			return value.Undefined(), err
 		}
+		uNewBuf := vm.pinOff(&newBuf)
 		outOff, err := vm.newTypedArrayView(kind, newBuf, 0, n)
+		uNewBuf()
 		if err != nil {
 			return value.Undefined(), err
 		}
 		uOut := vm.pinOff(&outOff)
 		defer uOut()
 		for i := uint32(0); i < n; i++ {
-			if int64(i) == idx {
+			if (i & 31) == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
+			}
+			if i == idx {
 				if err := vm.typedArraySetElem(outOff, i, replaceVal); err != nil {
 					return value.Undefined(), err
 				}

@@ -2,6 +2,7 @@ package vm
 
 import (
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/mjabbur/libcm"
@@ -473,7 +474,7 @@ func (vm *VM) initStdlib() error {
 	// succeeds without ReferenceError, while any runtime call (indirect eval,
 	// `.call`, `.apply`) returns ErrUnsupportedSyntax just like `Function`.
 	evalOff, err := vm.registerNativeLen("eval", 1, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		return value.Undefined(), libcm.ErrUnsupportedSyntax
+		return value.Undefined(), fmt.Errorf("%w: dynamic code evaluation ('eval') is not supported", libcm.ErrUnsupportedSyntax)
 	})
 	if err != nil {
 		return err
@@ -770,7 +771,7 @@ func (vm *VM) initFunctionProto() error {
 	// the fail-closed cut-list, so every call returns ErrUnsupportedSyntax: guest
 	// strings are never compiled or evaluated, even through an indirect alias.
 	ctorOff, err := vm.registerNativeCtor("Function", 1, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
-		return value.Undefined(), libcm.ErrUnsupportedSyntax
+		return value.Undefined(), fmt.Errorf("%w: dynamic code evaluation ('Function') is not supported", libcm.ErrUnsupportedSyntax)
 	})
 	if err != nil {
 		return err
@@ -796,7 +797,7 @@ func (vm *VM) initFunctionProto() error {
 		{"AsyncFunction", wkAsyncFunctionProto},
 	} {
 		subCtorOff, err := vm.registerNativeCtor(spec.name, 1, func(vm *VM, _ value.Value, _ []value.Value, _ bool) (value.Value, error) {
-			return value.Undefined(), libcm.ErrUnsupportedSyntax
+			return value.Undefined(), fmt.Errorf("%w: dynamic code evaluation ('%s') is not supported", libcm.ErrUnsupportedSyntax, spec.name)
 		})
 		if err != nil {
 			return err

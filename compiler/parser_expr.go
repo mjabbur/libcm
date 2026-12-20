@@ -267,10 +267,10 @@ func (p *parser) emitAssignment(lhs lhsInfo, opKind TokenKind, allowIn bool, lin
 		if err := p.emitInitName(tmpOld, p.curScopeID, oldDecl, line); err != nil { // [home, this]
 			return err
 		}
-		if err := p.emitGetName(tmpKey, p.curScopeID, line); err != nil {           // [home, this, key]
+		if err := p.emitGetName(tmpKey, p.curScopeID, line); err != nil { // [home, this, key]
 			return err
 		}
-		if err := p.emitGetName(tmpOld, p.curScopeID, line); err != nil {           // [home, this, key, oldVal]
+		if err := p.emitGetName(tmpOld, p.curScopeID, line); err != nil { // [home, this, key, oldVal]
 			return err
 		}
 	}
@@ -369,9 +369,9 @@ func (p *parser) emitLogicalAssignment(lhs lhsInfo, opKind TokenKind, allowIn bo
 		if err := p.emitInitName(tmp, p.curScopeID, decl, line); err != nil { // [obj, key]
 			return err
 		}
-		p.fn.emitOp(OpPop, line)                      // [obj]
-		p.fn.emitOp(OpPop, line)                      // []
-		if err := p.emitGetName(tmp, p.curScopeID, line); err != nil {        // [oldVal]
+		p.fn.emitOp(OpPop, line)                                       // [obj]
+		p.fn.emitOp(OpPop, line)                                       // []
+		if err := p.emitGetName(tmp, p.curScopeID, line); err != nil { // [oldVal]
 			return err
 		}
 		p.fn.patchJump(endJump)
@@ -1047,16 +1047,16 @@ func (p *parser) emitUpdateExpr(target lhsInfo, isInc bool, isPostfix bool, line
 			if err := p.emitInitName(tmpOld, p.curScopeID, oldDecl, line); err != nil { // [home, this]
 				return err
 			}
-			if err := p.emitGetName(tmpKey, p.curScopeID, line); err != nil {           // [home, this, key]
+			if err := p.emitGetName(tmpKey, p.curScopeID, line); err != nil { // [home, this, key]
 				return err
 			}
-			if err := p.emitGetName(tmpOld, p.curScopeID, line); err != nil {           // [home, this, key, oldNum]
+			if err := p.emitGetName(tmpOld, p.curScopeID, line); err != nil { // [home, this, key, oldNum]
 				return err
 			}
-			p.fn.emitOp(unitOp, line)                           // [home, this, key, newNum]
-			p.fn.emitOp(OpSuperSetElem, line)                   // [newNum]
-			p.fn.emitOp(OpPop, line)                            // []
-			if err := p.emitGetName(tmpOld, p.curScopeID, line); err != nil {           // [oldNum]
+			p.fn.emitOp(unitOp, line)                                         // [home, this, key, newNum]
+			p.fn.emitOp(OpSuperSetElem, line)                                 // [newNum]
+			p.fn.emitOp(OpPop, line)                                          // []
+			if err := p.emitGetName(tmpOld, p.curScopeID, line); err != nil { // [oldNum]
 				return err
 			}
 		} else {
@@ -1069,13 +1069,13 @@ func (p *parser) emitUpdateExpr(target lhsInfo, isInc bool, isPostfix bool, line
 			if err := p.emitInitName(tmpNew, p.curScopeID, newDecl, line); err != nil { // [home, this]
 				return err
 			}
-			if err := p.emitGetName(tmpKey, p.curScopeID, line); err != nil {           // [home, this, key]
+			if err := p.emitGetName(tmpKey, p.curScopeID, line); err != nil { // [home, this, key]
 				return err
 			}
-			if err := p.emitGetName(tmpNew, p.curScopeID, line); err != nil {           // [home, this, key, newNum]
+			if err := p.emitGetName(tmpNew, p.curScopeID, line); err != nil { // [home, this, key, newNum]
 				return err
 			}
-			p.fn.emitOp(OpSuperSetElem, line)                   // [newNum]
+			p.fn.emitOp(OpSuperSetElem, line) // [newNum]
 		}
 	}
 	return nil
@@ -1217,9 +1217,6 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 				if !allowCall {
 					return lhsInfo{}, p.syntaxErr("optional call not allowed in 'new' expression")
 				}
-				if err := p.checkUnsupportedCallTarget(lhs); err != nil {
-					return lhsInfo{}, err
-				}
 				if lhs.kind == lhsProp || lhs.kind == lhsElem || lhs.kind == lhsSuperProp || lhs.kind == lhsSuperElem || lhs.kind == lhsOptMember {
 					if err := p.emitOptionalMethodCall(lhs, &optShortJumps, line); err != nil {
 						return lhsInfo{}, err
@@ -1276,9 +1273,6 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 				}
 				return lhs, nil
 			}
-			if err := p.checkUnsupportedCallTarget(lhs); err != nil {
-				return lhsInfo{}, err
-			}
 			if err := p.parseCallArgs(lhs, line); err != nil {
 				return lhsInfo{}, err
 			}
@@ -1287,9 +1281,6 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 		case TokNoSubTemplate, TokTemplateHead:
 			if inOptChain {
 				return lhsInfo{}, p.syntaxErr("tagged template cannot be used with optional chain")
-			}
-			if err := p.checkUnsupportedCallTarget(lhs); err != nil {
-				return lhsInfo{}, err
 			}
 			if err := p.parseTaggedTemplate(lhs, line); err != nil {
 				return lhsInfo{}, err
@@ -1366,18 +1357,6 @@ func (p *parser) parseMemberAndCallExpr(allowCall bool) (lhsInfo, error) {
 			return lhs, nil
 		}
 	}
-}
-
-func (p *parser) checkUnsupportedCallTarget(lhs lhsInfo) error {
-	if lhs.kind == lhsIdent {
-		if lhs.name == "eval" {
-			return p.unsupportedErr("'eval' is not supported")
-		}
-		if lhs.name == "Function" {
-			return p.unsupportedErr("'Function' constructor is not supported")
-		}
-	}
-	return nil
 }
 
 // prepareElemMethodCall rewinds OpGetElem/OpGetElemOpt (leaving [obj, key] on stack),
@@ -1527,12 +1506,12 @@ func (p *parser) parseCallArgs(calleeLHS lhsInfo, line uint32) error {
 			if err := p.emitInitName(tmpSym, p.curScopeID, symDecl, line); err != nil { // [obj]
 				return err
 			}
-			p.fn.emitOp(OpDup, line)                            // [obj, obj]
-			if err := p.emitGetName(tmpSym, p.curScopeID, line); err != nil {           // [obj, obj, privSym]
+			p.fn.emitOp(OpDup, line)                                          // [obj, obj]
+			if err := p.emitGetName(tmpSym, p.curScopeID, line); err != nil { // [obj, obj, privSym]
 				return err
 			}
-			p.fn.emitOp(OpGetPrivate, line)                     // [obj, callee]
-			p.fn.emitOp(OpSwap, line)                           // [callee, obj]
+			p.fn.emitOp(OpGetPrivate, line) // [obj, callee]
+			p.fn.emitOp(OpSwap, line)       // [callee, obj]
 		case lhsSuperProp, lhsSuperElem:
 			// Stack already has [callee]; push `this` as receiver!
 			if err := p.emitGetName("this", p.curScopeID, line); err != nil {
@@ -2573,14 +2552,9 @@ func (p *parser) parseNewExpr() error {
 			return p.syntaxErr("cannot use 'new' with import() or import.defer()")
 		}
 	}
-	calleeLHS, err := p.parseMemberAndCallExpr(false)
+	_, err := p.parseMemberAndCallExpr(false)
 	if err != nil {
 		return err
-	}
-	if calleeLHS.kind == lhsIdent {
-		if calleeLHS.name == "Function" {
-			return p.unsupportedErr("'new Function' is not supported")
-		}
 	}
 	// Optional TypeScript generic type arguments `new Map<string, number>()`
 	if p.cur.Kind == TokLt {

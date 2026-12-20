@@ -1960,6 +1960,14 @@ func (vm *VM) preventExtensionsVal(obj value.Value) (bool, error) {
 	if ck == arena.KindProxy {
 		return vm.proxyPreventExtensions(off)
 	}
+	// Integer-indexed exotic objects cannot become non-extensible when their
+	// backing buffer can resize, even when the current view has zero length.
+	if vm.isTypedArray(obj) {
+		_, buf, _, _ := vm.typedArrayRawInfo(off)
+		if buf != arena.NullOffset && vm.isArrayBufferResizable(buf) {
+			return false, nil
+		}
+	}
 	if ck == arena.KindArray {
 		vm.arena.SetCellFlags(off, vm.arena.CellFlagsOf(off)|arrFlagNonExtensible)
 		return true, nil

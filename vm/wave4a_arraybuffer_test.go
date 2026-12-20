@@ -197,3 +197,72 @@ func TestWave4A_HostDetachArrayBuffer(t *testing.T) {
 		t.Fatalf("got %s, want %s", got, want)
 	}
 }
+
+func TestResizableTypedArrayIntegrityAndArrayIterators(t *testing.T) {
+	got := runWave4AScript(t, `
+		const rab = new ArrayBuffer(4, { maxByteLength: 8 });
+		const zero = new Uint8Array(rab, 0, 0);
+		let errors = [];
+		for (const operation of [Object.freeze, Object.seal, Object.preventExtensions]) {
+		  try { operation(zero); errors.push('no error'); } catch (e) { errors.push(e.name); }
+		}
+		const reflect = Reflect.preventExtensions(zero);
+		const extensible = Object.isExtensible(zero);
+		const fixed = Object.freeze(new Uint8Array(0));
+		const view = new Uint8Array(rab, 0, 4);
+		const iterators = ['keys', 'values', 'entries'].map(n => Array.prototype[n].call(view));
+		rab.resize(2);
+		const invalid = iterators.map(it => {
+		  try { it.next(); return 'no error'; } catch (e) { return e.name; }
+		});
+		rab.resize(4);
+		const resumed = iterators.map(it => it.next().done);
+		const tracking = new Uint8Array(rab);
+		Object.defineProperty(tracking, 'length', {value: 0});
+		const length = Array.prototype.values.call(tracking).next().done;
+		JSON.stringify({errors, reflect, extensible, fixed: Object.isFrozen(fixed), invalid, resumed, length});
+	`)
+	want := `{"errors":["TypeError","TypeError","TypeError"],"reflect":false,"extensible":true,"fixed":true,"invalid":["TypeError","TypeError","TypeError"],"resumed":[false,false,false],"length":false}`
+	if got != want {
+		t.Fatalf("got %s\nwant %s", got, want)
+	}
+}
+
+func TestResizableTypedArrayToLocaleStringShrink(t *testing.T) {
+	got := runWave4AScript(t, `
+		function run(tracking) {
+		  const rab = new ArrayBuffer(4, {maxByteLength: 8});
+		  const a = tracking ? new Uint8Array(rab) : new Uint8Array(rab, 0, 4);
+		  const orig = Number.prototype.toLocaleString;
+		  let calls = 0;
+		  Number.prototype.toLocaleString = function () {
+		    if (++calls === 2) rab.resize(2);
+		    return orig.call(this);
+		  };
+		  try { return [a.toLocaleString(), calls]; }
+		  finally { Number.prototype.toLocaleString = orig; }
+		}
+		JSON.stringify([run(false), run(true)]);
+	`)
+	if got != `[["0,0,,",2],["0,0,,",2]]` {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestTypedArrayWithCoercionAndResize(t *testing.T) {
+	got := runWave4AScript(t, `
+ let log = []; let a = new Int8Array([1,2,3]);
+ let i = {valueOf(){log.push("index"); return 0}};
+ let v = {valueOf(){log.push("value"); return 9}};
+ let b = a.with(i, v);
+ let err = ""; try { a.with({valueOf(){throw new Error("index error")}}, v); } catch(e) { err = e.message; }
+ let rab = new ArrayBuffer(3,{maxByteLength:3}); let c = new Uint8Array(rab); c[0]=1;c[1]=2;c[2]=3;
+ let d = c.with({valueOf(){rab.resize(1);return 0}},9);
+ let grow = new ArrayBuffer(0,{maxByteLength:1}); let e = new Uint8Array(grow);
+ let f = e.with(0,{valueOf(){grow.resize(1);return 5}});
+ JSON.stringify([log,Array.from(b),err,Array.from(d),f.length]);`)
+	want := `[["index","value"],[9,2,3],"index error",[9,0,0],0]`
+	if got != want {
+		t.Fatalf("got %s want %s", got, want)
+	}
+}

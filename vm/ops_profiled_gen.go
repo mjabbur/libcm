@@ -706,14 +706,27 @@ frames:
 					vm.fuelUsed = fuelLimit - fuelRem
 					vm.stepCount = stepCount
 					execErr = vm.execGetGlobalAccessor(globalOff, v, fl)
-				} else if op == compiler.OpGetGlobalSoft {
-					vm.stack = append(vm.stack, value.Undefined())
-					continue
 				} else {
 					f.pc = pc
 					vm.fuelUsed = fuelLimit - fuelRem
 					vm.stepCount = stepCount
-					execErr = vm.throwNotDefinedErr(nameOff)
+					// A global environment includes inherited object properties.
+					// Pin the atom across potentially allocating proxy/accessor calls.
+					u := vm.pinOff(&nameOff)
+					var found bool
+					found, execErr = vm.opIn(value.StringRef(nameOff), value.ObjectRef(globalOff))
+					if execErr == nil && found {
+						var result value.Value
+						result, execErr = vm.getPropertyAtom(value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject)), nameOff)
+						if execErr == nil {
+							vm.stack = append(vm.stack, result)
+						}
+					} else if execErr == nil && op == compiler.OpGetGlobalSoft {
+						vm.stack = append(vm.stack, value.Undefined())
+					} else if execErr == nil {
+						execErr = vm.throwNotDefinedErr(nameOff)
+					}
+					u()
 				}
 			case compiler.OpSetGlobal:
 				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
@@ -725,7 +738,17 @@ frames:
 				val := vm.stack[len(vm.stack)-1]
 				globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
 				if _, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); !ok {
-					execErr = vm.throwNotDefinedErr(nameOff)
+					u := vm.pinOff(&nameOff)
+					found, err := vm.opIn(value.StringRef(nameOff), value.ObjectRef(globalOff))
+					if err != nil {
+						execErr = err
+					} else if !found {
+						execErr = vm.throwNotDefinedErr(nameOff)
+					} else {
+						val = vm.stack[len(vm.stack)-1]
+						execErr = vm.setPropertyAtom(value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject)), nameOff, val)
+					}
+					u()
 				} else if (fl&(arena.PropFlagAccessor|arena.PropFlagWritable)) == arena.PropFlagWritable && (vm.arena.CellFlagsOf(globalOff)&objFlagFrozen) == 0 {
 					execErr = vm.objectSet(globalOff, nameOff, val)
 					if execErr == nil {
@@ -744,8 +767,17 @@ frames:
 				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
 				globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
 				_, _, ok := vm.arena.ObjectGetEntry(globalOff, nameOff)
-				vm.stack = append(vm.stack, value.Bool(ok))
-				continue
+				if ok {
+					vm.stack = append(vm.stack, value.Bool(true))
+					continue
+				}
+				f.pc = pc
+				vm.fuelUsed = fuelLimit - fuelRem
+				vm.stepCount = stepCount
+				ok, execErr = vm.opIn(value.StringRef(nameOff), value.ObjectRef(globalOff))
+				if execErr == nil {
+					vm.stack = append(vm.stack, value.Bool(ok))
+				}
 			case compiler.OpSetGlobalChecked:
 				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
@@ -763,15 +795,7 @@ frames:
 				} else {
 					globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
 					if _, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); !ok {
-						if (vm.arena.CellFlagsOf(globalOff) & objFlagFrozen) != 0 {
-							execErr = vm.throwNonExtensiblePropErr(nameOff)
-						} else {
-							execErr = vm.objectSet(globalOff, nameOff, val)
-							if execErr == nil {
-								fuelLimit, fuelRem = vm.syncFuelRem()
-								continue
-							}
-						}
+						execErr = vm.setPropertyAtom(value.ObjectRef(globalOff), nameOff, val)
 					} else if (fl&(arena.PropFlagAccessor|arena.PropFlagWritable)) == arena.PropFlagWritable && (vm.arena.CellFlagsOf(globalOff)&objFlagFrozen) == 0 {
 						execErr = vm.objectSet(globalOff, nameOff, val)
 						if execErr == nil {

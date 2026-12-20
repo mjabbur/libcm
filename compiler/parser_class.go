@@ -151,7 +151,10 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 				}
 				// Scan initializer expression until ';' or top-level '}' or line terminator before next member.
 				depth := 0
+				prevKind, prevLit := TokAssign, ""
+				var braces lookaheadBraces
 				for p.cur.Kind != TokEOF {
+					p.scanLookaheadRegExp(prevKind, prevLit)
 					if depth == 0 && (p.cur.Kind == TokSemi || p.cur.Kind == TokRBrace) {
 						if p.cur.Kind == TokSemi {
 							return p.advance()
@@ -176,6 +179,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 					case TokRParen, TokRBracket, TokRBrace:
 						depth--
 					}
+					prevKind, prevLit = braces.token(p.cur, prevKind), p.cur.Lit
 					if err := p.advance(); err != nil {
 						return err
 					}

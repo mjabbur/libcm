@@ -1105,7 +1105,10 @@ func (p *parser) isAnonymousFunctionExpr() bool {
 		innerCP := p.checkpoint()
 		depth := 0
 		hasComma := false
+		prevKind, prevLit := TokLParen, ""
+		var braces lookaheadBraces
 		for p.cur.Kind != TokEOF {
+			p.scanLookaheadRegExp(prevKind, prevLit)
 			switch p.cur.Kind {
 			case TokLParen, TokLBracket, TokLBrace:
 				depth++
@@ -1124,6 +1127,7 @@ func (p *parser) isAnonymousFunctionExpr() bool {
 					goto doneScan
 				}
 			}
+			prevKind, prevLit = braces.token(p.cur, prevKind), p.cur.Lit
 			if err := p.advance(); err != nil {
 				return false
 			}
@@ -1225,7 +1229,10 @@ func (p *parser) objectPatternHasRest() bool {
 	cp := p.checkpoint()
 	defer p.restore(cp)
 	depth := 0
+	prevKind, prevLit := TokLBrace, ""
+	var braces lookaheadBraces
 	for p.cur.Kind != TokEOF {
+		p.scanLookaheadRegExp(prevKind, prevLit)
 		switch p.cur.Kind {
 		case TokLBrace, TokLBracket, TokLParen:
 			depth++
@@ -1243,6 +1250,7 @@ func (p *parser) objectPatternHasRest() bool {
 				return true
 			}
 		}
+		prevKind, prevLit = braces.token(p.cur, prevKind), p.cur.Lit
 		if err := p.advance(); err != nil {
 			return false
 		}
@@ -1605,7 +1613,7 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 					if err := p.emitGetName(keyTmp, p.curScopeID, propLine); err != nil { // [obj, obj, propKey]
 						return err
 					}
-					p.fn.emitOp(OpGetElem, propLine)              // [obj, val]
+					p.fn.emitOp(OpGetElem, propLine) // [obj, val]
 					identName := ""
 					if dt.lhs.kind == lhsIdent {
 						identName = dt.lhs.name
@@ -2611,8 +2619,8 @@ func (p *parser) parseForEachLoop(labels []string, patCP parserCheckpoint, declK
 		if err := p.emitGetName(iterTmp, p.curScopeID, line); err != nil { // [retMethod, iterTmp]
 			return err
 		}
-		p.fn.emitU16(OpCallWithThis, 0, line)      // [promiseOrVal]
-		p.fn.emitOp(OpAwait, line)                 // [closeRes]
+		p.fn.emitU16(OpCallWithThis, 0, line) // [promiseOrVal]
+		p.fn.emitOp(OpAwait, line)            // [closeRes]
 		if err := p.emitGetName(isThrowTmp, p.curScopeID, line); err != nil {
 			return err
 		}
