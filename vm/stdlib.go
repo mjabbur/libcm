@@ -74,7 +74,9 @@ func (vm *VM) newNativeObjectLen(name string, id int32, length int32) (uint32, e
 	fnProto := vm.arena.GetRoot(arena.RootFunctionProto)
 	off, err := vm.arena.AllocObjectWithPropCap(fnProto, 2)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		fnProto = vm.arena.GetRoot(arena.RootFunctionProto)
 		off, err = vm.arena.AllocObjectWithPropCap(fnProto, 2)
 	}
@@ -524,6 +526,10 @@ func (vm *VM) initStdlib() error {
 	vm.capExecNativeID = vm.registerInternalNativeIDLen("", 2)
 	vm.combElemNativeID = vm.registerInternalNativeIDLen("", 1)
 	vm.stdlibNativeCount = uint32(vm.nativeCount())
+
+	if err := vm.initDecoratorMetadataSymbol(); err != nil {
+		return err
+	}
 
 	// Reset fuel counter after stdlib bootstrap so user script gets its full FuelLimit.
 	vm.fuelUsed = 0

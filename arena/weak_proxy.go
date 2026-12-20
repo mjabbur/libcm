@@ -7,14 +7,17 @@ import (
 	"github.com/mjabbur/libcm/value"
 )
 
+// WeakDataSlotName is the internal property linking a weak builtin to its data.
+const WeakDataSlotName = "\x00wdata"
+
 // Cell layouts for weak reference structures and Proxy cells.
 const (
 	// KindWeakMap: [header 8B][count u32][cap u32][(key Value, val Value) * cap]
-	wmCountOff   uint32 = 8
-	wmCapOff     uint32 = 12
-	wmDataOff    uint32 = 16
-	wmEntrySize  uint32 = 16 // key (8B) + val (8B)
-	wmBaseSize   uint32 = 16
+	wmCountOff    uint32 = 8
+	wmCapOff      uint32 = 12
+	wmDataOff     uint32 = 16
+	wmEntrySize   uint32 = 16 // key (8B) + val (8B)
+	wmBaseSize    uint32 = 16
 	maxWeakMapCap uint32 = (math.MaxUint32 - wmBaseSize - 7) / wmEntrySize
 
 	// KindWeakSet: [header 8B][count u32][cap u32][key Value * cap]
@@ -285,6 +288,11 @@ func (a *Arena) AllocFinalizationRegistry(callback value.Value, capacity uint32)
 	return off, nil
 }
 
+// FinRegCallback returns the cleanup callback of a KindFinalizationRegistry cell.
+func (a *Arena) FinRegCallback(off uint32) value.Value {
+	return a.getVal(off + frCallbackOff)
+}
+
 // FinRegRegister appends a (target, heldValue, token) registration.
 // Returns true if stored, or false if the cell is full and needs growth.
 func (a *Arena) FinRegRegister(off uint32, target, heldValue, token value.Value) bool {
@@ -299,6 +307,12 @@ func (a *Arena) FinRegRegister(off uint32, target, heldValue, token value.Value)
 	a.putVal(eOff+16, token)
 	a.putU32(off+frCountOff, n+1)
 	return true
+}
+
+// FinRegUnregisterScanLen reports how many registrations FinRegUnregister will
+// examine. The pending queue is shared, so entries for other registries count too.
+func (a *Arena) FinRegUnregisterScanLen(off uint32) uint64 {
+	return uint64(a.getU32(off+frCountOff)) + uint64(len(a.pendingFinalizers()))
 }
 
 // FinRegUnregister removes all registrations matching token, returning true if any were removed.
@@ -327,6 +341,18 @@ func (a *Arena) FinRegUnregister(off uint32, token value.Value) bool {
 		clear(a.buf[base+writeIdx*frEntrySize : base+n*frEntrySize])
 		a.putU32(off+frCountOff, writeIdx)
 	}
+	queue := a.pendingFinalizers()
+	queued := queue[:0]
+	for _, entry := range queue {
+		if entry.registryOff == off && entry.token == token {
+			removed = true
+			continue
+		}
+		queued = append(queued, entry)
+	}
+	clear(queue[len(queued):])
+	a.gcFinalizers = a.gcFinalizers[:a.gcFinalizerHead+len(queued)]
+	a.releaseEmptyFinalizerQueue()
 	return removed
 }
 
@@ -351,17 +377,78 @@ func (a *Arena) FinRegGrow(oldOff uint32) (uint32, error) {
 	return newOff, nil
 }
 
-// DrainFinalizers returns and clears all pending FinalizationRegistry callbacks
-// collected during GC cycles.
-func (a *Arena) DrainFinalizers() []FinalizerEntry {
-	if len(a.gcFinalizers) == 0 {
+// FinRegMoveFinalizers retargets queued cleanup after growth replaces a cell.
+func (a *Arena) FinRegMoveFinalizers(oldOff, newOff uint32) {
+	queue := a.pendingFinalizers()
+	for i := range queue {
+		entry := &queue[i]
+		if entry.registryOff == oldOff {
+			entry.registryOff = newOff
+		}
+	}
+}
+
+func (a *Arena) pendingFinalizers() []pendingFinalizer {
+	return a.gcFinalizers[a.gcFinalizerHead:]
+}
+
+func (a *Arena) copyFinalizers(entries []pendingFinalizer) {
+	a.gcFinalizers = nil
+	a.gcFinalizerHead = 0
+	if len(entries) != 0 {
+		a.gcFinalizers = make([]pendingFinalizer, len(entries))
+		copy(a.gcFinalizers, entries)
+	}
+}
+
+// reserveFinalizers makes room for a batch before the collector changes any
+// weak references. Budget against the post-compaction heap size so garbage
+// being collected can pay for the queue. Account capacity, not just length.
+func (a *Arena) reserveFinalizers(extra int, liveBytes uint32) error {
+	if extra <= cap(a.gcFinalizers)-len(a.gcFinalizers) {
 		return nil
 	}
-	out := make([]FinalizerEntry, len(a.gcFinalizers))
-	copy(out, a.gcFinalizers)
-	clear(a.gcFinalizers)
-	a.gcFinalizers = a.gcFinalizers[:0]
-	return out
+	entries := a.pendingFinalizers()
+	needed := len(entries) + extra
+	maxCap := int((a.limit - liveBytes) / pendingFinalizerBytes)
+	if needed > maxCap {
+		return libcm.ErrOutOfMemory
+	}
+	if needed > cap(a.gcFinalizers) {
+		capacity := min(maxCap, max(needed, cap(a.gcFinalizers)*2))
+		queue := make([]pendingFinalizer, len(entries), capacity)
+		copy(queue, entries)
+		a.gcFinalizers = queue
+	} else {
+		copy(a.gcFinalizers, entries)
+		clear(a.gcFinalizers[len(entries):])
+		a.gcFinalizers = a.gcFinalizers[:len(entries)]
+	}
+	a.gcFinalizerHead = 0
+	return nil
+}
+
+// HasFinalizers reports whether any cleanup callbacks are pending.
+func (a *Arena) HasFinalizers() bool { return a.gcFinalizerHead < len(a.gcFinalizers) }
+
+func (a *Arena) releaseEmptyFinalizerQueue() {
+	if a.gcFinalizers != nil && !a.HasFinalizers() {
+		a.gcFinalizers = nil
+		a.gcFinalizerHead = 0
+		a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
+		a.gcPending = a.top >= a.gcThreshold
+	}
+}
+
+// PopFinalizer takes the next pending cleanup callback. The caller must first
+// check HasFinalizers and root the returned values before a subsequent GC.
+func (a *Arena) PopFinalizer() FinalizerEntry {
+	i := a.gcFinalizerHead
+	entry := a.gcFinalizers[i].FinalizerEntry
+	a.gcFinalizers[i] = pendingFinalizer{}
+	a.gcFinalizerHead++
+	a.releaseEmptyFinalizerQueue()
+	return entry
 }
 
 // ---- Proxy ----

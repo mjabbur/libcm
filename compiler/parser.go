@@ -188,6 +188,7 @@ const (
 
 type cfEntry struct {
 	kind          cfKind
+	tailThrough   bool // catch and finally can be transparent to tail position
 	labels        []string
 	stackSlots    int   // 1 for switch (discriminant) and for..of/for..in (iterator); 0 otherwise
 	continuePC    int   // >= 0 when continue jumps backward (e.g. while, for..of/in); -1 when patched forward
@@ -205,6 +206,7 @@ func (e *cfEntry) hasLabel(name string) bool {
 }
 
 type parser struct {
+	tailExprFn         *FuncProto // only collect call sites while parsing this function's return expression
 	lex                Lexer
 	opts               CompileOptions
 	cur                Token
@@ -702,14 +704,14 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 			return p.parseImportDecl()
 		}
 	case TokExport:
-		return p.parseExportDecl()
+		return p.parseExportDecl(classDecorators{})
 	case TokEnum:
 		return p.unsupportedErr("TypeScript 'enum' is not supported")
-	case TokClass:
+	case TokClass, TokAt:
 		if !allowDecl {
 			return p.syntaxErr("class declaration cannot appear in a single-statement context")
 		}
-		return p.parseClassDecl()
+		return p.parseClassStatement()
 	case TokDebugger:
 		if err := p.advance(); err != nil {
 			return err
@@ -986,7 +988,7 @@ func (p *parser) parseDeclarationList(kind varKind, allowIn bool, hint resourceH
 					return err
 				}
 				isAnon := p.isAnonymousFunctionExpr()
-				if p.cur.Kind == TokClass {
+				if p.cur.Kind == TokClass || p.cur.Kind == TokAt {
 					p.pendingClassName = name
 				}
 				err := p.parseAssignExpr(allowIn)
@@ -3043,7 +3045,7 @@ func (p *parser) parseReturnStmt() error {
 		p.fn.emitOp(OpReturnUndef, line)
 		return p.consumeOptionalSemi()
 	}
-	if err := p.parseExpr(); err != nil {
+	if err := p.parseReturnExpr(true); err != nil {
 		return err
 	}
 	if p.fn.IsAsync && p.fn.IsGenerator {
@@ -3074,7 +3076,8 @@ func (p *parser) parseTryStmt() error {
 		return err
 	}
 	tryPatch := p.fn.emitPushTry(line)
-	p.pushCF(p.allocCF(cfEntry{kind: cfTry}))
+	tryEntry := p.allocCF(cfEntry{kind: cfTry})
+	p.pushCF(tryEntry)
 	if err := p.parseBlockStmt(); err != nil {
 		p.popCF()
 		return err
@@ -3088,6 +3091,9 @@ func (p *parser) parseTryStmt() error {
 
 	if p.cur.Kind == TokCatch {
 		catchPC = len(p.fn.Code)
+		// A catch body is in tail position only without a finally clause.
+		// Emit candidates now, and undo them once the following token is known.
+		tryEntry.tailThrough = true
 		catchLine := p.cur.Line
 		if err := p.advance(); err != nil {
 			p.popCF()
@@ -3161,6 +3167,9 @@ func (p *parser) parseTryStmt() error {
 	p.popCF()
 
 	if p.cur.Kind == TokFinally {
+		if catchPC >= 0 {
+			p.fn.clearTailCalls(catchPC)
+		}
 		finallyPC = len(p.fn.Code)
 		finLine := p.cur.Line
 		if err := p.advance(); err != nil {
@@ -3171,7 +3180,7 @@ func (p *parser) parseTryStmt() error {
 			p.fn.patchJump(catchDoneJump)
 		}
 		guard := p.fn.emitPushTry(finLine)
-		p.pushCF(p.allocCF(cfEntry{kind: cfTry}))
+		p.pushCF(p.allocCF(cfEntry{kind: cfTry, tailThrough: true}))
 		if err := p.parseBlockStmt(); err != nil {
 			p.popCF()
 			return err
@@ -3378,7 +3387,7 @@ func (p *parser) parseFuncBodyEx(name string, isAsync, isGen, isArrow, keepSuper
 			child.emitOp(OpReturnUndef, p.cur.Line)
 		} else {
 			line := p.cur.Line
-			if err := p.parseAssignExpr(true); err != nil {
+			if err := p.parseReturnExpr(false); err != nil {
 				return 0, err
 			}
 			child.emitOp(OpReturn, line)

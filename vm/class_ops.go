@@ -221,7 +221,7 @@ func (vm *VM) execDefineAccessor(obj, key, fnVal value.Value, flBits uint16) err
 	if err != nil {
 		return err
 	}
-	if vm.arena.CellKindOf(fnVal.RefOffset()) == arena.KindClosure && vm.closureOwnNameAtom(fnVal.RefOffset()) == vm.atoms.empty {
+	if flBits&4 == 0 && vm.arena.CellKindOf(fnVal.RefOffset()) == arena.KindClosure && vm.closureOwnNameAtom(fnVal.RefOffset()) == vm.atoms.empty {
 		prefix := "get "
 		if isSetter {
 			prefix = "set "
@@ -638,7 +638,7 @@ func (vm *VM) execGetPrivate(obj, privSym value.Value) (value.Value, error) {
 		if targetOff == arena.NullOffset {
 			return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private member from an object whose class did not declare it")
 		}
-	} else if ck != arena.KindObject && ck != arena.KindClosure {
+	} else if ck != arena.KindObject && ck != arena.KindClosure && ck != arena.KindArray {
 		return value.Undefined(), vm.throwNewError("TypeError", "Cannot read private member from an object whose class did not declare it")
 	}
 	val, fl, found := vm.arena.ObjectGetEntry(targetOff, privSym.RefOffset())
@@ -669,7 +669,7 @@ func (vm *VM) execSetPrivate(obj, privSym, val value.Value) error {
 		if targetOff == arena.NullOffset {
 			return vm.throwNewError("TypeError", "Cannot write private member to an object whose class did not declare it")
 		}
-	} else if ck != arena.KindObject && ck != arena.KindClosure {
+	} else if ck != arena.KindObject && ck != arena.KindClosure && ck != arena.KindArray {
 		return vm.throwNewError("TypeError", "Cannot write private member to an object whose class did not declare it")
 	}
 	curVal, curFl, found := vm.arena.ObjectGetEntry(targetOff, privSym.RefOffset())

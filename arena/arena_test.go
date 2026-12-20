@@ -593,12 +593,88 @@ func TestRebuildBaseCardsNearUint32Limit(t *testing.T) {
 	}
 }
 
+func TestCollectFinalizerBudgetFailureIsAtomic(t *testing.T) {
+	a, _ := New(8192)
+	cb, err := a.AllocObject(NullOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := a.AllocFinalizationRegistry(value.ObjectRef(cb), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := a.AllocObject(NullOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.FinRegRegister(reg, value.ObjectRef(target), value.Int32(0), value.Undefined()) {
+		t.Fatal("failed to register initial target")
+	}
+	if err := a.Collect([]uint32{reg}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.pendingFinalizers()) != 1 {
+		t.Fatal("initial finalizer was not queued")
+	}
+
+	target, err = a.AllocObject(NullOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := int32(1); i <= 8; i++ {
+		if !a.FinRegRegister(reg, value.ObjectRef(target), value.Int32(i), value.Undefined()) {
+			t.Fatal("failed to register another target")
+		}
+	}
+	filler, err := a.AllocZeroByteArray(a.RemainingBytes() - 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := a.ExportSnapshot()
+	queued := a.pendingFinalizers()[0]
+	for i := 0; i < 2; i++ {
+		err := a.Collect([]uint32{reg, filler}, func(func(uint32) uint32) {
+			t.Fatal("failed collection attempted to remap external roots")
+		})
+		if !errors.Is(err, libcm.ErrOutOfMemory) {
+			t.Fatalf("attempt %d: got %v, want ErrOutOfMemory", i, err)
+		}
+		if !reflect.DeepEqual(a.ExportSnapshot(), before) ||
+			len(a.pendingFinalizers()) != 1 || a.pendingFinalizers()[0] != queued {
+			t.Fatal("failed collection modified the heap or queue")
+		}
+	}
+	if _, err := RestoreSnapshot(before); err != nil {
+		t.Fatalf("snapshot with live registrations failed validation: %v", err)
+	}
+
+	// Letting the filler die makes space. The original queue and new batch
+	// are both still available, in order and without duplicates.
+	if err := a.Collect([]uint32{reg}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(a.pendingFinalizers()); got != 9 {
+		t.Fatalf("recovered %d callbacks, want 9", got)
+	}
+	if a.UsedBytes()+uint32(cap(a.gcFinalizers))*pendingFinalizerBytes > a.LimitBytes() {
+		t.Fatal("pending storage exceeds the available budget")
+	}
+	for i := int32(0); i <= 8; i++ {
+		if got := a.PopFinalizer().HeldValue; got != value.Int32(i) {
+			t.Fatalf("popped %v, want %d", got, i)
+		}
+	}
+}
+
 func TestResetFromBasePreservesFinalizers(t *testing.T) {
 	src, _ := New(8192)
 	dst, _ := New(8192)
-	entries := []FinalizerEntry{{Callback: value.Undefined(), HeldValue: value.Null()}, {Callback: value.Null(), HeldValue: value.Undefined()}}
+	entries := []pendingFinalizer{
+		{FinalizerEntry: FinalizerEntry{Callback: value.Undefined(), HeldValue: value.Null()}},
+		{FinalizerEntry: FinalizerEntry{Callback: value.Null(), HeldValue: value.Undefined()}},
+	}
 	src.gcFinalizers = append(src.gcFinalizers, entries...)
-	dst.gcFinalizers = append(dst.gcFinalizers, FinalizerEntry{})
+	dst.gcFinalizers = append(dst.gcFinalizers, pendingFinalizer{})
 	for _, target := range []*Arena{dst, src} {
 		if err := target.ResetFromBase(src, src.limit); err != nil {
 			t.Fatal(err)
@@ -607,7 +683,7 @@ func TestResetFromBasePreservesFinalizers(t *testing.T) {
 			t.Fatalf("finalizers = %v, want %v", target.gcFinalizers, entries)
 		}
 	}
-	dst.gcFinalizers[0] = FinalizerEntry{}
+	dst.gcFinalizers[0] = pendingFinalizer{}
 	if !reflect.DeepEqual(src.gcFinalizers, entries) {
 		t.Fatal("destination aliases source finalizers")
 	}

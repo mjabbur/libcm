@@ -32,7 +32,9 @@ func (p *parser) addModuleRequest(spec string, phase ImportPhase, attrs []Import
 }
 
 // parseWithClause parses an optional ES2025 import attributes clause:
-//   WithClause : with { } | with { WithEntries ,_opt }
+//
+//	WithClause : with { } | with { WithEntries ,_opt }
+//
 // LineTerminators are allowed before `with` and inside `{ ... }`.
 // Duplicate attribute keys (after Unicode escape decoding) are an early SyntaxError.
 func (p *parser) parseWithClause() ([]ImportAttribute, error) {
@@ -491,12 +493,16 @@ func (p *parser) parseImportDecl() error {
 
 // parseExportDecl parses static ES `export` declarations while preserving
 // TypeScript `export type ...` and `export interface ...` erasure.
-func (p *parser) parseExportDecl() error {
+func (p *parser) parseExportDecl(decs classDecorators) error {
 	if p.fn.parent != nil || p.curScopeID != 0 || p.stmtDepth != 1 {
 		return p.syntaxErr("'export' declarations may only appear at the top level")
 	}
 	if err := p.advance(); err != nil { // consume 'export'
 		return err
+	}
+
+	if decs.list != "" && (p.opts.Mode != ModeModule || (p.cur.Kind != TokClass && p.cur.Kind != TokDefault)) {
+		return p.syntaxErr("expected class after decorated export")
 	}
 
 	// TypeScript erasure: `export interface ...`
@@ -553,7 +559,7 @@ func (p *parser) parseExportDecl() error {
 
 	// `export default ...`
 	if p.cur.Kind == TokDefault {
-		return p.parseExportDefault()
+		return p.parseExportDefault(decs)
 	}
 
 	// `export * [as ns] from "spec";`
@@ -745,8 +751,13 @@ func (p *parser) parseExportDecl() error {
 		if err := p.parseFuncDecl(false, p.cur.Pos); err != nil {
 			return err
 		}
-	case TokClass:
-		if err := p.parseClassDecl(); err != nil {
+	case TokClass, TokAt:
+		var err error
+		decs, err = p.parseExportClassDecorators(decs)
+		if err != nil {
+			return err
+		}
+		if err := p.parseClassDeclDecorated(decs); err != nil {
 			return err
 		}
 	case TokIdent:
@@ -795,12 +806,18 @@ func (p *parser) parseExportDecl() error {
 	return nil
 }
 
-func (p *parser) parseExportDefault() error {
+func (p *parser) parseExportDefault(decs classDecorators) error {
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'default'
 		return err
 	}
 	m := p.ensureModule()
+
+	var err error
+	decs, err = p.parseExportClassDecorators(decs)
+	if err != nil {
+		return err
+	}
 
 	// `export default function [name](...) { ... }` or `export default function* [name](...)`
 	if p.cur.Kind == TokFunction {
@@ -895,7 +912,7 @@ func (p *parser) parseExportDefault() error {
 		clsName := p.cur.Lit
 		p.restore(cp)
 		if isNamed {
-			if err := p.parseClassDecl(); err != nil {
+			if err := p.parseClassDeclDecorated(decs); err != nil {
 				return err
 			}
 			m.Exports = append(m.Exports, ExportEntry{
@@ -909,8 +926,7 @@ func (p *parser) parseExportDefault() error {
 		if err != nil {
 			return err
 		}
-		p.pendingClassName = "default"
-		if err := p.parseClassExpr(); err != nil {
+		if err := p.parseClassExprDecorated(decs, "default"); err != nil {
 			p.pendingClassName = ""
 			return err
 		}

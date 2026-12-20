@@ -36,6 +36,25 @@ func (vm *VM) symbolToString(symOff uint32) string {
 	return "Symbol()"
 }
 
+// Install the immutable well-known property on the intrinsic. There is no
+// separate VM field or snapshot root: the constructor keeps the symbol alive.
+func (vm *VM) initDecoratorMetadataSymbol() error {
+	key, err := vm.internString("metadata")
+	if err != nil {
+		return err
+	}
+	defer vm.pinOff(&key)()
+	desc, err := vm.internString("Symbol.metadata")
+	if err != nil {
+		return err
+	}
+	sym, err := vm.allocSymbol(desc, arena.SymFlagHasDesc)
+	if err != nil {
+		return err
+	}
+	return vm.objectDefineProp(vm.getWellKnown(wkSymbolCtor), key, value.SymbolRef(sym), arena.PropFlagLive)
+}
+
 func (vm *VM) allocWellKnownSymbol(wkSlot uint32, desc string) (uint32, error) {
 	descAtom, err := vm.internString(desc)
 	if err != nil {
@@ -277,7 +296,6 @@ func (vm *VM) initSymbolStdlib() error {
 			return err
 		}
 	}
-
 	// Symbol.for(key)
 	if err := vm.setMethodLen(ctorOff, "for", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		var keyStr string

@@ -141,7 +141,9 @@ func (vm *VM) isPromiseReclaimable(pr *promiseRecord) bool {
 func (vm *VM) newPromise() (int32, value.Value, error) {
 	maxPromises := vm.maxLivePromises()
 	if vm.livePromises >= maxPromises {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return -1, value.Undefined(), err
+		}
 		if vm.livePromises >= maxPromises {
 			return -1, value.Undefined(), libcm.ErrOutOfMemory
 		}
@@ -736,14 +738,19 @@ func (vm *VM) promiseResolveValue(val value.Value) (int32, value.Value, error) {
 }
 
 func (vm *VM) isCallable(v value.Value) bool {
+	return isCallableInArena(vm.arena, v)
+}
+
+// The caller must have validated the reference when inspecting restored values.
+func isCallableInArena(a *arena.Arena, v value.Value) bool {
 	if !v.IsObject() {
 		return false
 	}
 	off := v.RefOffset()
-	k := vm.arena.CellKindOf(off)
+	k := a.CellKindOf(off)
 	return k == arena.KindClosure ||
-		(k == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) ||
-		(k == arena.KindProxy && (vm.arena.CellFlagsOf(off)&proxyFlagCallable) != 0)
+		(k == arena.KindObject && (a.CellFlagsOf(off)&objFlagNativeFn) != 0) ||
+		(k == arena.KindProxy && (a.CellFlagsOf(off)&proxyFlagCallable) != 0)
 }
 
 // DrainFinalizers runs any pending FinalizationRegistry cleanup callbacks and
@@ -755,7 +762,7 @@ func (vm *VM) DrainFinalizers() error {
 // drainMicrotasks executes queued microtasks and pending FinalizationRegistry
 // callbacks in FIFO order until both queues are empty or a fatal error occurs.
 func (vm *VM) drainMicrotasks() error {
-	for vm.microtaskHead < len(vm.microtasks) || len(vm.pendingFinalizers) > 0 {
+	for vm.microtaskHead < len(vm.microtasks) || vm.arena.HasFinalizers() {
 		if vm.interrupted.Load() {
 			return vm.interruptErr()
 		}
@@ -784,10 +791,7 @@ func (vm *VM) drainMicrotasks() error {
 		if err := vm.chargeFuel(1); err != nil {
 			return err
 		}
-		fe := vm.pendingFinalizers[0]
-		copy(vm.pendingFinalizers, vm.pendingFinalizers[1:])
-		vm.pendingFinalizers[len(vm.pendingFinalizers)-1] = arena.FinalizerEntry{}
-		vm.pendingFinalizers = vm.pendingFinalizers[:len(vm.pendingFinalizers)-1]
+		fe := vm.arena.PopFinalizer()
 
 		pv := len(vm.pinVals)
 		vm.pinVals = append(vm.pinVals, fe.Callback, fe.HeldValue)
@@ -1697,7 +1701,9 @@ func (vm *VM) attachFinallyContinuation(finPID, childPID int32, origState promis
 	}
 	maxPromises := vm.maxLivePromises()
 	if vm.livePromises >= maxPromises {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return err
+		}
 		if vm.livePromises >= maxPromises {
 			return libcm.ErrOutOfMemory
 		}

@@ -112,7 +112,10 @@ func remapValFast(pageIdx []uint32, fwd []fwdEntry, fwdMap []uint32, compactStar
 //     and caller-held roots via updateExtra(remap).
 //   - Pass 4 (Slide): slide live cells downward in place, clear mark bits,
 //     zero the reclaimed tail, and update top/gcThreshold.
-func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32) uint32)) {
+//
+// If pending finalizers would exceed the memory budget, Collect returns OOM
+// without changing the heap, the pending queue, or any caller-held roots.
+func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32) uint32)) error {
 	compactStart := a.baseEnd
 	if compactStart < rootsCellSize {
 		compactStart = rootsCellSize
@@ -123,9 +126,9 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		if a.gcZeal != 0 {
 			a.gcZealSkip = 1
 		}
-		a.gcThreshold = computeNextThreshold(top, compactStart, a.limit)
+		a.gcThreshold = computeNextThreshold(top, compactStart, a.heapLimit())
 		a.gcPending = top >= a.gcThreshold
-		return
+		return nil
 	}
 
 	// ---- Pass 1: Iterative Mark ----
@@ -188,12 +191,15 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	}
 
 	// Seed from any already-queued finalizers not yet drained.
-	for i := range a.gcFinalizers {
-		cb := a.gcFinalizers[i].Callback
+	queue := a.pendingFinalizers()
+	for i := range queue {
+		entry := &queue[i]
+		work, liveCells = a.markCell(entry.registryOff, compactStart, work, liveCells)
+		cb := entry.Callback
 		if cb.IsRef() {
 			work, liveCells = a.markCell(cb.RefOffset(), compactStart, work, liveCells)
 		}
-		hv := a.gcFinalizers[i].HeldValue
+		hv := entry.HeldValue
 		if hv.IsRef() {
 			work, liveCells = a.markCell(hv.RefOffset(), compactStart, work, liveCells)
 		}
@@ -245,6 +251,55 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		}
 	}
 	a.gcWork = work[:0]
+
+	// ---- Pass 2: Compute Forwarding Offsets ----
+	if cap(a.gcFwd) < liveCells {
+		a.gcFwd = make([]fwdEntry, 0, liveCells)
+	}
+	buf := a.buf[:top]
+	fwd := a.gcFwd[:cap(a.gcFwd)]
+	var n int
+	dst := compactStart
+	for cur := compactStart; cur+8 <= top; {
+		hdr := binary.LittleEndian.Uint64(buf[cur : cur+8])
+		sz := uint32(hdr >> 32)
+		if sz < CellHeaderSize {
+			break
+		}
+		if (hdr & (uint64(gcMarkBit) << 8)) != 0 {
+			if n < len(fwd) {
+				fwd[n] = fwdEntry{oldOff: cur, newOff: dst, size: sz}
+			} else {
+				fwd = append(fwd, fwdEntry{oldOff: cur, newOff: dst, size: sz})
+			}
+			n++
+			dst += sz
+		}
+		cur += sz
+	}
+	fwd = fwd[:n]
+
+	// Count newly pending callbacks while weak references are still intact.
+	// On budget failure the only heap writes to undo are the mark bits.
+	var pending int
+	for _, frOff := range a.gcFinRegs {
+		n := a.getU32(frOff + frCountOff)
+		base := frOff + frDataOff
+		for i := uint32(0); i < n; i++ {
+			target := a.getVal(base + i*frEntrySize)
+			if target.IsRef() && !a.isLiveRefAt(target.RefOffset(), compactStart) {
+				pending++
+			}
+		}
+	}
+	if err := a.reserveFinalizers(pending, dst); err != nil {
+		for _, entry := range fwd {
+			buf[entry.oldOff+1] &^= gcMarkBit
+		}
+		a.gcFwd = fwd[:0]
+		a.clearGCScratch()
+		return err
+	}
 
 	// ---- Post-Mark Weak Reference Processing ----
 	// Drop dead entries from WeakMaps, WeakSets, clear dead WeakRefs, and enqueue
@@ -302,21 +357,20 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		var writeIdx uint32
 		for i := uint32(0); i < n; i++ {
 			eOff := base + i*frEntrySize
-			t := a.getVal(eOff)
-			if t.IsRef() && !a.isLiveRefAt(t.RefOffset(), compactStart) {
-				// Target was collected: enqueue (callback, heldValue) and drop entry.
-				hv := a.getVal(eOff + 8)
-				a.gcFinalizers = append(a.gcFinalizers, FinalizerEntry{
-					Callback:  cb,
-					HeldValue: hv,
-				})
-				continue
-			}
-			// Target survived; clear unregisterToken if it was collected.
 			tok := a.getVal(eOff + 16)
 			if tok.IsRef() && !a.isLiveRefAt(tok.RefOffset(), compactStart) {
 				tok = value.Undefined()
 				a.putVal(eOff+16, tok)
+			}
+			t := a.getVal(eOff)
+			if t.IsRef() && !a.isLiveRefAt(t.RefOffset(), compactStart) {
+				// Keep a cancellable registration until cleanup begins.
+				a.gcFinalizers = append(a.gcFinalizers, pendingFinalizer{
+					FinalizerEntry: FinalizerEntry{Callback: cb, HeldValue: a.getVal(eOff + 8)},
+					registryOff:    frOff,
+					token:          tok,
+				})
+				continue
 			}
 			if writeIdx != i {
 				dstOff := base + writeIdx*frEntrySize
@@ -338,36 +392,10 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	a.gcWeakRefs = a.gcWeakRefs[:0]
 	a.gcFinRegs = a.gcFinRegs[:0]
 
-	// ---- Pass 2: Compute Forwarding Offsets ----
-	if cap(a.gcFwd) < liveCells {
-		a.gcFwd = make([]fwdEntry, 0, liveCells)
-	}
-	buf := a.buf[:top]
-	fwd := a.gcFwd[:cap(a.gcFwd)]
-	var n int
-	dst := compactStart
-	for cur := compactStart; cur+8 <= top; {
-		hdr := binary.LittleEndian.Uint64(buf[cur : cur+8])
-		sz := uint32(hdr >> 32)
-		if sz < CellHeaderSize {
-			break
-		}
-		if (hdr & (uint64(gcMarkBit) << 8)) != 0 {
-			if n < len(fwd) {
-				fwd[n] = fwdEntry{oldOff: cur, newOff: dst, size: sz}
-			} else {
-				fwd = append(fwd, fwdEntry{oldOff: cur, newOff: dst, size: sz})
-			}
-			n++
-			dst += sz
-		}
-		cur += sz
-	}
-	fwd = fwd[:n]
 	var zealPad uint32
 	if a.gcZeal != 0 && len(fwd) > 0 && fwd[0].newOff == fwd[0].oldOff {
 		const padBytes uint32 = 16
-		if dst <= a.limit && padBytes <= a.limit-dst {
+		if padBytes <= a.heapLimit()-dst {
 			zealPad = padBytes
 			for i := range fwd {
 				fwd[i].newOff += zealPad
@@ -388,9 +416,9 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		if a.gcZeal != 0 {
 			a.gcZealSkip = 1
 		}
-		a.gcThreshold = computeNextThreshold(top, compactStart, a.limit)
+		a.gcThreshold = computeNextThreshold(top, compactStart, a.heapLimit())
 		a.gcPending = top >= a.gcThreshold
-		return
+		return nil
 	}
 
 	// ---- Pass 3: Update Pointers ----
@@ -500,9 +528,17 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	}
 
 	// Rewrite pending FinalizationRegistry entries.
-	for i := range a.gcFinalizers {
-		a.gcFinalizers[i].Callback = remapValFast(pageIdx, fwd, fwdMap, compactStart, top, a.gcFinalizers[i].Callback)
-		a.gcFinalizers[i].HeldValue = remapValFast(pageIdx, fwd, fwdMap, compactStart, top, a.gcFinalizers[i].HeldValue)
+	queue = a.pendingFinalizers()
+	for i := range queue {
+		entry := &queue[i]
+		entry.registryOff = remapValFast(pageIdx, fwd, fwdMap, compactStart, top, value.InternalRef(entry.registryOff)).RefOffset()
+		entry.Callback = remapValFast(pageIdx, fwd, fwdMap, compactStart, top, entry.Callback)
+		entry.HeldValue = remapValFast(pageIdx, fwd, fwdMap, compactStart, top, entry.HeldValue)
+		if entry.token.IsRef() && !a.isLiveRefAt(entry.token.RefOffset(), compactStart) {
+			entry.token = value.Undefined()
+		} else {
+			entry.token = remapValFast(pageIdx, fwd, fwdMap, compactStart, top, entry.token)
+		}
 	}
 
 	// Rewrite caller-held roots.
@@ -564,18 +600,19 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	if a.gcZeal != 0 {
 		a.gcZealSkip = 1
 	}
-	a.gcThreshold = computeNextThreshold(dst, compactStart, a.limit)
+	a.gcThreshold = computeNextThreshold(dst, compactStart, a.heapLimit())
 	a.gcPending = dst >= a.gcThreshold
+	return nil
 }
 
 //go:noinline
 func (a *Arena) slideZealPad(fwd []fwdEntry, compactStart, top, dst, zealPad uint32) {
 	buf := a.buf
-	// GCZeal padded compaction: ensure backing buffer covers dst (<= a.limit).
+	// GCZeal padded compaction: ensure backing buffer covers dst (<= a.heapLimit()).
 	if dst > uint32(len(buf)) {
 		newLen := uint32(len(buf)) * 2
-		if newLen < uint32(len(buf)) || newLen > a.limit {
-			newLen = a.limit
+		if limit := a.heapLimit(); newLen < uint32(len(buf)) || newLen > limit {
+			newLen = limit
 		}
 		if newLen < dst {
 			newLen = dst

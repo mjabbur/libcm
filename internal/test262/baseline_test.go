@@ -57,8 +57,9 @@ func strictCoverageError(opts Options, report *Report) error {
 	if report.Truncated {
 		return fmt.Errorf("Test262 strict mode: full baseline was truncated")
 	}
-	if report.Passed < 39700 {
-		return fmt.Errorf("Test262 strict mode: passed %d tests, minimum is 39700", report.Passed)
+	const minimumPassed = 39800
+	if report.Passed < minimumPassed {
+		return fmt.Errorf("Test262 strict mode: passed %d tests, minimum is %d", report.Passed, minimumPassed)
 	}
 	return nil
 }
@@ -69,9 +70,9 @@ func TestStrictBaselineCoverage(t *testing.T) {
 		report    Report
 		wantError bool
 	}{
-		{Options{}, Report{Passed: 39699}, true},
-		{Options{}, Report{Passed: 39700}, false},
-		{Options{}, Report{Passed: 39701, Truncated: true}, true},
+		{Options{}, Report{Passed: 39799}, true},
+		{Options{}, Report{Passed: 39800}, false},
+		{Options{}, Report{Passed: 39801, Truncated: true}, true},
 		{Options{Filter: "one"}, Report{Passed: 1}, false},
 		{Options{Limit: 1}, Report{Passed: 1}, false},
 	} {

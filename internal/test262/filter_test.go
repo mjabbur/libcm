@@ -12,7 +12,6 @@ func TestClassifyPathCutList(t *testing.T) {
 		"test/built-ins/Atomics/wait/bigint.js",
 		"test/built-ins/SharedArrayBuffer/prototype/slice.js",
 		"test/built-ins/Temporal/Now/instant.js",
-		"test/built-ins/FinalizationRegistry/prototype/register.js",
 		"test/built-ins/ShadowRealm/prototype/evaluate.js",
 	}
 	for _, p := range skipped {
@@ -24,6 +23,7 @@ func TestClassifyPathCutList(t *testing.T) {
 		"test/language/expressions/addition/S11.6.1_A1.1_T1.js",
 		"test/built-ins/Object/create/15.2.3.5-1.js",
 		"test/built-ins/AtomicsNonExistent/x.js",
+		"test/built-ins/FinalizationRegistry/prototype/register.js",
 	}
 	for _, p := range kept {
 		if reason, ok := ClassifyPath(p); ok {
@@ -59,13 +59,11 @@ func TestClassifyTestFeatures(t *testing.T) {
 		"Atomics.wait",
 		"Temporal",
 		"SharedArrayBuffer",
-		"decorators",
-		"tail-call-optimization",
+
 		"shadow-realm",
 		"ShadowRealm",
 		"caller",
 		"legacy-regexp",
-		"FinalizationRegistry",
 		"host-gc-required",
 		"IsHTMLDDA",
 		"cross-realm",
@@ -84,8 +82,8 @@ func TestClassifyTestFeatures(t *testing.T) {
 	kept := []string{
 		"hashbang", "import-attributes", "json-modules", "import-text", "import-bytes", "source-phase-imports",
 		"regexp-v-flag", "regexp-unicode-property-escapes", "Symbol.iterator", "BigInt", "arrow-function",
-		"let", "class", "Promise", "Float16Array", "regexp-named-groups", "regexp-duplicate-named-groups",
-		"regexp-match-indices", "regexp-lookbehind", "explicit-resource-management",
+		"let", "class", "decorators", "Promise", "Float16Array", "regexp-named-groups", "regexp-duplicate-named-groups",
+		"regexp-match-indices", "regexp-lookbehind", "explicit-resource-management", "FinalizationRegistry", "tail-call-optimization",
 	}
 	for _, feature := range kept {
 		fm := Frontmatter{Features: []string{feature}}

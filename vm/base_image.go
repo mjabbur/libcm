@@ -84,7 +84,9 @@ func BuildBaseImageWithInit(cfg libcm.Config, initFn func(*VM) error) (*BaseImag
 	// ResetFromBase clears per-VM promise tables.
 	v.topPromiseID = -1
 	v.lastResult = value.Undefined()
-	v.collectGC()
+	if err := v.collectGC(); err != nil {
+		return nil, err
+	}
 	for _, pr := range v.promises {
 		if pr != nil && (pr.state == promisePending || pr.objOff != arena.NullOffset) {
 			return nil, fmt.Errorf("libcm: base image init left live promise (id=%d state=%d)", pr.id, pr.state)
@@ -383,7 +385,6 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 		vm.promiseSlabPos = 0
 	}
 	vm.resetMicrotasks()
-	vm.pendingFinalizers = vm.pendingFinalizers[:0]
 	clear(vm.suspended)
 	vm.suspended = vm.suspended[:0]
 	clear(vm.pendingHostCalls)

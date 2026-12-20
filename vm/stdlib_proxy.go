@@ -21,7 +21,9 @@ func (vm *VM) allocProxy(targetOff, handlerOff uint32) (uint32, error) {
 	defer uH()
 	off, err := vm.arena.AllocProxy(targetOff, handlerOff)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.AllocProxy(targetOff, handlerOff)
 	}
 	return off, err
@@ -67,14 +69,21 @@ func (vm *VM) isConstructor(v value.Value) bool {
 	return false
 }
 
-func (vm *VM) enterProxyOp() (func(), error) {
+func (vm *VM) beginProxyOp() error {
 	if err := vm.chargeFuel(1); err != nil {
-		return nil, err
+		return err
 	}
 	if vm.nestingDepth >= int(vm.cfg.MaxCallDepth) {
-		return nil, vm.throwNewError("RangeError", "Maximum call stack size exceeded")
+		return vm.throwNewError("RangeError", "Maximum call stack size exceeded")
 	}
 	vm.nestingDepth++
+	return nil
+}
+
+func (vm *VM) enterProxyOp() (func(), error) {
+	if err := vm.beginProxyOp(); err != nil {
+		return nil, err
+	}
 	return func() { vm.nestingDepth-- }, nil
 }
 
@@ -696,8 +705,19 @@ func (vm *VM) proxyApply(proxyOff uint32, thisArg value.Value, args []value.Valu
 	}
 	defer leave()
 
+	callee, recv, callArgs, err := vm.resolveProxyApply(proxyOff, thisArg, args)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	return vm.callValue(callee, recv, callArgs)
+}
+
+// resolveProxyApply performs the potentially allocating trap lookup and argument
+// preparation, but leaves invocation to the caller so tail dispatch can enter a
+// JS trap (or the forwarded target) without another activation.
+func (vm *VM) resolveProxyApply(proxyOff uint32, thisArg value.Value, args []value.Value) (value.Value, value.Value, []value.Value, error) {
 	if (vm.arena.CellFlagsOf(proxyOff) & proxyFlagCallable) == 0 {
-		return value.Undefined(), vm.throwNewError("TypeError", "proxy is not a function")
+		return value.Undefined(), value.Undefined(), nil, vm.throwNewError("TypeError", "proxy is not a function")
 	}
 
 	uP := vm.pinOff(&proxyOff)
@@ -712,7 +732,7 @@ func (vm *VM) proxyApply(proxyOff uint32, thisArg value.Value, args []value.Valu
 
 	targetOff, handlerOff, err := vm.proxyParts(proxyOff, "apply")
 	if err != nil {
-		return value.Undefined(), err
+		return value.Undefined(), value.Undefined(), nil, err
 	}
 	uT := vm.pinOff(&targetOff)
 	defer uT()
@@ -721,24 +741,22 @@ func (vm *VM) proxyApply(proxyOff uint32, thisArg value.Value, args []value.Valu
 
 	trap, ok, err := vm.proxyGetTrap(handlerOff, "apply")
 	if err != nil {
-		return value.Undefined(), err
+		return value.Undefined(), value.Undefined(), nil, err
 	}
 	if !ok {
-		return vm.callValue(value.ObjectRef(targetOff), thisArg, args)
+		return value.ObjectRef(targetOff), thisArg, args, nil
 	}
 	uTrap := vm.pinVal(&trap)
 	defer uTrap()
 	argsArr, err := vm.valueSliceToArray(args)
 	if err != nil {
-		return value.Undefined(), err
+		return value.Undefined(), value.Undefined(), nil, err
 	}
-	uArr := vm.pinOff(&argsArr)
-	defer uArr()
-	return vm.callValue(trap, value.ObjectRef(handlerOff), []value.Value{
+	return trap, value.ObjectRef(handlerOff), []value.Value{
 		value.ObjectRef(targetOff),
 		thisArg,
 		value.ObjectRef(argsArr),
-	})
+	}, nil
 }
 
 func (vm *VM) proxyConstruct(proxyOff uint32, args []value.Value, newTarget value.Value) (value.Value, error) {

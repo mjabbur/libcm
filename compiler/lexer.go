@@ -84,6 +84,7 @@ const (
 	TokLogOrAssign   // ||=
 	TokNullishAssign // ??=
 	TokArrow         // =>
+	TokAt            // @
 
 	// Keywords
 	TokAwait
@@ -419,9 +420,9 @@ func (l *Lexer) Next() (Token, error) {
 
 	ch := l.src[pos]
 
-	// Fail-closed lexical rejection: decorators (@).
 	if ch == '@' {
-		return Token{}, fmt.Errorf("%w: decorators ('@') are not supported at line %d:%d", libcm.ErrUnsupportedSyntax, line, col)
+		l.advance()
+		return Token{Kind: TokAt, Lit: "@", Pos: pos, Line: line, Col: col, LineTerminatorBefore: lineTerm}, nil
 	}
 	// Private identifier (`#name`)
 	if ch == '#' {

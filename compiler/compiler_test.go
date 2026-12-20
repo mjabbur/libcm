@@ -120,7 +120,6 @@ func TestFailClosedRejections(t *testing.T) {
 	}{
 
 		{"with_stmt", `with ({ a: 1 }) { a; }`},
-		{"decorator", `@sealed const x = 1;`},
 		{"ts_namespace", `namespace Foo { export const x = 1; }`},
 		{"ts_enum", `enum Color { Red, Green }`},
 	}
@@ -422,8 +421,8 @@ func TestAsyncFunctionModeAndGenerators(t *testing.T) {
 		if err != nil {
 			t.Fatalf("compile failed: %v", err)
 		}
-		if !containsOpcode(unit.Main, compiler.OpForInInit) || !containsOpcode(unit.Main, compiler.OpCallSpread) {
-			t.Fatalf("expected OpForInInit and OpCallSpread")
+		if !containsOpcode(unit.Main, compiler.OpForInInit) || !containsOpcode(unit.Main, compiler.OpTailCallSpread) {
+			t.Fatalf("expected OpForInInit and OpTailCallSpread")
 		}
 		assertNoUnresolvedNames(t, unit.Main)
 	})

@@ -26,7 +26,9 @@ func (vm *VM) allocWeakMapCell(capacity uint32) (uint32, error) {
 	}
 	off, err := vm.arena.AllocWeakMap(capacity)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.AllocWeakMap(capacity)
 	}
 	return off, err
@@ -40,7 +42,9 @@ func (vm *VM) weakMapGrow(oldOff uint32) (uint32, error) {
 	defer u()
 	off, err := vm.arena.WeakMapGrow(oldOff)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.WeakMapGrow(oldOff)
 	}
 	return off, err
@@ -52,7 +56,9 @@ func (vm *VM) allocWeakSetCell(capacity uint32) (uint32, error) {
 	}
 	off, err := vm.arena.AllocWeakSet(capacity)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.AllocWeakSet(capacity)
 	}
 	return off, err
@@ -66,7 +72,9 @@ func (vm *VM) weakSetGrow(oldOff uint32) (uint32, error) {
 	defer u()
 	off, err := vm.arena.WeakSetGrow(oldOff)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.WeakSetGrow(oldOff)
 	}
 	return off, err
@@ -80,7 +88,9 @@ func (vm *VM) allocWeakRefCell(target value.Value) (uint32, error) {
 	defer u()
 	off, err := vm.arena.AllocWeakRef(target)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.AllocWeakRef(target)
 	}
 	return off, err
@@ -94,7 +104,9 @@ func (vm *VM) allocFinRegCell(callback value.Value, capacity uint32) (uint32, er
 	defer u()
 	off, err := vm.arena.AllocFinalizationRegistry(callback, capacity)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.AllocFinalizationRegistry(callback, capacity)
 	}
 	return off, err
@@ -108,7 +120,9 @@ func (vm *VM) finRegGrow(oldOff uint32) (uint32, error) {
 	defer u()
 	off, err := vm.arena.FinRegGrow(oldOff)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.FinRegGrow(oldOff)
 	}
 	return off, err
@@ -118,11 +132,9 @@ func (vm *VM) getWeakCell(thisVal value.Value, wantKind arena.CellKind, typeName
 	if !thisVal.IsObject() || vm.arena.CellKindOf(thisVal.RefOffset()) != arena.KindObject {
 		return arena.NullOffset, vm.throwNewError("TypeError", "Method "+typeName+" called on incompatible receiver")
 	}
-	slotAtom, err := vm.internString(slotWeakData)
-	if err != nil {
-		return arena.NullOffset, err
-	}
-	v, ok := vm.arena.ObjectGet(thisVal.RefOffset(), slotAtom)
+	// Brand checks do not allocate; the receiver and arguments may still be
+	// needed by the caller after this lookup.
+	v, ok := vm.objectGetName(thisVal.RefOffset(), slotWeakData)
 	if !ok || !v.IsInternal() || vm.arena.CellKindOf(v.RefOffset()) != wantKind {
 		return arena.NullOffset, vm.throwNewError("TypeError", "Method "+typeName+" called on incompatible receiver")
 	}
@@ -692,15 +704,25 @@ func (vm *VM) initWeakStdlib() error {
 		if vm.arena.FinRegRegister(cellOff, target, heldVal, token) {
 			return value.Undefined(), nil
 		}
+		// Growing can compact the arena and remove dead registrations. Keep
+		// the receiver and the new registration rooted and re-read the old
+		// slot before publishing the replacement.
 		newCell, err := vm.finRegGrow(cellOff)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		uNew := vm.pinOff(&newCell)
-		defer uNew()
-		if err := vm.objectSetName(thisVal.RefOffset(), slotWeakData, value.InternalRef(newCell)); err != nil {
+		slotAtom, _ := vm.findKeyAtom(slotWeakData)
+		objOff := thisVal.RefOffset()
+		oldCell, _ := vm.arena.ObjectGet(objOff, slotAtom)
+		if err := vm.chargeFuel(1); err != nil {
 			return value.Undefined(), err
 		}
+		// Updating an existing arena slot does not allocate. In particular,
+		// GC must not see both copies of the registrations as live.
+		if err := vm.arena.ObjectSet(objOff, slotAtom, value.InternalRef(newCell)); err != nil {
+			return value.Undefined(), err
+		}
+		vm.arena.FinRegMoveFinalizers(oldCell.RefOffset(), newCell)
 		vm.arena.FinRegRegister(newCell, target, heldVal, token)
 		return value.Undefined(), nil
 	}); err != nil {
@@ -714,12 +736,17 @@ func (vm *VM) initWeakStdlib() error {
 		if len(args) == 0 || !vm.isValidWeakKey(args[0]) {
 			return value.Undefined(), vm.throwNewError("TypeError", "FinalizationRegistry.prototype.unregister: unregisterToken must be an object or non-registered symbol")
 		}
+		// Charge before scanning or modifying either collection. An exhausted
+		// call must not perform an unmetered scan or cancel a registration.
+		if err := vm.chargeFuel(vm.arena.FinRegUnregisterScanLen(cellOff)); err != nil {
+			return value.Undefined(), err
+		}
 		return value.Bool(vm.arena.FinRegUnregister(cellOff, args[0])), nil
 	}); err != nil {
 		return err
 	}
 
-	frCtor, err := vm.registerNativeCtor("FinalizationRegistry", 1, func(vm *VM, _ value.Value, args []value.Value, isNew bool) (value.Value, error) {
+	frCtor, err := vm.registerNativeCtorWithNewTarget("FinalizationRegistry", 1, func(vm *VM, newTarget value.Value, args []value.Value, isNew bool) (value.Value, error) {
 		if !isNew {
 			return value.Undefined(), vm.throwNewError("TypeError", "Constructor FinalizationRegistry requires 'new'")
 		}
@@ -729,7 +756,11 @@ func (vm *VM) initWeakStdlib() error {
 		cb := args[0]
 		uCb := vm.pinVal(&cb)
 		defer uCb()
-		objOff, err := vm.allocObject(vm.getWellKnown(wkFinalizationRegistryProto))
+		protoOff, err := vm.getPrototypeFromNewTarget(newTarget, wkFinalizationRegistryProto)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		objOff, err := vm.allocObject(protoOff)
 		if err != nil {
 			return value.Undefined(), err
 		}

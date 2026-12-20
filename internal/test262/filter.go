@@ -27,7 +27,6 @@ var SkipPathPrefixes = []string{
 	"test/built-ins/Atomics/",
 	"test/built-ins/SharedArrayBuffer/",
 	"test/built-ins/Temporal/",
-	"test/built-ins/FinalizationRegistry/",
 	"test/built-ins/ShadowRealm/",
 }
 
@@ -44,18 +43,16 @@ var SkipFlags = []string{
 // skipFeaturesExact is the explicit feature cut-list: features libcm does not
 // implement (or cannot implement deterministically in a bounded arena).
 var skipFeaturesExact = map[string]struct{}{
-	"SharedArrayBuffer":      {},
-	"decorators":             {},
-	"import-assertions":      {},
-	"tail-call-optimization": {},
-	"shadow-realm":           {},
-	"ShadowRealm":            {},
-	"caller":                 {},
-	"legacy-regexp":          {},
-	"FinalizationRegistry":   {},
-	"host-gc-required":       {},
-	"IsHTMLDDA":              {},
-	"cross-realm":            {},
+	"SharedArrayBuffer": {},
+	"import-assertions": {},
+
+	"shadow-realm":     {},
+	"ShadowRealm":      {},
+	"caller":           {},
+	"legacy-regexp":    {},
+	"host-gc-required": {},
+	"IsHTMLDDA":        {},
+	"cross-realm":      {},
 }
 
 // skipFeaturePrefixes catches whole families (`Intl.DateTimeFormat`, `Atomics.wait`,

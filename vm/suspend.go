@@ -235,7 +235,6 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 		pc:          sf.PC,
 		baseSP:      baseSP,
 		baseLP:      -1,
-		localCount:  len(sf.Locals),
 		thisVal:     thisVal,
 		locals:      sf.Locals,
 		newObj:      newObj,

@@ -19,7 +19,7 @@ const (
 	StatusReady Status = iota
 	StatusRunning
 	StatusDone
-	StatusIdle        // paused waiting on >= 1 pending async host calls
+	StatusIdle // paused waiting on >= 1 pending async host calls
 	StatusOutOfFuel
 	StatusOutOfMemory
 	StatusInterrupted
@@ -102,8 +102,9 @@ func (vm *VM) Exited() bool { return vm.exited }
 // ExitCode returns the exit code passed to exit() (default 0).
 func (vm *VM) ExitCode() int { return vm.exitCode }
 
-// CollectGC forces a safepoint mark-compact garbage collection cycle.
-func (vm *VM) CollectGC() { vm.collectGC() }
+// CollectGC forces a safepoint mark-compact garbage collection cycle. It
+// returns libcm.ErrOutOfMemory if pending finalizers would exceed the budget.
+func (vm *VM) CollectGC() error { return vm.collectGC() }
 
 // SuspendedFrames returns the current slice of suspended frames (for inspection/snapshots).
 func (vm *VM) SuspendedFrames() []*SuspendedFrame { return vm.suspended }
@@ -542,6 +543,139 @@ func (vm *VM) unwrapBoundCall(fn, thisVal value.Value, args []value.Value) (valu
 		callArgs = append(callArgs, args...)
 	}
 	return fn, thisVal, callArgs, nil
+}
+
+// execTailCall decodes a call whose result is returned directly. The operands
+// stay on the stack during any property lookup, then move to the pin stack
+// before the activation can be discarded.
+func (vm *VM) execTailCall(op compiler.Opcode, frameIdx int, code []byte) error {
+	f := &vm.frames[frameIdx]
+	n := len(vm.stack)
+	var callee value.Value
+	recv := value.Undefined()
+	var args []value.Value
+	var base int
+	switch op {
+	case compiler.OpTailCall:
+		argc := int(readU16(code, f.pc))
+		f.pc += 2
+		base = n - argc - 1
+		callee, args = vm.stack[base], vm.stack[base+1:]
+	case compiler.OpTailCallWithThis:
+		argc := int(readU16(code, f.pc))
+		f.pc += 2
+		base = n - argc - 2
+		callee, recv, args = vm.stack[base], vm.stack[base+1], vm.stack[base+2:]
+	case compiler.OpTailCallMethod:
+		nameIdx, argc := readU16(code, f.pc), int(readU16(code, f.pc+2))
+		f.pc += 4
+		base = n - argc - 1
+		name := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+		var err error
+		callee, err = vm.getPropertyAtom(vm.stack[base], name)
+		if err != nil {
+			return err
+		}
+		recv, args = vm.stack[base], vm.stack[base+1:n]
+	case compiler.OpTailCallSpread:
+		base = n - 3
+		var err error
+		args, err = vm.extractSpreadArgs(vm.stack[n-1])
+		if err != nil {
+			return err
+		}
+		callee, recv = vm.stack[base], vm.stack[base+1]
+	}
+
+	pinBase := len(vm.pinVals)
+	defer func() { vm.pinVals = vm.pinVals[:pinBase] }()
+	vm.pinVals = append(vm.pinVals, callee, recv)
+	vm.pinVals = append(vm.pinVals, args...)
+	vm.stack = vm.stack[:base]
+	callee, recv, args, err := vm.resolveTailCallee(pinBase)
+	if err != nil {
+		return err
+	}
+	if callee.IsObject() {
+		off := callee.RefOffset()
+		if vm.arena.CellKindOf(off) == arena.KindClosure {
+			tmplOff, _, _ := vm.arena.ClosureHandles(off)
+			protoID := uint32(vm.arena.CellFlagsOf(tmplOff))
+			proto := vm.protoByID(protoID)
+			if !proto.IsAsync && !proto.IsGenerator && !proto.IsClassCtor {
+				_, _, constsOff, _ := vm.arena.FuncTemplateHandles(tmplOff)
+				return vm.replaceTailFrame(frameIdx, proto, protoID-proto.ProtoID, off, constsOff, recv, args)
+			}
+		}
+	}
+	// Native functions and suspending calls use the ordinary call path;
+	// the continuation already emitted by the compiler returns the result.
+	return vm.invokeCallable(callee, recv, args, false)
+}
+
+// resolveTailCallee iteratively dispatches bound calls and proxy [[Call]]s.
+// Count nested proxies for the usual internal call-depth budget, but release
+// that nesting before entering the final callee (including an apply trap).
+func (vm *VM) resolveTailCallee(pinBase int) (value.Value, value.Value, []value.Value, error) {
+	depth := vm.nestingDepth
+	defer func() { vm.nestingDepth = depth }()
+	for {
+		callee, recv, _, args, _, err := vm.unwrapBoundFunc(vm.pinVals[pinBase], vm.pinVals[pinBase+1],
+			value.Undefined(), vm.pinVals[pinBase+2:], false)
+		if err != nil || !callee.IsObject() || vm.arena.CellKindOf(callee.RefOffset()) != arena.KindProxy {
+			return callee, recv, args, err
+		}
+		if err := vm.beginProxyOp(); err != nil {
+			return value.Undefined(), value.Undefined(), nil, err
+		}
+		// Trap lookup can re-enter JS and grow pinVals. Pass a stable
+		// slice whose entries resolveProxyApply pins by address.
+		callee, recv, args, err = vm.resolveProxyApply(callee.RefOffset(), recv, append([]value.Value(nil), args...))
+		if err != nil {
+			return value.Undefined(), value.Undefined(), nil, err
+		}
+		vm.pinVals = append(vm.pinVals[:pinBase], callee, recv)
+		vm.pinVals = append(vm.pinVals, args...)
+	}
+}
+
+func (vm *VM) replaceTailFrame(frameIdx int, proto *compiler.FuncProto, protoBaseID, closureOff, constsOff uint32, recv value.Value, args []value.Value) error {
+	f := &vm.frames[frameIdx]
+	// The only handlers allowed here are a catch already entered (with no
+	// finally) and synthetic finally-body guards. A tail return overrides any
+	// pending completion for those guards, but leaves the caller's state alone.
+	for len(vm.tryStack) > 0 && vm.tryStack[len(vm.tryStack)-1].frameIdx == frameIdx {
+		vm.tryStack = vm.tryStack[:len(vm.tryStack)-1]
+	}
+	for len(vm.pending) > 0 && vm.pending[len(vm.pending)-1].frameIdx == frameIdx {
+		vm.pending = vm.pending[:len(vm.pending)-1]
+	}
+
+	// Captures already live in heap BoxCells (there are no open stack
+	// upvalues to close). Escaping closures keep their old boxes when the
+	// local slots are reused. initFrameLocals roots the new call before its
+	// first allocation and gives its captured locals fresh boxes.
+	vm.stack = vm.stack[:f.baseSP]
+	if f.baseLP >= 0 {
+		vm.localsBuf = vm.localsBuf[:f.baseLP]
+	}
+	f.locals, f.baseLP = nil, -1
+	frame, err := vm.initFrameLocals(proto, protoBaseID, closureOff, constsOff, recv, args, false, value.Undefined())
+	if err != nil {
+		return err
+	}
+	// Keep an ordinary function's [[Construct]] return handling, but do not
+	// expose its new.target or replace the callee's (possibly lexical) this.
+	f = &vm.frames[frameIdx]
+	if f.isNew {
+		frame.isNew = true
+		frame.tailNewObj = f.tailNewObj
+		if !frame.tailNewObj.IsObject() {
+			frame.tailNewObj = f.newObj
+		}
+	}
+	*f = frame
+	return nil
 }
 
 // StartCall prepares a top-level call to callable fn with receiver thisVal and args,

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/value"
@@ -60,20 +61,20 @@ const (
 type CellKind uint8
 
 const (
-	KindInvalid      CellKind = 0
-	KindRoots        CellKind = 1
-	KindFree         CellKind = 2
-	KindString       CellKind = 3
-	KindValueArray   CellKind = 4
-	KindByteArray    CellKind = 5
-	KindPropTable    CellKind = 6
-	KindObject       CellKind = 7
-	KindArray        CellKind = 8
-	KindBoxCell      CellKind = 9
-	KindFuncTemplate CellKind = 10
-	KindClosure      CellKind = 11
-	KindFrameSlice   CellKind = 12
-	KindHostCall     CellKind = 13
+	KindInvalid              CellKind = 0
+	KindRoots                CellKind = 1
+	KindFree                 CellKind = 2
+	KindString               CellKind = 3
+	KindValueArray           CellKind = 4
+	KindByteArray            CellKind = 5
+	KindPropTable            CellKind = 6
+	KindObject               CellKind = 7
+	KindArray                CellKind = 8
+	KindBoxCell              CellKind = 9
+	KindFuncTemplate         CellKind = 10
+	KindClosure              CellKind = 11
+	KindFrameSlice           CellKind = 12
+	KindHostCall             CellKind = 13
 	KindSymbol               CellKind = 14
 	KindAccessor             CellKind = 15
 	KindBigInt               CellKind = 16
@@ -119,7 +120,18 @@ type FinalizerEntry struct {
 	HeldValue value.Value
 }
 
-// Arena is a single contiguous byte-slice heap bounded by a hard memory limit.
+// A collected registration remains unregisterable until its callback starts.
+// The registry and holdings stay live for delivery, but the token stays weak.
+type pendingFinalizer struct {
+	FinalizerEntry
+	registryOff uint32
+	token       value.Value
+}
+
+const pendingFinalizerBytes = uint32(unsafe.Sizeof(pendingFinalizer{}))
+
+// Arena is a contiguous byte-slice heap. Its hard memory limit includes the
+// backing storage for queued finalizers.
 // All heap references are 8-byte-aligned uint32 offsets into buf.
 type Arena struct {
 	buf         []byte
@@ -148,15 +160,18 @@ type Arena struct {
 	dirtyBaseInline   [dirtyBaseInlineWords]uint64
 
 	// Reusable GC scratch slices to avoid per-collection Go heap churn.
-	gcWork       []uint32
-	gcFwd        []fwdEntry
-	gcFwdMap     []uint32
-	gcPageIdx    []uint32
-	gcWeakMaps   []uint32
-	gcWeakSets   []uint32
-	gcWeakRefs   []uint32
-	gcFinRegs    []uint32
-	gcFinalizers []FinalizerEntry
+	gcWork     []uint32
+	gcFwd      []fwdEntry
+	gcFwdMap   []uint32
+	gcPageIdx  []uint32
+	gcWeakMaps []uint32
+	gcWeakSets []uint32
+	gcWeakRefs []uint32
+	gcFinRegs  []uint32
+	// Keep the backing slice anchored at index zero so capacity accounts for
+	// its entire allocation, including entries already popped from the head.
+	gcFinalizers    []pendingFinalizer
+	gcFinalizerHead int
 }
 
 // New creates a new Arena with the given hard memoryLimit (must be >= MinMemoryLimit).
@@ -223,7 +238,7 @@ func cloneBufferLen(top, limit uint32) uint32 {
 // The backing buffer is right-sized to top + headroom (capped at limit), and
 // collector scratch slices are kept nil/independent between clones.
 func (a *Arena) Clone() *Arena {
-	cloneLen := cloneBufferLen(a.top, a.limit)
+	cloneLen := cloneBufferLen(a.top, a.heapLimit())
 	cloneBuf := make([]byte, cloneLen)
 	copy(cloneBuf, a.buf[:a.top])
 	clone := &Arena{
@@ -246,11 +261,13 @@ func (a *Arena) Clone() *Arena {
 		}
 		copy(clone.dirtyBase, a.dirtyBase)
 	}
+	clone.copyFinalizers(a.pendingFinalizers())
 	return clone
 }
 
 // CloneWithLimit returns an independent copy of the Arena with hard memoryLimit
-// set to limit (aligned down to 8 bytes, must be >= MinMemoryLimit and >= a.top).
+// set to limit (aligned down to 8 bytes). It must be at least MinMemoryLimit
+// and large enough for the heap and pending finalizers.
 func (a *Arena) CloneWithLimit(limit uint32) (*Arena, error) {
 	return a.CloneWithLimitAndMinCap(limit, 0)
 }
@@ -259,14 +276,16 @@ func (a *Arena) CloneWithLimit(limit uint32) (*Arena, error) {
 // set to limit and an initial backing buffer of at least minCap bytes (clamped to limit).
 func (a *Arena) CloneWithLimitAndMinCap(limit, minCap uint32) (*Arena, error) {
 	targetLimit := limit &^ 7
-	if targetLimit < MinMemoryLimit || targetLimit < a.top {
+	queueBytes := uint32(len(a.pendingFinalizers())) * pendingFinalizerBytes
+	if targetLimit < MinMemoryLimit || targetLimit < a.top+queueBytes {
 		return nil, fmt.Errorf("%w: configured memory limit %d < arena size %d",
-			libcm.ErrOutOfMemory, limit, a.top)
+			libcm.ErrOutOfMemory, limit, a.top+queueBytes)
 	}
-	cloneLen := cloneBufferLen(a.top, targetLimit)
+	heapLimit := targetLimit - queueBytes
+	cloneLen := cloneBufferLen(a.top, heapLimit)
 	if minCap > cloneLen {
-		if minCap > targetLimit {
-			minCap = targetLimit
+		if minCap > heapLimit {
+			minCap = heapLimit
 		}
 		cloneLen = minCap
 	}
@@ -274,7 +293,7 @@ func (a *Arena) CloneWithLimitAndMinCap(limit, minCap uint32) (*Arena, error) {
 	copy(cloneBuf, a.buf[:a.top])
 	threshold := a.gcThreshold
 	if targetLimit != a.limit {
-		threshold = computeNextThreshold(a.top, a.baseEnd, targetLimit)
+		threshold = computeNextThreshold(a.top, a.baseEnd, heapLimit)
 	}
 	clone := &Arena{
 		buf:               cloneBuf,
@@ -296,6 +315,7 @@ func (a *Arena) CloneWithLimitAndMinCap(limit, minCap uint32) (*Arena, error) {
 		}
 		copy(clone.dirtyBase, a.dirtyBase)
 	}
+	clone.copyFinalizers(a.pendingFinalizers())
 	return clone, nil
 }
 
@@ -388,32 +408,31 @@ func (a *Arena) ResetFromBase(src *Arena, newLimit uint32) error {
 		return fmt.Errorf("arena: nil source arena")
 	}
 	limit := newLimit &^ 7
-	if limit < MinMemoryLimit || limit < src.top {
+	queued := src.pendingFinalizers()
+	queueBytes := uint32(len(queued)) * pendingFinalizerBytes
+	if limit < MinMemoryLimit || limit < src.top+queueBytes {
 		return libcm.ErrOutOfMemory
 	}
 
 	if a != src {
-		a.resetBufferFrom(src, limit)
+		a.resetBufferFrom(src, limit-queueBytes)
 		a.top = src.top
 		a.baseEnd = src.baseEnd
 		a.gcCount = src.gcCount
 		a.baseCardFirstCell = src.baseCardFirstCell
 		a.resetDirtyBaseFrom(src)
-		clear(a.gcFinalizers)
-		a.gcFinalizers = append(a.gcFinalizers[:0], src.gcFinalizers...)
-	} else if uint32(len(a.buf)) > limit {
-		shrunk := make([]byte, limit)
-		copy(shrunk[:a.top], a.buf[:a.top])
-		a.buf = shrunk
+		a.copyFinalizers(queued)
+	} else {
+		a.setLimit(limit)
 	}
 
 	a.limit = limit
 	a.peakTop = a.top
-	if a != src && limit == src.limit {
+	if a != src && a.heapLimit() == src.heapLimit() {
 		a.gcThreshold = src.gcThreshold
 		a.gcPending = src.gcPending
 	} else {
-		a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
+		a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.heapLimit())
 		a.gcPending = a.top >= a.gcThreshold
 	}
 	a.gcZealCounter = 0
@@ -433,7 +452,7 @@ func (a *Arena) SealBaseImage() {
 	a.rebuildBaseCards()
 	a.peakTop = a.top
 	a.gcCount = 0
-	a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
+	a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.heapLimit())
 	a.gcPending = a.top >= a.gcThreshold
 }
 
@@ -492,12 +511,18 @@ func (a *Arena) PeakBytes() uint32 { return max(a.peakTop, a.top) }
 // LimitBytes returns the hard arena memory limit in bytes.
 func (a *Arena) LimitBytes() uint32 { return a.limit }
 
+// heapLimit is the part of the memory budget not reserved by the pending queue.
+func (a *Arena) heapLimit() uint32 {
+	return a.limit - uint32(cap(a.gcFinalizers))*pendingFinalizerBytes
+}
+
 // RemainingBytes returns the remaining allocatable bytes before hitting the arena limit.
 func (a *Arena) RemainingBytes() uint32 {
-	if a.top >= a.limit {
+	limit := a.heapLimit()
+	if a.top >= limit {
 		return 0
 	}
-	return a.limit - a.top
+	return limit - a.top
 }
 
 // GCCount returns the total number of completed garbage collections.
@@ -619,15 +644,16 @@ func (a *Arena) shouldZealOOM() bool {
 
 //go:noinline
 func (a *Arena) growBuf(needed uint32) {
+	limit := a.heapLimit()
 	newLen := uint32(len(a.buf)) * 2
-	if newLen < uint32(len(a.buf)) || newLen > a.limit {
-		newLen = a.limit
+	if newLen < uint32(len(a.buf)) || newLen > limit {
+		newLen = limit
 	}
 	if newLen < needed {
 		newLen = needed
 	}
-	if newLen > a.limit {
-		newLen = a.limit
+	if newLen > limit {
+		newLen = limit
 	}
 	next := make([]byte, newLen)
 	copy(next[:a.top], a.buf[:a.top])
@@ -635,8 +661,8 @@ func (a *Arena) growBuf(needed uint32) {
 }
 
 // allocRaw bump-allocates a zeroed cell of the given kind and size.
-// It NEVER triggers garbage collection mid-operation; if top+alignedSize > limit,
-// it immediately returns libcm.ErrOutOfMemory.
+// It never triggers garbage collection mid-operation; if the allocation would
+// exceed the budget remaining after queue storage, it returns libcm.ErrOutOfMemory.
 func (a *Arena) allocRaw(kind CellKind, rawSize uint32) (uint32, error) {
 	if rawSize < CellHeaderSize || rawSize > math.MaxUint32-7 {
 		return NullOffset, libcm.ErrOutOfMemory
@@ -645,7 +671,7 @@ func (a *Arena) allocRaw(kind CellKind, rawSize uint32) (uint32, error) {
 		return NullOffset, libcm.ErrOutOfMemory
 	}
 	size := Align8(rawSize)
-	if a.top > a.limit || size > a.limit-a.top {
+	if size > a.RemainingBytes() {
 		return NullOffset, libcm.ErrOutOfMemory
 	}
 
@@ -676,6 +702,8 @@ func (a *Arena) AllocWithGC(
 	if err == nil || !errors.Is(err, libcm.ErrOutOfMemory) {
 		return off, err
 	}
-	a.Collect(extraRoots, updateExtra)
+	if err := a.Collect(extraRoots, updateExtra); err != nil {
+		return NullOffset, err
+	}
 	return fn()
 }

@@ -42,7 +42,9 @@ func (vm *VM) allocBigIntRaw(neg bool, mag []byte) (value.Value, error) {
 	}
 	off, err := vm.arena.AllocBigInt(neg, mag)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return value.Undefined(), err
+		}
 		off, err = vm.arena.AllocBigInt(neg, mag)
 	}
 	if err != nil {

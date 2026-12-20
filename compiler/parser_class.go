@@ -46,7 +46,9 @@ func (p *parser) popSuperCtx() {
 }
 
 // parseClassDecl parses `class Name [<T>] [extends Base] [implements ...] { ... }`.
-func (p *parser) parseClassDecl() error {
+func (p *parser) parseClassDecl() error { return p.parseClassDeclDecorated(classDecorators{}) }
+
+func (p *parser) parseClassDeclDecorated(decs classDecorators) error {
 	classStart := p.cur.Pos
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'class'
@@ -63,7 +65,7 @@ func (p *parser) parseClassDecl() error {
 	if err != nil {
 		return err
 	}
-	if err := p.parseClassTail(name, false, classStart, line); err != nil {
+	if err := p.parseClassTail(name, "", classStart, line, decs); err != nil {
 		return err
 	}
 	if err := p.emitInitName(name, p.curScopeID, decl, line); err != nil {
@@ -74,9 +76,20 @@ func (p *parser) parseClassDecl() error {
 
 // parseClassExpr parses `class [Name] [<T>] [extends Base] [implements ...] { ... }`.
 func (p *parser) parseClassExpr() error {
-	classStart := p.cur.Pos
 	inferredName := p.pendingClassName
 	p.pendingClassName = ""
+	decs, err := p.parseClassDecorators()
+	if err != nil {
+		return err
+	}
+	return p.parseClassExprDecorated(decs, inferredName)
+}
+
+func (p *parser) parseClassExprDecorated(decs classDecorators, inferredName string) error {
+	if p.cur.Kind != TokClass {
+		return p.syntaxErr("expected class after decorators")
+	}
+	classStart := p.cur.Pos
 	line := p.cur.Line
 	if err := p.advance(); err != nil { // consume 'class'
 		return err
@@ -94,7 +107,7 @@ func (p *parser) parseClassExpr() error {
 			return err
 		}
 	}
-	return p.parseClassTailEx(name, true, inferredName, classStart, line)
+	return p.parseClassTail(name, inferredName, classStart, line, decs)
 }
 
 func isTSClassModifier(lit string) bool {
@@ -231,6 +244,10 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 			}
 			continue
 		}
+		decs, err := p.parseDecoratorList(true)
+		if err != nil {
+			return nil, false, err
+		}
 		isStatic := false
 		isDeclare := false
 		isAbstract := false
@@ -272,8 +289,13 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 			continue
 		}
 
+		isAuto, err := p.parseAccessorModifier()
+		if err != nil {
+			return nil, false, err
+		}
+
 		// async / * / get / set
-		if p.isContextual("async") {
+		if !isAuto && p.isContextual("async") {
 			cp2 := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return nil, false, err
@@ -292,7 +314,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 				return nil, false, err
 			}
 		}
-		if !isAsync && !isGen && (p.isContextual("get") || p.isContextual("set")) {
+		if !isAuto && !isAsync && !isGen && (p.isContextual("get") || p.isContextual("set")) {
 			lit := p.cur.Lit
 			cp2 := p.checkpoint()
 			if err := p.advance(); err != nil {
@@ -349,7 +371,7 @@ func (p *parser) preScanClassBody() (privList []string, hasInstInit bool, err er
 
 		isMethod := isGet || isSet || isAsync || isGen || p.cur.Kind == TokLParen || p.cur.Kind == TokLt
 		if !isStatic && !isDeclare && !isAbstract {
-			if !isMethod || isPrivate {
+			if !isMethod || isAuto || isPrivate || decs != 0 {
 				hasInstInit = true
 			}
 		}
@@ -368,14 +390,12 @@ type classMemberRec struct {
 	keyConst   uint16
 	keyVar     string
 	childIdx   uint16
+	decorated  string // optional result record
+	isAuto     bool
 	line       uint32
 }
 
-func (p *parser) parseClassTail(name string, isExpr bool, classStart int, line uint32) error {
-	return p.parseClassTailEx(name, isExpr, "", classStart, line)
-}
-
-func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string, classStart int, line uint32) error {
+func (p *parser) parseClassTail(name, inferredName string, classStart int, line uint32, classDecs classDecorators) error {
 	if err := p.enterNesting(); err != nil {
 		return err
 	}
@@ -498,14 +518,53 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	}()
 
 	type privMethodInitRec struct {
-		privVar string
-		pmVar   string
-		isGet   bool
-		isSet   bool
-		line    uint32
+		privVar   string
+		pmVar     string
+		decorated string
+		isAuto    bool
+		isGet     bool
+		isSet     bool
+		line      uint32
 	}
 	var instPrivMethods []privMethodInitRec
 	var staticPrivMethods []privMethodInitRec
+	var decorated []decoratedElement
+	addPrivateMethod := func(rec privMethodInitRec, static bool) {
+		if static {
+			staticPrivMethods = append(staticPrivMethods, rec)
+		} else {
+			instPrivMethods = append(instPrivMethods, rec)
+		}
+	}
+	emitPrivateMethod := func(pm privMethodInitRec, recv string) error {
+		if err := p.emitGetName(recv, p.curScopeID, pm.line); err != nil {
+			return err
+		}
+		if err := p.emitGetName(pm.privVar, p.curScopeID, pm.line); err != nil {
+			return err
+		}
+		if pm.decorated != "" {
+			if err := p.emitDecoratedValue(pm.decorated, pm.isAuto, pm.isSet, pm.line); err != nil {
+				return err
+			}
+		} else if err := p.emitGetName(pm.pmVar, p.curScopeID, pm.line); err != nil {
+			return err
+		}
+		if pm.isGet || pm.isSet {
+			fl := uint16(0)
+			if pm.isSet {
+				fl |= 1
+			}
+			if pm.decorated != "" {
+				fl |= 4
+			} // preserve the replacement's name
+			p.fn.emitU16(OpDefineAccessor, fl, pm.line)
+			p.fn.emitOp(OpPop, pm.line)
+		} else {
+			p.fn.emitU16(OpDefinePrivateField, 0, pm.line)
+		}
+		return nil
+	}
 
 	// Prepare optional instance & static field initializer FuncProtos.
 	var instInitFn *FuncProto
@@ -550,6 +609,10 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			}
 			continue
 		}
+		decs, err := p.parseClassDecorators()
+		if err != nil {
+			return err
+		}
 		mLine := p.cur.Line
 		isStatic := false
 		isDeclare := false
@@ -587,6 +650,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		}
 
 		if isStatic && !isDeclare && !isAbstract && p.cur.Kind == TokLBrace {
+			if err := p.rejectDecoratedElement(decs, "static blocks"); err != nil {
+				return err
+			}
 			if err := ensureStaticInit(); err != nil {
 				return err
 			}
@@ -649,9 +715,14 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			continue
 		}
 
+		isAuto, err := p.parseAccessorModifier()
+		if err != nil {
+			return err
+		}
+
 		// Parse `async` / `*` / `get` / `set`
 		methodStart := p.cur.Pos
-		if p.isContextual("async") {
+		if !isAuto && p.isContextual("async") {
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
 				return err
@@ -670,7 +741,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 				return err
 			}
 		}
-		if !isAsync && !isGen && (p.isContextual("get") || p.isContextual("set")) {
+		if !isAuto && !isAsync && !isGen && (p.isContextual("get") || p.isContextual("set")) {
 			lit := p.cur.Lit
 			cp := p.checkpoint()
 			if err := p.advance(); err != nil {
@@ -758,8 +829,15 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 
 		isMethod := isGet || isSet || isAsync || isGen || p.cur.Kind == TokLParen || p.cur.Kind == TokLt
 
+		if isAuto && isMethod {
+			return p.syntaxErr("auto-accessors cannot be methods")
+		}
+
 		// TS `declare` or `abstract` member: erase completely!
 		if isDeclare || isAbstract {
+			if err := p.rejectDecoratedElement(decs, "erased class elements"); err != nil {
+				return err
+			}
 			if isMethod {
 				p.trySkipTypeParams()
 				if p.cur.Kind == TokLParen {
@@ -814,6 +892,9 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 
 		// ---- Constructor ----
 		if !isStatic && !isComputed && !isPrivate && !isGet && !isSet && !isAsync && !isGen && propName == "constructor" && isMethod {
+			if err := p.rejectDecoratedElement(decs, "class constructors"); err != nil {
+				return err
+			}
 			if hasCtor {
 				return p.syntaxErr("a class may only have one constructor")
 			}
@@ -836,93 +917,119 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			continue
 		}
 
+		keyVar := compKeyVar
+		if isPrivate {
+			keyVar = ctx.privNames[propName]
+		}
+		var element decoratedElement
+		if decs.list != "" {
+			kind := DecoratorField
+			switch {
+			case isAuto:
+				kind = DecoratorAutoAccessor
+			case isGet:
+				kind = DecoratorGetter
+			case isSet:
+				kind = DecoratorSetter
+			case isMethod:
+				kind = DecoratorMethod
+			}
+			if isPrivate {
+				kind |= DecoratorPrivate
+			}
+			if isStatic {
+				kind |= DecoratorStatic
+			}
+			element, err = p.newDecoratedElement(decs.list, propName, keyVar, kind, mLine)
+			if err != nil {
+				return err
+			}
+		}
+
+		addMethod := func(idx uint16, get, set bool) error {
+			if isPrivate {
+				rec := privMethodInitRec{privVar: keyVar, isGet: get, isSet: set, decorated: element.result, isAuto: isAuto, line: mLine}
+				if element.result == "" {
+					p.fn.emitU16(OpNewClosure, idx, mLine)
+					var err error
+					rec.pmVar, err = p.saveClassValue(mLine)
+					if err != nil {
+						return err
+					}
+				}
+				addPrivateMethod(rec, isStatic)
+			} else {
+				rec := classMemberRec{isStatic: isStatic, isAccessor: get || set, isSetter: set, isComputed: isComputed,
+					keyVar: compKeyVar, childIdx: idx, decorated: element.result, isAuto: isAuto, line: mLine}
+				if !isComputed {
+					var err error
+					rec.keyConst, err = p.fn.addStringConst(propName)
+					if err != nil {
+						return err
+					}
+				}
+				members = append(members, rec)
+			}
+			return nil
+		}
+
 		// ---- Method / Getter / Setter ----
 		if isMethod {
-			if isPrivate {
-				privVar := ctx.privNames[propName]
-				methodName := propName
-				if isGet {
-					methodName = "get " + propName
-				} else if isSet {
-					methodName = "set " + propName
-				}
-				p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
-				fnIdx, err := p.parseFuncBodyEx(methodName, isAsync, isGen, false, true)
-				p.popSuperCtx()
-				if err != nil {
-					return err
-				}
-				p.fn.ChildFuncs[fnIdx].SourceText = p.sourceSlice(methodStart, p.prevEnd)
-				if err := p.validateAccessorParams(p.fn.ChildFuncs[fnIdx], isGet, isSet); err != nil {
-					return err
-				}
-				p.fn.ChildFuncs[fnIdx].IsMethod = true
-				pmVar := p.newTempName()
-				pmDecl, err := p.declareVar(pmVar, varConst, classScopeID)
-				if err != nil {
-					return err
-				}
-				p.fn.emitU16(OpNewClosure, fnIdx, mLine)
-				if err := p.emitInitName(pmVar, classScopeID, pmDecl, mLine); err != nil {
-					return err
-				}
-
-				rec := privMethodInitRec{
-					privVar: privVar,
-					pmVar:   pmVar,
-					isGet:   isGet,
-					isSet:   isSet,
-					line:    mLine,
-				}
-				if isStatic {
-					staticPrivMethods = append(staticPrivMethods, rec)
-				} else {
-					instPrivMethods = append(instPrivMethods, rec)
-				}
-				continue
-			}
-
 			methodName := propName
 			if isComputed {
-				if isGet || isSet {
-					methodName = "<accessor>"
-				} else {
-					methodName = "<method>"
-				}
+				methodName = "" // named from the property key at evaluation time
 			} else if isGet {
 				methodName = "get " + propName
 			} else if isSet {
 				methodName = "set " + propName
 			}
 			p.pushSuperCtx(superContext{allowSuperProp: true, homeVar: homeVar})
-			fnIdx, err := p.parseFuncBodyEx(methodName, isAsync, isGen, false, true)
+			idx, err := p.parseFuncBodyEx(methodName, isAsync, isGen, false, true)
 			p.popSuperCtx()
 			if err != nil {
 				return err
 			}
-			p.fn.ChildFuncs[fnIdx].SourceText = p.sourceSlice(methodStart, p.prevEnd)
-			if err := p.validateAccessorParams(p.fn.ChildFuncs[fnIdx], isGet, isSet); err != nil {
+			fn := p.fn.ChildFuncs[idx]
+			fn.SourceText = p.sourceSlice(methodStart, p.prevEnd)
+			if err := p.validateAccessorParams(fn, isGet, isSet); err != nil {
 				return err
 			}
-			p.fn.ChildFuncs[fnIdx].IsMethod = true
-			rec := classMemberRec{
-				isStatic:   isStatic,
-				isAccessor: isGet || isSet,
-				isSetter:   isSet,
-				isComputed: isComputed,
-				keyVar:     compKeyVar,
-				childIdx:   fnIdx,
-				line:       mLine,
+			fn.IsMethod = true
+			if err := addMethod(idx, isGet, isSet); err != nil {
+				return err
 			}
-			if !isComputed {
-				cidx, err := p.fn.addStringConst(propName)
-				if err != nil {
-					return err
-				}
-				rec.keyConst = cidx
+			if element.result != "" {
+				element.getter = idx
+				decorated = append(decorated, element)
 			}
-			members = append(members, rec)
 			continue
+		}
+
+		// Auto-accessors add a getter/setter pair and initialize a separate,
+		// per-evaluation private backing slot at the element's field position.
+		if isAuto {
+			if err := p.emitClassStringConstOp(OpNewPrivateSym, "", mLine); err != nil {
+				return err
+			}
+			backing, err := p.saveClassValue(mLine)
+			if err != nil {
+				return err
+			}
+			getter, setter, err := p.autoAccessorClosures(backing, propName, mLine)
+			if err != nil {
+				return err
+			}
+			if err := addMethod(getter, true, false); err != nil {
+				return err
+			}
+			if err := addMethod(setter, false, true); err != nil {
+				return err
+			}
+			element.getter, element.setter = getter, setter
+			keyVar = backing
+		}
+		if element.result != "" {
+			decorated = append(decorated, element)
 		}
 
 		// ---- Class Field (instance or static, public or private) ----
@@ -947,12 +1054,8 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		if err := p.emitGetName("this", 0, mLine); err != nil {
 			return err
 		}
-		if isPrivate {
-			if err := p.emitGetName(ctx.privNames[propName], 0, mLine); err != nil {
-				return err
-			}
-		} else if isComputed {
-			if err := p.emitGetName(compKeyVar, 0, mLine); err != nil {
+		if keyVar != "" {
+			if err := p.emitGetName(keyVar, 0, mLine); err != nil {
 				return err
 			}
 		} else {
@@ -978,7 +1081,7 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			prevInFieldInit := p.inFieldInit
 			p.inFieldInit = true
 			isAnon := !isComputed && p.isAnonymousFunctionExpr()
-			if !isComputed && p.cur.Kind == TokClass {
+			if !isComputed && (p.cur.Kind == TokClass || p.cur.Kind == TokAt) {
 				p.pendingClassName = propName
 			}
 			err := p.parseAssignExpr(true)
@@ -1005,7 +1108,12 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		}
 		p.popSuperCtx()
 
-		if isPrivate {
+		if element.result != "" {
+			if err := p.emitDecoratorInitializers(element.result, "this", true, mLine); err != nil {
+				return err
+			}
+		}
+		if isPrivate || isAuto {
 			p.fn.emitU16(OpDefinePrivateField, 1, mLine) // writable=1
 		} else {
 			// Public field: enumerable | writable | configurable (bits 0,1,2 = 7)
@@ -1013,6 +1121,11 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			p.fn.emitOp(OpPop, mLine)
 		}
 
+		if element.result != "" {
+			if err := p.emitDecoratorInitializers(element.result, "this", false, mLine); err != nil {
+				return err
+			}
+		}
 		p.fn = savedFn
 		p.curScopeID = savedScope
 		p.cfStack = savedCF
@@ -1026,12 +1139,36 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		return err
 	}
 	classEnd := p.prevEnd
+	if classDecs.list != "" {
+		classStart = classDecs.start
+	}
+
+	// Apply element decorators in the four groups specified by
+	// ApplyDecorators, preserving source order within each group.
+	var staticExtra, instanceExtra []decoratedElement
+	var ordered []decoratedElement
+	for _, group := range []struct{ static, field bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		for _, elem := range decorated {
+			kind := elem.flags & DecoratorKindMask
+			if (elem.flags&DecoratorStatic != 0) != group.static || (kind == DecoratorField) != group.field {
+				continue
+			}
+			ordered = append(ordered, elem)
+			if !group.field && kind != DecoratorAutoAccessor {
+				if group.static {
+					staticExtra = append(staticExtra, elem)
+				} else {
+					instanceExtra = append(instanceExtra, elem)
+				}
+			}
+		}
+	}
 
 	// Finish instance field initializer closure if present.
 	// Private methods/accessors must be defined on the instance before any field initializer runs.
 	if hasInstInit {
 		instInitFn.emitOp(OpReturnUndef, line)
-		if len(instPrivMethods) > 0 {
+		if len(instPrivMethods) > 0 || len(instanceExtra) > 0 {
 			if len(p.fn.ChildFuncs) >= math.MaxUint16 {
 				return p.syntaxErr("too many nested functions")
 			}
@@ -1055,24 +1192,13 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 			p.fn = wrapFn
 			p.curScopeID = 0
 			for _, pm := range instPrivMethods {
-				if err := p.emitGetName("this", 0, pm.line); err != nil {
+				if err := emitPrivateMethod(pm, "this"); err != nil {
 					return err
 				}
-				if err := p.emitGetName(pm.privVar, 0, pm.line); err != nil {
+			}
+			for _, elem := range instanceExtra {
+				if err := p.emitDecoratorInitializers(elem.result, "this", false, elem.line); err != nil {
 					return err
-				}
-				if err := p.emitGetName(pm.pmVar, 0, pm.line); err != nil {
-					return err
-				}
-				if pm.isGet || pm.isSet {
-					var fl uint16
-					if pm.isSet {
-						fl |= 1
-					}
-					p.fn.emitU16(OpDefineAccessor, fl, pm.line)
-					p.fn.emitOp(OpPop, pm.line)
-				} else {
-					p.fn.emitU16(OpDefinePrivateField, 0, pm.line)
 				}
 			}
 			if err := p.emitGetName(instFieldVar, 0, line); err != nil {
@@ -1130,10 +1256,36 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 	if err := p.emitInitName(clsVar, classScopeID, clsDecl, line); err != nil {
 		return err
 	}
-	if name != "" {
-		p.fn.emitOp(OpDup, line)
-		if err := p.emitInitName(name, classScopeID, exprNameDecl, line); err != nil {
+
+	// Apply inferred names before invoking any class decorator.
+	if name == "" && inferredName != "" {
+		if err := p.emitGetName(clsVar, classScopeID, line); err != nil {
 			return err
+		}
+		if err := p.emitSetFuncName(inferredName, line); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPop, line)
+	}
+
+	metadata := ""
+	if len(ordered) != 0 || classDecs.list != "" {
+		if hasSuper {
+			if err := p.emitGetName(superVar, classScopeID, line); err != nil {
+				return err
+			}
+		} else {
+			p.fn.emitOp(OpPushUndef, line)
+		}
+		p.fn.emitOp(OpDecoratorMetadata, line)
+		metadata, err = p.saveClassValue(line)
+		if err != nil {
+			return err
+		}
+		for _, elem := range ordered {
+			if err := p.emitApplyDecorators(elem, metadata, clsVar); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1155,15 +1307,24 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		} else {
 			p.fn.emitU16(OpPushConst, m.keyConst, m.line)
 		}
-		p.fn.emitU16(OpNewClosure, m.childIdx, m.line)
-		if m.isComputed && !m.isAccessor {
-			p.fn.emitOp(OpSetFuncNameKey, m.line)
+		if m.decorated != "" {
+			if err := p.emitDecoratedValue(m.decorated, m.isAuto, m.isSetter, m.line); err != nil {
+				return err
+			}
+		} else {
+			p.fn.emitU16(OpNewClosure, m.childIdx, m.line)
+			if m.isComputed && !m.isAccessor {
+				p.fn.emitOp(OpSetFuncNameKey, m.line)
+			}
 		}
 		if m.isAccessor {
 			var fl uint16 // enumerable=0 for class accessors
 			if m.isSetter {
 				fl |= 1
 			}
+			if m.decorated != "" {
+				fl |= 4
+			} // preserve the replacement's name
 			p.fn.emitU16(OpDefineAccessor, fl, m.line)
 		} else {
 			// Class methods: writable=1, configurable=1, enumerable=0 => flags = 2|4 = 6
@@ -1172,37 +1333,56 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		p.fn.emitOp(OpPop, m.line)
 	}
 
-	// Apply inferred name on anonymous class expression before static initializers run.
-	if isExpr && name == "" && inferredName != "" {
-		if err := p.emitGetName(clsVar, classScopeID, line); err != nil {
+	// Install static private methods/accessors on the original class.
+	for _, pm := range staticPrivMethods {
+		if err := emitPrivateMethod(pm, clsVar); err != nil {
 			return err
 		}
-		if err := p.emitSetFuncName(inferredName, line); err != nil {
-			return err
-		}
-		p.fn.emitOp(OpPop, line)
 	}
 
-	// Install static private methods & accessors on ctor before static field initializers / static blocks run.
-	for _, pm := range staticPrivMethods {
-		if err := p.emitGetName(clsVar, classScopeID, pm.line); err != nil {
+	finalClass := clsVar
+	classResult := ""
+	if classDecs.list != "" {
+		className := name
+		if className == "" {
+			className = inferredName
+		}
+		elem, err := p.newDecoratedElement(classDecs.list, className, "", DecoratorClass, line)
+		if err != nil {
 			return err
 		}
-		if err := p.emitGetName(pm.privVar, classScopeID, pm.line); err != nil {
+		if err := p.emitApplyDecorators(elem, metadata, clsVar); err != nil {
 			return err
 		}
-		if err := p.emitGetName(pm.pmVar, classScopeID, pm.line); err != nil {
+		classResult = elem.result
+		if err := p.emitDecoratedValue(classResult, false, false, line); err != nil {
 			return err
 		}
-		if pm.isGet || pm.isSet {
-			var fl uint16
-			if pm.isSet {
-				fl |= 1
-			}
-			p.fn.emitU16(OpDefineAccessor, fl, pm.line)
-			p.fn.emitOp(OpPop, pm.line)
-		} else {
-			p.fn.emitU16(OpDefinePrivateField, 0, pm.line)
+		finalClass, err = p.saveClassValue(line)
+		if err != nil {
+			return err
+		}
+	}
+	if name != "" {
+		if err := p.emitGetName(finalClass, classScopeID, line); err != nil {
+			return err
+		}
+		if err := p.emitInitName(name, classScopeID, exprNameDecl, line); err != nil {
+			return err
+		}
+	}
+	if metadata != "" {
+		if err := p.emitGetName(finalClass, classScopeID, line); err != nil {
+			return err
+		}
+		if err := p.emitGetName(metadata, classScopeID, line); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPublishDecoratorMetadata, line)
+	}
+	for _, elem := range staticExtra {
+		if err := p.emitDecoratorInitializers(elem.result, clsVar, false, elem.line); err != nil {
+			return err
 		}
 	}
 
@@ -1217,9 +1397,17 @@ func (p *parser) parseClassTailEx(name string, isExpr bool, inferredName string,
 		p.fn.emitOp(OpPop, line)
 	}
 
-	// Stack currently has [protoObj, ctor]; drop protoObj and leave ctor on top.
+	if classResult != "" {
+		if err := p.emitDecoratorInitializers(classResult, finalClass, false, line); err != nil {
+			return err
+		}
+		p.fn.emitOp(OpPop, line) // drop original constructor
+		if err := p.emitGetName(finalClass, classScopeID, line); err != nil {
+			return err
+		}
+	}
 	p.fn.emitOp(OpSwap, line)
-	p.fn.emitOp(OpPop, line)
+	p.fn.emitOp(OpPop, line) // drop original prototype
 
 	p.popScope()
 	return nil

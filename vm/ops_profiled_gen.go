@@ -61,7 +61,9 @@ frames:
 					if vm.interrupted.Load() {
 						return value.Undefined(), vm.interruptErr()
 					}
-					vm.collectGC()
+					if err := vm.collectGC(); err != nil {
+						return value.Undefined(), err
+					}
 					fuelLimit = vm.fuelLimit
 					if vm.fuelUsed < fuelLimit {
 						fuelRem = fuelLimit - vm.fuelUsed

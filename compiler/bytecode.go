@@ -256,7 +256,34 @@ const (
 
 	OpEndFinallyOverride // [rel32 supersededFinally] resume this guard's completion instead
 
+	// Tail calls have the same operands as their non-tail counterparts.
+	OpTailCall
+	OpTailCallMethod
+	OpTailCallSpread
+	OpTailCallWithThis
+
+	OpDecoratorMetadata        // (super) -> metadata
+	OpPublishDecoratorMetadata // (class, metadata) -> ()
+	OpApplyDecorators          // [u16 kind/flags] (metadata, key, value, list, factory) -> result
+	OpDecoratorAddInitializer  // (state, callback) -> ()
+	OpRunDecoratorInitializers // (result, receiver) -> ()
+	OpTransformDecoratedValue  // (value, result, receiver) -> value
+
 	opMax
+)
+
+// Decorator kinds and flags encoded by OpApplyDecorators.
+const (
+	DecoratorClass uint16 = iota
+	DecoratorMethod
+	DecoratorGetter
+	DecoratorSetter
+	DecoratorField
+	DecoratorAutoAccessor
+
+	DecoratorKindMask uint16 = 7
+	DecoratorStatic   uint16 = 1 << 3
+	DecoratorPrivate  uint16 = 1 << 4
 )
 
 // OperandFormat describes the encoded operand layout of an Opcode.
@@ -446,6 +473,17 @@ var opcodeTable = [opMax]OpcodeInfo{
 	OpDisposeNext:           {"DISPOSE_NEXT", FmtRel32},
 	OpDisposeRejected:       {"DISPOSE_REJECTED", FmtNone},
 	OpEndFinallyOverride:    {"END_FINALLY_OVERRIDE", FmtRel32},
+	OpTailCall:              {"TAIL_CALL", FmtU16},
+	OpTailCallMethod:        {"TAIL_CALL_METHOD", FmtU16U16},
+	OpTailCallSpread:        {"TAIL_CALL_SPREAD", FmtNone},
+	OpTailCallWithThis:      {"TAIL_CALL_WITH_THIS", FmtU16},
+
+	OpDecoratorMetadata:        {"DECORATOR_METADATA", FmtNone},
+	OpPublishDecoratorMetadata: {"PUBLISH_DECORATOR_METADATA", FmtNone},
+	OpApplyDecorators:          {"APPLY_DECORATORS", FmtU16},
+	OpDecoratorAddInitializer:  {"DECORATOR_ADD_INITIALIZER", FmtNone},
+	OpRunDecoratorInitializers: {"RUN_DECORATOR_INITIALIZERS", FmtNone},
+	OpTransformDecoratedValue:  {"TRANSFORM_DECORATED_VALUE", FmtNone},
 }
 
 var opSizeTable [256]uint8

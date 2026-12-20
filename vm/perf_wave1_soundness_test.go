@@ -83,9 +83,9 @@ func TestWave1Soundness_JSONParseReviverCompaction(t *testing.T) {
 }
 
 // TestWave1Soundness_JSONStringifyReplacerPinAndOrder verifies P0-02 and P1-01:
-// 1. Fresh VM / tight arena where internString("toJSON") + GC pressure runs after replacer setup
-//    must keep replacer pinned via replArgPin without stale copies.
-// 2. Replacer evaluation (callable / array property list) must happen BEFORE space coercion.
+//  1. Fresh VM / tight arena where internString("toJSON") + GC pressure runs after replacer setup
+//     must keep replacer pinned via replArgPin without stale copies.
+//  2. Replacer evaluation (callable / array property list) must happen BEFORE space coercion.
 func TestWave1Soundness_JSONStringifyReplacerPinAndOrder(t *testing.T) {
 	// Fresh tight VM where "toJSON" has not been interned yet by any user code.
 	v := newTightSoundnessVM(t, 28*1024)
@@ -321,12 +321,11 @@ func TestWave1Soundness_AsyncModuleCallDepthPreservesCallerFrame(t *testing.T) {
 	callerLocals := []value.Value{value.Int32(111), value.Int32(222)}
 	v.localsBuf = append(v.localsBuf, value.Int32(999))
 	v.frames = append(v.frames,
-		callFrame{baseLP: -1, localCount: 0, suspendID: -1},
+		callFrame{baseLP: -1, suspendID: -1},
 		callFrame{
-			baseLP:     1, // past caller's localsBuf slot 0
-			localCount: len(callerLocals),
-			locals:     callerLocals,
-			suspendID:  -1,
+			baseLP:    1, // past caller's localsBuf slot 0
+			locals:    callerLocals,
+			suspendID: -1,
 		},
 	)
 

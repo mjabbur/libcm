@@ -119,7 +119,9 @@ func (vm *VM) allocZeroByteArray(byteLen uint32) (uint32, error) {
 	}
 	off, err := vm.arena.AllocZeroByteArray(byteLen)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.AllocZeroByteArray(byteLen)
 	}
 	return off, err
@@ -132,7 +134,9 @@ func (vm *VM) allocByteArray(b []byte) (uint32, error) {
 	}
 	off, err := vm.arena.AllocByteArray(b)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
-		vm.collectGC()
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
 		off, err = vm.arena.AllocByteArray(b)
 	}
 	return off, err
@@ -381,12 +385,17 @@ func (vm *VM) getPrototypeFromNewTarget(newTarget value.Value, defaultWK uint32)
 	if !newTarget.IsObject() {
 		return vm.getWellKnown(defaultWK), nil
 	}
+	uNewTarget := vm.pinVal(&newTarget)
+	defer uNewTarget()
 	pv, err := vm.getPropertyAtom(newTarget, vm.atoms.prototype)
 	if err != nil {
 		return arena.NullOffset, err
 	}
 	if pv.IsObject() {
 		return pv.RefOffset(), nil
+	}
+	if err := vm.checkFunctionRealm(newTarget); err != nil {
+		return arena.NullOffset, err
 	}
 	return vm.getWellKnown(defaultWK), nil
 }
@@ -398,12 +407,15 @@ func (vm *VM) setSlotNoFuel(objOff, keyAtom uint32, val value.Value) error {
 		pv := len(vm.pinVals)
 		vm.pinOffs = append(vm.pinOffs, objOff, keyAtom)
 		vm.pinVals = append(vm.pinVals, val)
-		vm.collectGC()
+		gcErr := vm.collectGC()
 		objOff = vm.pinOffs[po]
 		keyAtom = vm.pinOffs[po+1]
 		val = vm.pinVals[pv]
 		vm.pinOffs = vm.pinOffs[:po]
 		vm.pinVals = vm.pinVals[:pv]
+		if gcErr != nil {
+			return gcErr
+		}
 		err = vm.arena.ObjectSet(objOff, keyAtom, val)
 	}
 	if err != nil {

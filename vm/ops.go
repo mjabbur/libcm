@@ -45,7 +45,7 @@ func (vm *VM) growLocalsBuf(need int) {
 	for i := range vm.frames {
 		if vm.frames[i].baseLP >= 0 {
 			b := vm.frames[i].baseLP
-			vm.frames[i].locals = vm.localsBuf[b : b+vm.frames[i].localCount]
+			vm.frames[i].locals = vm.localsBuf[b : b+len(vm.frames[i].locals)]
 		}
 	}
 }
@@ -66,6 +66,15 @@ func (vm *VM) initFrame(
 		return callFrame{}, vm.throwNewError("RangeError", "Maximum call stack size exceeded")
 	}
 
+	return vm.initFrameLocals(proto, protoBaseID, closureOff, constsOff, thisVal, args, isNew, newObj)
+}
+
+// initFrameLocals initializes a new activation after its frame slot is reserved
+// or made available by a tail call.
+func (vm *VM) initFrameLocals(
+	proto *compiler.FuncProto, protoBaseID, closureOff, constsOff uint32,
+	thisVal value.Value, args []value.Value, isNew bool, newObj value.Value,
+) (callFrame, error) {
 	localCount := int(proto.LocalCount)
 	baseLP := len(vm.localsBuf)
 	var locals []value.Value
@@ -203,7 +212,6 @@ func (vm *VM) initFrame(
 		pc:          0,
 		baseSP:      len(vm.stack),
 		baseLP:      baseLP,
-		localCount:  localCount,
 		thisVal:     thisVal,
 		locals:      locals,
 		isNew:       isNew,
@@ -343,7 +351,9 @@ frames:
 					if vm.interrupted.Load() {
 						return value.Undefined(), vm.interruptErr()
 					}
-					vm.collectGC()
+					if err := vm.collectGC(); err != nil {
+						return value.Undefined(), err
+					}
 					fuelLimit = vm.fuelLimit
 					if vm.fuelUsed < fuelLimit {
 						fuelRem = fuelLimit - vm.fuelUsed
@@ -2887,6 +2897,8 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 				vm.pending = vm.pending[:len(vm.pending)-1]
 			}
 		}
+	case compiler.OpTailCall, compiler.OpTailCallWithThis, compiler.OpTailCallMethod, compiler.OpTailCallSpread:
+		execErr = vm.execTailCall(op, frameIdx, code)
 	case compiler.OpCallSpread:
 		argsArr := vm.stack[len(vm.stack)-1]
 		thisVal := vm.stack[len(vm.stack)-2]
@@ -3392,9 +3404,55 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 				bagOff := vm.getProxyPrivBag(obj.RefOffset())
 				has = bagOff != arena.NullOffset && vm.arena.ObjectHas(bagOff, privSym.RefOffset())
 			} else {
-				has = (ck == arena.KindObject || ck == arena.KindClosure) && vm.arena.ObjectHas(obj.RefOffset(), privSym.RefOffset())
+				has = vm.arena.ObjectHas(obj.RefOffset(), privSym.RefOffset())
 			}
 			vm.stack = append(vm.stack, value.Bool(has))
+		}
+
+	case compiler.OpDecoratorMetadata:
+		base := len(vm.stack) - 1
+		out, err := vm.newDecoratorMetadata(vm.stack[base])
+		if err != nil {
+			execErr = err
+		} else {
+			vm.stack[base] = out
+		}
+
+	case compiler.OpPublishDecoratorMetadata:
+		base := len(vm.stack) - 2
+		execErr = vm.publishDecoratorMetadata(vm.stack[base], vm.stack[base+1])
+		vm.stack = vm.stack[:base]
+
+	case compiler.OpApplyDecorators:
+		flags := readU16(code, f.pc)
+		f.pc += 2
+		base := len(vm.stack) - 5
+		out, err := vm.applyDecorators(flags, vm.stack[base], vm.stack[base+1], vm.stack[base+2], vm.stack[base+3], vm.stack[base+4])
+		vm.stack = vm.stack[:base]
+		if err != nil {
+			execErr = err
+		} else {
+			vm.stack = append(vm.stack, out)
+		}
+
+	case compiler.OpDecoratorAddInitializer:
+		base := len(vm.stack) - 2
+		execErr = vm.decoratorAddInitializer(vm.stack[base], vm.stack[base+1])
+		vm.stack = vm.stack[:base]
+
+	case compiler.OpRunDecoratorInitializers:
+		base := len(vm.stack) - 2
+		_, execErr = vm.runDecoratorInitializers(vm.stack[base], vm.stack[base+1], value.Undefined(), false)
+		vm.stack = vm.stack[:base]
+
+	case compiler.OpTransformDecoratedValue:
+		base := len(vm.stack) - 3
+		out, err := vm.runDecoratorInitializers(vm.stack[base+1], vm.stack[base+2], vm.stack[base], true)
+		vm.stack = vm.stack[:base]
+		if err != nil {
+			execErr = err
+		} else {
+			vm.stack = append(vm.stack, out)
 		}
 
 	default:
@@ -3464,6 +3522,9 @@ func (vm *VM) handleReturn(stopDepth int, retVal value.Value) (done bool, result
 	isNew := f.isNew
 	isDerived := f.proto.IsDerivedCtor
 	newObj := f.newObj
+	if f.tailNewObj.IsObject() {
+		newObj = f.tailNewObj
+	}
 	thisVal := f.thisVal
 	suspendID := f.suspendID
 	baseSP := f.baseSP
@@ -3802,10 +3863,10 @@ func (vm *VM) invokeJSClosure(off uint32, thisVal value.Value, args []value.Valu
 		cf.baseSP = len(vm.stack)
 		cf.baseLP = -1
 		cf.locals = nil
-		cf.localCount = 0
 		cf.thisVal = thisVal
 		cf.isNew = false
 		cf.newObj = newObj
+		cf.tailNewObj = value.Undefined()
 		cf.newTarget = newTarget
 		cf.suspendID = -1
 		return nil
@@ -3819,7 +3880,6 @@ func (vm *VM) invokeJSClosure(off uint32, thisVal value.Value, args []value.Valu
 		pc:          0,
 		baseSP:      len(vm.stack),
 		baseLP:      -1,
-		localCount:  0,
 		thisVal:     thisVal,
 		isNew:       false,
 		newObj:      newObj,
@@ -4456,7 +4516,6 @@ func (vm *VM) callSimple3(plan *simpleCallback, cbPin, cbThisPin int, a0, a1, a2
 		pc:          0,
 		baseSP:      len(vm.stack),
 		baseLP:      baseLP,
-		localCount:  localCount,
 		thisVal:     plan.thisVal,
 		locals:      locals,
 		isNew:       false,
@@ -4519,7 +4578,6 @@ func (vm *VM) callSimple4(plan *simpleCallback, cbPin int, a0, a1, a2, a3 value.
 		pc:          0,
 		baseSP:      len(vm.stack),
 		baseLP:      baseLP,
-		localCount:  localCount,
 		thisVal:     plan.thisVal,
 		locals:      locals,
 		isNew:       false,
@@ -5460,7 +5518,9 @@ func (vm *VM) opAddSlow(a, b value.Value) (value.Value, error) {
 			}
 			off, err := vm.arena.AllocStringConcat(a.RefOffset(), b.RefOffset())
 			if errors.Is(err, libcm.ErrOutOfMemory) {
-				vm.collectGC()
+				if err := vm.collectGC(); err != nil {
+					return value.Undefined(), err
+				}
 				a = vm.pinVals[pv]
 				b = vm.pinVals[pv+1]
 				off, err = vm.arena.AllocStringConcat(a.RefOffset(), b.RefOffset())
@@ -5479,7 +5539,9 @@ func (vm *VM) opAddSlow(a, b value.Value) (value.Value, error) {
 			}
 			off, err := vm.arena.AllocStringConcatBytes(a.RefOffset(), nb, true)
 			if errors.Is(err, libcm.ErrOutOfMemory) {
-				vm.collectGC()
+				if err := vm.collectGC(); err != nil {
+					return value.Undefined(), err
+				}
 				a = vm.pinVals[pv]
 				off, err = vm.arena.AllocStringConcatBytes(a.RefOffset(), nb, true)
 			}
@@ -5497,7 +5559,9 @@ func (vm *VM) opAddSlow(a, b value.Value) (value.Value, error) {
 			}
 			off, err := vm.arena.AllocStringConcatBytes(b.RefOffset(), nb, false)
 			if errors.Is(err, libcm.ErrOutOfMemory) {
-				vm.collectGC()
+				if err := vm.collectGC(); err != nil {
+					return value.Undefined(), err
+				}
 				b = vm.pinVals[pv+1]
 				off, err = vm.arena.AllocStringConcatBytes(b.RefOffset(), nb, false)
 			}

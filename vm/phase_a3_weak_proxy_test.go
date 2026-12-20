@@ -18,8 +18,7 @@ func newA3VM(t *testing.T, cfg libcm.Config) *vm.VM {
 		t.Fatalf("vm.New: %v", err)
 	}
 	if err := v.RegisterHostFunc("gc", func(v *vm.VM, _ []value.Value) (value.Value, error) {
-		v.CollectGC()
-		return value.Undefined(), nil
+		return value.Undefined(), v.CollectGC()
 	}); err != nil {
 		t.Fatalf("RegisterHostFunc gc: %v", err)
 	}

@@ -205,8 +205,8 @@ func (a *Arena) CommitSnapshot(s Snapshot, targetLimit uint32) {
 	a.dirtyBase = nil
 	a.dirtyBaseInline = [dirtyBaseInlineWords]uint64{}
 	a.clearGCScratch()
-	clear(a.gcFinalizers)
-	a.gcFinalizers = a.gcFinalizers[:0]
+	a.gcFinalizers = nil
+	a.gcFinalizerHead = 0
 }
 
 // NewCommittedSnapshot allocates a single independent Arena for a previously
@@ -462,8 +462,8 @@ func validateCellBounds(live []byte, off uint32, kind CellKind, size uint32) err
 		}
 		count := binary.LittleEndian.Uint32(live[off+frCountOff : off+frCountOff+4])
 		capVal := binary.LittleEndian.Uint32(live[off+frCapOff : off+frCapOff+4])
-		if count > capVal || uint64(frBaseSize)+uint64(capVal)*uint64(frEntrySize) > uint64(size) {
-			return fmt.Errorf("%w: KindFinalizationRegistry at %d count=%d cap=%d exceeds cell size %d", libcm.ErrSnapshotCorrupt, off, count, capVal, size)
+		if capVal < 4 || count > capVal || uint64(frBaseSize)+uint64(capVal)*uint64(frEntrySize) != uint64(size) {
+			return fmt.Errorf("%w: KindFinalizationRegistry at %d invalid count=%d cap=%d for cell size %d", libcm.ErrSnapshotCorrupt, off, count, capVal, size)
 		}
 	case KindProxy:
 		if size < proxyCellSize {
@@ -543,6 +543,35 @@ func isWeakKeyValValid(live []byte, starts []uint64, top uint32, raw uint64, all
 		}
 	}
 	return true
+}
+
+// FinalizationRegistry registrations contain JS values, never internal sentinels
+// or handles. Require canonical tagged encodings so reference identity checks
+// (including SameValue(target, heldValue)) can't be bypassed by padding bits.
+func isFinalizationValueValid(live []byte, starts []uint64, top uint32, raw uint64) bool {
+	v := value.Value(raw)
+	switch v.Tag() {
+	case value.TagNone:
+		return v.IsFloat()
+	case value.TagUndefined:
+		return v == value.Undefined()
+	case value.TagNull:
+		return v == value.Null()
+	case value.TagBool:
+		return v == value.Bool(v.AsBool())
+	case value.TagInt32:
+		return v == value.Int32(v.AsInt32())
+	case value.TagObject:
+		return v == value.ObjectRef(v.RefOffset()) && isValRefValid(live, starts, top, raw)
+	case value.TagSymbol:
+		return v == value.SymbolRef(v.RefOffset()) && isValRefValid(live, starts, top, raw)
+	case value.TagString:
+		return v == value.StringRef(v.RefOffset()) && isValRefValid(live, starts, top, raw)
+	case value.TagBigInt:
+		return v == value.BigIntRef(v.RefOffset()) && isValRefValid(live, starts, top, raw)
+	default:
+		return false
+	}
 }
 
 func expectedRootSlotKind(slot RootSlot) CellKind {
@@ -655,6 +684,14 @@ func validateCellRefs(live []byte, starts []uint64, top, off uint32, kind CellKi
 			if value.Value(raw).Tag() >= value.TagString && !isValRefValid(live, starts, top, raw) {
 				return fmt.Errorf("%w: invalid value ref in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, off, o/int(ptEntrySize))
 			}
+			if v := value.Value(raw); v.IsInternal() && CellKind(live[v.RefOffset()]) == KindFinalizationRegistry {
+				// A registry data handle is not an ordinary property value.
+				if CellKind(live[k]) != KindString ||
+					binary.LittleEndian.Uint32(live[k+strLenOff:]) != uint32(len(WeakDataSlotName)) ||
+					string(live[k+strDataOff:k+strDataOff+uint32(len(WeakDataSlotName))]) != WeakDataSlotName {
+					return fmt.Errorf("%w: misplaced FinalizationRegistry slot in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, off, o/int(ptEntrySize))
+				}
+			}
 		}
 	case KindObject:
 		proto := binary.LittleEndian.Uint32(live[off+objProtoOff : off+objProtoOff+4])
@@ -760,19 +797,29 @@ func validateCellRefs(live []byte, starts []uint64, top, off uint32, kind CellKi
 		}
 	case KindFinalizationRegistry:
 		cbRaw := binary.LittleEndian.Uint64(live[off+frCallbackOff : off+frCallbackOff+8])
-		cbVal := value.Value(cbRaw)
-		if !cbVal.IsUndefined() && (!cbVal.IsObject() || !isValRefValid(live, starts, top, cbRaw)) {
+		cb := value.Value(cbRaw)
+		if !cb.IsObject() || cb != value.ObjectRef(cb.RefOffset()) || !isValRefValid(live, starts, top, cbRaw) {
 			return fmt.Errorf("%w: invalid callback ref in KindFinalizationRegistry at %d", libcm.ErrSnapshotCorrupt, off)
 		}
 		n := binary.LittleEndian.Uint32(live[off+frCountOff : off+frCountOff+4])
+		capacity := binary.LittleEndian.Uint32(live[off+frCapOff : off+frCapOff+4])
 		base := off + frDataOff
 		for i := uint32(0); i < n; i++ {
 			eOff := base + i*frEntrySize
 			tRaw := binary.LittleEndian.Uint64(live[eOff : eOff+8])
 			hvRaw := binary.LittleEndian.Uint64(live[eOff+8 : eOff+16])
 			tokRaw := binary.LittleEndian.Uint64(live[eOff+16 : eOff+24])
-			if !isWeakKeyValValid(live, starts, top, tRaw, false) || !isValRefValid(live, starts, top, hvRaw) || !isWeakKeyValValid(live, starts, top, tokRaw, true) {
-				return fmt.Errorf("%w: invalid entry ref in KindFinalizationRegistry at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			if !isWeakKeyValValid(live, starts, top, tRaw, false) ||
+				!isFinalizationValueValid(live, starts, top, tRaw) ||
+				!isFinalizationValueValid(live, starts, top, hvRaw) || tRaw == hvRaw ||
+				!isWeakKeyValValid(live, starts, top, tokRaw, true) ||
+				!isFinalizationValueValid(live, starts, top, tokRaw) {
+				return fmt.Errorf("%w: invalid entry in KindFinalizationRegistry at %d[%d]", libcm.ErrSnapshotCorrupt, off, i)
+			}
+		}
+		for o := base + n*frEntrySize; o < base+capacity*frEntrySize; o += 8 {
+			if binary.LittleEndian.Uint64(live[o:o+8]) != 0 {
+				return fmt.Errorf("%w: non-zero unused entry in KindFinalizationRegistry at %d", libcm.ErrSnapshotCorrupt, off)
 			}
 		}
 	case KindProxy:
@@ -796,21 +843,31 @@ func validateCellRefs(live []byte, starts []uint64, top, off uint32, kind CellKi
 }
 
 // SetLimit updates the arena's hard memory limit (aligned down to 8 bytes).
-// Returns libcm.ErrOutOfMemory if the new limit is below MinMemoryLimit or UsedBytes.
+// Returns libcm.ErrOutOfMemory if the new limit is below MinMemoryLimit or
+// cannot hold the heap and pending finalizers.
 func (a *Arena) SetLimit(memoryLimit uint32) error {
 	limit := memoryLimit &^ 7
-	if limit < MinMemoryLimit || limit < a.top {
+	if limit < MinMemoryLimit || limit < a.top+uint32(len(a.pendingFinalizers()))*pendingFinalizerBytes {
 		return libcm.ErrOutOfMemory
 	}
+	a.setLimit(limit)
+	a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.heapLimit())
+	a.gcPending = a.top >= a.gcThreshold
+	return nil
+}
+
+// setLimit adjusts backing storage after the caller has checked that the
+// allocated heap cells and pending finalizers fit in the new budget.
+func (a *Arena) setLimit(limit uint32) {
+	if limit-a.top < uint32(cap(a.gcFinalizers))*pendingFinalizerBytes {
+		a.copyFinalizers(a.pendingFinalizers())
+	}
 	a.limit = limit
-	if uint32(len(a.buf)) > limit {
-		shrunk := make([]byte, limit)
+	if heapLimit := a.heapLimit(); uint32(len(a.buf)) > heapLimit {
+		shrunk := make([]byte, heapLimit)
 		copy(shrunk[:a.top], a.buf[:a.top])
 		a.buf = shrunk
 	}
-	a.gcThreshold = computeNextThreshold(a.top, a.baseEnd, a.limit)
-	a.gcPending = a.top >= a.gcThreshold
-	return nil
 }
 
 // ValidCellStarts walks [0, top) and returns the set of exact cell-start offsets.

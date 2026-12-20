@@ -277,7 +277,7 @@ func (vm *VM) exportIdleState(copyArena bool) (*SnapshotState, error) {
 		len(vm.tryStack) != 0 ||
 		len(vm.pending) != 0 ||
 		pendingMT != 0 ||
-		len(vm.pendingFinalizers) != 0 ||
+		vm.arena.HasFinalizers() ||
 		len(vm.pinnedVals) != 0 ||
 		len(vm.pinnedOffs) != 0 ||
 		vm.nativeArgTop != 0 ||
@@ -1249,7 +1249,6 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.pinVals = vm.pinVals[:0]
 	vm.pinOffs = vm.pinOffs[:0]
 	vm.nativeArgTop = 0
-	vm.pendingFinalizers = vm.pendingFinalizers[:0]
 	vm.nestingDepth = 0
 
 	arrayProtoDirty := false
@@ -1332,6 +1331,8 @@ func validateRestoredObjects(
 	specialKeys := newArena.NewPropKeySet3(bufDataAtom, viewBufAtom, asyncGenQueueAtom)
 	syncStackAtom, _ := newArena.FindInternedString(slotDisposableStack)
 	asyncStackAtom, _ := newArena.FindInternedString(slotAsyncDisposableStack)
+	weakDataAtom, hasWeakDataAtom := newArena.FindInternedString(slotWeakData)
+	var registryOwners map[uint32]struct{}
 
 	readBufMaxLen := func(bufOff uint32) (maxLen uint64, resizable bool, ok bool) {
 		if bufMaxLenAtom == arena.NullOffset {
@@ -1361,6 +1362,35 @@ func validateRestoredObjects(
 	for off := uint32(0); off < usedBytes; {
 		sz := newArena.CellSizeOf(off)
 		kind := newArena.CellKindOf(off)
+		if kind == arena.KindFinalizationRegistry {
+			// The arena validated the callback's reference, but JS callability
+			// also depends on VM-specific object and proxy flags.
+			if !isCallableInArena(newArena, newArena.FinRegCallback(off)) {
+				return fmt.Errorf("%w: FinalizationRegistry at %d has a non-callable callback", libcm.ErrSnapshotCorrupt, off)
+			}
+		}
+		if hasWeakDataAtom && (kind == arena.KindObject || kind == arena.KindArray || kind == arena.KindClosure) {
+			if weakData, flags, ok := newArena.ObjectGetEntry(off, weakDataAtom); ok {
+				cell := weakData.RefOffset()
+				if kind != arena.KindObject || !weakData.IsInternal() || weakData != value.InternalRef(cell) ||
+					flags&arena.PropFlagAccessor != 0 || !validCell(cell, arena.KindInvalid) {
+					return fmt.Errorf("%w: invalid weak data slot at %d", libcm.ErrSnapshotCorrupt, off)
+				}
+				switch newArena.CellKindOf(cell) {
+				case arena.KindWeakMap, arena.KindWeakSet, arena.KindWeakRef:
+				case arena.KindFinalizationRegistry:
+					if registryOwners == nil {
+						registryOwners = make(map[uint32]struct{})
+					}
+					if _, shared := registryOwners[cell]; shared {
+						return fmt.Errorf("%w: shared FinalizationRegistry data cell %d", libcm.ErrSnapshotCorrupt, cell)
+					}
+					registryOwners[cell] = struct{}{}
+				default:
+					return fmt.Errorf("%w: invalid weak data cell %d at %d", libcm.ErrSnapshotCorrupt, cell, off)
+				}
+			}
+		}
 		if kind == arena.KindFuncTemplate {
 			pid := newArena.CellFlagsOf(off)
 			if int(pid) >= len(allProtos) {

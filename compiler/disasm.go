@@ -112,7 +112,7 @@ func disassembleFunc(b *strings.Builder, fn *FuncProto, path string) {
 			switch op {
 			case OpNewRegExp:
 				fmt.Fprintf(b, " %s / %s", constPreview(fn, a), constPreview(fn, c))
-			case OpCallMethod:
+			case OpCallMethod, OpTailCallMethod:
 				fmt.Fprintf(b, " %d (%s) argc=%d", a, constPreview(fn, a), c)
 			default:
 				fmt.Fprintf(b, " %d %d", a, c)

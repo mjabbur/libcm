@@ -465,7 +465,9 @@ func (vm *VM) decodeUTF8Text(source string) (string, error) {
 		}
 		if size > uint64(vm.arena.RemainingBytes()) {
 			if !collected {
-				vm.collectGC()
+				if err := vm.collectGC(); err != nil {
+					return "", err
+				}
 				collected = true
 			}
 			if size > uint64(vm.arena.RemainingBytes()) {
@@ -1261,7 +1263,6 @@ func (vm *VM) executeSyncModule(m *moduleRecord) (value.Value, error) {
 		pc:          0,
 		baseSP:      baseSP,
 		baseLP:      -1,
-		localCount:  len(locals),
 		thisVal:     value.Undefined(),
 		locals:      locals,
 		suspendID:   -1,
@@ -1317,7 +1318,6 @@ func (vm *VM) executeAsyncModule(m *moduleRecord) error {
 		f.baseLP = -1
 	}
 	f.locals = locals
-	f.localCount = len(locals)
 	if f.suspendID >= 0 && int(f.suspendID) < len(vm.suspended) {
 		vm.suspended[f.suspendID].Locals = locals
 	}

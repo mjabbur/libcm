@@ -179,7 +179,7 @@ func TestGCDuringExecutionStress(t *testing.T) {
 	}
 }
 
-func TestMaxCallDepthZeroGoStackOverflow(t *testing.T) {
+func TestMaxCallDepthNonTailRecursion(t *testing.T) {
 	cfg := libcm.DefaultConfig()
 	cfg.MaxCallDepth = 64
 	v, err := vm.New(cfg)
@@ -188,7 +188,7 @@ func TestMaxCallDepthZeroGoStackOverflow(t *testing.T) {
 	}
 
 	src := `
-	function f() { return f(); }
+	function f() { return 1 + f(); }
 	f();
 	`
 	_, err = v.Eval(src, compiler.CompileOptions{Mode: compiler.ModeScript})
@@ -202,7 +202,7 @@ func TestMaxCallDepthZeroGoStackOverflow(t *testing.T) {
 
 	// Verify it IS catchable by JS try/catch (unlike OOM/OutOfFuel).
 	catchSrc := `(() => {
-		function f() { return f(); }
+		function f() { return 1 + f(); }
 		try { f(); return "no"; } catch (e) { return e.name; }
 	})()`
 	got, err := v.EvalJSON(catchSrc, compiler.CompileOptions{Mode: compiler.ModeScript})
