@@ -804,7 +804,7 @@ func (p *parser) parseClassTail(name, inferredName string, classStart int, line 
 			}
 		case p.cur.Kind == TokBigInt:
 			var ok bool
-			propName, ok = propNameFromBigInt(p.cur.Lit)
+			propName, ok = p.propNameFromBigInt(p.cur.Lit)
 			if !ok {
 				return p.syntaxErr(fmt.Sprintf("invalid BigInt literal %qn", p.cur.Lit))
 			}

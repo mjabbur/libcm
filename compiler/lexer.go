@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/internal/jsregexp"
 )
 
 // TokenKind identifies the lexical category of a Token.
@@ -1121,6 +1122,9 @@ func (l *Lexer) ScanRegExp(slashTok Token) (Token, error) {
 	inClass := false
 	escaped := false
 	for l.state.pos < len(l.src) {
+		if l.state.pos-patStart > jsregexp.MaxPatternBytes {
+			return Token{}, fmt.Errorf("%w: RegExp pattern exceeds maximum length at line %d:%d", libcm.ErrSyntax, slashTok.Line, slashTok.Col)
+		}
 		ch := l.peek()
 		if ch == '\n' || ch == '\r' ||
 			(ch == 0xE2 && l.peekAt(1) == 0x80 && (l.peekAt(2) == 0xA8 || l.peekAt(2) == 0xA9)) {
@@ -1151,6 +1155,9 @@ func (l *Lexer) ScanRegExp(slashTok Token) (Token, error) {
 			l.advance() // consume closing '/'
 			flagStart := l.state.pos
 			for l.state.pos < len(l.src) && isIdentPart(l.peek()) {
+				if l.state.pos-flagStart >= 8 {
+					return Token{}, fmt.Errorf("%w: invalid RegExp flags at line %d:%d", libcm.ErrSyntax, slashTok.Line, slashTok.Col)
+				}
 				l.advance()
 			}
 			flags := l.src[flagStart:l.state.pos]

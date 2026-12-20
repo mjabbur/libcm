@@ -1,6 +1,9 @@
 package vm
 
 import (
+	"errors"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/mjabbur/libcm"
@@ -89,6 +92,69 @@ func TestGCPinTorture_ToPrimitive(t *testing.T) {
 	}
 	if len(v.pinVals) != 0 || len(v.pinOffs) != 0 || len(v.localsBuf) != 0 {
 		t.Fatalf("leaked VM buffers: pinVals=%d pinOffs=%d localsBuf=%d", len(v.pinVals), len(v.pinOffs), len(v.localsBuf))
+	}
+}
+
+func TestGCPinTorture_StringInt32ConcatRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		strFirst bool
+		keepFill bool
+	}{
+		{"string-first", true, false},
+		{"int32-first", false, false},
+		{"arena-cap", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := libcm.DefaultConfig()
+			cfg.MemoryLimitBytes = 256 * 1024
+			v, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.SetGCZeal(0) // Force an actual arena-cap failure, not a zeal failure.
+			text := strings.Repeat("abc", 101)
+			// Fill before allocating the source so collection must move it.
+			fill, err := v.arena.AllocString(strings.Repeat("x", int(v.arena.RemainingBytes())-len(text)-64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.keepFill {
+				v.stack = append(v.stack, value.StringRef(fill))
+			}
+			off, err := v.arena.AllocString(text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			left, right := value.StringRef(off), value.Int32(math.MinInt32)
+			want := text + "-2147483648"
+			if !tc.strFirst {
+				left, right = right, left
+				want = "-2147483648" + text
+			}
+			if v.arena.RemainingBytes() >= uint32(len(want)) {
+				t.Fatal("test setup did not fill the arena")
+			}
+			fuel, epoch := v.fuelUsed, v.gcEpoch
+			wantFuel := 1 + uint64(len(want))/32
+			v.fuelLimit = fuel + wantFuel
+			result, err := v.opAddSlow(left, right)
+			if tc.keepFill {
+				if !errors.Is(err, libcm.ErrOutOfMemory) {
+					t.Fatalf("got %v, want ErrOutOfMemory", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := v.arena.ReadString(result.RefOffset()); got != want {
+					t.Fatalf("got %q, want %q", got, want)
+				}
+			}
+			if v.gcEpoch != epoch+1 || v.fuelUsed-fuel != wantFuel || len(v.pinOffs) != 0 {
+				t.Fatalf("gc cycles=%d, fuel=%d (want %d), pins=%d", v.gcEpoch-epoch, v.fuelUsed-fuel, wantFuel, len(v.pinOffs))
+			}
+		})
 	}
 }
 

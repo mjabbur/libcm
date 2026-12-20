@@ -34,18 +34,76 @@ func (vm *VM) isURL(v value.Value) bool {
 		(vm.arena.CellFlagsOf(v.RefOffset())&objFlagURL) != 0
 }
 
-func (vm *VM) urlParamsPairs(pOff uint32) []string {
+func (vm *VM) urlParamsArray(pOff uint32) uint32 {
 	pv, ok := vm.objectGetName(pOff, slotURLParams)
-	if !ok || !pv.IsInternal() {
-		return nil
+	if !ok || !vm.isValueArrayRef(pv) {
+		return arena.NullOffset
 	}
-	vaOff := pv.RefOffset()
+	return pv.RefOffset()
+}
+
+func (vm *VM) urlParamsPairs(pOff uint32) ([]string, error) {
+	vaOff := vm.urlParamsArray(pOff)
+	if vaOff == arena.NullOffset {
+		return nil, nil
+	}
 	n := vm.arena.ValueArrayLen(vaOff)
+	// Budget the copied names/values and room for callers' filtered slices.
+	bytes := uint64(n)*32 + 32
+	limit := uint64(vm.memoryBudget())
+	if bytes > limit {
+		return nil, libcm.ErrOutOfMemory
+	}
+	if err := vm.chargeFuel(1 + uint64(n)/16); err != nil {
+		return nil, err
+	}
+	for i := uint32(0); i < n; i++ {
+		v := vm.arena.ValueArrayGet(vaOff, i)
+		if v.IsString() {
+			bytes += uint64(len(vm.arena.StringBytes(v.RefOffset())))
+		}
+		if bytes > limit {
+			return nil, libcm.ErrOutOfMemory
+		}
+	}
+	if err := vm.chargeFuel(1 + bytes/32); err != nil {
+		return nil, err
+	}
 	out := make([]string, n)
 	for i := uint32(0); i < n; i++ {
-		out[i] = vm.toStringNoAlloc(vm.arena.ValueArrayGet(vaOff, i))
+		if i&31 == 0 {
+			if err := vm.chargeFuel(0); err != nil {
+				return nil, err
+			}
+		}
+		v := vm.arena.ValueArrayGet(vaOff, i)
+		if v.IsString() {
+			out[i] = vm.arena.ReadString(v.RefOffset())
+		}
 	}
-	return out
+	return out, nil
+}
+
+// net/url may copy input, unescape fields and build escaped/normalized paths.
+func (vm *VM) urlStringArg(v value.Value) (string, error) {
+	if v.IsBigInt() {
+		return vm.bigIntToString(v, 10)
+	}
+	if v.IsString() {
+		b := vm.arena.StringBytes(v.RefOffset())
+		if err := vm.chargeFuel(1 + uint64(len(b))/32); err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	return vm.toStringNoAlloc(v), nil
+}
+
+func (vm *VM) chargeURLText(n uint64) error {
+	if n > uint64(vm.memoryBudget())/8 {
+		return libcm.ErrOutOfMemory
+	}
+	return vm.chargeFuel(1 + n/32)
 }
 
 func (vm *VM) setURLParamsPairs(pOff uint32, pairs []string) error {
@@ -75,13 +133,14 @@ func (vm *VM) setURLParamsPairs(pOff uint32, pairs []string) error {
 		uOwner := vm.pinVal(&ownerVal)
 		defer uOwner()
 		if hv, ok := vm.objectGetName(ownerVal.RefOffset(), slotURLHref); ok && hv.IsString() {
-			if u, err := url.Parse(vm.arena.ReadString(hv.RefOffset())); err == nil {
-				u.RawQuery = encodeURLSearchParams(pairs)
-				sOff, err := vm.allocString(formatURLHref(u))
+			if u, err := vm.urlParsed(ownerVal); err == nil {
+				u.RawQuery, err = vm.encodeURLSearchParams(pairs)
 				if err != nil {
 					return err
 				}
-				return vm.objectSetName(ownerVal.RefOffset(), slotURLHref, value.StringRef(sOff))
+				return vm.urlSave(ownerVal, u)
+			} else if isFatalVMError(err) {
+				return err
 			}
 		}
 	}
@@ -95,7 +154,10 @@ func (vm *VM) parseURLSearchParamsString(raw string) ([]string, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	maxBytes := vm.maxGoAllocBytes()
+	if err := vm.chargeURLText(uint64(len(raw))); err != nil {
+		return nil, err
+	}
+	maxBytes := int(vm.memoryBudget())
 	var pairs []string
 	estBytes := 0
 	rem := raw
@@ -135,9 +197,19 @@ func (vm *VM) parseURLSearchParamsString(raw string) ([]string, error) {
 	return pairs, nil
 }
 
-func encodeURLSearchParams(pairs []string) string {
-	if len(pairs) == 0 {
-		return ""
+func (vm *VM) encodeURLSearchParams(pairs []string) (string, error) {
+	if err := vm.chargeFuel(1 + uint64(len(pairs))/32); err != nil {
+		return "", err
+	}
+	bytes := uint64(len(pairs))
+	for _, s := range pairs {
+		bytes += 3 * uint64(len(s))
+	}
+	if bytes > uint64(vm.memoryBudget())/2 {
+		return "", libcm.ErrOutOfMemory
+	}
+	if err := vm.chargeFuel(1 + bytes/32); err != nil {
+		return "", err
 	}
 	var sb strings.Builder
 	for i := 0; i+1 < len(pairs); i += 2 {
@@ -148,7 +220,7 @@ func encodeURLSearchParams(pairs []string) string {
 		sb.WriteByte('=')
 		sb.WriteString(url.QueryEscape(pairs[i+1]))
 	}
-	return sb.String()
+	return sb.String(), nil
 }
 
 func (vm *VM) newURLSearchParams(pairs []string, ownerURL value.Value) (uint32, error) {
@@ -197,8 +269,11 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		if !vm.isURLSearchParams(thisVal) {
 			return value.Undefined(), vm.throwNewError("TypeError", "get URLSearchParams.prototype.size called on incompatible receiver")
 		}
-		pairs := vm.urlParamsPairs(thisVal.RefOffset())
-		return value.Int32(int32(len(pairs) / 2)), nil
+		va := vm.urlParamsArray(thisVal.RefOffset())
+		if va == arena.NullOffset {
+			return value.Int32(0), nil
+		}
+		return value.Int32(int32(vm.arena.ValueArrayLen(va) / 2)), nil
 	}); err != nil {
 		return err
 	}
@@ -210,8 +285,14 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		if len(args) == 0 {
 			return value.Null(), nil
 		}
-		name := vm.toStringNoAlloc(args[0])
-		pairs := vm.urlParamsPairs(thisVal.RefOffset())
+		name, err := vm.urlStringArg(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		pairs, err := vm.urlParamsPairs(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
 		for i := 0; i+1 < len(pairs); i += 2 {
 			if pairs[i] == name {
 				sOff, err := vm.allocString(pairs[i+1])
@@ -232,9 +313,16 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		}
 		name := ""
 		if len(args) > 0 {
-			name = vm.toStringNoAlloc(args[0])
+			var err error
+			name, err = vm.urlStringArg(args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		pairs := vm.urlParamsPairs(thisVal.RefOffset())
+		pairs, err := vm.urlParamsPairs(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
 		arrOff, err := vm.allocArray(4)
 		if err != nil {
 			return value.Undefined(), err
@@ -266,13 +354,23 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		if len(args) == 0 {
 			return value.Bool(false), nil
 		}
-		name := vm.toStringNoAlloc(args[0])
+		name, err := vm.urlStringArg(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
 		hasValFilter := len(args) > 1 && !args[1].IsUndefined()
 		valFilter := ""
 		if hasValFilter {
-			valFilter = vm.toStringNoAlloc(args[1])
+			var err error
+			valFilter, err = vm.urlStringArg(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		pairs := vm.urlParamsPairs(thisVal.RefOffset())
+		pairs, err := vm.urlParamsPairs(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
 		for i := 0; i+1 < len(pairs); i += 2 {
 			if pairs[i] == name && (!hasValFilter || pairs[i+1] == valFilter) {
 				return value.Bool(true), nil
@@ -290,9 +388,18 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		if len(args) < 2 {
 			return value.Undefined(), vm.throwNewError("TypeError", "URLSearchParams.prototype.set requires 2 arguments")
 		}
-		name := vm.toStringNoAlloc(args[0])
-		val := vm.toStringNoAlloc(args[1])
-		pairs := vm.urlParamsPairs(thisVal.RefOffset())
+		name, err := vm.urlStringArg(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		val, err := vm.urlStringArg(args[1])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		pairs, err := vm.urlParamsPairs(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
 		out := make([]string, 0, len(pairs)+2)
 		replaced := false
 		for i := 0; i+1 < len(pairs); i += 2 {
@@ -320,9 +427,18 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		if len(args) < 2 {
 			return value.Undefined(), vm.throwNewError("TypeError", "URLSearchParams.prototype.append requires 2 arguments")
 		}
-		name := vm.toStringNoAlloc(args[0])
-		val := vm.toStringNoAlloc(args[1])
-		pairs := vm.urlParamsPairs(thisVal.RefOffset())
+		name, err := vm.urlStringArg(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		val, err := vm.urlStringArg(args[1])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		pairs, err := vm.urlParamsPairs(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
 		pairs = append(pairs, name, val)
 		return value.Undefined(), vm.setURLParamsPairs(thisVal.RefOffset(), pairs)
 	}); err != nil {
@@ -336,13 +452,23 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		if len(args) == 0 {
 			return value.Undefined(), nil
 		}
-		name := vm.toStringNoAlloc(args[0])
+		name, err := vm.urlStringArg(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
 		hasValFilter := len(args) > 1 && !args[1].IsUndefined()
 		valFilter := ""
 		if hasValFilter {
-			valFilter = vm.toStringNoAlloc(args[1])
+			var err error
+			valFilter, err = vm.urlStringArg(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		pairs := vm.urlParamsPairs(thisVal.RefOffset())
+		pairs, err := vm.urlParamsPairs(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
 		out := make([]string, 0, len(pairs))
 		for i := 0; i+1 < len(pairs); i += 2 {
 			if pairs[i] == name && (!hasValFilter || pairs[i+1] == valFilter) {
@@ -410,7 +536,10 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		uCbThis := vm.pinVal(&cbThis)
 		defer uCbThis()
 
-		pairs := vm.urlParamsPairs(thisVal.RefOffset())
+		pairs, err := vm.urlParamsPairs(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
 		for i := 0; i+1 < len(pairs); i += 2 {
 			vOff, err := vm.allocString(pairs[i+1])
 			if err != nil {
@@ -435,7 +564,14 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 		if !vm.isURLSearchParams(thisVal) {
 			return value.Undefined(), vm.throwNewError("TypeError", "URLSearchParams.prototype.toString called on incompatible receiver")
 		}
-		s := encodeURLSearchParams(vm.urlParamsPairs(thisVal.RefOffset()))
+		pairs, err := vm.urlParamsPairs(thisVal.RefOffset())
+		if err != nil {
+			return value.Undefined(), err
+		}
+		s, err := vm.encodeURLSearchParams(pairs)
+		if err != nil {
+			return value.Undefined(), err
+		}
 		off, err := vm.allocString(s)
 		if err != nil {
 			return value.Undefined(), err
@@ -461,7 +597,11 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 					return value.Undefined(), err
 				}
 			} else if vm.isURLSearchParams(init) {
-				pairs = vm.urlParamsPairs(init.RefOffset())
+				var err error
+				pairs, err = vm.urlParamsPairs(init.RefOffset())
+				if err != nil {
+					return value.Undefined(), err
+				}
 			} else if init.IsObject() && vm.arena.CellKindOf(init.RefOffset()) == arena.KindArray {
 				n := vm.arena.ArrayLen(init.RefOffset())
 				if err := vm.checkArrayAllocLimit(uint64(n), 32); err != nil {
@@ -474,8 +614,14 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 					if !entry.IsObject() || vm.arena.CellKindOf(entry.RefOffset()) != arena.KindArray || vm.arena.ArrayLen(entry.RefOffset()) != 2 {
 						return value.Undefined(), vm.throwNewError("TypeError", "URLSearchParams tuple must have exactly 2 elements")
 					}
-					k := vm.toStringNoAlloc(vm.arena.ArrayGet(entry.RefOffset(), 0))
-					v := vm.toStringNoAlloc(vm.arena.ArrayGet(entry.RefOffset(), 1))
+					k, err := vm.urlStringArg(vm.arena.ArrayGet(entry.RefOffset(), 0))
+					if err != nil {
+						return value.Undefined(), err
+					}
+					v, err := vm.urlStringArg(vm.arena.ArrayGet(entry.RefOffset(), 1))
+					if err != nil {
+						return value.Undefined(), err
+					}
 					estBytes += 32 + len(k) + len(v)
 					if estBytes > maxBytes {
 						return value.Undefined(), libcm.ErrOutOfMemory
@@ -484,12 +630,27 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 				}
 			} else if init.IsObject() {
 				keyAtoms := vm.arena.ObjectKeysEnumerable(init.RefOffset())
+				keyBytes := uint64(len(keyAtoms)) * 32
+				if keyBytes > uint64(vm.memoryBudget()) {
+					return value.Undefined(), libcm.ErrOutOfMemory
+				}
+				if err := vm.chargeFuel(1 + uint64(len(keyAtoms))/16); err != nil {
+					return value.Undefined(), err
+				}
 				keyNames := make([]string, 0, len(keyAtoms))
 				for _, kAtom := range keyAtoms {
 					if vm.isInternalKeyAtom(kAtom) || vm.arena.CellKindOf(kAtom) == arena.KindSymbol {
 						continue
 					}
-					keyNames = append(keyNames, vm.arena.ReadString(kAtom))
+					rawKey := vm.arena.StringBytes(kAtom)
+					keyBytes += uint64(len(rawKey))
+					if keyBytes > uint64(vm.memoryBudget()) {
+						return value.Undefined(), libcm.ErrOutOfMemory
+					}
+					if err := vm.chargeFuel(1 + uint64(len(rawKey))/32); err != nil {
+						return value.Undefined(), err
+					}
+					keyNames = append(keyNames, string(rawKey))
 				}
 				maxBytes := vm.maxGoAllocBytes()
 				estBytes := 0
@@ -501,7 +662,10 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 					if err != nil {
 						return value.Undefined(), err
 					}
-					vs := vm.toStringNoAlloc(v)
+					vs, err := vm.urlStringArg(v)
+					if err != nil {
+						return value.Undefined(), err
+					}
 					estBytes += 32 + len(key) + len(vs)
 					if estBytes > maxBytes {
 						return value.Undefined(), libcm.ErrOutOfMemory
@@ -509,8 +673,11 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 					pairs = append(pairs, key, vs)
 				}
 			} else {
-				var err error
-				pairs, err = vm.parseURLSearchParamsString(vm.toStringNoAlloc(init))
+				raw, err := vm.urlStringArg(init)
+				if err != nil {
+					return value.Undefined(), err
+				}
+				pairs, err = vm.parseURLSearchParamsString(raw)
 				if err != nil {
 					return value.Undefined(), err
 				}
@@ -537,7 +704,10 @@ func (vm *VM) initURLSearchParamsStdlib() error {
 
 // ---- URL ----
 
-func parseWhatwgURL(input, base string, hasBase bool) (*url.URL, error) {
+func (vm *VM) parseWhatwgURL(input, base string, hasBase bool) (*url.URL, error) {
+	if err := vm.chargeURLText(uint64(len(input)) + uint64(len(base))); err != nil {
+		return nil, err
+	}
 	u, err := url.Parse(input)
 	if err != nil {
 		return nil, err
@@ -614,7 +784,11 @@ func (vm *VM) urlParsed(thisVal value.Value) (*url.URL, error) {
 	if !ok || !hv.IsString() {
 		return nil, vm.throwNewError("TypeError", "Invalid URL receiver")
 	}
-	u, err := url.Parse(vm.arena.ReadString(hv.RefOffset()))
+	raw := vm.arena.StringBytes(hv.RefOffset())
+	if err := vm.chargeURLText(uint64(len(raw))); err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(string(raw))
 	if err != nil {
 		return nil, vm.throwNewError("TypeError", "Invalid URL")
 	}
@@ -622,6 +796,10 @@ func (vm *VM) urlParsed(thisVal value.Value) (*url.URL, error) {
 }
 
 func (vm *VM) urlSave(thisVal value.Value, u *url.URL) error {
+	bytes := uint64(len(u.Host) + len(u.Path) + len(u.RawPath) + len(u.RawQuery) + len(u.Fragment) + len(u.RawFragment) + len(u.Opaque) + len(u.Scheme))
+	if err := vm.chargeURLText(bytes); err != nil {
+		return err
+	}
 	uThis := vm.pinVal(&thisVal)
 	defer uThis()
 	sOff, err := vm.allocString(formatURLHref(u))
@@ -667,11 +845,18 @@ func (vm *VM) initURLStdlib() error {
 				return value.Undefined(), vm.throwNewError("TypeError", "set URL.prototype.href called on incompatible receiver")
 			}
 			s := ""
+			var err error
 			if len(args) > 0 {
-				s = vm.toStringNoAlloc(args[0])
+				s, err = vm.urlStringArg(args[0])
+				if err != nil {
+					return value.Undefined(), err
+				}
 			}
-			u, err := parseWhatwgURL(s, "", false)
+			u, err := vm.parseWhatwgURL(s, "", false)
 			if err != nil {
+				if isFatalVMError(err) {
+					return value.Undefined(), err
+				}
 				return value.Undefined(), vm.throwNewError("TypeError", "Invalid URL")
 			}
 			return value.Undefined(), vm.urlSave(thisVal, u)
@@ -734,7 +919,10 @@ func (vm *VM) initURLStdlib() error {
 				return value.Undefined(), err
 			}
 			if len(args) > 0 {
-				p := vm.toStringNoAlloc(args[0])
+				p, err := vm.urlStringArg(args[0])
+				if err != nil {
+					return value.Undefined(), err
+				}
 				if !strings.HasPrefix(p, "/") && isSpecialScheme(u.Scheme) {
 					p = "/" + p
 				}
@@ -769,7 +957,10 @@ func (vm *VM) initURLStdlib() error {
 				return value.Undefined(), err
 			}
 			if len(args) > 0 {
-				s := vm.toStringNoAlloc(args[0])
+				s, err := vm.urlStringArg(args[0])
+				if err != nil {
+					return value.Undefined(), err
+				}
 				s = strings.TrimPrefix(s, "?")
 				u.RawQuery = s
 			}
@@ -801,7 +992,11 @@ func (vm *VM) initURLStdlib() error {
 				return value.Undefined(), err
 			}
 			if len(args) > 0 {
-				s := strings.TrimPrefix(vm.toStringNoAlloc(args[0]), "#")
+				s, err := vm.urlStringArg(args[0])
+				if err != nil {
+					return value.Undefined(), err
+				}
+				s = strings.TrimPrefix(s, "#")
 				u.Fragment = s
 			}
 			return value.Undefined(), vm.urlSave(thisVal, u)
@@ -853,14 +1048,23 @@ func (vm *VM) initURLStdlib() error {
 		if len(args) == 0 {
 			return value.Undefined(), vm.throwNewError("TypeError", "Invalid URL")
 		}
-		input := vm.toStringNoAlloc(args[0])
+		input, err := vm.urlStringArg(args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
 		hasBase := len(args) > 1 && !args[1].IsUndefined()
 		base := ""
 		if hasBase {
-			base = vm.toStringNoAlloc(args[1])
+			base, err = vm.urlStringArg(args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
 		}
-		u, err := parseWhatwgURL(input, base, hasBase)
+		u, err := vm.parseWhatwgURL(input, base, hasBase)
 		if err != nil {
+			if isFatalVMError(err) {
+				return value.Undefined(), err
+			}
 			return value.Undefined(), vm.throwNewError("TypeError", "Invalid URL")
 		}
 		objOff, err := vm.allocObject(vm.getWellKnown(wkURLProto))
@@ -1156,7 +1360,7 @@ func (vm *VM) structuredCloneVal(val value.Value, seenOff *uint32, depth int) (v
 			return value.Undefined(), err
 		}
 		ev, ok := vm.objectGetName(val.RefOffset(), slotMapEntries)
-		if ok && ev.IsInternal() {
+		if ok && vm.isValueArrayRef(ev) {
 			n := vm.arena.ValueArrayLen(ev.RefOffset())
 			for i := uint32(0); i+1 < n; i += 2 {
 				if err := vm.chargeFuel(1); err != nil {
@@ -1210,7 +1414,7 @@ func (vm *VM) structuredCloneVal(val value.Value, seenOff *uint32, depth int) (v
 			return value.Undefined(), err
 		}
 		ev, ok := vm.objectGetName(val.RefOffset(), slotSetEntries)
-		if ok && ev.IsInternal() {
+		if ok && vm.isValueArrayRef(ev) {
 			n := vm.arena.ValueArrayLen(ev.RefOffset())
 			for i := uint32(0); i < n; i++ {
 				if err := vm.chargeFuel(1); err != nil {

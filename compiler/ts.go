@@ -258,6 +258,11 @@ func (p *parser) skipUnionOrIntersectionType() error {
 }
 
 func (p *parser) skipPrefixOrPrimaryType() error {
+	for p.isContextual("readonly") || p.isContextual("keyof") || p.isContextual("unique") {
+		if err := p.advance(); err != nil {
+			return err
+		}
+	}
 	// Constructor type: `new <T>(...) => R` or `abstract new (...) => R`
 	if p.isContextual("abstract") {
 		cp := p.checkpoint()
@@ -281,12 +286,11 @@ func (p *parser) skipPrefixOrPrimaryType() error {
 	// Prefix type operators: `readonly`, `keyof`, `unique`, `infer`, `asserts`
 	if p.cur.Kind == TokIdent && !p.cur.Escaped {
 		switch p.cur.Lit {
-		case "readonly", "keyof", "unique":
-			if err := p.advance(); err != nil {
+		case "infer":
+			if err := p.enterNesting(); err != nil {
 				return err
 			}
-			return p.skipPrefixOrPrimaryType()
-		case "infer":
+			defer p.leaveNesting()
 			if err := p.advance(); err != nil {
 				return err
 			}

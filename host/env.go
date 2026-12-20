@@ -34,7 +34,9 @@ type Store interface {
 	Delete(key string) error
 }
 
-// MemoryStore is a bounded in-memory JSON KV Store implementation.
+// MemoryStore is a bounded in-memory JSON KV Store. Values must be plain
+// JSON-encodable data or json.RawMessage; arbitrary marshal callbacks cannot
+// be preflighted and are not accepted.
 type MemoryStore struct {
 	mu       sync.RWMutex
 	maxKeys  int
@@ -43,7 +45,7 @@ type MemoryStore struct {
 	entries  map[string][]byte
 }
 
-// NewMemoryStore creates a bounded MemoryStore (defaults: 256 keys, 2 MiB total JSON bytes).
+// NewMemoryStore creates a bounded MemoryStore (defaults: 256 keys, 2 MiB total key and JSON bytes).
 func NewMemoryStore(maxKeys, maxBytes int) *MemoryStore {
 	if maxKeys <= 0 {
 		maxKeys = 256
@@ -59,6 +61,9 @@ func NewMemoryStore(maxKeys, maxBytes int) *MemoryStore {
 }
 
 func (s *MemoryStore) Get(key string) (any, bool, error) {
+	if len(key) > MaxStoreKeyBytes {
+		return nil, false, fmt.Errorf("%w: store key too large", ErrLimitExceeded)
+	}
 	s.mu.RLock()
 	raw, ok := s.entries[key]
 	s.mu.RUnlock()
@@ -72,9 +77,15 @@ func (s *MemoryStore) Get(key string) (any, bool, error) {
 	return out, true, nil
 }
 
+// MaxStoreKeyBytes is the maximum UTF-8 byte length of a MemoryStore key.
+const MaxStoreKeyBytes = 4096
+
 func (s *MemoryStore) Set(key string, val any) error {
-	raw, err := json.Marshal(val)
-	if err != nil {
+	if len(key) > MaxStoreKeyBytes || len(key) >= s.maxBytes {
+		return fmt.Errorf("%w: store key too large", ErrLimitExceeded)
+	}
+	budget := s.maxBytes - len(key)
+	if err := checkStoreValue(val, budget); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -83,12 +94,23 @@ func (s *MemoryStore) Set(key string, val any) error {
 	if !existed && len(s.entries) >= s.maxKeys {
 		return fmt.Errorf("%w: store max keys (%d) exceeded", ErrLimitExceeded, s.maxKeys)
 	}
-	newUsed := s.used - len(prev) + len(raw)
-	if newUsed > s.maxBytes {
+	base := s.used - len(prev)
+	if existed {
+		base -= len(key)
+	}
+	if base >= budget {
 		return fmt.Errorf("%w: store max bytes (%d) exceeded", ErrLimitExceeded, s.maxBytes)
 	}
-	s.entries[key] = raw
-	s.used = newUsed
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	if len(raw) > budget-base {
+		return fmt.Errorf("%w: store max bytes (%d) exceeded", ErrLimitExceeded, s.maxBytes)
+	}
+	// Own the key bytes; a small substring can otherwise retain a large host buffer.
+	s.entries[strings.Clone(key)] = raw
+	s.used = base + len(key) + len(raw)
 	return nil
 }
 
@@ -96,7 +118,7 @@ func (s *MemoryStore) Delete(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if prev, ok := s.entries[key]; ok {
-		s.used -= len(prev)
+		s.used -= len(key) + len(prev)
 		delete(s.entries, key)
 	}
 	return nil
@@ -409,7 +431,10 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 		if len(args) < 1 || !args[0].IsString() {
 			return value.Undefined(), v.ThrowTypeError("store(key, val) requires a string key")
 		}
-		key := v.Arena().ReadString(args[0].RefOffset())
+		key, err := env.storeKey(v, args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
 		var goVal any
 		if len(args) >= 2 {
 			var err error
@@ -430,7 +455,10 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 		if len(args) < 1 || !args[0].IsString() {
 			return value.Undefined(), v.ThrowTypeError("load(key) requires a string key")
 		}
-		key := v.Arena().ReadString(args[0].RefOffset())
+		key, err := env.storeKey(v, args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
 		goVal, ok, err := env.store.Get(key)
 		if err != nil {
 			return value.Undefined(), v.ThrowTypeError(err.Error())
@@ -547,6 +575,18 @@ func BindAgentEnv(v *vm.VM, cfg EnvConfig) (*AgentEnv, error) {
 	}
 
 	return env, nil
+}
+
+// storeKey checks the byte length and meters the copy before reading the string.
+func (env *AgentEnv) storeKey(v *vm.VM, key value.Value) (string, error) {
+	n := uint64(v.Arena().StringLen(key.RefOffset()))
+	if store, ok := env.store.(*MemoryStore); ok && (n > MaxStoreKeyBytes || n >= uint64(store.maxBytes)) {
+		return "", v.ThrowRangeError("store key too large")
+	}
+	if err := v.ChargeFuel(1 + n/32); err != nil {
+		return "", err
+	}
+	return v.Arena().ReadString(key.RefOffset()), nil
 }
 
 func wrapGoToValueError(v *vm.VM, err error) error {

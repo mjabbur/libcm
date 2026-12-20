@@ -118,7 +118,7 @@ type convState struct {
 	visitingOffs map[uint32]bool
 	keyCache     *[128]keyCacheEntry
 	strPool      *[256][2]hostStrCacheEntry
-	atomCache    *[16]atomCacheEntry
+	atomCache    *[64]atomCacheEntry
 }
 
 func (s *convState) readKeyString(a *arena.Arena, off uint32) string {
@@ -163,20 +163,23 @@ func (s *convState) readKeyString(a *arena.Arena, off uint32) string {
 	return str
 }
 
-func (s *convState) readStringVal(a *arena.Arena, off uint32) (string, any) {
+func (s *convState) readStringVal(a *arena.Arena, off uint32) (string, any, error) {
+	if uint64(a.StringLen(off)) > uint64(s.limits.MaxStringBytes) {
+		return "", nil, fmt.Errorf("%w: MaxStringBytes (%d) exceeded", ErrLimitExceeded, s.limits.MaxStringBytes)
+	}
 	slot := &s.keyCache[((off*0x9e3779b1)>>25)&127]
 	if off != 0 && slot.off == off {
 		if slot.boxed == nil {
 			slot.boxed = slot.s
 		}
-		return slot.s, slot.boxed
+		return slot.s, slot.boxed, nil
 	}
 	b := a.StringBytes(off)
 	if len(b) == 0 {
 		slot.off = off
 		slot.s = ""
 		slot.boxed = boxedEmptyString
-		return "", boxedEmptyString
+		return "", boxedEmptyString, nil
 	}
 	if s.strPool != nil && len(b) <= 64 {
 		h := a.StringHash(off)
@@ -188,7 +191,7 @@ func (s *convState) readStringVal(a *arena.Arena, off uint32) (string, any) {
 			slot.off = off
 			slot.s = bucket[0].s
 			slot.boxed = bucket[0].boxed
-			return bucket[0].s, bucket[0].boxed
+			return bucket[0].s, bucket[0].boxed, nil
 		}
 		if bucket[1].hash == h && string(b) == bucket[1].s {
 			if bucket[1].boxed == nil {
@@ -197,7 +200,7 @@ func (s *convState) readStringVal(a *arena.Arena, off uint32) (string, any) {
 			slot.off = off
 			slot.s = bucket[1].s
 			slot.boxed = bucket[1].boxed
-			return bucket[1].s, bucket[1].boxed
+			return bucket[1].s, bucket[1].boxed, nil
 		}
 		str := string(b)
 		boxed := any(str)
@@ -206,27 +209,36 @@ func (s *convState) readStringVal(a *arena.Arena, off uint32) (string, any) {
 		slot.off = off
 		slot.s = str
 		slot.boxed = boxed
-		return str, boxed
+		return str, boxed, nil
 	}
 	str := string(b)
 	boxed := any(str)
 	slot.off = off
 	slot.s = str
 	slot.boxed = boxed
-	return str, boxed
+	return str, boxed, nil
 }
 
-func (s *convState) setPropCached(v *vm.VM, po int, key string, val value.Value) error {
+func (s *convState) setPropCached(v *vm.VM, po int, key string, val value.Value, fresh bool) error {
 	var h uint32
 	if len(key) > 0 {
 		h = uint32(key[0]) ^ uint32(len(key))*31 ^ uint32(key[len(key)-1])*131
 	}
-	slot := &s.atomCache[h&15]
+	slot := &s.atomCache[h&63]
 	gcNow := v.Arena().GCCount()
 	if slot.off != 0 && slot.gcGen == gcNow && slot.key == key {
+		if fresh {
+			return v.ObjectSetPinnedFreshWithAtom(po, slot.off, len(key), val)
+		}
 		return v.ObjectSetPinnedWithAtom(po, slot.off, len(key), val)
 	}
-	atom, err := v.ObjectSetPinnedAtom(po, key, val)
+	var atom uint32
+	var err error
+	if fresh {
+		atom, err = v.ObjectSetPinnedFreshAtom(po, key, val)
+	} else {
+		atom, err = v.ObjectSetPinnedAtom(po, key, val)
+	}
 	if err != nil {
 		return err
 	}
@@ -329,7 +341,7 @@ func (s *convState) checkRemainingNodes(minNodes int) error {
 // (map[string]any keys are sorted lexicographically; OrderedObject preserves slice order),
 // strict depth/node/byte/string limits, and fail-closed cycle detection.
 func GoToValue(v *vm.VM, src any, limits ConvertLimits) (value.Value, error) {
-	var ac [16]atomCacheEntry
+	var ac [64]atomCacheEntry
 	st := convState{
 		limits:    normalizeLimits(limits),
 		atomCache: &ac,
@@ -596,7 +608,7 @@ func goToValueRec(v *vm.VM, src any, depth int, st *convState) (value.Value, err
 				}
 				return value.Undefined(), err
 			}
-			if err := st.setPropCached(v, po, kv.Key, ev); err != nil {
+			if err := st.setPropCached(v, po, kv.Key, ev, false); err != nil {
 				v.PopPinOff(po)
 				if ptr != 0 {
 					st.popPtr(ptr)
@@ -673,7 +685,7 @@ func goToValueRec(v *vm.VM, src any, depth int, st *convState) (value.Value, err
 					}
 					return value.Undefined(), err
 				}
-				if err := st.setPropCached(v, po, k, ev); err != nil {
+				if err := st.setPropCached(v, po, k, ev, true); err != nil {
 					v.PopPinOff(po)
 					if ptr != 0 {
 						st.popPtr(ptr)
@@ -726,7 +738,7 @@ func goToValueRec(v *vm.VM, src any, depth int, st *convState) (value.Value, err
 					}
 					return value.Undefined(), err
 				}
-				if err := st.setPropCached(v, po, kv.Key, ev); err != nil {
+				if err := st.setPropCached(v, po, kv.Key, ev, true); err != nil {
 					v.PopPinOff(po)
 					if ptr != 0 {
 						st.popPtr(ptr)
@@ -769,7 +781,7 @@ func goToValueRec(v *vm.VM, src any, depth int, st *convState) (value.Value, err
 				}
 				return value.Undefined(), err
 			}
-			if err := st.setPropCached(v, po, k, ev); err != nil {
+			if err := st.setPropCached(v, po, k, ev, true); err != nil {
 				v.PopPinOff(po)
 				if ptr != 0 {
 					st.popPtr(ptr)
@@ -852,9 +864,9 @@ func valueToGoRec(v *vm.VM, val value.Value, depth int, st *convState, ordered b
 		return f, nil
 	}
 	if val.IsString() {
-		str, boxed := st.readStringVal(v.Arena(), val.RefOffset())
-		if len(str) > st.limits.MaxStringBytes {
-			return nil, fmt.Errorf("%w: MaxStringBytes (%d) exceeded", ErrLimitExceeded, st.limits.MaxStringBytes)
+		str, boxed, err := st.readStringVal(v.Arena(), val.RefOffset())
+		if err != nil {
+			return nil, err
 		}
 		if err := st.chargeNode(len(str) + 2); err != nil {
 			return nil, err
@@ -910,10 +922,10 @@ func valueToGoRec(v *vm.VM, val value.Value, depth int, st *convState, ordered b
 					continue
 				}
 				if evVal.IsString() {
-					str, boxed := st.readStringVal(a, evVal.RefOffset())
-					if len(str) > st.limits.MaxStringBytes {
+					str, boxed, err := st.readStringVal(a, evVal.RefOffset())
+					if err != nil {
 						st.popOff(off)
-						return nil, fmt.Errorf("%w: MaxStringBytes (%d) exceeded", ErrLimitExceeded, st.limits.MaxStringBytes)
+						return nil, err
 					}
 					if err := st.chargeNode(len(str) + 2); err != nil {
 						st.popOff(off)
@@ -1004,6 +1016,11 @@ func objectToGo(v *vm.VM, a *arena.Arena, val value.Value, off uint32, depth int
 		st.popOff(off)
 		return nil, err
 	}
+	if uint64(a.ObjectCount(off)) > uint64(st.limits.MaxNodes-st.nodes) {
+		st.popOff(off)
+		return nil, fmt.Errorf("%w: object property count exceeds MaxNodes (%d)", ErrLimitExceeded, st.limits.MaxNodes)
+	}
+
 	if ordered {
 		var stackEntries [16]arena.PropEntry
 		entries := a.AppendObjectStringEntries(off, stackEntries[:0], false, true)
@@ -1033,11 +1050,11 @@ func objectToGo(v *vm.VM, a *arena.Arena, val value.Value, off uint32, depth int
 			if e.Val.IsUndefined() || (e.Val.IsObject() && v.IsCallable(e.Val)) {
 				continue
 			}
-			ks := st.readKeyString(a, e.KeyOff)
-			if len(ks) > st.limits.MaxStringBytes {
+			if uint64(a.StringLen(e.KeyOff)) > uint64(st.limits.MaxStringBytes) {
 				st.popOff(off)
 				return nil, fmt.Errorf("%w: MaxStringBytes (%d) exceeded", ErrLimitExceeded, st.limits.MaxStringBytes)
 			}
+			ks := st.readKeyString(a, e.KeyOff)
 			if err := st.chargeNode(len(ks) + 3); err != nil {
 				st.popOff(off)
 				return nil, err
@@ -1062,11 +1079,11 @@ func objectToGo(v *vm.VM, a *arena.Arena, val value.Value, off uint32, depth int
 		if evVal.IsUndefined() || (evVal.IsObject() && v.IsCallable(evVal)) {
 			continue
 		}
-		ks := st.readKeyString(a, e.KeyOff)
-		if len(ks) > st.limits.MaxStringBytes {
+		if uint64(a.StringLen(e.KeyOff)) > uint64(st.limits.MaxStringBytes) {
 			st.popOff(off)
 			return nil, fmt.Errorf("%w: MaxStringBytes (%d) exceeded", ErrLimitExceeded, st.limits.MaxStringBytes)
 		}
+		ks := st.readKeyString(a, e.KeyOff)
 		if err := st.chargeNode(len(ks) + 3); err != nil {
 			st.popOff(off)
 			return nil, err
@@ -1086,10 +1103,10 @@ func objectToGo(v *vm.VM, a *arena.Arena, val value.Value, off uint32, depth int
 				continue
 			}
 			if evVal.IsString() {
-				str, boxed := st.readStringVal(a, evVal.RefOffset())
-				if len(str) > st.limits.MaxStringBytes {
+				str, boxed, err := st.readStringVal(a, evVal.RefOffset())
+				if err != nil {
 					st.popOff(off)
-					return nil, fmt.Errorf("%w: MaxStringBytes (%d) exceeded", ErrLimitExceeded, st.limits.MaxStringBytes)
+					return nil, err
 				}
 				if err := st.chargeNode(len(str) + 2); err != nil {
 					st.popOff(off)

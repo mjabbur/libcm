@@ -2,8 +2,12 @@
 package vm
 
 import (
+	"math/bits"
 	"slices"
 	"sort"
+	"strings"
+
+	"github.com/mjabbur/libcm"
 )
 
 type normCCCEntry struct {
@@ -8494,32 +8498,71 @@ func unicodeNormalizeWTF8(s, form string) string {
 }
 
 func unicodeNormalizeWTF8Bounded(s, form string, maxOut int) (string, bool) {
+	out, ok, _ := unicodeNormalizeWTF8WithBudget(s, form, maxOut, 0, nil)
+	return out, ok
+}
+
+func unicodeNormalizeWTF8WithBudget(s, form string, maxOut, scratchLimit int, consume func(uint64) error) (string, bool, error) {
 	if len(s) == 0 || isASCIIWTF8(s) {
-		return s, true
+		return s, true, nil
 	}
 	compat := form == "NFKC" || form == "NFKD"
 	compose := form == "NFC" || form == "NFKC"
 
-	runes := make([]rune, 0, len(s))
+	runeLimit := int(^uint(0)>>1) / 8
+	if scratchLimit > 0 {
+		// Leave room for the old array while growing, and for the output.
+		runeLimit = scratchLimit / 8
+	}
+	if maxOut > 0 {
+		runeLimit = min(runeLimit, maxOut)
+	}
+	runes := make([]rune, 0, min(len(s), runeLimit, 1024))
+	var temp [32]rune // Maximum full Unicode decomposition is 18 code points.
 	for pos := 0; pos < len(s); {
 		r, sz := decodeWTF8Unit(s, pos)
-		runes = appendDecomposedRune(runes, r, compat)
-		if maxOut > 0 && len(runes) > maxOut {
-			return "", false
+		seq := appendDecomposedRune(temp[:0], r, compat)
+		need := len(runes) + len(seq)
+		if need > runeLimit {
+			if scratchLimit > 0 && need > scratchLimit/8 {
+				return "", false, libcm.ErrOutOfMemory
+			}
+			return "", false, nil
 		}
+		if need > cap(runes) {
+			grown := make([]rune, len(runes), min(runeLimit, max(need, 2*cap(runes))))
+			copy(grown, runes)
+			runes = grown
+		}
+		runes = append(runes, seq...)
 		pos += sz
+	}
+	if consume != nil {
+		// Stable sorting long combining runs costs more than decoding them.
+		if err := consume(1 + uint64(len(runes))*uint64(1+bits.Len(uint(len(runes))))/32); err != nil {
+			return "", false, err
+		}
 	}
 	canonicalOrderRunes(runes)
 	if compose {
 		runes = composeCanonicalRunes(runes)
 	}
 
-	out := make([]byte, 0, len(s))
+	var tempBytes [4]byte
+	size := 0
 	for _, r := range runes {
-		out = AppendCodePointWTF8(out, r)
-		if maxOut > 0 && len(out) > maxOut {
-			return "", false
-		}
+		size += len(AppendCodePointWTF8(tempBytes[:0], r))
 	}
-	return string(out), true
+	if scratchLimit > 0 && size > scratchLimit-cap(runes)*4 {
+		return "", false, libcm.ErrOutOfMemory
+	}
+	if maxOut > 0 && size > maxOut {
+		return "", false, nil
+	}
+	var out strings.Builder
+	out.Grow(size)
+	for _, r := range runes {
+		out.Write(AppendCodePointWTF8(tempBytes[:0], r))
+	}
+	return out.String(), true, nil
 }

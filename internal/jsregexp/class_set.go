@@ -13,6 +13,7 @@ import (
 type classSet struct {
 	ranges  []CodeRange
 	strings [][]rune
+	shared  *sharedStringProperty
 }
 
 func normalizeClassSet(ranges []CodeRange, stringsIn [][]rune) classSet {
@@ -188,25 +189,68 @@ func (a classSet) simpleFoldClosure() classSet {
 	return normalizeClassSet(ranges, stringsOut)
 }
 
-var (
-	stringPropSetsOnce sync.Once
-	stringPropSets     map[string]classSet
-)
+// Entries contain immutable tables. Only set algebra creates new backing arrays.
+type sharedStringProperty struct {
+	set    classSet
+	work   uint64
+	folded bool
+	tries  [2]func() compiledStringSet
+}
 
-func unicodeStringPropertyClassSet(name string) (classSet, bool) {
-	stringPropSetsOnce.Do(func() {
-		m := make(map[string]classSet, len(ucdStringProperties))
-		for k, prop := range ucdStringProperties {
-			rs := make([]CodeRange, len(prop.ranges))
-			for i, r := range prop.ranges {
-				rs[i] = CodeRange{Lo: uint32(r[0]), Hi: uint32(r[1])}
-			}
-			m[k] = normalizeClassSet(rs, prop.strings)
+var stringPropSets = sync.OnceValue(func() map[string][2]*sharedStringProperty {
+	m := make(map[string][2]*sharedStringProperty, len(ucdStringProperties))
+	for name, prop := range ucdStringProperties {
+		rs := make([]CodeRange, len(prop.ranges))
+		for i, r := range prop.ranges {
+			rs[i] = CodeRange{Lo: uint32(r[0]), Hi: uint32(r[1])}
 		}
-		stringPropSets = m
-	})
-	cs, ok := stringPropSets[name]
-	return cs, ok
+		plain := normalizeClassSet(rs, prop.strings)
+		var variants [2]*sharedStringProperty
+		for i, set := range [2]classSet{plain, plain.simpleFoldClosure()} {
+			shared := &sharedStringProperty{set: set, work: set.workSize(), folded: i == 1}
+			for dir := range shared.tries {
+				shared.tries[dir] = sync.OnceValue(func() compiledStringSet {
+					return newCompiledStringSet(&StringSetNode{Ranges: set.ranges, Strings: set.strings, IgnoreCase: shared.folded}, dir == 1)
+				})
+			}
+			variants[i] = shared
+		}
+		m[name] = variants
+	}
+	return m
+})
+
+func unicodeStringPropertyClassSet(name string, folded bool) (classSet, bool) {
+	if _, ok := ucdStringProperties[name]; !ok {
+		return classSet{}, false
+	}
+	variants := stringPropSets()[name]
+	shared := variants[0]
+	if folded {
+		shared = variants[1]
+	}
+	set := shared.set
+	set.shared = shared
+	return set, true
+}
+
+func (a classSet) workSize() uint64 {
+	if a.shared != nil {
+		return a.shared.work
+	}
+	n := uint64(len(a.ranges))
+	for _, str := range a.strings {
+		n += 1 + uint64(len(str))
+	}
+	return n
+}
+
+func (a classSet) foldWork() uint64 {
+	n := a.workSize()
+	for _, r := range a.ranges {
+		n += min(3000, uint64(r.Hi-r.Lo)+1)
+	}
+	return n
 }
 
 var (

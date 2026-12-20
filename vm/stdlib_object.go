@@ -586,51 +586,9 @@ func (vm *VM) initObjectStdlib() error {
 				}
 				vm.pinnedVals = vm.pinnedVals[:savedPins]
 			} else if ck == arena.KindArray {
-				names := vm.arrayOwnStringKeys(src.RefOffset(), true, false)
-				for _, ks := range names {
-					ka, err := vm.internString(ks)
-					if err != nil {
-						uS()
-						return value.Undefined(), err
-					}
-					uKa := vm.pinOff(&ka)
-					v, err := vm.getPropertyAtom(src, ka)
-					if err != nil {
-						uKa()
-						uS()
-						return value.Undefined(), err
-					}
-					err = vm.setPropertyAtom(target, ka, v)
-					uKa()
-					if err != nil {
-						uS()
-						return value.Undefined(), err
-					}
-				}
-				if vm.arena.ArrayPropTable(src.RefOffset()) != arena.NullOffset {
-					symKeys := vm.arena.ObjectSymbolKeysEnumerable(src.RefOffset())
-					symVals := make([]value.Value, len(symKeys))
-					for j, sk := range symKeys {
-						symVals[j] = value.SymbolRef(sk)
-					}
-					savedPins := len(vm.pinnedVals)
-					for j := range symVals {
-						vm.pinnedVals = append(vm.pinnedVals, &symVals[j])
-					}
-					for j := range symVals {
-						v, err := vm.getPropertyAtom(src, symVals[j].RefOffset())
-						if err != nil {
-							vm.pinnedVals = vm.pinnedVals[:savedPins]
-							uS()
-							return value.Undefined(), err
-						}
-						if err := vm.setPropertyAtom(target, symVals[j].RefOffset(), v); err != nil {
-							vm.pinnedVals = vm.pinnedVals[:savedPins]
-							uS()
-							return value.Undefined(), err
-						}
-					}
-					vm.pinnedVals = vm.pinnedVals[:savedPins]
+				if err := vm.assignArrayProperties(&target, &src); err != nil {
+					uS()
+					return value.Undefined(), err
 				}
 			} else if ck == arena.KindObject || ck == arena.KindClosure {
 				if prim, ok := vm.unboxPrimitive(src); ok && prim.IsString() {
@@ -1300,7 +1258,11 @@ func (vm *VM) objectOwnKeysArray(obj value.Value) (value.Value, error) {
 		}
 		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
-		names := vm.arrayOwnStringKeys(obj.RefOffset(), true, false)
+		names, scratch, err := vm.arrayOwnStringKeys(obj.RefOffset(), true, false)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		defer vm.releaseHeapScratch(scratch)
 		for _, ks := range names {
 			sOff, err := vm.internString(ks)
 			if err != nil {
@@ -1432,7 +1394,11 @@ func (vm *VM) objectOwnValuesArray(obj value.Value) (value.Value, error) {
 		}
 		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
-		names := vm.arrayOwnStringKeys(obj.RefOffset(), false, false)
+		names, scratch, err := vm.arrayOwnStringKeys(obj.RefOffset(), false, false)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		defer vm.releaseHeapScratch(scratch)
 		for _, ks := range names {
 			ka, err := vm.internString(ks)
 			if err != nil {
@@ -1647,7 +1613,11 @@ func (vm *VM) objectOwnEntriesArray(obj value.Value) (value.Value, error) {
 		}
 		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
-		names := vm.arrayOwnStringKeys(obj.RefOffset(), false, false)
+		names, scratch, err := vm.arrayOwnStringKeys(obj.RefOffset(), false, false)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		defer vm.releaseHeapScratch(scratch)
 		for _, ks := range names {
 			kOff, err := vm.internString(ks)
 			if err != nil {
@@ -1870,7 +1840,11 @@ func (vm *VM) objectOwnPropNamesArray(obj value.Value) (value.Value, error) {
 		}
 		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
-		names := vm.arrayOwnStringKeys(obj.RefOffset(), false, true)
+		names, scratch, err := vm.arrayOwnStringKeys(obj.RefOffset(), false, true)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		defer vm.releaseHeapScratch(scratch)
 		for _, ks := range names {
 			sOff, err := vm.internString(ks)
 			if err != nil {
@@ -2829,7 +2803,12 @@ func (vm *VM) testIntegrityLevel(obj value.Value, freeze bool) (bool, error) {
 				return vm.moduleNsTestIntegrityLevel(mod, isDeferred, freeze)
 			}
 		}
-		for _, k := range vm.arena.ObjectKeys(off) {
+		for i, k := range vm.arena.ObjectKeys(off) {
+			if i&31 == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return false, err
+				}
+			}
 			if isInternalKey(vm.arena.ReadString(k)) {
 				continue
 			}
@@ -2841,7 +2820,12 @@ func (vm *VM) testIntegrityLevel(obj value.Value, freeze bool) (bool, error) {
 				return false, nil
 			}
 		}
-		for _, sk := range vm.arena.ObjectSymbolKeys(off) {
+		for i, sk := range vm.arena.ObjectSymbolKeys(off) {
+			if i&31 == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return false, err
+				}
+			}
 			_, fl, ok := vm.arena.ObjectGetEntry(off, sk)
 			if !ok {
 				continue
@@ -2860,6 +2844,11 @@ func (vm *VM) testIntegrityLevel(obj value.Value, freeze bool) (bool, error) {
 		hasPropTable := vm.arena.ArrayPropTable(off) != arena.NullOffset
 		denseLen := vm.arena.ArrayDenseLen(off)
 		for i := uint32(0); i < denseLen; i++ {
+			if i&31 == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return false, err
+				}
+			}
 			if _, has := vm.arena.ArrayHasDenseElem(off, i); has {
 				if hasPropTable {
 					if ka, ok := vm.arena.FindInternedString(strconv.FormatUint(uint64(i), 10)); ok && vm.arena.ObjectHas(off, ka) {
@@ -2870,7 +2859,12 @@ func (vm *VM) testIntegrityLevel(obj value.Value, freeze bool) (bool, error) {
 			}
 		}
 		if hasPropTable {
-			for _, k := range vm.arena.ObjectKeys(off) {
+			for i, k := range vm.arena.ObjectKeys(off) {
+				if i&31 == 0 {
+					if err := vm.chargeFuel(1); err != nil {
+						return false, err
+					}
+				}
 				if isInternalKey(vm.arena.ReadString(k)) {
 					continue
 				}
@@ -2882,7 +2876,12 @@ func (vm *VM) testIntegrityLevel(obj value.Value, freeze bool) (bool, error) {
 					return false, nil
 				}
 			}
-			for _, sk := range vm.arena.ObjectSymbolKeys(off) {
+			for i, sk := range vm.arena.ObjectSymbolKeys(off) {
+				if i&31 == 0 {
+					if err := vm.chargeFuel(1); err != nil {
+						return false, err
+					}
+				}
 				_, fl, ok := vm.arena.ObjectGetEntry(off, sk)
 				if !ok {
 					continue
@@ -3216,7 +3215,11 @@ func (vm *VM) definePropertiesObject(obj, props value.Value) error {
 			vm.pinnedVals = append(vm.pinnedVals, &keys[i])
 		}
 	case arena.KindArray:
-		names := vm.arrayOwnStringKeys(props.RefOffset(), false, false)
+		names, scratch, err := vm.arrayOwnStringKeys(props.RefOffset(), false, false)
+		if err != nil {
+			return err
+		}
+		defer vm.releaseHeapScratch(scratch)
 		symCount := 0
 		if vm.arena.ArrayPropTable(props.RefOffset()) != arena.NullOffset {
 			symCount = len(vm.arena.ObjectSymbolKeys(props.RefOffset()))
@@ -3389,62 +3392,111 @@ func (vm *VM) arrayShrinkLength(arrOff, newLen uint32) bool {
 	return !hasNonConf
 }
 
+func (vm *VM) assignArrayProperties(target, src *value.Value) error {
+	names, scratch, err := vm.arrayOwnStringKeys(src.RefOffset(), true, false)
+	if err != nil {
+		return err
+	}
+	defer vm.releaseHeapScratch(scratch)
+	for _, name := range names {
+		ka, err := vm.internString(name)
+		if err != nil {
+			return err
+		}
+		uKey := vm.pinOff(&ka)
+		v, err := vm.getPropertyAtom(*src, ka)
+		if err == nil {
+			err = vm.setPropertyAtom(*target, ka, v)
+		}
+		uKey()
+		if err != nil {
+			return err
+		}
+	}
+	if vm.arena.ArrayPropTable(src.RefOffset()) != arena.NullOffset {
+		pv := len(vm.pinVals)
+		defer vm.popPinVals(pv)
+		for _, sk := range vm.arena.ObjectSymbolKeysEnumerable(src.RefOffset()) {
+			vm.pinVals = append(vm.pinVals, value.SymbolRef(sk))
+		}
+		for i, end := pv, len(vm.pinVals); i < end; i++ {
+			v, err := vm.getPropertyAtom(*src, vm.pinVals[i].RefOffset())
+			if err != nil {
+				return err
+			}
+			if err := vm.setPropertyAtom(*target, vm.pinVals[i].RefOffset(), v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // arrayOwnStringKeys returns own string keys of a KindArray in ES OrdinaryOwnPropertyKeys order:
 // ascending array indices, then "length" (if includeLength && !enumOnly), then non-index string keys.
-func (vm *VM) arrayOwnStringKeys(arrOff uint32, enumOnly bool, includeLength bool) []string {
-	denseLen := vm.arena.ArrayDenseLen(arrOff)
-	if vm.arena.ArrayPropTable(arrOff) == arena.NullOffset {
-		out := make([]string, 0, int(denseLen)+1)
-		for i := uint32(0); i < denseLen; i++ {
-			if _, has := vm.arena.ArrayHasDenseElem(arrOff, i); has {
-				out = append(out, strconv.FormatUint(uint64(i), 10))
-			}
-		}
-		if includeLength && !enumOnly {
-			out = append(out, "length")
-		}
-		return out
+func (vm *VM) arrayOwnStringKeys(arrOff uint32, enumOnly bool, includeLength bool) ([]string, uint64, error) {
+	count := uint64(vm.arena.ArrayDenseLen(arrOff)) + uint64(vm.arena.ObjectCount(arrOff)) + 1
+	bytes, err := vm.reserveOwnKeys(count)
+	if err != nil {
+		return nil, 0, err
 	}
+	return vm.arrayOwnStringKeysUnchecked(arrOff, enumOnly, includeLength), bytes, nil
+}
 
-	idxSet := make(map[uint32]struct{}, int(denseLen)+4)
+func (vm *VM) reserveOwnKeys(count uint64) (uint64, error) {
+	bytes, err := vm.reserveHeapScratch(count, 96)
+	if err != nil {
+		return 0, err
+	}
+	if err := vm.chargeFuel(1 + count/16); err != nil {
+		vm.releaseHeapScratch(bytes)
+		return 0, err
+	}
+	return bytes, nil
+}
+
+func (vm *VM) arrayOwnStringKeysUnchecked(arrOff uint32, enumOnly bool, includeLength bool) []string {
+	denseLen := vm.arena.ArrayDenseLen(arrOff)
 	var indices []uint32
-	for i := uint32(0); i < denseLen; i++ {
-		if _, has := vm.arena.ArrayHasDenseElem(arrOff, i); has {
-			idxSet[i] = struct{}{}
-			indices = append(indices, i)
-		}
-	}
-	var propKeys []uint32
-	if enumOnly {
-		propKeys = vm.arena.ObjectKeysEnumerable(arrOff)
-	} else {
-		propKeys = vm.arena.ObjectKeys(arrOff)
-	}
 	var nonIdx []string
-	for _, k := range propKeys {
-		ks := vm.arena.ReadString(k)
-		if isInternalKey(ks) {
-			continue
-		}
-		if idx, ok := parseArrayIndex(ks); ok {
-			if _, seen := idxSet[idx]; !seen {
-				idxSet[idx] = struct{}{}
-				indices = append(indices, idx)
-			}
+	if vm.arena.ArrayPropTable(arrOff) != arena.NullOffset {
+		var propKeys []uint32
+		if enumOnly {
+			propKeys = vm.arena.ObjectKeysEnumerable(arrOff)
 		} else {
-			nonIdx = append(nonIdx, ks)
+			propKeys = vm.arena.ObjectKeys(arrOff)
+		}
+		for _, k := range propKeys {
+			ks := vm.arena.ReadString(k)
+			if isInternalKey(ks) {
+				continue
+			}
+			if idx, ok := parseArrayIndex(ks); ok {
+				indices = append(indices, idx)
+			} else {
+				nonIdx = append(nonIdx, ks)
+			}
+		}
+		sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
+	}
+	// Merge sorted sparse indices with the dense prefix. The property
+	// table already guarantees uniqueness, so no per-dense-index set is needed.
+	out := make([]string, 0, int(denseLen)+len(indices)+len(nonIdx)+1)
+	for i := uint32(0); i < denseLen; i++ {
+		if len(indices) != 0 && indices[0] == i {
+			out = append(out, strconv.FormatUint(uint64(i), 10))
+			indices = indices[1:]
+		} else if _, has := vm.arena.ArrayHasDenseElem(arrOff, i); has {
+			out = append(out, strconv.FormatUint(uint64(i), 10))
 		}
 	}
-	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
-	out := make([]string, 0, len(indices)+len(nonIdx)+1)
 	for _, idx := range indices {
 		out = append(out, strconv.FormatUint(uint64(idx), 10))
 	}
 	if includeLength && !enumOnly {
 		out = append(out, "length")
 	}
-	out = append(out, nonIdx...)
-	return out
+	return append(out, nonIdx...)
 }
 
 func (vm *VM) unboxPrimitive(v value.Value) (value.Value, bool) {
@@ -3632,4 +3684,3 @@ func (vm *VM) setterThatIgnoresPrototypeProperties(thisVal value.Value, homeOff 
 	}
 	return vm.setPropertyAtom(thisVal, keyAtom, val)
 }
-

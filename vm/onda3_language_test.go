@@ -208,7 +208,7 @@ func TestOnda3_ImportDeferHelpersAndFailClosed(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected promise from opImportDefer")
 	}
-	if pr := vNoRes.promises[pid]; pr.state != promiseRejected {
+	if pr := vNoRes.promiseAt(pid); pr.state != promiseRejected {
 		t.Fatalf("expected rejected promise when ModuleResolver is nil, got state=%v", pr.state)
 	}
 

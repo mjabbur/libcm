@@ -1,0 +1,3 @@
+go test fuzz v1
+[]byte("const target={a:0,0:0}\nconst p=new Proxy(target,{get(A00){Reflect},set(t,A0000){Reflect.ownKey%(t)},delete(A0){deleteProperty}})\np.a=p.a+\"1\",A(0)")
+byte('\t')

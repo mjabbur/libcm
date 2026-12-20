@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -116,6 +117,8 @@ func DefaultConfig(workspaceRoot string) Config {
 type Runtime struct {
 	cfg           Config
 	resolvedRoot  string
+	root          *os.Root
+	rootInfo      os.FileInfo
 	gitRunner     GitRunner
 	ripwireRunner RipwireRunner
 
@@ -132,6 +135,15 @@ func (r *Runtime) Config() Config { return r.cfg }
 // WorkspaceRoot returns the canonicalized workspace root path (or "" if none was configured).
 func (r *Runtime) WorkspaceRoot() string { return r.resolvedRoot }
 
+// Close releases the pinned workspace directory. It is safe to call more than
+// once, on a nil Runtime, or concurrently with workspace operations.
+func (r *Runtime) Close() error {
+	if r == nil || r.root == nil {
+		return nil
+	}
+	return r.root.Close()
+}
+
 func newRuntime(cfg Config) (*Runtime, error) {
 	norm := normalizeConfig(cfg)
 	rt := &Runtime{cfg: norm}
@@ -146,21 +158,25 @@ func newRuntime(cfg Config) (*Runtime, error) {
 			return nil, fmt.Errorf("libcm/libops: eval symlinks on WorkspaceRoot: %w", err)
 		}
 		rt.resolvedRoot = filepath.Clean(real)
+		root, err := os.OpenRoot(rt.resolvedRoot)
+		if err != nil {
+			return nil, fmt.Errorf("libcm/libops: open WorkspaceRoot: %w", err)
+		}
+		rt.rootInfo, err = root.Stat(".")
+		if err != nil {
+			root.Close()
+			return nil, fmt.Errorf("libcm/libops: stat WorkspaceRoot: %w", err)
+		}
+		rt.root = root
 	}
 
 	if norm.GitRunner != nil {
 		rt.gitRunner = norm.GitRunner
 	} else if norm.AllowGit {
-		ceilingDir := ""
-		if rt.resolvedRoot != "" {
-			if parent := filepath.Dir(rt.resolvedRoot); parent != rt.resolvedRoot {
-				ceilingDir = parent
-			}
-		}
 		rt.gitRunner = &execGitRunner{
 			timeout:        norm.CommandTimeout,
 			maxOutputBytes: norm.MaxOutputBytes,
-			ceilingDir:     ceilingDir,
+			workspace:      rt,
 		}
 	}
 
@@ -168,6 +184,7 @@ func newRuntime(cfg Config) (*Runtime, error) {
 		rt.ripwireRunner = norm.RipwireRunner
 	} else if norm.AllowRipwire {
 		rt.ripwireRunner = &execRipwireRunner{
+			workspace:      rt,
 			timeout:        norm.CommandTimeout,
 			maxOutputBytes: norm.MaxOutputBytes,
 		}
@@ -180,11 +197,18 @@ func newRuntime(cfg Config) (*Runtime, error) {
 // Bind installs the global `lib` object (pure context-reduction helpers, sandbox-confined
 // FS/Docs/Search helpers, read-only `lib.git.*`, XML-legend-stripped `lib.rw.*`, and the
 // thin JS composition prelude) onto v.
-func Bind(v *vm.VM, cfg Config) (*Runtime, error) {
+// The caller must close the returned Runtime when done using the binding.
+func Bind(v *vm.VM, cfg Config) (_ *Runtime, err error) {
 	rt, err := newRuntime(cfg)
 	if err != nil {
 		return nil, err
 	}
+
+	defer func() {
+		if err != nil {
+			rt.Close()
+		}
+	}()
 
 	libObj, err := v.NewObjectWithCap(48)
 	if err != nil {

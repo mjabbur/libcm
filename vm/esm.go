@@ -490,7 +490,40 @@ func (vm *VM) decodeUTF8Text(source string) (string, error) {
 }
 
 // loadModuleGraph resolves, compiles, and caches a module and its dependencies.
+const (
+	maxModuleGraphDepth   = 256
+	maxModuleGraphModules = 4096
+)
+
+var errModuleGraphLimit = fmt.Errorf("%w: module graph limit exceeded", libcm.ErrOutOfMemory)
+
 func (vm *VM) loadModuleGraph(specifier, referrer string, phase compiler.ImportPhase, attrs []compiler.ImportAttribute) (*moduleRecord, error) {
+	start := len(vm.modList)
+	m, err := vm.loadModuleGraphAt(specifier, referrer, phase, attrs, 0)
+	if err != nil {
+		vm.rollbackModuleLoad(start)
+	}
+	return m, err
+}
+
+func (vm *VM) rollbackModuleLoad(start int) {
+	for _, m := range vm.modList[start:] {
+		key := moduleCacheKey{id: m.id, kind: m.kind}
+		if vm.modules[key] == m {
+			delete(vm.modules, key)
+		}
+	}
+	clear(vm.modList[start:])
+	vm.modList = vm.modList[:start]
+}
+
+func (vm *VM) loadModuleGraphAt(specifier, referrer string, phase compiler.ImportPhase, attrs []compiler.ImportAttribute, depth int) (*moduleRecord, error) {
+	if depth >= maxModuleGraphDepth {
+		return nil, errModuleGraphLimit
+	}
+	if err := vm.chargeFuel(1); err != nil {
+		return nil, err
+	}
 	kind, err := vm.moduleKindFromAttrs(attrs)
 	if err != nil {
 		return nil, err
@@ -513,6 +546,9 @@ func (vm *VM) loadModuleGraph(specifier, referrer string, phase compiler.ImportP
 				key := moduleCacheKey{id: resolvedID, kind: modKindSource}
 				if existing, ok := vm.modules[key]; ok {
 					return existing, nil
+				}
+				if len(vm.modList) >= maxModuleGraphModules {
+					return nil, errModuleGraphLimit
 				}
 				srcBoxOff, err := vm.allocBoxCell(srcObj)
 				if err != nil {
@@ -566,6 +602,10 @@ func (vm *VM) loadModuleGraph(specifier, referrer string, phase compiler.ImportP
 	key := moduleCacheKey{id: resolvedID, kind: kind}
 	if existing, ok := vm.modules[key]; ok {
 		return existing, nil
+	}
+
+	if len(vm.modList) >= maxModuleGraphModules {
+		return nil, errModuleGraphLimit
 	}
 
 	// Synthetic default-export modules: JSON, text, bytes.
@@ -690,16 +730,8 @@ func (vm *VM) loadModuleGraph(specifier, referrer string, phase compiler.ImportP
 		mod.reqDeps = make([]*moduleRecord, len(unit.Module.Requests))
 		seenDep := make(map[*moduleRecord]bool, len(unit.Module.Requests))
 		for i, req := range unit.Module.Requests {
-			depMod, err := vm.loadModuleGraph(req.Specifier, resolvedID, req.Phase, req.Attributes)
+			depMod, err := vm.loadModuleGraphAt(req.Specifier, resolvedID, req.Phase, req.Attributes, depth+1)
 			if err != nil {
-				// Clean up unlinked module on load failure so cache is not poisoned.
-				delete(vm.modules, key)
-				for j := len(vm.modList) - 1; j >= 0; j-- {
-					if vm.modList[j] == mod {
-						vm.modList = append(vm.modList[:j], vm.modList[j+1:]...)
-						break
-					}
-				}
 				return nil, err
 			}
 			mod.reqDeps[i] = depMod
@@ -716,17 +748,26 @@ func (vm *VM) loadModuleGraph(specifier, referrer string, phase compiler.ImportP
 }
 
 // collectUnlinked gathers all modStateUnlinked modules reachable from root in DFS order.
-func collectUnlinked(root *moduleRecord, seen map[*moduleRecord]bool, out *[]*moduleRecord) {
+func (vm *VM) collectUnlinked(root *moduleRecord, seen map[*moduleRecord]bool, out *[]*moduleRecord, depth int) error {
 	if root == nil || seen[root] {
-		return
+		return nil
+	}
+	if depth >= maxModuleGraphDepth || len(seen) >= maxModuleGraphModules {
+		return errModuleGraphLimit
+	}
+	if err := vm.chargeFuel(1); err != nil {
+		return err
 	}
 	seen[root] = true
 	for _, dep := range root.depOrder {
-		collectUnlinked(dep, seen, out)
+		if err := vm.collectUnlinked(dep, seen, out, depth+1); err != nil {
+			return err
+		}
 	}
 	if root.state == modStateUnlinked {
 		*out = append(*out, root)
 	}
+	return nil
 }
 
 // instantiateModuleGraph links all unlinked modules reachable from root:
@@ -735,7 +776,9 @@ func collectUnlinked(root *moduleRecord, seen map[*moduleRecord]bool, out *[]*mo
 // top-level function declarations for cyclic call support.
 func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 	var unlinked []*moduleRecord
-	collectUnlinked(root, make(map[*moduleRecord]bool), &unlinked)
+	if err := vm.collectUnlinked(root, make(map[*moduleRecord]bool), &unlinked, 0); err != nil {
+		return err
+	}
 	if len(unlinked) == 0 {
 		return nil
 	}
@@ -863,7 +906,10 @@ func (vm *VM) instantiateModuleGraph(root *moduleRecord) error {
 				continue
 			}
 			target := m.depForReq(exp.ReqIdx, exp.Specifier)
-			names := vm.collectExportNames(target, make(map[*moduleRecord]bool))
+			names, err := vm.collectExportNames(target, make(map[*moduleRecord]bool), 0)
+			if err != nil {
+				return err
+			}
 			for _, name := range names {
 				if name == "default" {
 					continue
@@ -1031,6 +1077,13 @@ const (
 )
 
 func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[resolveKey]bool) (uint32, exportResolution, error) {
+	return vm.resolveExportBoxAt(m, exportName, visited, 0)
+}
+
+func (vm *VM) resolveExportBoxAt(m *moduleRecord, exportName string, visited map[resolveKey]bool, depth int) (uint32, exportResolution, error) {
+	if depth >= maxModuleGraphDepth || len(visited) >= maxModuleGraphModules {
+		return arena.NullOffset, exportUnresolved, errModuleGraphLimit
+	}
 	if err := vm.chargeFuel(1); err != nil {
 		return arena.NullOffset, exportUnresolved, err
 	}
@@ -1054,7 +1107,7 @@ func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[r
 			for _, imp := range m.unit.Module.Imports {
 				if imp.LocalName == exp.LocalName {
 					if imp.Kind == compiler.ImportNamed {
-						return vm.resolveExportBox(m.depForReq(imp.ReqIdx, imp.Specifier), imp.ImportName, visited)
+						return vm.resolveExportBoxAt(m.depForReq(imp.ReqIdx, imp.Specifier), imp.ImportName, visited, depth+1)
 					}
 					if imp.Kind == compiler.ImportSource {
 						target := m.depForReq(imp.ReqIdx, imp.Specifier)
@@ -1081,7 +1134,7 @@ func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[r
 			}
 		}
 		if exp.Kind == compiler.ExportReexport && exp.ExportName == exportName {
-			return vm.resolveExportBox(m.depForReq(exp.ReqIdx, exp.Specifier), exp.ImportName, visited)
+			return vm.resolveExportBoxAt(m.depForReq(exp.ReqIdx, exp.Specifier), exp.ImportName, visited, depth+1)
 		}
 		if exp.Kind == compiler.ExportStarAs && exp.ExportName == exportName {
 			target := m.depForReq(exp.ReqIdx, exp.Specifier)
@@ -1096,7 +1149,7 @@ func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[r
 			if exp.Kind == compiler.ExportStar {
 				// ResolveExport shares its resolve set across star branches: a previously
 				// explored binding has already contributed to an earlier branch.
-				boxOff, status, err := vm.resolveExportBox(m.depForReq(exp.ReqIdx, exp.Specifier), exportName, visited)
+				boxOff, status, err := vm.resolveExportBoxAt(m.depForReq(exp.ReqIdx, exp.Specifier), exportName, visited, depth+1)
 				if err != nil {
 					return arena.NullOffset, exportUnresolved, err
 				}
@@ -1120,9 +1173,15 @@ func (vm *VM) resolveExportBox(m *moduleRecord, exportName string, visited map[r
 	return arena.NullOffset, exportUnresolved, nil
 }
 
-func (vm *VM) collectExportNames(m *moduleRecord, visited map[*moduleRecord]bool) []string {
+func (vm *VM) collectExportNames(m *moduleRecord, visited map[*moduleRecord]bool, depth int) ([]string, error) {
 	if m == nil || visited[m] {
-		return nil
+		return nil, nil
+	}
+	if depth >= maxModuleGraphDepth || len(visited) >= maxModuleGraphModules {
+		return nil, errModuleGraphLimit
+	}
+	if err := vm.chargeFuel(1); err != nil {
+		return nil, err
 	}
 	visited[m] = true
 	seen := make(map[string]bool)
@@ -1142,7 +1201,11 @@ func (vm *VM) collectExportNames(m *moduleRecord, visited map[*moduleRecord]bool
 			case compiler.ExportLocal, compiler.ExportReexport, compiler.ExportStarAs:
 				add(exp.ExportName)
 			case compiler.ExportStar:
-				for _, name := range vm.collectExportNames(m.depForReq(exp.ReqIdx, exp.Specifier), visited) {
+				names, err := vm.collectExportNames(m.depForReq(exp.ReqIdx, exp.Specifier), visited, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				for _, name := range names {
 					if name != "default" {
 						add(name)
 					}
@@ -1150,7 +1213,7 @@ func (vm *VM) collectExportNames(m *moduleRecord, visited map[*moduleRecord]bool
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (vm *VM) allocModuleHoistedClosure(m *moduleRecord, childIdx uint16) (value.Value, error) {
@@ -1319,7 +1382,10 @@ func (vm *VM) executeAsyncModule(m *moduleRecord) error {
 	}
 	f.locals = locals
 	if f.suspendID >= 0 && int(f.suspendID) < len(vm.suspended) {
-		vm.suspended[f.suspendID].Locals = locals
+		if err := vm.chargeFrameLocals(len(vm.localsBuf)+len(locals), len(locals)); err != nil {
+			return err
+		}
+		vm.setSuspendedLocals(vm.suspended[f.suspendID], locals)
 	}
 
 	vm.attachReaction(bodyPID, promiseReaction{
@@ -1473,7 +1539,7 @@ func (vm *VM) evaluateModuleAsync(root *moduleRecord) (int32, error) {
 	root.topLevelPromiseID = pid
 
 	var stack []*moduleRecord
-	_, evalErr := vm.innerModuleEvaluation(root, &stack, 0)
+	_, evalErr := vm.innerModuleEvaluation(root, &stack, 0, 0)
 	if evalErr != nil {
 		for _, m := range stack {
 			vm.recordModuleEvalError(m, evalErr)
@@ -1500,7 +1566,7 @@ func (vm *VM) evaluateModuleAsync(root *moduleRecord) (int32, error) {
 	return pid, nil
 }
 
-func (vm *VM) innerModuleEvaluation(m *moduleRecord, stack *[]*moduleRecord, index int) (int, error) {
+func (vm *VM) innerModuleEvaluation(m *moduleRecord, stack *[]*moduleRecord, index, depth int) (int, error) {
 	switch m.state {
 	case modStateEvaluated:
 		return index, nil
@@ -1510,6 +1576,12 @@ func (vm *VM) innerModuleEvaluation(m *moduleRecord, stack *[]*moduleRecord, ind
 		return index, nil
 	}
 
+	if depth >= maxModuleGraphDepth || index >= maxModuleGraphModules {
+		return index, errModuleGraphLimit
+	}
+	if err := vm.chargeFuel(1); err != nil {
+		return index, err
+	}
 	m.state = modStateEvaluating
 	m.dfsIndex = index
 	m.dfsAncestorIndex = index
@@ -1520,6 +1592,7 @@ func (vm *VM) innerModuleEvaluation(m *moduleRecord, stack *[]*moduleRecord, ind
 	var evaluationList []*moduleRecord
 	if m.unit != nil && m.unit.Module != nil && len(m.unit.Module.Requests) > 0 {
 		seenEval := make(map[*moduleRecord]bool)
+		var seenDeferred map[*moduleRecord]bool
 		for i, req := range m.unit.Module.Requests {
 			if req.Phase == compiler.ImportPhaseSource {
 				continue
@@ -1529,7 +1602,12 @@ func (vm *VM) innerModuleEvaluation(m *moduleRecord, stack *[]*moduleRecord, ind
 				continue
 			}
 			if req.IsDeferred || req.Phase == compiler.ImportPhaseDefer {
-				vm.gatherAsynchronousTransitiveDependencies(dep, make(map[*moduleRecord]bool), &evaluationList, seenEval)
+				if seenDeferred == nil {
+					seenDeferred = make(map[*moduleRecord]bool)
+				}
+				if err := vm.gatherAsynchronousTransitiveDependencies(dep, seenDeferred, &evaluationList, seenEval, 0); err != nil {
+					return index, err
+				}
 			} else if !seenEval[dep] {
 				seenEval[dep] = true
 				evaluationList = append(evaluationList, dep)
@@ -1541,7 +1619,7 @@ func (vm *VM) innerModuleEvaluation(m *moduleRecord, stack *[]*moduleRecord, ind
 
 	for _, dep := range evaluationList {
 		var err error
-		index, err = vm.innerModuleEvaluation(dep, stack, index)
+		index, err = vm.innerModuleEvaluation(dep, stack, index, depth+1)
 		if err != nil {
 			return index, err
 		}
@@ -1608,6 +1686,10 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoID uint16, pr
 		}
 		return -1, vm.makeRuntimeError(errObj)
 	}
+	if len(vm.modList) >= maxModuleGraphModules {
+		return -1, errModuleGraphLimit
+	}
+	start := len(vm.modList)
 	referrer := unit.Filename
 	if referrer != "" && unit.Main.ModuleID != referrer {
 		vm.setProtoBaseModuleID(protoBaseID, referrer)
@@ -1639,6 +1721,7 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoID uint16, pr
 	// Register entryMod in vm.modules so cyclic imports back to the entry module
 	// resolve to the same record instead of recompiling a duplicate.
 	entryKey := moduleCacheKey{id: referrer, kind: modKindJS}
+	previous := vm.modules[entryKey]
 	if referrer != "" {
 		if vm.modules == nil {
 			vm.modules = make(map[moduleCacheKey]*moduleRecord)
@@ -1651,16 +1734,11 @@ func (vm *VM) prepareEntryModule(unit *compiler.CompiledUnit, protoID uint16, pr
 		entryMod.reqDeps = make([]*moduleRecord, len(unit.Module.Requests))
 		seenDep := make(map[*moduleRecord]bool, len(unit.Module.Requests))
 		for i, req := range unit.Module.Requests {
-			depMod, err := vm.loadModuleGraph(req.Specifier, referrer, req.Phase, req.Attributes)
+			depMod, err := vm.loadModuleGraphAt(req.Specifier, referrer, req.Phase, req.Attributes, 1)
 			if err != nil {
-				if referrer != "" {
-					delete(vm.modules, entryKey)
-				}
-				for j := len(vm.modList) - 1; j >= 0; j-- {
-					if vm.modList[j] == entryMod {
-						vm.modList = append(vm.modList[:j], vm.modList[j+1:]...)
-						break
-					}
+				vm.rollbackModuleLoad(start)
+				if previous != nil {
+					vm.modules[entryKey] = previous
 				}
 				var sig jsThrowSignal
 				if errors.As(err, &sig) {
@@ -1835,24 +1913,33 @@ func isModuleSCCEvaluated(m *moduleRecord) bool {
 	return m.state == modStateEvaluated
 }
 
-func (vm *VM) gatherAsynchronousTransitiveDependencies(m *moduleRecord, seen map[*moduleRecord]bool, out *[]*moduleRecord, inOut map[*moduleRecord]bool) {
+func (vm *VM) gatherAsynchronousTransitiveDependencies(m *moduleRecord, seen map[*moduleRecord]bool, out *[]*moduleRecord, inOut map[*moduleRecord]bool, depth int) error {
 	if m == nil || seen[m] {
-		return
+		return nil
+	}
+	if depth >= maxModuleGraphDepth || len(seen) >= maxModuleGraphModules {
+		return errModuleGraphLimit
+	}
+	if err := vm.chargeFuel(1); err != nil {
+		return err
 	}
 	seen[m] = true
 	if m.state == modStateEvaluating || isModuleSCCEvaluated(m) {
-		return
+		return nil
 	}
 	if m.hasTLA {
 		if !inOut[m] {
 			inOut[m] = true
 			*out = append(*out, m)
 		}
-		return
+		return nil
 	}
 	for _, dep := range m.depOrder {
-		vm.gatherAsynchronousTransitiveDependencies(dep, seen, out, inOut)
+		if err := vm.gatherAsynchronousTransitiveDependencies(dep, seen, out, inOut, depth+1); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func readyForSyncExecution(m *moduleRecord, seen map[*moduleRecord]bool) bool {
@@ -1900,7 +1987,7 @@ func (vm *VM) ensureDeferredNamespaceEvaluation(m *moduleRecord) error {
 		return vm.throwNewError("TypeError", fmt.Sprintf("Cannot synchronously evaluate module %q", m.id))
 	}
 	var stack []*moduleRecord
-	_, evalErr := vm.innerModuleEvaluation(m, &stack, 0)
+	_, evalErr := vm.innerModuleEvaluation(m, &stack, 0, 0)
 	if evalErr != nil {
 		for _, rec := range stack {
 			vm.recordModuleEvalError(rec, evalErr)
@@ -1947,7 +2034,9 @@ func (vm *VM) finishImportDefer(pid int32, specStr, referrer string, attrs []com
 	}
 
 	var asyncDeps []*moduleRecord
-	vm.gatherAsynchronousTransitiveDependencies(mod, make(map[*moduleRecord]bool), &asyncDeps, make(map[*moduleRecord]bool))
+	if err := vm.gatherAsynchronousTransitiveDependencies(mod, make(map[*moduleRecord]bool), &asyncDeps, make(map[*moduleRecord]bool), 0); err != nil {
+		return rejectErr(err)
+	}
 	if len(asyncDeps) == 0 {
 		vm.fulfillPromise(pid, value.ObjectRef(dnsOff))
 		return nil

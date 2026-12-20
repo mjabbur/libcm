@@ -63,9 +63,12 @@ func TestLibops_PrepareBaseImageAndBindSlotsParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("vm.New: %v", err)
 	}
-	if _, err := libops.Bind(vLegacy, cfg); err != nil {
+	legacyRT, err := libops.Bind(vLegacy, cfg)
+	if err != nil {
 		t.Fatalf("libops.Bind: %v", err)
 	}
+
+	defer legacyRT.Close()
 
 	// Pooled BaseImage + BindSlots VM
 	vSlots, err := vm.NewFromBase(img, libcm.DefaultConfig())
@@ -74,9 +77,11 @@ func TestLibops_PrepareBaseImageAndBindSlotsParity(t *testing.T) {
 	}
 	beforeUsed := vSlots.Arena().UsedBytes()
 	beforeSteps := vSlots.StepCount()
-	if _, err := libops.BindSlots(vSlots, slots, cfg); err != nil {
+	slotsRT, err := libops.BindSlots(vSlots, slots, cfg)
+	if err != nil {
 		t.Fatalf("libops.BindSlots: %v", err)
 	}
+	defer slotsRT.Close()
 	if got := vSlots.Arena().UsedBytes(); got != beforeUsed {
 		t.Fatalf("BindSlots allocated arena bytes: before=%d after=%d", beforeUsed, got)
 	}
@@ -254,15 +259,18 @@ func TestLibops_PooledSlotsConcurrentWorkspaceIsolationRace(t *testing.T) {
 						return
 					}
 				}
-				if _, err := libops.BindSlots(v, slots, libops.DefaultConfig(ws)); err != nil {
+				rt, err := libops.BindSlots(v, slots, libops.DefaultConfig(ws))
+				if err != nil {
 					errCh <- err
 					return
 				}
 				if err := v.StartCompiled(unit); err != nil {
+					rt.Close()
 					errCh <- err
 					return
 				}
 				st, res, err := v.Step()
+				rt.Close()
 				if err != nil || st != vm.StatusDone {
 					errCh <- fmt.Errorf("g%d i%d: status=%v err=%v", gid, i, st, err)
 					return
@@ -329,13 +337,16 @@ func BenchmarkLibops_AgentPipeline_PooledSlots(b *testing.B) {
 		if err := v.ResetFromBase(img, vmCfg); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := libops.BindSlots(v, slots, opCfg); err != nil {
+		rt, err := libops.BindSlots(v, slots, opCfg)
+		if err != nil {
 			b.Fatal(err)
 		}
 		if err := v.StartCompiled(unit); err != nil {
+			rt.Close()
 			b.Fatal(err)
 		}
 		status, _, err := v.Step()
+		rt.Close()
 		if err != nil || status != vm.StatusDone {
 			b.Fatalf("pipeline failed: status=%v err=%v", status, err)
 		}

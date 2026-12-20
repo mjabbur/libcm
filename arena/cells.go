@@ -13,6 +13,12 @@ import (
 )
 
 // Cell field offsets (relative to the start of each cell).
+// Callable flags shared by arena snapshot validation and the VM.
+const (
+	ObjectFlagNativeFn uint16 = 1 << 1
+	ProxyFlagCallable  uint16 = 1 << 1
+)
+
 const (
 	// KindString: [header 8B][byteLen u32][hash u32][bytes...]
 	strLenOff   uint32 = 8
@@ -27,9 +33,10 @@ const (
 	vaBaseSize uint32 = 16
 
 	// KindByteArray: [header 8B][byteLen u32][reserved u32][bytes...]
-	baLenOff   uint32 = 8
-	baDataOff  uint32 = 16
-	baBaseSize uint32 = 16
+	baLenOff      uint32 = 8
+	baReservedOff uint32 = 12
+	baDataOff     uint32 = 16
+	baBaseSize    uint32 = 16
 
 	// KindBigInt: [header 8B][byteLen u32][sign u32][big-endian magnitude bytes...]
 	// sign: 0 = non-negative, 1 = negative. Zero is canonicalized as byteLen=0, sign=0.
@@ -999,6 +1006,7 @@ func (a *Arena) ArrayProto(arrOff uint32) uint32 {
 
 // SetArrayProto sets the prototype offset of a KindArray cell.
 func (a *Arena) SetArrayProto(arrOff, protoOff uint32) {
+	a.notePrototypeMutation(arrOff)
 	a.putU32(arrOff+arrProtoOff, protoOff)
 }
 
@@ -1010,6 +1018,7 @@ func (a *Arena) ArrayLen(arrOff uint32) uint32 {
 // SetArrayLen shrinks or updates the logical length of a KindArray cell.
 // When shrinking, removed backing slots are cleared so dead references are not retained.
 func (a *Arena) SetArrayLen(arrOff, newLen uint32) {
+	a.notePrototypeMutation(arrOff)
 	a.putU32(arrOff+arrLenOff, newLen)
 	elems := a.getU32(arrOff + arrElemsOff)
 	if elems != NullOffset && newLen < a.ValueArrayLen(elems) {
@@ -1054,6 +1063,7 @@ func (a *Arena) ArrayHasDenseElem(arrOff, idx uint32) (value.Value, bool) {
 
 // ArrayClearDenseElem writes value.Hole() into the dense backing slot at idx if present.
 func (a *Arena) ArrayClearDenseElem(arrOff, idx uint32) {
+	a.notePrototypeMutation(arrOff)
 	elems := a.getU32(arrOff + arrElemsOff)
 	if elems != NullOffset && idx < a.ValueArrayLen(elems) {
 		a.ValueArraySet(elems, idx, value.Hole())
@@ -1081,6 +1091,7 @@ func (a *Arena) ArrayGet(arrOff, idx uint32) value.Value {
 // backing KindValueArray within the arena if necessary. Any intermediate gap
 // slots are filled with value.Hole().
 func (a *Arena) ArraySet(arrOff, idx uint32, val value.Value) error {
+	a.notePrototypeMutation(arrOff)
 	if idx == math.MaxUint32 {
 		return libcm.ErrOutOfMemory
 	}
@@ -1316,6 +1327,29 @@ func (a *Arena) AllocIterObject(
 	return off, nil
 }
 
+// WatchPrototypes sets the arena-local mutation watch for the VM's method IC.
+// Offsets must be refreshed after moving GC. No watches are serialized.
+func (a *Arena) WatchPrototypes(offsets [5]uint32) {
+	a.watchedPrototypes = offsets
+	a.maxWatchedPrototype = 0
+	for _, off := range offsets {
+		a.maxWatchedPrototype = max(a.maxWatchedPrototype, off)
+	}
+	a.prototypeEpoch++
+}
+
+func (a *Arena) PrototypeEpoch() uint64 { return a.prototypeEpoch }
+
+func (a *Arena) notePrototypeMutation(off uint32) {
+	if off == NullOffset || off > a.maxWatchedPrototype {
+		return
+	}
+	w := &a.watchedPrototypes
+	if off == w[0] || off == w[1] || off == w[2] || off == w[3] || off == w[4] {
+		a.prototypeEpoch++
+	}
+}
+
 // ObjectProto returns the prototype offset of a KindObject cell.
 func (a *Arena) ObjectProto(objOff uint32) uint32 {
 	return a.getU32(objOff + objProtoOff)
@@ -1323,6 +1357,7 @@ func (a *Arena) ObjectProto(objOff uint32) uint32 {
 
 // SetObjectProto sets the prototype offset of a KindObject cell.
 func (a *Arena) SetObjectProto(objOff, proto uint32) {
+	a.notePrototypeMutation(objOff)
 	a.putU32(objOff+objProtoOff, proto)
 }
 
@@ -1607,33 +1642,29 @@ func (a *Arena) ObjectGetOwnSlot(objOff, slot, keyAtom uint32) (value.Value, boo
 		return value.Undefined(), false
 	}
 	buf := a.buf
-	if uint64(objOff) >= uint64(len(buf)) {
+	if uint64(objOff)+uint64(objCellSize) > uint64(len(buf)) {
 		return value.Undefined(), false
 	}
 	obj := buf[objOff:]
-	if len(obj) < int(objCellSize) || CellKind(obj[0]) != KindObject {
+	if CellKind(obj[0]) != KindObject {
 		return value.Undefined(), false
 	}
 	tableOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
-	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) {
+	if tableOff == NullOffset || uint64(tableOff)+uint64(ptEntriesOff) > uint64(len(buf)) {
 		return value.Undefined(), false
 	}
 	pt := buf[tableOff:]
-	if len(pt) < int(ptEntriesOff) || CellKind(pt[0]) != KindPropTable {
+	if CellKind(pt[0]) != KindPropTable {
 		return value.Undefined(), false
 	}
 	if slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
 		return value.Undefined(), false
 	}
 	rel := uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
-	if rel >= uint64(len(pt)) {
+	if uint64(ptEntrySize) > uint64(len(pt)) || rel > uint64(len(pt))-uint64(ptEntrySize) {
 		return value.Undefined(), false
 	}
-	e := pt[rel:]
-	if len(e) < int(ptEntrySize) {
-		return value.Undefined(), false
-	}
-	_ = e[ptEntrySize-1]
+	e := pt[rel : rel+uint64(ptEntrySize)]
 	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:ptEntryKeyOff+4]) != keyAtom {
 		return value.Undefined(), false
 	}
@@ -1649,37 +1680,34 @@ func (a *Arena) ObjectGetOwnSlot(objOff, slot, keyAtom uint32) (value.Value, boo
 // key atom identity, and writable/live/non-accessor flags, while preserving base-image
 // card-table write barriers. Returns false without mutating on any mismatch.
 func (a *Arena) ObjectSetOwnSlotWritable(objOff, slot, keyAtom uint32, val value.Value) bool {
+	a.notePrototypeMutation(objOff)
 	if objOff == NullOffset {
 		return false
 	}
 	buf := a.buf
-	if uint64(objOff) >= uint64(len(buf)) {
+	if uint64(objOff)+uint64(objCellSize) > uint64(len(buf)) {
 		return false
 	}
 	obj := buf[objOff:]
-	if len(obj) < int(objCellSize) || CellKind(obj[0]) != KindObject {
+	if CellKind(obj[0]) != KindObject {
 		return false
 	}
 	tableOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
-	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) {
+	if tableOff == NullOffset || uint64(tableOff)+uint64(ptEntriesOff) > uint64(len(buf)) {
 		return false
 	}
 	pt := buf[tableOff:]
-	if len(pt) < int(ptEntriesOff) || CellKind(pt[0]) != KindPropTable {
+	if CellKind(pt[0]) != KindPropTable {
 		return false
 	}
 	if slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
 		return false
 	}
 	rel := uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
-	if rel >= uint64(len(pt)) {
+	if uint64(ptEntrySize) > uint64(len(pt)) || rel > uint64(len(pt))-uint64(ptEntrySize) {
 		return false
 	}
-	e := pt[rel:]
-	if len(e) < int(ptEntrySize) {
-		return false
-	}
-	_ = e[ptEntrySize-1]
+	e := pt[rel : rel+uint64(ptEntrySize)]
 	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:ptEntryKeyOff+4]) != keyAtom {
 		return false
 	}
@@ -1699,6 +1727,17 @@ func (a *Arena) ObjectSetOwnSlotWritable(objOff, slot, keyAtom uint32, val value
 // (no rehash, no base-image card dirtying, no duplicate key).
 // Returns false without mutating the arena if any precondition does not hold.
 func (a *Arena) TryDefineLiteralData(objOff, keyAtom uint32, val value.Value) bool {
+	a.notePrototypeMutation(objOff)
+	return a.tryInsertProp(objOff, keyAtom, val, false)
+}
+
+// TryInsertFreshProp inserts a default data property into an already sized,
+// unpublished object. It never allocates or modifies a base-image cell.
+func (a *Arena) TryInsertFreshProp(objOff, keyAtom uint32, val value.Value) bool {
+	return objOff > a.maxWatchedPrototype && a.tryInsertProp(objOff, keyAtom, val, true)
+}
+
+func (a *Arena) tryInsertProp(objOff, keyAtom uint32, val value.Value, fresh bool) bool {
 	if objOff == NullOffset || objOff < a.baseEnd || keyAtom == NullOffset {
 		return false
 	}
@@ -1739,6 +1778,7 @@ func (a *Arena) TryDefineLiteralData(objOff, keyAtom uint32, val value.Value) bo
 		return false
 	}
 	h := binary.LittleEndian.Uint32(keyHdr[strHashOff : strHashOff+4])
+	canonical := fresh && binary.LittleEndian.Uint16(keyHdr[2:4])&StrFlagInterned != 0
 	mask := capVal - 1
 	for i := uint32(0); i < capVal; i++ {
 		idx := (h + i) & mask
@@ -1761,12 +1801,15 @@ func (a *Arena) TryDefineLiteralData(objOff, keyAtom uint32, val value.Value) bo
 		if k == keyAtom {
 			return false
 		}
-		if uint64(k) < uint64(len(buf)) {
+		if uint64(k)+uint64(strDataOff) <= uint64(len(buf)) {
 			kHdr := buf[k:]
-			if len(kHdr) >= int(strDataOff) && CellKind(kHdr[0]) == KindString &&
+			if CellKind(kHdr[0]) == KindString &&
+				(!canonical || binary.LittleEndian.Uint16(kHdr[2:4])&StrFlagInterned == 0) &&
 				binary.LittleEndian.Uint32(kHdr[strHashOff:strHashOff+4]) == h {
 				return false
 			}
+		} else if fresh {
+			return false
 		}
 	}
 	return false
@@ -1955,6 +1998,7 @@ func (a *Arena) ObjectUpdateWritable(objOff, keyAtom uint32, val value.Value) bo
 // keyAtom on a KindObject cell in a single probe without allocating, returning its
 // PropTable slot index and whether updated.
 func (a *Arena) ObjectUpdateWritableWithSlot(objOff, keyAtom uint32, val value.Value) (uint32, bool) {
+	a.notePrototypeMutation(objOff)
 	if objOff == NullOffset {
 		return 0, false
 	}
@@ -1988,6 +2032,7 @@ func (a *Arena) ObjectUpdateWritableWithSlot(objOff, keyAtom uint32, val value.V
 }
 
 func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags uint32, updateFlags, checkConfigurable bool) (bool, error) {
+	a.notePrototypeMutation(objOff)
 	ptField := a.propTableFieldOff(objOff)
 	if ptField == NullOffset {
 		return false, libcm.ErrUnsupportedSyntax
@@ -2110,6 +2155,7 @@ func (a *Arena) objectSetInternal(objOff, keyAtom uint32, val value.Value, flags
 // ObjectDelete removes own property keyAtom from objOff using backward-shift
 // linear-probe deletion (zero tombstones). Returns true if the property existed.
 func (a *Arena) ObjectDelete(objOff, keyAtom uint32) bool {
+	a.notePrototypeMutation(objOff)
 	tableOff := a.propTableOff(objOff)
 	if tableOff == NullOffset {
 		return false
@@ -2296,6 +2342,25 @@ func (a *Arena) ObjectKeysLimited(objOff uint32, limit int, skipInternal bool) [
 	return a.objectKeysFiltered(objOff, KindString, false, true, skipInternal, limitedMaxKeys(limit), nil)
 }
 
+// ObjectVisitProperties visits the raw own property entries of an Object,
+// Closure, or Array until visit returns false. The callback must not mutate
+// the arena. Unlike ObjectGetEntry, this does not perform hash lookups.
+func (a *Arena) ObjectVisitProperties(objOff uint32, visit func(key uint32, v value.Value, flags uint32) bool) bool {
+	table := a.propTableOff(objOff)
+	if table == NullOffset {
+		return true
+	}
+	capacity := a.getU32(table + ptCapOff)
+	for i := uint32(0); i < capacity; i++ {
+		e := table + ptEntriesOff + i*ptEntrySize
+		if key := a.getU32(e + ptEntryKeyOff); key != NullOffset &&
+			!visit(key, value.Value(a.getU64(e+ptEntryValOff)), a.getU32(e+ptEntryFlgOff)) {
+			return false
+		}
+	}
+	return true
+}
+
 // ObjectForEachStringKey invokes fn for every own string keyAtom stored in objOff's property table
 // (works for KindObject, KindClosure, and KindArray) with zero heap allocations.
 func (a *Arena) ObjectForEachStringKey(objOff uint32, fn func(keyAtom uint32)) {
@@ -2357,14 +2422,26 @@ func (a *Arena) AllocBoxCell(val value.Value) (uint32, error) {
 	return off, nil
 }
 
+// IsBoxCell is the constant-time runtime guard for a trusted cell handle.
+// Snapshot validation additionally checks the exact cell-start bitmap.
+func (a *Arena) IsBoxCell(off uint32) bool {
+	return off != NullOffset && off&7 == 0 && off < a.top && a.top-off >= boxCellSize &&
+		CellKind(a.buf[off]) == KindBoxCell && a.CellSizeOf(off) == boxCellSize
+}
+
 // BoxGet reads the Value stored in a KindBoxCell.
 func (a *Arena) BoxGet(off uint32) value.Value {
+	if !a.IsBoxCell(off) {
+		return value.Undefined()
+	}
 	return a.getVal(off + boxValOff)
 }
 
 // BoxSet updates the Value stored in a KindBoxCell.
 func (a *Arena) BoxSet(off uint32, val value.Value) {
-	a.putVal(off+boxValOff, val)
+	if a.IsBoxCell(off) {
+		a.putVal(off+boxValOff, val)
+	}
 }
 
 // ---- VM Heap Cells (FuncTemplate, Closure, FrameSlice, HostCall) ----
@@ -2525,17 +2602,81 @@ func (a *Arena) AllocAccessor(getter, setter uint32) (uint32, error) {
 	return off, nil
 }
 
+func (a *Arena) isAccessorCell(off uint32) bool {
+	return off != NullOffset && off&7 == 0 && off < a.top && a.top-off >= accCellSize &&
+		CellKind(a.buf[off]) == KindAccessor && a.CellSizeOf(off) == accCellSize
+}
+
 // AccessorHandles returns (getter, setter) offsets for a KindAccessor cell.
 func (a *Arena) AccessorHandles(off uint32) (getter, setter uint32) {
+	if !a.isAccessorCell(off) {
+		return NullOffset, NullOffset
+	}
 	return a.getU32(off + accGetterOff), a.getU32(off + accSetterOff)
 }
 
 // SetAccessorGetter updates the getter handle of a KindAccessor cell.
 func (a *Arena) SetAccessorGetter(off, getter uint32) {
-	a.putU32(off+accGetterOff, getter)
+	if a.isAccessorCell(off) {
+		a.putU32(off+accGetterOff, getter)
+	}
 }
 
 // SetAccessorSetter updates the setter handle of a KindAccessor cell.
 func (a *Arena) SetAccessorSetter(off, setter uint32) {
-	a.putU32(off+accSetterOff, setter)
+	if a.isAccessorCell(off) {
+		a.putU32(off+accSetterOff, setter)
+	}
+}
+
+// TryInsertLiteralSlot installs the next entry in a fresh literal's learned
+// probe layout. The caller must have matched the entire prefix of interned
+// keys, in order and in the same GC epoch. No unexecuted property is installed.
+func (a *Arena) TryInsertLiteralSlot(objOff, keyAtom, slot, step, capacity uint32, val value.Value) bool {
+	buf := a.buf
+	if objOff <= a.maxWatchedPrototype || objOff < a.baseEnd || uint64(objOff)+uint64(objCellSize) > uint64(len(buf)) ||
+		CellKind(buf[objOff]) != KindObject || slot >= capacity {
+		return false
+	}
+	ptOff := binary.LittleEndian.Uint32(buf[objOff+objPropTableOff:][:4])
+	end := uint64(ptOff) + uint64(ptEntriesOff) + uint64(capacity)*uint64(ptEntrySize)
+	if ptOff == NullOffset || ptOff < a.baseEnd || end > uint64(len(buf)) {
+		return false
+	}
+	pt := buf[ptOff:end]
+	if CellKind(pt[0]) != KindPropTable || binary.LittleEndian.Uint32(pt[ptCapOff:][:4]) != capacity ||
+		binary.LittleEndian.Uint32(pt[ptCountOff:][:4]) != step || binary.LittleEndian.Uint32(pt[ptNextOrderOff:][:4]) != step {
+		return false
+	}
+	start := uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	e := pt[start : start+uint64(ptEntrySize)]
+	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:][:4]) != NullOffset {
+		return false
+	}
+	order := step + 1
+	binary.LittleEndian.PutUint32(e[ptEntryKeyOff:][:4], keyAtom)
+	binary.LittleEndian.PutUint32(e[ptEntryFlgOff:][:4], PropFlagDefault|(order<<propOrderShift))
+	binary.LittleEndian.PutUint64(e[ptEntryValOff:][:8], uint64(val))
+	binary.LittleEndian.PutUint32(pt[ptCountOff:][:4], order)
+	binary.LittleEndian.PutUint32(pt[ptNextOrderOff:][:4], order)
+	return true
+}
+
+// TryAppendDense adds one consecutive element to a private, pre-sized array.
+// It leaves length (including any existing trailing holes) unchanged unless the
+// new dense element extends it. It does not allocate or dirty a base image.
+func (a *Arena) TryAppendDense(arrOff, idx uint32, val value.Value) bool {
+	if arrOff <= a.maxWatchedPrototype || arrOff < a.baseEnd || a.ArrayPropTable(arrOff) != NullOffset {
+		return false
+	}
+	elems := a.getU32(arrOff + arrElemsOff)
+	if elems == NullOffset || elems < a.baseEnd || idx != a.ValueArrayLen(elems) || idx >= a.ValueArrayCap(elems) {
+		return false
+	}
+	a.ValueArraySet(elems, idx, val)
+	a.putU32(elems+vaLenOff, idx+1)
+	if idx >= a.ArrayLen(arrOff) {
+		a.putU32(arrOff+arrLenOff, idx+1)
+	}
+	return true
 }

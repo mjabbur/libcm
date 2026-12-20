@@ -143,6 +143,7 @@ func (*ClassNode) isNode() {}
 // already closed under simple case folding and each code point in Strings is
 // already canonicalized via Canonicalize(cp, true).
 type StringSetNode struct {
+	shared     *sharedStringProperty
 	Ranges     []CodeRange
 	Strings    [][]rune
 	IgnoreCase bool

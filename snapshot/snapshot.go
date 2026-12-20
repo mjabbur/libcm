@@ -33,8 +33,13 @@ type EncodedSnapshot struct {
 	State   *vm.SnapshotState
 }
 
+// DefaultMaxSnapshotBytes is the default restore wire-size ceiling.
+const DefaultMaxSnapshotBytes = 64 << 20
+
 // RestoreOptions configures fresh VM creation and host binding during Restore.
 type RestoreOptions struct {
+	// MaxSnapshotBytes caps the full V3 blob before decoding (default 64 MiB).
+	MaxSnapshotBytes int
 	// Config is the VM resource budget configuration. If zero-valued, libcm.DefaultConfig()
 	// is used as the host ceiling so untrusted snapshots cannot raise MemoryLimitBytes or
 	// FuelLimit above host defaults.
@@ -112,9 +117,9 @@ func encodedPayloadSize(st *vm.SnapshotState) int {
 	n += 4 + len(st.Combinators)*13
 	// 5. Promises: 4 + per-promise.
 	n += 4
+	n += st.PromiseSlotCount()
 	for i := range st.Promises {
 		p := &st.Promises[i]
-		n++
 		if !p.Present {
 			continue
 		}
@@ -122,9 +127,9 @@ func encodedPayloadSize(st *vm.SnapshotState) int {
 	}
 	// 6. Suspended frames: 4 + per-frame.
 	n += 4
+	n += st.SuspendedSlotCount()
 	for i := range st.Suspended {
 		sf := &st.Suspended[i]
-		n++
 		if !sf.Present {
 			continue
 		}
@@ -160,6 +165,12 @@ func encodeState(st *vm.SnapshotState) ([]byte, error) {
 		return nil, fmt.Errorf("%w: nil snapshot state", libcm.ErrSnapshotCorrupt)
 	}
 
+	if st.PromiseSlots != 0 || st.SuspendedSlots != 0 {
+		if err := st.ValidateDirectories(); err != nil {
+			return nil, err
+		}
+	}
+
 	// Pre-size buffer to exact final size: header + payload + checksum.
 	est := headerSize + encodedPayloadSize(st) + checksumSize
 	w := binWriter{buf: make([]byte, headerSize, est)}
@@ -177,7 +188,12 @@ func encodeState(st *vm.SnapshotState) ([]byte, error) {
 	w.writeU64(st.FuelUsed)
 	w.writeU64(st.FuelLimit)
 	w.writeU32(st.StepCount)
-	w.writeU32(st.NextHostCallID)
+	// V3 encodes the last issued ID, not the next available one.
+	lastHostCallID := st.NextHostCallID
+	if lastHostCallID != 0 {
+		lastHostCallID--
+	}
+	w.writeU32(lastHostCallID)
 	w.writeI32(st.TopPromiseID)
 	w.writeU64(uint64(st.LastResult))
 	w.writeBool(st.Exited)
@@ -214,8 +230,16 @@ func encodeState(st *vm.SnapshotState) ([]byte, error) {
 	}
 
 	// 5. Promises.
-	w.writeU32(uint32(len(st.Promises)))
-	for _, p := range st.Promises {
+	w.writeU32(uint32(st.PromiseSlotCount()))
+	posPromise := 0
+	for i := 0; i < st.PromiseSlotCount(); i++ {
+		var p vm.PromiseSnapshot
+		if st.PromiseSlots == 0 {
+			p = st.Promises[i]
+		} else if posPromise < len(st.Promises) && st.Promises[posPromise].ID == int32(i) {
+			p = st.Promises[posPromise]
+			posPromise++
+		}
 		w.writeBool(p.Present)
 		if !p.Present {
 			continue
@@ -240,8 +264,16 @@ func encodeState(st *vm.SnapshotState) ([]byte, error) {
 	}
 
 	// 6. Suspended frames.
-	w.writeU32(uint32(len(st.Suspended)))
-	for _, sf := range st.Suspended {
+	w.writeU32(uint32(st.SuspendedSlotCount()))
+	posSuspended := 0
+	for i := 0; i < st.SuspendedSlotCount(); i++ {
+		var sf vm.SuspendedFrameSnapshot
+		if st.SuspendedSlots == 0 {
+			sf = st.Suspended[i]
+		} else if posSuspended < len(st.Suspended) && st.Suspended[posSuspended].ID == int32(i) {
+			sf = st.Suspended[posSuspended]
+			posSuspended++
+		}
 		w.writeBool(sf.Present)
 		if !sf.Present {
 			continue
@@ -300,6 +332,8 @@ func encodeState(st *vm.SnapshotState) ([]byte, error) {
 
 // Decode validates the magic, version, framing, SHA-256 checksum, and strict bounds
 // of data, returning the decoded EncodedSnapshot. Never panics on malformed input.
+// Decoded promise and frame directories store only present records; the slot
+// counts preserve all V3 IDs, including trailing empty entries.
 func Decode(data []byte) (enc *EncodedSnapshot, retErr error) {
 	if !libcm.EnvPanicRecoveryDisabled() {
 		defer func() {
@@ -378,6 +412,12 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 	}
 	if st.NextHostCallID, err = r.readU32(); err != nil {
 		return nil, err
+	}
+	// Convert the historical V3 high-water mark to the next available ID.
+	// An exhausted counter stays saturated; restore rejects any pending ID
+	// that is not strictly below it.
+	if st.NextHostCallID != 0 && st.NextHostCallID < ^uint32(0) {
+		st.NextHostCallID++
 	}
 	if st.TopPromiseID, err = r.readI32(); err != nil {
 		return nil, err
@@ -490,22 +530,26 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 	}
 
 	// 5. Promises (min 1 byte each for present flag).
-	promCount, err := r.readCount(1)
+	promCount, err := r.readDirectoryCount(vm.MaxSnapshotPromiseEntries)
 	if err != nil {
 		return nil, err
 	}
+	st.PromiseSlots = promCount
 	if promCount > 0 {
-		st.Promises = make([]vm.PromiseSnapshot, promCount)
-		for i := range st.Promises {
-			p := &st.Promises[i]
-			if p.Present, err = r.readBool(); err != nil {
+		for i := 0; i < promCount; i++ {
+			present, err := r.readBool()
+			if err != nil {
 				return nil, err
 			}
-			if !p.Present {
+			if !present {
 				continue
 			}
+			p := vm.PromiseSnapshot{Present: true}
 			if p.ID, err = r.readI32(); err != nil {
 				return nil, err
+			}
+			if p.ID != int32(i) {
+				return nil, fmt.Errorf("%w: promise slot %d has ID %d", libcm.ErrSnapshotCorrupt, i, p.ID)
 			}
 			if p.ObjOff, err = r.readU32(); err != nil {
 				return nil, err
@@ -565,26 +609,31 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 					}
 				}
 			}
+			st.Promises = append(st.Promises, p)
 		}
 	}
 
 	// 6. Suspended frames (min 1 byte each for present flag).
-	suspCount, err := r.readCount(1)
+	suspCount, err := r.readDirectoryCount(vm.MaxSnapshotSuspendedEntries)
 	if err != nil {
 		return nil, err
 	}
+	st.SuspendedSlots = suspCount
 	if suspCount > 0 {
-		st.Suspended = make([]vm.SuspendedFrameSnapshot, suspCount)
-		for i := range st.Suspended {
-			sf := &st.Suspended[i]
-			if sf.Present, err = r.readBool(); err != nil {
+		for i := 0; i < suspCount; i++ {
+			present, err := r.readBool()
+			if err != nil {
 				return nil, err
 			}
-			if !sf.Present {
+			if !present {
 				continue
 			}
+			sf := vm.SuspendedFrameSnapshot{Present: true}
 			if sf.ID, err = r.readI32(); err != nil {
 				return nil, err
+			}
+			if sf.ID != int32(i) {
+				return nil, fmt.Errorf("%w: suspended slot %d has ID %d", libcm.ErrSnapshotCorrupt, i, sf.ID)
 			}
 			if sf.Kind, err = r.readU8(); err != nil {
 				return nil, err
@@ -694,6 +743,7 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 			if sf.DelegateReqMode, err = r.readU8(); err != nil {
 				return nil, err
 			}
+			st.Suspended = append(st.Suspended, sf)
 		}
 	}
 
@@ -744,6 +794,13 @@ func Restore(data []byte, scriptSource string, opts RestoreOptions) (retVM *vm.V
 				retErr = libcm.NewInternalPanicError(r)
 			}
 		}()
+	}
+	maxBytes := opts.MaxSnapshotBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxSnapshotBytes
+	}
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("%w: snapshot exceeds MaxSnapshotBytes (%d)", libcm.ErrSnapshotCorrupt, maxBytes)
 	}
 	enc, err := decode(data, false)
 	if err != nil {
@@ -968,6 +1025,19 @@ func (r *binReader) readCount(minElemBytes uint64) (int, error) {
 	return int(n), nil
 }
 
+// Unlike ordinary lists, these tables can encode a whole Go struct in just
+// one byte (an absent slot), so remaining wire bytes alone are not a safe cap.
+func (r *binReader) readDirectoryCount(maxEntries int) (int, error) {
+	n, err := r.readCount(1)
+	if err != nil {
+		return 0, err
+	}
+	if n > maxEntries {
+		return 0, fmt.Errorf("%w: async directory count %d exceeds limit %d", libcm.ErrSnapshotCorrupt, n, maxEntries)
+	}
+	return n, nil
+}
+
 func (r *binReader) readBytes() ([]byte, error) {
 	n, err := r.readCount(1)
 	if err != nil {
@@ -1002,13 +1072,14 @@ func (r *binReader) readValues() ([]value.Value, error) {
 	if n == 0 {
 		return nil, nil
 	}
+	raw, err := r.readRaw(n * 8) // readCount already checked the full byte span
+	if err != nil {
+		return nil, err
+	}
 	out := make([]value.Value, n)
 	for i := range out {
-		u, err := r.readU64()
-		if err != nil {
-			return nil, err
-		}
-		out[i] = value.Value(u)
+		out[i] = value.Value(binary.LittleEndian.Uint64(raw[:8]))
+		raw = raw[8:]
 	}
 	return out, nil
 }

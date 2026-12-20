@@ -5,6 +5,7 @@ package vm
 import (
 	"math"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/compiler"
 	"github.com/mjabbur/libcm/value"
@@ -152,7 +153,7 @@ frames:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				off, err := vm.allocLiteralObject(protoKey, uint32(pc-1))
+				off, err := vm.allocLiteralObject(protoKey, uint32(pc-1), f.proto)
 				if err != nil {
 					execErr = err
 				} else {
@@ -166,26 +167,9 @@ frames:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				arrOff, err := vm.allocArray(uint32(count))
-				if err != nil {
-					execErr = err
-					break
-				}
-				base := len(vm.stack) - count
-				po := len(vm.pinOffs)
-				vm.pinOffs = append(vm.pinOffs, arrOff)
-				for i := 0; i < count; i++ {
-					if err := vm.arraySet(vm.pinOffs[po], uint32(i), vm.stack[base+i]); err != nil {
-						execErr = err
-						break
-					}
-				}
-				arrOff = vm.pinOffs[po]
-				vm.pinOffs = vm.pinOffs[:po]
+				execErr = vm.execNewArray(count)
 				if execErr == nil {
 					fuelLimit, fuelRem = vm.syncFuelRem()
-					vm.stack = vm.stack[:base]
-					vm.stack = append(vm.stack, value.ObjectRef(arrOff))
 					continue
 				}
 			case compiler.OpNewClosure:
@@ -712,23 +696,7 @@ frames:
 					f.pc = pc
 					vm.fuelUsed = fuelLimit - fuelRem
 					vm.stepCount = stepCount
-					// A global environment includes inherited object properties.
-					// Pin the atom across potentially allocating proxy/accessor calls.
-					u := vm.pinOff(&nameOff)
-					var found bool
-					found, execErr = vm.opIn(value.StringRef(nameOff), value.ObjectRef(globalOff))
-					if execErr == nil && found {
-						var result value.Value
-						result, execErr = vm.getPropertyAtom(value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject)), nameOff)
-						if execErr == nil {
-							vm.stack = append(vm.stack, result)
-						}
-					} else if execErr == nil && op == compiler.OpGetGlobalSoft {
-						vm.stack = append(vm.stack, value.Undefined())
-					} else if execErr == nil {
-						execErr = vm.throwNotDefinedErr(nameOff)
-					}
-					u()
+					execErr = vm.execGetGlobalInherited(globalOff, nameOff, op == compiler.OpGetGlobalSoft)
 				}
 			case compiler.OpSetGlobal:
 				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
@@ -740,17 +708,7 @@ frames:
 				val := vm.stack[len(vm.stack)-1]
 				globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
 				if _, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); !ok {
-					u := vm.pinOff(&nameOff)
-					found, err := vm.opIn(value.StringRef(nameOff), value.ObjectRef(globalOff))
-					if err != nil {
-						execErr = err
-					} else if !found {
-						execErr = vm.throwNotDefinedErr(nameOff)
-					} else {
-						val = vm.stack[len(vm.stack)-1]
-						execErr = vm.setPropertyAtom(value.ObjectRef(vm.arena.GetRoot(arena.RootGlobalObject)), nameOff, val)
-					}
-					u()
+					execErr = vm.execSetGlobalInherited(globalOff, nameOff)
 				} else if (fl&(arena.PropFlagAccessor|arena.PropFlagWritable)) == arena.PropFlagWritable && (vm.arena.CellFlagsOf(globalOff)&objFlagFrozen) == 0 {
 					execErr = vm.objectSet(globalOff, nameOff, val)
 					if execErr == nil {
@@ -776,10 +734,7 @@ frames:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				ok, execErr = vm.opIn(value.StringRef(nameOff), value.ObjectRef(globalOff))
-				if execErr == nil {
-					vm.stack = append(vm.stack, value.Bool(ok))
-				}
+				execErr = vm.execCheckGlobalInherited(globalOff, nameOff)
 			case compiler.OpSetGlobalChecked:
 				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
@@ -869,12 +824,8 @@ frames:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				res, err := vm.getPropertyAtom(obj, nameOff)
-				if err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
+				execErr = vm.execGetPropSlow(obj, nameOff)
+
 			case compiler.OpSetProp:
 				opPC := uint32(pc - 1)
 				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
@@ -924,21 +875,8 @@ frames:
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
 				vm.stack = vm.stack[:n-2]
-				var err error
-				if val.IsRef() {
-					pv := len(vm.pinVals)
-					vm.pinVals = append(vm.pinVals, val)
-					err = vm.setPropertyAtom(obj, nameOff, val)
-					val = vm.pinVals[pv]
-					vm.pinVals = vm.pinVals[:pv]
-				} else {
-					err = vm.setPropertyAtom(obj, nameOff, val)
-				}
-				if err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, val)
-				}
+				execErr = vm.execSetPropSlow(obj, nameOff, val)
+
 			case compiler.OpDefineProp:
 				flBits := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
@@ -946,64 +884,16 @@ frames:
 				val := vm.stack[n-1]
 				key := vm.stack[n-2]
 				obj := vm.stack[n-3]
-				if obj.IsObject() && key.IsString() && len(vm.modList) == 0 && !vm.hasNonExtensible {
-					off := obj.RefOffset()
-					if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagFrozen) == 0 {
-						keyOff := key.RefOffset()
-						if b, hasB := vm.arena.StringFirstByte(keyOff); !hasB || b != 0 {
-							totalFuel := uint64(2) + uint64(vm.arena.StringLen(keyOff))/32
-							if fuelRem >= totalFuel {
-								objProto, arrProto := vm.cachedRootProtos()
-								if flBits == 7 &&
-									(vm.arena.CellFlagsOf(keyOff)&arena.StrFlagInterned) != 0 &&
-									off != objProto && off != arrProto &&
-									vm.arena.TryDefineLiteralData(off, keyOff, val) {
-									vm.noteOpenLitProp(off)
-									fuelRem -= totalFuel
-									vm.stack = vm.stack[:n-2] // leave obj on stack
-									continue
-								}
-								keyAtom := arena.NullOffset
-								if (vm.arena.CellFlagsOf(keyOff) & arena.StrFlagInterned) != 0 {
-									keyAtom = keyOff
-								} else if existing, ok := vm.arena.FindInternedCell(keyOff); ok {
-									keyAtom = existing
-								}
-								if keyAtom != arena.NullOffset {
-									flags := arena.PropFlagLive
-									if flBits&1 != 0 {
-										flags |= arena.PropFlagEnumerable
-									}
-									if flBits&2 != 0 {
-										flags |= arena.PropFlagWritable
-									}
-									if flBits&4 != 0 {
-										flags |= arena.PropFlagConfigurable
-									}
-									if defined, err := vm.arena.ObjectDefinePropIfConfigurable(off, keyAtom, val, flags); err == nil && defined {
-										if (off == arrProto || off == objProto) && off != arena.NullOffset {
-											if _, isIdx := vm.arena.StringParseArrayIndex(keyAtom); isIdx {
-												vm.arrayProtoIndexDirty = true
-											}
-										}
-										vm.noteOpenLitProp(off)
-										fuelRem -= totalFuel
-										vm.stack = vm.stack[:n-2] // leave obj on stack
-										continue
-									}
-								}
-							}
-						}
-					}
+				if cost, ok := vm.tryDefineLiteralProp(obj, key, val, flBits, fuelRem); ok {
+					fuelRem -= cost
+					vm.stack = vm.stack[:n-2] // leave obj on stack
+					continue
 				}
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
 				vm.stack = vm.stack[:n-2] // leave obj on stack
-				execErr = vm.execDefineProp(obj, key, val, flBits)
-				if execErr == nil && len(vm.stack) > 0 && vm.stack[len(vm.stack)-1].IsObject() {
-					vm.noteOpenLitProp(vm.stack[len(vm.stack)-1].RefOffset())
-				}
+				execErr = vm.execDefineLiteralProp(obj, key, val, flBits)
 			case compiler.OpGetElem, compiler.OpGetElemOpt:
 				n := len(vm.stack)
 				key := vm.stack[n-1]
@@ -1030,12 +920,8 @@ frames:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				res, err := vm.getElem(obj, key)
-				if err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res)
-				}
+				execErr = vm.execGetElemSlow(obj, key)
+
 			case compiler.OpGetElemMethod:
 				if fuelRem < 3 {
 					return vm.failOutOfFuel(fuelLimit-fuelRem, 3, stepCount, f, pc)
@@ -1061,45 +947,14 @@ frames:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				var res value.Value
-				var err error
-				if obj.IsObject() {
-					pv := len(vm.pinVals)
-					vm.pinVals = append(vm.pinVals, obj)
-					res, err = vm.getElem(obj, key)
-					obj = vm.pinVals[pv]
-					vm.pinVals = vm.pinVals[:pv]
-				} else {
-					res, err = vm.getElem(obj, key)
-				}
-				if err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, res, obj)
-				}
+				execErr = vm.execGetElemMethodSlow(obj, key)
+
 			case compiler.OpSetElem:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				val := vm.stack[len(vm.stack)-1]
-				key := vm.stack[len(vm.stack)-2]
-				obj := vm.stack[len(vm.stack)-3]
-				vm.stack = vm.stack[:len(vm.stack)-3]
-				var err error
-				if val.IsRef() {
-					pv := len(vm.pinVals)
-					vm.pinVals = append(vm.pinVals, val)
-					err = vm.setElem(obj, key, val)
-					val = vm.pinVals[pv]
-					vm.pinVals = vm.pinVals[:pv]
-				} else {
-					err = vm.setElem(obj, key, val)
-				}
-				if err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, val)
-				}
+				execErr = vm.execSetElem()
+
 			case compiler.OpArrayPush:
 				val := vm.stack[len(vm.stack)-1]
 				arr := vm.stack[len(vm.stack)-2]
@@ -1665,6 +1520,15 @@ frames:
 					vm.frames = vm.frames[:frameIdx]
 					vm.stack = vm.stack[:baseSP]
 					if frameIdx == stopDepth {
+						if vm.arrayBatch.kind != 0 && vm.arrayBatch.depth == stopDepth {
+							var again bool
+							var batchErr error
+							fuelRem, again, batchErr = vm.advanceArrayBatch(retVal, fuelLimit, fuelRem, stepCount)
+							if again {
+								continue frames
+							}
+							return value.Undefined(), batchErr
+						}
 						vm.fuelUsed = fuelLimit - fuelRem
 						vm.stepCount = stepCount
 						return retVal, nil
@@ -1693,6 +1557,15 @@ frames:
 					vm.frames = vm.frames[:frameIdx]
 					vm.stack = vm.stack[:baseSP]
 					if frameIdx == stopDepth {
+						if vm.arrayBatch.kind != 0 && vm.arrayBatch.depth == stopDepth {
+							var again bool
+							var batchErr error
+							fuelRem, again, batchErr = vm.advanceArrayBatch(value.Undefined(), fuelLimit, fuelRem, stepCount)
+							if again {
+								continue frames
+							}
+							return value.Undefined(), batchErr
+						}
 						vm.fuelUsed = fuelLimit - fuelRem
 						vm.stepCount = stepCount
 						return value.Undefined(), nil
@@ -1807,172 +1680,21 @@ frames:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				base := len(vm.stack) - argc - 1
-				recv := vm.stack[base]
-				var args []value.Value
-				natBase := -1
-				if argc > 0 {
-					if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
-						natBase = vm.nativeArgTop
-						copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+1:])
-						vm.nativeArgTop = natBase + argc
-						args = vm.nativeArgBuf[natBase : natBase+argc]
-					} else {
-						args = make([]value.Value, argc)
-						copy(args, vm.stack[base+1:])
-					}
-				}
-				vm.stack = vm.stack[:base]
-				nameOff := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-				var callee value.Value
-				var resolved bool
-				if recv.IsObject() {
-					off := recv.RefOffset()
-					ck := vm.arena.CellKindOf(off)
-					if ck == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset && nameOff != vm.atoms.length {
-						if proto := vm.arena.ArrayProto(off); proto != arena.NullOffset {
-							if c, fl, ok := vm.arena.ObjectGetEntry(proto, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
-								callee = c
-								resolved = true
-							}
-						}
-					} else if ck == arena.KindObject {
-						if c, fl, ok := vm.arena.ObjectGetEntry(off, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
-							callee = c
-							resolved = true
-						}
-					}
-				}
-				if !resolved {
-					pv := len(vm.pinVals)
-					vm.pinVals = append(vm.pinVals, recv)
-					if argc > 0 && natBase < 0 {
-						vm.pinVals = append(vm.pinVals, args...)
-					}
-					var err error
-					callee, err = vm.getPropertyAtom(recv, nameOff)
-					recv = vm.pinVals[pv]
-					if argc > 0 && natBase < 0 {
-						copy(args, vm.pinVals[pv+1:pv+1+argc])
-					}
-					vm.pinVals = vm.pinVals[:pv]
-					if err != nil {
-						if natBase >= 0 {
-							vm.nativeArgTop = natBase
-						}
-						execErr = err
-						break
-					}
-				}
-				if callee.IsObject() {
-					cOff := callee.RefOffset()
-					ck := vm.arena.CellKindOf(cOff)
-					if ck == arena.KindClosure {
-						execErr = vm.invokeJSClosure(cOff, recv, args)
-						if natBase >= 0 {
-							vm.nativeArgTop = natBase
-						}
-						break
-					}
-					if ck == arena.KindObject && (vm.arena.CellFlagsOf(cOff)&objFlagNativeFn) != 0 && (natBase >= 0 || argc == 0) {
-						execErr = vm.invokeNativePinned(cOff, callee, recv, args)
-						if natBase >= 0 {
-							vm.nativeArgTop = natBase
-						}
-						break
-					}
-				}
-				execErr = vm.invokeCallable(callee, recv, args, false)
-				if natBase >= 0 {
-					vm.nativeArgTop = natBase
-				}
+				execErr = vm.execCallMethod(f.constsOff, nameIdx, argc)
 			case compiler.OpNew:
 				argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
 				pc += 2
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				base := len(vm.stack) - argc - 1
-				ctor := vm.stack[base]
-				var args []value.Value
-				natBase := -1
-				if argc > 0 {
-					if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
-						natBase = vm.nativeArgTop
-						copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+1:])
-						vm.nativeArgTop = natBase + argc
-						args = vm.nativeArgBuf[natBase : natBase+argc]
-					} else {
-						args = make([]value.Value, argc)
-						copy(args, vm.stack[base+1:])
-					}
-				}
-				vm.stack = vm.stack[:base]
-				execErr = vm.invokeCallable(ctor, value.Undefined(), args, true)
-				if natBase >= 0 {
-					vm.nativeArgTop = natBase
-				}
-			case compiler.OpGetIter:
+				execErr = vm.execNew(argc)
+
+			case compiler.OpGetIter, compiler.OpIterNext, compiler.OpIterResult, compiler.OpIterClose:
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
-				n := len(vm.stack) - 1
-				iterable := vm.stack[n]
-				vm.stack = vm.stack[:n]
-				if itVal, err := vm.createIterator(iterable); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, itVal)
-					fuelLimit, fuelRem = vm.syncFuelRem()
-					stepCount = vm.stepCount
-					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
-						continue
-					}
-				}
-			case compiler.OpIterNext:
-				f.pc = pc
-				vm.fuelUsed = fuelLimit - fuelRem
-				vm.stepCount = stepCount
-				n := len(vm.stack) - 1
-				itVal := vm.stack[n]
-				vm.stack = vm.stack[:n]
-				if val, done, err := vm.iterNext(itVal); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, val, value.Bool(done))
-					fuelLimit, fuelRem = vm.syncFuelRem()
-					stepCount = vm.stepCount
-					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
-						continue
-					}
-				}
-			case compiler.OpIterResult:
-				f.pc = pc
-				vm.fuelUsed = fuelLimit - fuelRem
-				vm.stepCount = stepCount
-				n := len(vm.stack) - 1
-				resObj := vm.stack[n]
-				vm.stack = vm.stack[:n]
-				if val, done, err := vm.unpackIterResult(resObj); err != nil {
-					execErr = err
-				} else {
-					vm.stack = append(vm.stack, val, value.Bool(done))
-					fuelLimit, fuelRem = vm.syncFuelRem()
-					stepCount = vm.stepCount
-					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
-						continue
-					}
-				}
-			case compiler.OpIterClose:
-				f.pc = pc
-				vm.fuelUsed = fuelLimit - fuelRem
-				vm.stepCount = stepCount
-				n := len(vm.stack) - 1
-				iterVal := vm.stack[n]
-				vm.stack = vm.stack[:n]
-				if err := vm.iterClose(iterVal, false); err != nil {
-					execErr = err
-				} else {
+				execErr = vm.execIterOp(op)
+				if execErr == nil {
 					fuelLimit, fuelRem = vm.syncFuelRem()
 					stepCount = vm.stepCount
 					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
@@ -1991,6 +1713,9 @@ frames:
 				}
 			}
 
+			if vm.promiseOOM {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
 			if execErr != nil {
 				caught, settled, settledVal, outErr := vm.resolveExecError(stopDepth, execErr)
 				if settled {

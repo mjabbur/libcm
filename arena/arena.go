@@ -159,6 +159,12 @@ type Arena struct {
 	dirtyBase         []uint64
 	dirtyBaseInline   [dirtyBaseInlineWords]uint64
 
+	// Offset watches are ephemeral, not part of the arena image. The VM
+	// re-registers them after compaction or restore before using its method IC.
+	watchedPrototypes   [5]uint32
+	maxWatchedPrototype uint32
+	prototypeEpoch      uint64
+
 	// Reusable GC scratch slices to avoid per-collection Go heap churn.
 	gcWork     []uint32
 	gcFwd      []fwdEntry
@@ -568,6 +574,7 @@ func (a *Arena) CellFlagsOf(off uint32) uint16 {
 
 // SetCellFlags updates the 16-bit header flags of the cell at off.
 func (a *Arena) SetCellFlags(off uint32, flags uint16) {
+	a.notePrototypeMutation(off)
 	binary.LittleEndian.PutUint16(a.buf[off+2:off+4], flags)
 }
 

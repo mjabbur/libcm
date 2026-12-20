@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"strings"
+
+	"github.com/mjabbur/libcm/arena"
 )
 
 type lhsKind uint8
@@ -473,7 +476,7 @@ func (p *parser) tryDetectArrow() (isArrow bool, isAsync bool) {
 	if k != TokIdent && k != TokLParen && k != TokLt && k != TokAwait {
 		return false, false
 	}
-	if p.cur.Pos >= 0 && p.cur.Pos <= len(p.lex.src) && !strings.Contains(p.lex.src[p.cur.Pos:], "=>") {
+	if p.cur.Pos > p.lastArrow {
 		return false, false
 	}
 	// Fast reject single identifier when next non-space byte cannot start '=>' or comment.
@@ -1685,7 +1688,7 @@ func (p *parser) callArgsHaveSpread() bool {
 	if p.cur.Kind == TokEllipsis {
 		return true
 	}
-	if p.cur.Pos >= 0 && p.cur.Pos <= len(p.lex.src) && !strings.Contains(p.lex.src[p.cur.Pos:], "...") {
+	if p.cur.Pos > p.lastSpread {
 		return false
 	}
 	cp := p.checkpoint()
@@ -1781,7 +1784,7 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		if err := p.advance(); err != nil {
 			return lhsInfo{}, err
 		}
-		bi, ok := parseBigIntLiteral(raw)
+		bi, ok := p.parseBigIntLiteral(raw)
 		if !ok {
 			return lhsInfo{}, p.syntaxErr(fmt.Sprintf("invalid BigInt literal %qn", raw))
 		}
@@ -1831,7 +1834,7 @@ func (p *parser) parsePrimaryExpr() (lhsInfo, error) {
 		if err != nil {
 			return lhsInfo{}, err
 		}
-		if err := validateRegExp(reTok.Lit, reTok.Flags, reTok.Line, reTok.Col); err != nil {
+		if err := p.validateRegExp(reTok.Lit, reTok.Flags, reTok.Line, reTok.Col); err != nil {
 			return lhsInfo{}, err
 		}
 		patIdx, err := p.fn.addStringConst(reTok.Lit)
@@ -2179,7 +2182,13 @@ func (p *parser) parseObjectLiteral() error {
 	}
 	p.pushScope(false)
 	defer p.popScope()
+	literalPC := uint32(len(p.fn.Code))
 	p.fn.emitOp(OpNewObject, line)
+	// Small, static, all-data literals can learn their slot layout at runtime.
+	// Keep this metadata out of the instruction stream and snapshot format.
+	var dataKeys [8]uint16
+	dataCount := 0
+	dataOnly := true
 	hasProtoColonProp := false
 	var homeVar string
 	ensureHomeVar := func(hLine uint32) error {
@@ -2200,6 +2209,7 @@ func (p *parser) parseObjectLiteral() error {
 	for p.cur.Kind != TokRBrace && p.cur.Kind != TokEOF {
 		propLine := p.cur.Line
 		if p.cur.Kind == TokEllipsis {
+			dataOnly = false
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -2258,6 +2268,7 @@ func (p *parser) parseObjectLiteral() error {
 
 		// Computed property name `[expr]: val` or `[expr]() {}` or `get [expr]() {}`
 		if p.cur.Kind == TokLBracket {
+			dataOnly = false
 			if err := p.advance(); err != nil {
 				return err
 			}
@@ -2340,7 +2351,7 @@ func (p *parser) parseObjectLiteral() error {
 				}
 			case TokBigInt:
 				var ok bool
-				propName, ok = propNameFromBigInt(p.cur.Lit)
+				propName, ok = p.propNameFromBigInt(p.cur.Lit)
 				if !ok {
 					return p.syntaxErr(fmt.Sprintf("invalid BigInt literal %qn", p.cur.Lit))
 				}
@@ -2357,6 +2368,20 @@ func (p *parser) parseObjectLiteral() error {
 			cidx, err := p.fn.addStringConst(propName)
 			if err != nil {
 				return err
+			}
+
+			if isGetter || isSetter || isAsyncMethod || isGenMethod || p.cur.Kind == TokLParen || p.cur.Kind == TokLt || propName == "__proto__" || dataCount == len(dataKeys) {
+				dataOnly = false
+			}
+			if dataOnly {
+				for _, prev := range dataKeys[:dataCount] {
+					if prev == cidx {
+						dataOnly = false
+						break
+					}
+				}
+				dataKeys[dataCount] = cidx
+				dataCount++
 			}
 
 			if isGetter || isSetter {
@@ -2455,7 +2480,16 @@ func (p *parser) parseObjectLiteral() error {
 		}
 		break
 	}
-	return p.expect(TokRBrace)
+	if err := p.expect(TokRBrace); err != nil {
+		return err
+	}
+	if dataOnly && dataCount != 0 {
+		if p.fn.LiteralDataCounts == nil {
+			p.fn.LiteralDataCounts = make(map[uint32]uint8)
+		}
+		p.fn.LiteralDataCounts[literalPC] = uint8(dataCount)
+	}
+	return nil
 }
 
 func (p *parser) parseFuncExpr(isAsync bool, startPos int) error {
@@ -2616,7 +2650,7 @@ func (p *parser) parseNewExpr() error {
 	return nil
 }
 
-func parseBigIntLiteral(raw string) (*big.Int, bool) {
+func (p *parser) parseBigIntLiteral(raw string) (*big.Int, bool) {
 	clean := strings.ReplaceAll(raw, "_", "")
 	if clean == "" {
 		return nil, false
@@ -2639,6 +2673,32 @@ func parseBigIntLiteral(raw string) (*big.Int, bool) {
 	if digits == "" {
 		return nil, false
 	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return new(big.Int), true
+	}
+	maxBits := int(arena.MaxBigIntBytes) * 8
+	// Conservative digit bounds, followed by an exact magnitude check.
+	maxDigits := maxBits
+	switch base {
+	case 8:
+		maxDigits = (maxBits + 2) / 3
+	case 16:
+		maxDigits = (maxBits + 3) / 4
+	case 10:
+		maxDigits = 1 + int(int64(maxBits)*30103/100000)
+	}
+	// All bases are eventually converted to a decimal constant in the
+	// bytecode. Bound that conversion as well as the magnitude.
+	if len(digits) > maxDigits {
+		return nil, false
+	}
+	limbs := (int64(len(digits))*int64(bits.Len(uint(base-1))) + 63) / 64
+	work := limbs + limbs*limbs/4
+	if work > 1<<27 || work > p.bigIntWorkLeft {
+		return nil, false
+	}
+	p.bigIntWorkLeft -= work
 	bi, ok := new(big.Int).SetString(digits, base)
-	return bi, ok
+	return bi, ok && bi.BitLen() <= maxBits
 }

@@ -1337,14 +1337,15 @@ func writeJSONStringBytes(buf []byte, s []byte) []byte {
 }
 
 type jsonParser struct {
-	vm         *VM
-	s          string
-	pos        int
-	scanBudget int
-	buf        []byte
-	rawBuf     []byte
-	trackSrc   bool
-	lastNode   *jsonSourceNode
+	vm          *VM
+	s           string
+	pos         int
+	scanBudget  int
+	buf         []byte
+	rawBuf      []byte
+	trackSrc    bool
+	lastNode    *jsonSourceNode
+	sourceBytes uint64
 }
 
 var jsonParserPool = sync.Pool{
@@ -1368,6 +1369,7 @@ func getJSONParser(vm *VM, raw string, trackSrc bool) *jsonParser {
 	p.pos = 0
 	p.scanBudget = scanBudget
 	p.trackSrc = trackSrc
+	p.sourceBytes = 0
 	p.lastNode = nil
 	return p
 }
@@ -1478,14 +1480,22 @@ func (vm *VM) parseJSONString(raw string) (value.Value, error) {
 }
 
 type jsonSourceNode struct {
-	isPrim   bool
-	source   string
-	valPin   int
-	elems    []*jsonSourceNode
-	children map[string]*jsonSourceNode
+	isPrim    bool
+	source    string
+	valPin    int
+	primitive value.Value
+	elems     []*jsonSourceNode
+	children  map[string]*jsonSourceNode
 }
 
-func (vm *VM) parseJSONStringWithSource(raw string) (value.Value, *jsonSourceNode, error) {
+func (n *jsonSourceNode) original(vm *VM) value.Value {
+	if n.valPin >= 0 {
+		return vm.pinVals[n.valPin]
+	}
+	return n.primitive
+}
+
+func (vm *VM) parseJSONStringWithSource(raw string) (value.Value, *jsonSourceNode, uint64, error) {
 	p := getJSONParser(vm, raw, true)
 	val, err := p.parseValue(0)
 	if err == nil {
@@ -1495,12 +1505,13 @@ func (vm *VM) parseJSONStringWithSource(raw string) (value.Value, *jsonSourceNod
 			val = value.Undefined()
 		}
 	}
-	lastNode := p.lastNode
+	lastNode, reserved := p.lastNode, p.sourceBytes
 	putJSONParser(p)
 	if err != nil {
-		return value.Undefined(), nil, err
+		vm.releaseHeapScratch(reserved)
+		return value.Undefined(), nil, 0, err
 	}
-	return val, lastNode, nil
+	return val, lastNode, reserved, nil
 }
 
 func (vm *VM) parseJSONWithReviver(raw string, reviver value.Value) (value.Value, error) {
@@ -1509,11 +1520,12 @@ func (vm *VM) parseJSONWithReviver(raw string, reviver value.Value) (value.Value
 	defer func() {
 		vm.pinVals = vm.pinVals[:pv]
 	}()
-	unfiltered, srcTree, err := vm.parseJSONStringWithSource(raw)
+	unfiltered, srcTree, reserved, err := vm.parseJSONStringWithSource(raw)
 	reviver = vm.pinVals[pv]
 	if err != nil {
 		return value.Undefined(), err
 	}
+	defer vm.releaseHeapScratch(reserved)
 	uUnf := vm.pinVal(&unfiltered)
 	defer uUnf()
 	uRev := vm.pinVal(&reviver)
@@ -1621,6 +1633,14 @@ func (p *jsonParser) parseValue(depth int) (value.Value, error) {
 	startPos := p.pos
 	var val value.Value
 	var err error
+	if p.trackSrc {
+		// Include the node, parent's slice/map entry and a potential GC pin.
+		bytes, err := p.vm.reserveHeapScratch(1, 192)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		p.sourceBytes += bytes
+	}
 	switch p.s[p.pos] {
 	case '{':
 		return p.parseObject(depth)
@@ -1666,12 +1686,16 @@ func (p *jsonParser) parseValue(depth int) (value.Value, error) {
 		return value.Undefined(), p.syntaxError("Unexpected token in JSON")
 	}
 	if p.trackSrc {
-		valPin := len(p.vm.pinVals)
-		p.vm.pinVals = append(p.vm.pinVals, val)
+		valPin := -1
+		if val.IsRef() {
+			valPin = len(p.vm.pinVals)
+			p.vm.pinVals = append(p.vm.pinVals, val)
+		}
 		p.lastNode = &jsonSourceNode{
-			isPrim: true,
-			source: p.s[startPos:p.pos],
-			valPin: valPin,
+			isPrim:    true,
+			source:    p.s[startPos:p.pos],
+			valPin:    valPin,
+			primitive: val,
 		}
 	}
 	return val, nil
@@ -1829,6 +1853,12 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 			return value.Undefined(), err
 		}
 		if p.trackSrc {
+			bytes, err := p.vm.reserveHeapScratch(uint64(len(key)), 1)
+			if err != nil {
+				p.vm.pinOffs = p.vm.pinOffs[:po]
+				return value.Undefined(), err
+			}
+			p.sourceBytes += bytes
 			node.children[key] = p.lastNode
 		}
 		if err := p.vm.objectSet(objOff, keyAtom, ev); err != nil {
@@ -2423,7 +2453,7 @@ func (vm *VM) internalizeJSONProperty(holder value.Value, nameAtom uint32, reviv
 	}
 	uCtx := vm.pinOff(&ctxOff)
 	defer uCtx()
-	if srcNode != nil && srcNode.isPrim && vm.sameValue(val, vm.pinVals[srcNode.valPin]) {
+	if srcNode != nil && srcNode.isPrim && vm.sameValue(val, srcNode.original(vm)) {
 		srcStrOff, err := vm.allocString(srcNode.source)
 		if err != nil {
 			return value.Undefined(), err

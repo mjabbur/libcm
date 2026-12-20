@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strconv"
 	"strings"
 	"unsafe"
 
+	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/host"
 	"github.com/mjabbur/libcm/value"
@@ -85,7 +87,10 @@ func (r *Runtime) opRead(v *vm.VM, args []value.Value) (value.Value, error) {
 	}
 	content := string(data)
 	if startLine > 0 || endLine > 0 {
-		lines := splitLines(content)
+		lines, err := meteredSplitLines(v, content)
+		if err != nil {
+			return value.Undefined(), err
+		}
 		s, e := clampLineRange(startLine, endLine, len(lines))
 		if s <= e {
 			content = strings.Join(lines[s-1:e], "\n")
@@ -105,8 +110,11 @@ func (r *Runtime) opRange(v *vm.VM, args []value.Value) (value.Value, error) {
 	start := int(args[1].AsFloat64())
 	end := int(args[2].AsFloat64())
 
-	slice, err := r.readLineSlice(path, start, end, false)
+	slice, err := r.readLineSlice(v, path, start, end, false)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	return r.toValue(v, slice)
@@ -129,8 +137,11 @@ func (r *Runtime) opSlices(v *vm.VM, args []value.Value) (value.Value, error) {
 		if len(args) >= 3 && args[2].IsNumber() {
 			end = int(args[2].AsFloat64())
 		}
-		slice, err := r.readLineSlice(path, start, end, true)
+		slice, err := r.readLineSlice(v, path, start, end, true)
 		if err != nil {
+			if isFuelError(err) {
+				return value.Undefined(), err
+			}
 			return value.Undefined(), v.ThrowError(err.Error())
 		}
 		return r.toValue(v, slice)
@@ -178,8 +189,11 @@ func (r *Runtime) opSlices(v *vm.VM, args []value.Value) (value.Value, error) {
 		} else if n, ok := optInt(m, "endLine"); ok && n > 0 {
 			end = n
 		}
-		slice, err := r.readLineSlice(p, start, end, true)
+		slice, err := r.readLineSlice(v, p, start, end, true)
 		if err != nil {
+			if isFuelError(err) {
+				return value.Undefined(), err
+			}
 			return value.Undefined(), v.ThrowError(err.Error())
 		}
 		if content, ok := slice["content"].(string); ok {
@@ -224,8 +238,11 @@ func (r *Runtime) opAroundLine(v *vm.VM, args []value.Value) (value.Value, error
 	}
 	end := line + radius
 
-	slice, err := r.readLineSlice(path, start, end, true)
+	slice, err := r.readLineSlice(v, path, start, end, true)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	slice["line"] = line
@@ -300,9 +317,12 @@ func (r *Runtime) trySlicesFast(v *vm.VM, specsVal value.Value) (value.Value, bo
 	poArr := v.PushPinOff(arrVal.RefOffset())
 	totalBytes := 0
 	for _, sp := range specs {
-		relPath, s, e, totalLines, truncated, content, err := r.readLineSliceFields(sp.path, sp.start, sp.end, true)
+		relPath, s, e, totalLines, truncated, content, err := r.readLineSliceFields(v, sp.path, sp.start, sp.end, true)
 		if err != nil {
 			v.PopPinOff(poArr)
+			if isFuelError(err) {
+				return value.Undefined(), true, err
+			}
 			return value.Undefined(), true, v.ThrowError(err.Error())
 		}
 		stopAfter := false
@@ -379,8 +399,8 @@ func (r *Runtime) trySlicesFast(v *vm.VM, specsVal value.Value) (value.Value, bo
 	return value.ObjectRef(v.PopPinOff(poArr)), true, nil
 }
 
-func (r *Runtime) readLineSlice(path string, start, end int, numbered bool) (map[string]any, error) {
-	relPath, s, e, totalLines, truncated, content, err := r.readLineSliceFields(path, start, end, numbered)
+func (r *Runtime) readLineSlice(v *vm.VM, path string, start, end int, numbered bool) (map[string]any, error) {
+	relPath, s, e, totalLines, truncated, content, err := r.readLineSliceFields(v, path, start, end, numbered)
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +414,7 @@ func (r *Runtime) readLineSlice(path string, start, end int, numbered bool) (map
 	}, nil
 }
 
-func (r *Runtime) readLineSliceFields(path string, start, end int, numbered bool) (relPath string, s, e, totalLines int, truncated bool, content string, err error) {
+func (r *Runtime) readLineSliceFields(v *vm.VM, path string, start, end int, numbered bool) (relPath string, s, e, totalLines int, truncated bool, content string, err error) {
 	resolved, err := r.resolvePath(path)
 	if err != nil {
 		return "", 0, 0, 0, false, "", err
@@ -407,6 +427,9 @@ func (r *Runtime) readLineSliceFields(path string, start, end int, numbered bool
 	}
 	if cap(data) >= cap(*bp) {
 		*bp = data[:0]
+	}
+	if err := v.ChargeFuel(1 + uint64(len(data))/32); err != nil {
+		return "", 0, 0, 0, false, "", err
 	}
 	totalLines = 0
 	if len(data) > 0 {
@@ -549,6 +572,9 @@ func (r *Runtime) opReadJSON(v *vm.VM, args []value.Value) (value.Value, error) 
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
+	if err := v.ChargeFuel(1 + uint64(len(data))/32); err != nil {
+		return value.Undefined(), err
+	}
 	if truncated {
 		return value.Undefined(), v.ThrowRangeError(fmt.Sprintf("lib.readJson: file %q exceeds MaxBytes (%d)", path, r.cfg.MaxBytes))
 	}
@@ -588,8 +614,11 @@ func (r *Runtime) opGlob(v *vm.VM, args []value.Value) (value.Value, error) {
 		}
 	}
 
-	files, err := r.globFiles(patternOrDir, cwd, maxDepth, limit)
+	files, err := r.globFiles(v, patternOrDir, cwd, maxDepth, limit)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	if r.cfg.Limits == host.DefaultConvertLimits() {
@@ -614,7 +643,7 @@ func (r *Runtime) opGlob(v *vm.VM, args []value.Value) (value.Value, error) {
 	return r.toValue(v, files)
 }
 
-func (r *Runtime) globFiles(patternOrDir, cwd string, maxDepth, limit int) ([]string, error) {
+func (r *Runtime) globFiles(v *vm.VM, patternOrDir, cwd string, maxDepth, limit int) ([]string, error) {
 	if limit <= 0 || limit > r.cfg.MaxFiles {
 		limit = r.cfg.MaxFiles
 	}
@@ -640,12 +669,12 @@ func (r *Runtime) globFiles(patternOrDir, cwd string, maxDepth, limit int) ([]st
 		if err != nil {
 			return nil, err
 		}
-		info, err := os.Stat(resolved)
+		info, err := r.workspaceStat(resolved)
 		if err != nil {
 			return nil, err
 		}
 		if !info.IsDir() {
-			return []string{r.relSlash(resolved)}, nil
+			return []string{r.relSlash(resolved)}, v.ChargeFuel(1)
 		}
 		searchRoot = resolved
 		globPat = "**/*"
@@ -654,8 +683,11 @@ func (r *Runtime) globFiles(patternOrDir, cwd string, maxDepth, limit int) ([]st
 	gm := compileGlobMatcher(globPat)
 	results := make([]string, 0, min(limit, 64))
 	errLimit := errors.New("limit reached")
-	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
+	walkErr := r.workspaceWalkDir(searchRoot, v.ChargeFuel, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if isFuelError(err) {
+				return err
+			}
 			return nil
 		}
 		if path == searchRoot {
@@ -674,12 +706,8 @@ func (r *Runtime) globFiles(patternOrDir, cwd string, maxDepth, limit int) ([]st
 		relSlash := filepath.ToSlash(relFromBase)
 		depth := strings.Count(relSlash, "/") + 1
 
-		// WalkDir does not follow symlinks. Escaping links outside a
-		// pattern's static, resolved prefix are harmless and skipped.
-		if d.Type()&os.ModeSymlink != 0 {
-			if _, serr := r.resolvePath(path); serr != nil {
-				return nil
-			}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return nil
 		}
 
 		if d.IsDir() {
@@ -748,54 +776,60 @@ func (r *Runtime) opTree(v *vm.VM, args []value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
-	info, err := os.Stat(root)
+	info, err := r.workspaceStat(root)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	if !info.IsDir() {
+		if err := v.ChargeFuel(1); err != nil {
+			return value.Undefined(), err
+		}
 		return v.NewString(r.relSlash(root))
 	}
 
 	var lines []string
 	truncated := false
-	var walk func(cur string, depth int)
-	walk = func(cur string, depth int) {
+	var walk func(cur string, depth int) error
+	walk = func(cur string, depth int) error {
 		if depth > maxDepth || truncated {
-			return
+			return nil
 		}
-		entries, err := os.ReadDir(cur)
+		entries, err := r.workspaceReadDir(cur, v.ChargeFuel)
 		if err != nil {
-			return
+			if isFuelError(err) {
+				return err
+			}
+			return nil
 		}
-		sort.Slice(entries, func(i, j int) bool {
-			return entries[i].Name() < entries[j].Name()
-		})
 		for _, e := range entries {
 			name := e.Name()
 			if e.IsDir() && isDefaultSkippedDir(name) {
 				continue
 			}
 			full := filepath.Join(cur, name)
-			if e.Type()&os.ModeSymlink != 0 {
-				real, serr := filepath.EvalSymlinks(full)
-				if serr != nil || !isWithinRoot(r.resolvedRoot, filepath.Clean(real)) {
-					continue
-				}
+			if !e.IsDir() && !e.Type().IsRegular() {
+				continue
 			}
+
 			if len(lines) >= limit {
 				truncated = true
-				return
+				return nil
 			}
 			indent := strings.Repeat("  ", depth-1)
 			if e.IsDir() {
 				lines = append(lines, indent+name+"/")
-				walk(full, depth+1)
+				if err := walk(full, depth+1); err != nil {
+					return err
+				}
 			} else {
 				lines = append(lines, indent+name)
 			}
 		}
+		return nil
 	}
-	walk(root, 1)
+	if err := walk(root, 1); err != nil {
+		return value.Undefined(), err
+	}
 	if truncated {
 		lines = append(lines, fmt.Sprintf("... (truncated at %d entries)", limit))
 	}
@@ -836,9 +870,9 @@ func (r *Runtime) resolveMarkdownInput(mdPathOrText string) (string, error) {
 			}
 			return mdPathOrText, nil
 		}
-		info, serr := os.Stat(resolved)
+		info, serr := r.workspaceStat(resolved)
 		if serr == nil && !info.IsDir() {
-			data, _, rerr := r.readResolvedFileBounded(resolved, trimmed, r.cfg.MaxBytes)
+			data, _, rerr := r.readResolvedFileBounded(resolved, trimmed, min(r.cfg.MaxBytes, maxTextBytes))
 			if rerr != nil {
 				return "", rerr
 			}
@@ -848,7 +882,7 @@ func (r *Runtime) resolveMarkdownInput(mdPathOrText string) (string, error) {
 	return mdPathOrText, nil
 }
 
-func (r *Runtime) resolveMarkdownHeadings(mdPathOrText string) ([]mdHeading, error) {
+func (r *Runtime) resolveMarkdownHeadings(v *vm.VM, mdPathOrText string) ([]mdHeading, error) {
 	if strings.ContainsRune(mdPathOrText, '\n') || strings.ContainsRune(mdPathOrText, '\r') {
 		return parseMarkdownHeadingsOnly(mdPathOrText, false), nil
 	}
@@ -882,6 +916,9 @@ func (r *Runtime) resolveMarkdownHeadings(mdPathOrText string) ([]mdHeading, err
 				return nil, nil
 			}
 			s := unsafe.String(unsafe.SliceData(data), len(data))
+			if err := v.ChargeFuel(1 + uint64(len(s))/64); err != nil {
+				return nil, err
+			}
 			return parseMarkdownHeadingsOnly(s, true), nil
 		}
 		if !errors.Is(rerr, os.ErrNotExist) && !errors.Is(rerr, errPathIsDir) {
@@ -973,8 +1010,7 @@ func parseMarkdownHeadingsOnly(md string, cloneTitles bool) []mdHeading {
 	return headings
 }
 
-func parseMarkdownHeadings(md string) ([]mdHeading, []string) {
-	lines := splitLines(md)
+func parseMarkdownHeadings(lines []string) ([]mdHeading, []string) {
 	var headings []mdHeading
 	inFence := false
 	fenceChar := byte(0)
@@ -1033,9 +1069,18 @@ func (r *Runtime) opTOC(v *vm.VM, args []value.Value) (value.Value, error) {
 	if len(args) < 1 || !args[0].IsString() {
 		return value.Undefined(), v.ThrowTypeError("lib.toc(mdPathOrText) requires a string")
 	}
-	raw := v.Arena().ReadString(args[0].RefOffset())
-	headings, err := r.resolveMarkdownHeadings(raw)
+	raw, err := boundedText(v, args[0], maxTextBytes)
 	if err != nil {
+		return value.Undefined(), err
+	}
+	if err := v.ChargeFuel(1 + uint64(len(raw))/64); err != nil {
+		return value.Undefined(), err
+	}
+	headings, err := r.resolveMarkdownHeadings(v, raw)
+	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	if len(headings) > 64 || r.cfg.Limits != host.DefaultConvertLimits() {
@@ -1103,7 +1148,10 @@ func (r *Runtime) opSections(v *vm.VM, args []value.Value) (value.Value, error) 
 	if len(args) < 2 || !args[0].IsString() {
 		return value.Undefined(), v.ThrowTypeError("lib.sections(mdPathOrText, headingPattern, opts?) requires 2 arguments")
 	}
-	raw := v.Arena().ReadString(args[0].RefOffset())
+	raw, err := boundedText(v, args[0], maxTextBytes)
+	if err != nil {
+		return value.Undefined(), err
+	}
 	md, err := r.resolveMarkdownInput(raw)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
@@ -1135,13 +1183,20 @@ func (r *Runtime) opSections(v *vm.VM, args []value.Value) (value.Value, error) 
 
 	matcher, err := buildMatcher(v, args[1], isRegex, false)
 	if err != nil {
-		return value.Undefined(), v.ThrowTypeError(err.Error())
+		return value.Undefined(), matcherTypeError(v, err)
 	}
 
-	headings, lines := parseMarkdownHeadings(md)
+	lines, err := meteredSplitLines(v, md)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	if !matcher.allow(len(md)) {
+		return value.Undefined(), matcher.err
+	}
+	headings, lines := parseMarkdownHeadings(lines)
 	var out []any
 	for _, h := range headings {
-		if !matcher(h.Title) {
+		if !matcher.match(h.Title) {
 			continue
 		}
 		startIdx := h.Line - 1
@@ -1175,51 +1230,130 @@ func (r *Runtime) opSections(v *vm.VM, args []value.Value) (value.Value, error) 
 	return r.toValue(v, out)
 }
 
-func buildMatcher(v *vm.VM, val value.Value, forceRegex, caseSensitive bool) (func(string) bool, error) {
-	if pat, flags, ok := v.RegExpParts(val); ok {
-		re, err := compileRE2(pat, flags)
+func isFuelError(err error) bool {
+	return errors.Is(err, libcm.ErrOutOfFuel) || errors.Is(err, libcm.ErrInterrupted)
+}
+
+func matcherTypeError(v *vm.VM, err error) error {
+	if isFuelError(err) {
+		return err
+	}
+	return v.ThrowTypeError(err.Error())
+}
+
+// Charge once per input buffer before matching potentially many lines.
+type textMatcher struct {
+	v          *vm.VM
+	match      func(string) bool
+	complexity int
+	err        error
+}
+
+func (m *textMatcher) allow(n int) bool {
+	if m.err == nil {
+		if n > maxTextBytes {
+			m.err = m.v.ThrowRangeError("match input exceeds byte limit")
+		} else {
+			m.err = m.v.ChargeFuel(1 + uint64(n)*uint64(m.complexity)/256)
+		}
+	}
+	return m.err == nil
+}
+
+func buildMatcher(v *vm.VM, val value.Value, forceRegex, caseSensitive bool) (*textMatcher, error) {
+	m := &textMatcher{v: v, complexity: 1}
+	pattern, flags, isRE := v.RegExpParts(val)
+	if !isRE {
+		limit := maxTextBytes
+		if forceRegex {
+			limit = maxRE2PatternBytes
+		}
+		var err error
+		pattern, err = boundedText(v, val, limit)
 		if err != nil {
 			return nil, err
 		}
-		return re.MatchString, nil
-	}
-	query := v.ToString(val)
-	if forceRegex {
-		flags := ""
 		if !caseSensitive {
 			flags = "i"
 		}
-		re, err := compileRE2(query, flags)
+	}
+	if isRE || forceRegex {
+		re, err := compileRE2(v, pattern, flags)
 		if err != nil {
 			return nil, err
 		}
-		return re.MatchString, nil
+		m.match, m.complexity = re.MatchString, re.complexity
+		return m, nil
+	}
+	if len(pattern) > maxTextBytes {
+		return nil, v.ThrowRangeError("query exceeds byte limit")
+	}
+	if err := v.ChargeFuel(1 + uint64(len(pattern))/64); err != nil {
+		return nil, err
 	}
 	if caseSensitive {
-		return func(s string) bool { return strings.Contains(s, query) }, nil
+		m.match = func(s string) bool { return strings.Contains(s, pattern) }
+	} else {
+		q := strings.ToLower(pattern)
+		m.match = func(s string) bool { return strings.Contains(strings.ToLower(s), q) }
 	}
-	lq := strings.ToLower(query)
-	return func(s string) bool { return strings.Contains(strings.ToLower(s), lq) }, nil
+	return m, nil
 }
 
-func compileRE2(pattern, flags string) (*regexp.Regexp, error) {
+const maxRE2PatternBytes = 4096
+const maxRE2Complexity = 1024
+
+type boundedRE2 struct {
+	*regexp.Regexp
+	complexity int
+}
+
+func compileRE2(v *vm.VM, pattern, flags string) (*boundedRE2, error) {
+	if len(pattern) > maxRE2PatternBytes || len(flags) > 16 {
+		return nil, v.ThrowRangeError("RE2 pattern exceeds byte limit")
+	}
+	if err := v.ChargeFuel(1 + uint64(len(pattern))/8); err != nil {
+		return nil, err
+	}
 	prefix := ""
-	if strings.Contains(flags, "i") {
-		prefix += "i"
-	}
-	if strings.Contains(flags, "m") {
-		prefix += "m"
-	}
-	if strings.Contains(flags, "s") {
-		prefix += "s"
+	for _, f := range "ims" {
+		if strings.ContainsRune(flags, f) {
+			prefix += string(f)
+		}
 	}
 	expr := pattern
 	if prefix != "" {
 		expr = "(?" + prefix + ")" + pattern
 	}
+	parsed, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return nil, fmt.Errorf("invalid RE2 regex: %w", err)
+	}
+	complexity := re2Cost(parsed)
+	if complexity > maxRE2Complexity {
+		return nil, v.ThrowRangeError("RE2 pattern exceeds complexity limit")
+	}
+	if err := v.ChargeFuel(uint64(complexity)); err != nil {
+		return nil, err
+	}
 	re, err := regexp.Compile(expr)
 	if err != nil {
-		return nil, fmt.Errorf("invalid RE2 regex %q: %w", pattern, err)
+		return nil, fmt.Errorf("invalid RE2 regex: %w", err)
 	}
-	return re, nil
+	return &boundedRE2{re, complexity}, nil
+}
+
+// Count expanded repetitions before regexp.Compile simplifies the syntax tree.
+func re2Cost(re *syntax.Regexp) int {
+	cost := 1 + len(re.Rune)
+	for _, sub := range re.Sub {
+		cost += re2Cost(sub)
+		if cost > maxRE2Complexity {
+			return maxRE2Complexity + 1
+		}
+	}
+	if re.Op == syntax.OpRepeat {
+		cost *= max(1, re.Min+1, re.Max)
+	}
+	return min(cost, maxRE2Complexity+1)
 }

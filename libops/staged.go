@@ -2,6 +2,8 @@ package libops
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -30,11 +32,11 @@ func cloneBytes(b []byte) []byte {
 	return append([]byte{}, b...)
 }
 
-func (r *Runtime) renameStaged(oldPath, newPath string) error {
+func (r *Runtime) renameStaged(root *os.Root, oldPath, newPath string) error {
 	if r.stageRename != nil {
-		return r.stageRename(oldPath, newPath)
+		return r.stageRename(filepath.Join(r.resolvedRoot, oldPath), filepath.Join(r.resolvedRoot, newPath))
 	}
-	return os.Rename(oldPath, newPath)
+	return root.Rename(oldPath, newPath)
 }
 
 func (r *Runtime) initStaged() {
@@ -173,19 +175,26 @@ func (r *Runtime) commitPathsLocked(paths []string) error {
 	if len(targets) == 0 {
 		return nil
 	}
-	plan, err := r.buildCommitPlan(targets)
+	root, _, err := r.openWorkspacePath(r.resolvedRoot)
 	if err != nil {
 		return err
 	}
-	if err := r.prepareCommitTemps(plan); err != nil {
-		cleanupCommitPlan(plan)
+	if err := r.checkWorkspaceRoot(); err != nil {
 		return err
 	}
-	if err := r.executeCommitRenames(plan); err != nil {
-		cleanupCommitPlan(plan)
+	plan, err := r.buildCommitPlan(root, targets)
+	if err != nil {
 		return err
 	}
-	cleanupCommitPlan(plan)
+	if err := r.prepareCommitTemps(root, plan); err != nil {
+		cleanupCommitPlan(root, plan)
+		return err
+	}
+	if err := r.executeCommitRenames(root, plan); err != nil {
+		cleanupCommitPlan(root, plan)
+		return err
+	}
+	cleanupCommitPlan(root, plan)
 	for _, p := range targets {
 		if prev := r.staged[p]; prev != nil {
 			r.stagedBytes -= stagedEntryBytes(prev)
@@ -222,11 +231,11 @@ func (r *Runtime) sortedStagedPathsLocked() []string {
 	return paths
 }
 
-func (r *Runtime) buildCommitPlan(paths []string) ([]pendingCommit, error) {
+func (r *Runtime) buildCommitPlan(root *os.Root, paths []string) ([]pendingCommit, error) {
 	plan := make([]pendingCommit, 0, len(paths))
 	// Resolve and validate all destinations before creating any files.
 	for _, p := range paths {
-		item, err := r.planCommitItem(p, r.staged[p])
+		item, err := r.planCommitItem(root, p, r.staged[p])
 		if err != nil {
 			return nil, err
 		}
@@ -243,26 +252,30 @@ func validateCommitDestination(relPath string, info os.FileInfo, origExisted, ds
 		return 0, fmt.Errorf("%w: %q was created since staging", ErrStagedConflict, relPath)
 	}
 	if !dstExisted {
-		if fallbackMode == 0 {
-			return 0644, nil
+		if fallbackMode&0111 != 0 {
+			return 0755, nil
 		}
-		return fallbackMode, nil
+		return 0644, nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return 0, fmt.Errorf("%w: staged destination became a symlink", ErrSandboxEscape)
 	}
-	if info.IsDir() {
-		return 0, fmt.Errorf("staged destination %q is a directory", relPath)
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("staged destination %q is not a regular file", relPath)
 	}
 	return info.Mode().Perm(), nil
 }
 
-func (r *Runtime) planCommitItem(relPath string, e *stagedEntry) (pendingCommit, error) {
+func (r *Runtime) planCommitItem(root *os.Root, relPath string, e *stagedEntry) (pendingCommit, error) {
 	dst, err := r.resolvePath(relPath)
 	if err != nil {
 		return pendingCommit{}, err
 	}
-	info, err := os.Lstat(dst)
+	dst, err = filepath.Rel(r.resolvedRoot, dst)
+	if err != nil {
+		return pendingCommit{}, err
+	}
+	info, err := root.Lstat(dst)
 	dstExisted := err == nil
 	if err != nil && !os.IsNotExist(err) {
 		return pendingCommit{}, err
@@ -283,20 +296,20 @@ func (r *Runtime) planCommitItem(relPath string, e *stagedEntry) (pendingCommit,
 	}, nil
 }
 
-func (r *Runtime) prepareCommitTemps(plan []pendingCommit) error {
+func (r *Runtime) prepareCommitTemps(root *os.Root, plan []pendingCommit) error {
 	for i := range plan {
 		p := &plan[i]
-		if err := r.prepareCommitItemTemp(p); err != nil {
+		if err := r.prepareCommitItemTemp(root, p); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Runtime) prepareCommitItemTemp(p *pendingCommit) error {
+func (r *Runtime) prepareCommitItemTemp(root *os.Root, p *pendingCommit) error {
 	var err error
 	if p.dstExisted {
-		old, tr, _, err := r.readFileBounded(p.dst, r.cfg.MaxBytes)
+		old, tr, err := r.readRootFile(root, p.dst, p.relPath, r.cfg.MaxBytes, nil)
 		if err != nil {
 			return err
 		}
@@ -306,20 +319,20 @@ func (r *Runtime) prepareCommitItemTemp(p *pendingCommit) error {
 		if !bytes.Equal(old, p.expected) {
 			return fmt.Errorf("%w: %q modified on disk since staging", ErrStagedConflict, p.relPath)
 		}
-		p.backup, err = writeTempFile(filepath.Dir(p.dst), ".libcm-backup-*", old, p.mode)
+		p.backup, err = writeTempFile(root, filepath.Dir(p.dst), ".libcm-backup-*", old, p.mode)
 		if err != nil {
 			return err
 		}
 	}
-	p.temp, err = writeTempFile(filepath.Dir(p.dst), ".libcm-staged-*", p.data, p.mode)
+	p.temp, err = writeTempFile(root, filepath.Dir(p.dst), ".libcm-staged-*", p.data, p.mode)
 	return err
 }
 
-func (r *Runtime) executeCommitRenames(plan []pendingCommit) error {
+func (r *Runtime) executeCommitRenames(root *os.Root, plan []pendingCommit) error {
 	for i := range plan {
 		p := &plan[i]
-		if err := r.renameStaged(p.temp, p.dst); err != nil {
-			if rbErr := r.rollbackCommitPlan(plan, i); rbErr != nil {
+		if err := r.renameStaged(root, p.temp, p.dst); err != nil {
+			if rbErr := r.rollbackCommitPlan(root, plan, i); rbErr != nil {
 				return fmt.Errorf("commit failed: %w (rollback failed: %w)", err, rbErr)
 			}
 			return err
@@ -330,14 +343,14 @@ func (r *Runtime) executeCommitRenames(plan []pendingCommit) error {
 	return nil
 }
 
-func (r *Runtime) rollbackCommitPlan(plan []pendingCommit, replaced int) error {
+func (r *Runtime) rollbackCommitPlan(root *os.Root, plan []pendingCommit, replaced int) error {
 	var errs []error
 	for i := replaced - 1; i >= 0; i-- {
 		p := &plan[i]
 		if !p.replacement {
 			continue
 		}
-		if err := r.restoreCommitItem(p); err != nil {
+		if err := r.restoreCommitItem(root, p); err != nil {
 			errs = append(errs, err)
 		}
 		p.replacement = false
@@ -345,48 +358,52 @@ func (r *Runtime) rollbackCommitPlan(plan []pendingCommit, replaced int) error {
 	return errors.Join(errs...)
 }
 
-func (r *Runtime) restoreCommitItem(p *pendingCommit) error {
+func (r *Runtime) restoreCommitItem(root *os.Root, p *pendingCommit) error {
 	if p.backup == "" {
-		err := os.Remove(p.dst)
+		err := root.Remove(p.dst)
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	err := r.renameStaged(p.backup, p.dst)
+	err := r.renameStaged(root, p.backup, p.dst)
 	if err == nil {
 		p.backup = ""
 		return nil
 	}
 	p.keepBackup = true
-	return fmt.Errorf("restore %s (backup preserved at %s): %w", p.dst, p.backup, err)
+	return fmt.Errorf("restore %s (backup preserved at %s): %w", p.dst, filepath.Join(r.resolvedRoot, p.backup), err)
 }
 
-func cleanupCommitPlan(plan []pendingCommit) {
+func cleanupCommitPlan(root *os.Root, plan []pendingCommit) {
 	for i := range plan {
 		if plan[i].temp != "" {
-			_ = os.Remove(plan[i].temp)
+			_ = root.Remove(plan[i].temp)
 		}
 		if plan[i].backup != "" && !plan[i].keepBackup {
-			_ = os.Remove(plan[i].backup)
+			_ = root.Remove(plan[i].backup)
 		}
 	}
 }
 
-func writeTempFile(dir, pattern string, data []byte, mode os.FileMode) (string, error) {
-	f, err := os.CreateTemp(dir, pattern)
+func writeTempFile(root *os.Root, dir, pattern string, data []byte, mode os.FileMode) (string, error) {
+	var suffix [16]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", err
+	}
+	name := filepath.Join(dir, strings.TrimSuffix(pattern, "*")+hex.EncodeToString(suffix[:]))
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return "", err
 	}
-	name := f.Name()
 	if _, err = f.Write(data); err == nil {
-		err = f.Chmod(mode)
+		err = f.Chmod(mode & 0755)
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		_ = os.Remove(name)
+		_ = root.Remove(name)
 		return "", err
 	}
 	return name, nil

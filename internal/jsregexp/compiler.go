@@ -191,6 +191,13 @@ type compiledStringSet struct {
 }
 
 func newCompiledStringSet(n *StringSetNode, reverse bool) compiledStringSet {
+	if n.shared != nil {
+		i := 0
+		if reverse {
+			i = 1
+		}
+		return n.shared.tries[i]()
+	}
 	ss := compiledStringSet{
 		ignoreCase: n.IgnoreCase,
 	}
@@ -361,12 +368,29 @@ func (p *Program) ApproxBytes() int {
 
 // Compile parses and compiles an ECMAScript RegExp pattern and flags into a Program.
 func Compile(pattern, flags string) (*Program, error) {
-	pat, err := Parse(pattern, flags)
+	return CompileWithFuel(pattern, flags, nil)
+}
+
+// CompileWithFuel charges for parser and compiler work before doing it.
+func CompileWithFuel(pattern, flags string, consume func(uint64) error) (*Program, error) {
+	w := compileWork{fuel: fuelMeter{consume: consume}}
+	prog, err := compile(pattern, flags, &w)
+	if consume != nil && w.fuel.pending != 0 {
+		if fErr := consume(1); fErr != nil {
+			return nil, fErr
+		}
+	}
+	return prog, err
+}
+
+func compile(pattern, flags string, w *compileWork) (*Program, error) {
+	pat, err := parse(pattern, flags, w)
 	if err != nil {
 		return nil, err
 	}
 	c := &compiler{
 		unicode: pat.Flags.FullUnicode(),
+		work:    w,
 	}
 	c.emit(inst{op: opSaveStart, arg: 0})
 	if err := c.compileNode(pat.Root, 0); err != nil {
@@ -567,7 +591,14 @@ func computeStringSetStartFilter(ss *compiledStringSet) startCharFilter {
 	return f
 }
 
+type stringSetKey struct {
+	shared  *sharedStringProperty
+	reverse bool
+}
+
 type compiler struct {
+	sharedSets map[stringSetKey]int
+	work       *compileWork
 	reverse    bool
 	unicode    bool
 	insts      []inst
@@ -584,6 +615,9 @@ func (c *compiler) emit(in inst) int {
 }
 
 func (c *compiler) compileNode(n Node, depth int) error {
+	if err := c.work.charge(4 + uint64(depth)/4); err != nil {
+		return err
+	}
 	if depth > maxPatternDepth*4 {
 		return fmt.Errorf("%w: RegExp compile depth exceeded", libcm.ErrSyntax)
 	}
@@ -608,6 +642,21 @@ func (c *compiler) compileNode(n Node, depth int) error {
 		c.emit(inst{op: opClass, arg: clsIdx, mods: v.Mods})
 		return nil
 	case *StringSetNode:
+		if v.shared == nil {
+			if err := c.work.charge(4 * (classSet{ranges: v.Ranges, strings: v.Strings}).workSize()); err != nil {
+				return err
+			}
+		} else {
+			key := stringSetKey{v.shared, c.reverse}
+			if idx, ok := c.sharedSets[key]; ok {
+				c.emit(inst{op: opStringSet, arg: idx})
+				return nil
+			}
+			if c.sharedSets == nil {
+				c.sharedSets = make(map[stringSetKey]int)
+			}
+			c.sharedSets[key] = len(c.stringSets)
+		}
 		ssIdx := len(c.stringSets)
 		c.stringSets = append(c.stringSets, newCompiledStringSet(v, c.reverse))
 		c.emit(inst{op: opStringSet, arg: ssIdx})
@@ -927,10 +976,10 @@ func minNodeWidth(n Node) uint64 {
 	case *DotNode, *ClassNode:
 		return 1
 	case *StringSetNode:
-		for _, s := range v.Strings {
-			if len(s) == 0 {
-				return 0
-			}
+		// Normalized sets are sorted lexicographically; only the first
+		// entry can be empty. Unicode properties have no empty entries.
+		if len(v.Strings) != 0 && len(v.Strings[0]) == 0 {
+			return 0
 		}
 		return 1
 	case *GroupNode:

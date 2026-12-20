@@ -59,19 +59,50 @@ func ParseFlags(flags string) (Flags, error) {
 
 // Validate checks that pattern and flags form a valid, supported ECMAScript RegExp.
 func Validate(pattern, flags string) error {
-	_, err := Parse(pattern, flags)
+	_, err := Compile(pattern, flags)
 	return err
 }
 
 // Parse parses an ECMAScript RegExp pattern and flags into an AST.
 func Parse(pattern, flags string) (*Pattern, error) {
+	return parse(pattern, flags, &compileWork{})
+}
+
+// MaxPatternBytes applies equally to literals and dynamically constructed regexps.
+const MaxPatternBytes = 64 * 1024
+
+const maxCompileWork = 2 << 20
+
+var errCompileWork = fmt.Errorf("%w: RegExp compile work limit exceeded", libcm.ErrSyntax)
+
+type compileWork struct {
+	used uint64
+	fuel fuelMeter
+}
+
+func (w *compileWork) charge(n uint64) error {
+	if n > maxCompileWork-w.used {
+		return errCompileWork
+	}
+	w.used += n
+	return w.fuel.charge(n)
+}
+
+func parse(pattern, flags string, work *compileWork) (*Pattern, error) {
+	if len(pattern) > MaxPatternBytes {
+		return nil, fmt.Errorf("%w: RegExp pattern exceeds maximum length", libcm.ErrSyntax)
+	}
 	f, err := ParseFlags(flags)
 	if err != nil {
+		return nil, err
+	}
+	if err := work.charge(16 + 8*uint64(len(pattern))); err != nil {
 		return nil, err
 	}
 	u16, _ := DecodeWTF8ToUTF16(pattern)
 	numCaps, namedPre, hasNamed := prescanCaptures(u16, f.UnicodeSets)
 	p := &parser{
+		work:           work,
 		u16:            u16,
 		flags:          f,
 		numCaptures:    numCaps,
@@ -180,6 +211,12 @@ func parseGroupNameAt(u16 []uint16, start int) (string, int, bool) {
 			if i+2 < len(u16) && u16[i+2] == '{' {
 				end := i + 3
 				for end < len(u16) && u16[end] != '}' {
+					// The capture prescan can encounter many malformed names.
+					// Stop at the first non-hex character instead of scanning
+					// the remainder of the pattern once per capture.
+					if _, ok := parseHexU16(u16[end : end+1]); !ok {
+						return "", 0, false
+					}
 					end++
 				}
 				if end >= len(u16) || end == i+3 {
@@ -229,6 +266,7 @@ func parseGroupNameAt(u16 []uint16, start int) (string, int, bool) {
 }
 
 type parser struct {
+	work           *compileWork
 	u16            []uint16
 	pos            int
 	flags          Flags
@@ -970,12 +1008,9 @@ func (p *parser) parseUnicodeSetsPropertyEscape(invert bool, mods Modifiers) (No
 	if err != nil {
 		return nil, err
 	}
-	if cs, ok := unicodeStringPropertyClassSet(expr); ok {
+	if cs, ok := unicodeStringPropertyClassSet(expr, mods.IgnoreCase); ok {
 		if invert {
 			return nil, fmt.Errorf("%w: negated Unicode property of strings %q in RegExp", libcm.ErrSyntax, expr)
-		}
-		if mods.IgnoreCase {
-			cs = cs.simpleFoldClosure()
 		}
 		return classSetToNode(cs, mods), nil
 	}
@@ -989,6 +1024,9 @@ func (p *parser) parseUnicodeSetsPropertyEscape(invert bool, mods Modifiers) (No
 }
 
 func classSetToNode(cs classSet, mods Modifiers) Node {
+	if cs.shared != nil {
+		return &StringSetNode{shared: cs.shared, IgnoreCase: mods.IgnoreCase}
+	}
 	if len(cs.strings) == 0 {
 		// Ranges are already closed under simple case folding when mods.IgnoreCase
 		// was active, so matching checks ranges directly without re-folding.
@@ -1263,6 +1301,9 @@ func (p *parser) parseUnicodeSetClass(depth int, mods Modifiers) (classSet, bool
 		if mayContainStrings {
 			return classSet{}, false, fmt.Errorf("%w: negated character class may contain strings in RegExp", libcm.ErrSyntax)
 		}
+		if err := p.work.charge(cs.workSize()); err != nil {
+			return classSet{}, false, err
+		}
 		comp, ok := cs.complement()
 		if !ok {
 			return classSet{}, false, fmt.Errorf("%w: negated character class contains strings in RegExp", libcm.ErrSyntax)
@@ -1313,6 +1354,9 @@ func (p *parser) parseClassSetExpression(depth int, mods Modifiers) (classSet, b
 			if err != nil {
 				return classSet{}, false, err
 			}
+			if err := p.work.charge(acc.workSize() + rhs.set.workSize()); err != nil {
+				return classSet{}, false, err
+			}
 			acc = acc.intersect(rhs.set)
 			mayStr = mayStr && rhs.mayContainStrings
 		}
@@ -1337,6 +1381,9 @@ func (p *parser) parseClassSetExpression(depth int, mods Modifiers) (classSet, b
 			if err != nil {
 				return classSet{}, false, err
 			}
+			if err := p.work.charge(acc.workSize() + rhs.set.workSize()); err != nil {
+				return classSet{}, false, err
+			}
 			acc = acc.subtract(rhs.set)
 			// ES2024 §22.2.1.1: MayContainStrings(A -- B) is MayContainStrings(A).
 		}
@@ -1358,9 +1405,15 @@ func (p *parser) parseClassSetExpression(depth int, mods Modifiers) (classSet, b
 		}
 		firstSet = normalizeClassSet([]CodeRange{{Lo: first.cp, Hi: hi}}, nil)
 		if mods.IgnoreCase {
+			if err := p.work.charge(firstSet.foldWork()); err != nil {
+				return classSet{}, false, err
+			}
 			firstSet = firstSet.simpleFoldClosure()
 		}
 		mayStr = false
+	}
+	if err := p.work.charge(2 * firstSet.workSize()); err != nil {
+		return classSet{}, false, err
 	}
 	ranges = append(ranges, firstSet.ranges...)
 	strs = append(strs, firstSet.strings...)
@@ -1389,9 +1442,15 @@ func (p *parser) parseClassSetExpression(depth int, mods Modifiers) (classSet, b
 			}
 			itemSet = normalizeClassSet([]CodeRange{{Lo: item.cp, Hi: hi}}, nil)
 			if mods.IgnoreCase {
+				if err := p.work.charge(itemSet.foldWork()); err != nil {
+					return classSet{}, false, err
+				}
 				itemSet = itemSet.simpleFoldClosure()
 			}
 			itemMayStr = false
+		}
+		if err := p.work.charge(2 * itemSet.workSize()); err != nil {
+			return classSet{}, false, err
 		}
 		ranges = append(ranges, itemSet.ranges...)
 		strs = append(strs, itemSet.strings...)
@@ -1442,12 +1501,9 @@ func (p *parser) parseClassSetOperand(depth int, mods Modifiers) (classSetOperan
 			if err != nil {
 				return classSetOperand{}, err
 			}
-			if cs, ok := unicodeStringPropertyClassSet(expr); ok {
+			if cs, ok := unicodeStringPropertyClassSet(expr, mods.IgnoreCase); ok {
 				if invert {
 					return classSetOperand{}, fmt.Errorf("%w: negated Unicode property of strings %q in RegExp", libcm.ErrSyntax, expr)
-				}
-				if mods.IgnoreCase {
-					cs = cs.simpleFoldClosure()
 				}
 				return classSetOperand{set: cs, mayContainStrings: true}, nil
 			}
@@ -1455,8 +1511,14 @@ func (p *parser) parseClassSetOperand(depth int, mods Modifiers) (classSetOperan
 			if !ok {
 				return classSetOperand{}, fmt.Errorf("%w: unknown unicode property %q in RegExp", libcm.ErrSyntax, expr)
 			}
+			if err := p.work.charge(uint64(4 * (len(m.ranges) + len(m.base)))); err != nil {
+				return classSetOperand{}, err
+			}
 			cs := m.toClassSet()
 			if mods.IgnoreCase {
+				if err := p.work.charge(cs.foldWork()); err != nil {
+					return classSetOperand{}, err
+				}
 				cs = cs.simpleFoldClosure()
 			}
 			if invert {

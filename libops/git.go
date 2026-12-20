@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,7 +20,7 @@ import (
 type execGitRunner struct {
 	timeout        time.Duration
 	maxOutputBytes int
-	ceilingDir     string
+	workspace      *Runtime
 }
 
 func (g *execGitRunner) RunGit(ctx context.Context, dir string, args []string) (string, string, error) {
@@ -26,18 +29,70 @@ func (g *execGitRunner) RunGit(ctx context.Context, dir string, args []string) (
 	}
 	runCtx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
-	fullArgs := make([]string, 0, len(args)+1)
-	fullArgs = append(fullArgs, "--no-optional-locks")
-	fullArgs = append(fullArgs, args...)
-	var extraEnv []string
-	if g.ceilingDir != "" {
-		extraEnv = []string{"GIT_CEILING_DIRECTORIES=" + g.ceilingDir}
+	safeArgs := []string{"--no-optional-locks", "--no-pager", "--literal-pathspecs",
+		"-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "diff.external=",
+		"-c", "core.hooksPath=" + os.DevNull, "-c", "protocol.ext.allow=never",
+		"-c", "core.sshCommand=false", "-c", "credential.helper=", "-c", "maintenance.auto=false",
+		"-c", "log.showSignature=false", "-c", "core.attributesFile=" + os.DevNull}
+	extraEnv := []string{"GIT_ALLOW_PROTOCOL=", "GIT_ATTR_NOSYSTEM=1"}
+	root, rel, err := g.workspace.openWorkspacePath(dir)
+	if err != nil {
+		return "", "", err
 	}
+	repo, err := findGitRepository(root, rel)
+	if err != nil {
+		return "", "", err
+	}
+	top := filepath.Join(g.workspace.resolvedRoot, repo.top)
+	if i := slices.Index(args, "--"); i >= 0 {
+		for _, pattern := range args[i+1:] {
+			if filepath.IsAbs(pattern) || !isWithinRoot(top, filepath.Join(dir, filepath.FromSlash(pattern))) {
+				return "", "", fmt.Errorf("%w: git path is not contained in the repository", ErrSandboxEscape)
+			}
+		}
+	}
+	view, err := gitReadOnlyView(runCtx, root, repo, args[0] == "worktree")
+	if err != nil {
+		return "", "", err
+	}
+	defer os.RemoveAll(view.dir)
+	// Listing uses only the private metadata. For working-tree operations,
+	// pin the top and cwd separately (on Linux these are handle-based paths).
+	cwd, worktree := view.dir, view.dir
+	if args[0] != "worktree" {
+		f, path, err := g.workspace.openCommandDir(dir)
+		if err != nil {
+			return "", "", err
+		}
+		defer f.Close()
+		cwd, worktree = path, path
+		if dir != top {
+			f, path, err := g.workspace.openCommandDir(top)
+			if err != nil {
+				return "", "", err
+			}
+			defer f.Close()
+			worktree = path
+		}
+	}
+	fullArgs := append(safeArgs, "--git-dir="+filepath.Join(view.dir, ".git"), "--work-tree="+worktree)
+	fullArgs = append(fullArgs, args[0])
+	switch args[0] {
+	case "diff", "show", "log":
+		fullArgs = append(fullArgs, "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
+	case "status":
+		fullArgs = append(fullArgs, "--ignore-submodules=all")
+	}
+	fullArgs = append(fullArgs, args[1:]...)
 	maxOut := g.maxOutputBytes
 	if maxOut > 0 {
 		maxOut++
 	}
-	return runBoundedCommand(runCtx, dir, "git", fullArgs, extraEnv, maxOut)
+	stdout, stderr, err := runBoundedCommand(runCtx, cwd, "git", fullArgs, extraEnv, maxOut)
+	if args[0] == "worktree" && err == nil {
+		stdout = view.restoreWorktreePaths(stdout)
+	}
+	return stdout, stderr, err
 }
 
 // validateReadOnlyGitArgs enforces a default-deny, read-only git subcommand
@@ -54,7 +109,7 @@ func validateReadOnlyGitArgs(args []string) error {
 	}
 	sub := args[0]
 	switch sub {
-	case "status", "log", "diff":
+	case "status", "log", "diff", "show":
 	case "worktree":
 		if len(args) < 2 || args[1] != "list" {
 			return fmt.Errorf("libcm/libops: git worktree only allows the read-only %q subcommand", "list")
@@ -64,8 +119,11 @@ func validateReadOnlyGitArgs(args []string) error {
 	}
 
 	for _, a := range args[1:] {
+		if a == "--" {
+			break
+		}
 		lower := strings.ToLower(a)
-		if lower == "-c" ||
+		if strings.HasPrefix(a, "-c") || strings.HasPrefix(a, "-C") ||
 			strings.HasPrefix(lower, "--config") ||
 			strings.HasPrefix(lower, "--git-dir") ||
 			strings.HasPrefix(lower, "--work-tree") ||
@@ -73,7 +131,8 @@ func validateReadOnlyGitArgs(args []string) error {
 			strings.HasPrefix(lower, "--upload-pack") ||
 			strings.HasPrefix(lower, "--output") ||
 			strings.HasPrefix(lower, "--ext-diff") ||
-			strings.HasPrefix(lower, "--textconv") {
+			strings.HasPrefix(lower, "--textconv") ||
+			strings.HasPrefix(lower, "--no-index") || strings.HasPrefix(lower, "--show-signature") {
 			return fmt.Errorf("libcm/libops: disallowed git flag %q", a)
 		}
 	}
@@ -126,14 +185,14 @@ func (r *Runtime) opGitStatus(v *vm.VM, args []value.Value) (value.Value, error)
 	if len(args) >= 1 && args[0].IsString() {
 		dir = v.Arena().ReadString(args[0].RefOffset())
 	}
-	res, err := r.gitStatusDir(dir)
+	res, err := r.gitStatusDir(context.Background(), dir)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	return r.toValue(v, res)
 }
 
-func (r *Runtime) gitStatusDir(dir string) (host.OrderedObject, error) {
+func (r *Runtime) gitStatusDir(ctx context.Context, dir string) (host.OrderedObject, error) {
 	runner, err := r.requireGit()
 	if err != nil {
 		return nil, err
@@ -142,7 +201,7 @@ func (r *Runtime) gitStatusDir(dir string) (host.OrderedObject, error) {
 	if err != nil {
 		return nil, err
 	}
-	stdout, stderr, err := runner.RunGit(context.Background(), resolved, []string{"status", "--porcelain=v1", "-b"})
+	stdout, stderr, err := runner.RunGit(ctx, resolved, []string{"status", "--porcelain=v1", "-b"})
 	if err != nil {
 		msg := strings.TrimSpace(stderr)
 		if msg == "" {
@@ -157,7 +216,8 @@ func (r *Runtime) gitStatusDir(dir string) (host.OrderedObject, error) {
 	untracked := 0
 	var files []any
 
-	for _, line := range splitLines(stdout) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			continue
 		}
@@ -243,7 +303,7 @@ func (r *Runtime) opGitDiffStat(v *vm.VM, args []value.Value) (value.Value, erro
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
-	gitArgs := []string{"diff", "--stat"}
+	gitArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--stat"}
 	if staged {
 		gitArgs = append(gitArgs, "--cached")
 	}
@@ -269,7 +329,10 @@ func (r *Runtime) opGitDiffStat(v *vm.VM, args []value.Value) (value.Value, erro
 			{Key: "lines", Value: []any{}},
 		})
 	}
-	rawLines := splitLines(trimmed)
+	rawLines, err := meteredSplitLines(v, trimmed)
+	if err != nil {
+		return value.Undefined(), err
+	}
 	summary := rawLines[len(rawLines)-1]
 	linesAny := make([]any, len(rawLines))
 	for i, l := range rawLines {
@@ -300,14 +363,14 @@ func (r *Runtime) opGitLog(v *vm.VM, args []value.Value) (value.Value, error) {
 		limit = 100
 	}
 
-	res, err := r.gitLogDir(dir, limit)
+	res, err := r.gitLogDir(context.Background(), dir, limit)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	return r.toValue(v, res)
 }
 
-func (r *Runtime) gitLogDir(dir string, limit int) (host.OrderedObject, error) {
+func (r *Runtime) gitLogDir(ctx context.Context, dir string, limit int) (host.OrderedObject, error) {
 	runner, err := r.requireGit()
 	if err != nil {
 		return nil, err
@@ -316,8 +379,8 @@ func (r *Runtime) gitLogDir(dir string, limit int) (host.OrderedObject, error) {
 	if err != nil {
 		return nil, err
 	}
-	gitArgs := []string{"log", "-n", strconv.Itoa(limit), "--format=%H\x1f%ad\x1f%s", "--date=short"}
-	stdout, stderr, err := runner.RunGit(context.Background(), resolved, gitArgs)
+	gitArgs := []string{"log", "--no-ext-diff", "--no-textconv", "-n", strconv.Itoa(limit), "--format=%H\x1f%ad\x1f%s", "--date=short"}
+	stdout, stderr, err := runner.RunGit(ctx, resolved, gitArgs)
 	if err != nil {
 		msg := strings.TrimSpace(stderr)
 		if msg == "" {
@@ -327,7 +390,8 @@ func (r *Runtime) gitLogDir(dir string, limit int) (host.OrderedObject, error) {
 	}
 
 	var commits []any
-	for _, line := range splitLines(strings.TrimSpace(stdout)) {
+	for line := range strings.SplitSeq(strings.TrimSpace(stdout), "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			continue
 		}
@@ -386,6 +450,8 @@ func (r *Runtime) opGitMultiStatus(v *vm.VM, args []value.Value) (value.Value, e
 		dirsAny = dirsAny[:r.cfg.MaxFiles]
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.CommandTimeout)
+	defer cancel()
 	results := make([]any, 0, len(dirsAny))
 	for _, rawDir := range dirsAny {
 		dirStr := fmt.Sprint(rawDir)
@@ -393,7 +459,10 @@ func (r *Runtime) opGitMultiStatus(v *vm.VM, args []value.Value) (value.Value, e
 		if _, err := r.resolvePath(dirStr); err != nil {
 			return value.Undefined(), v.ThrowError(err.Error())
 		}
-		st, err := r.gitStatusDir(dirStr)
+		if ctx.Err() != nil {
+			return value.Undefined(), v.ThrowError(ctx.Err().Error())
+		}
+		st, err := r.gitStatusDir(ctx, dirStr)
 		if err != nil {
 			results = append(results, host.OrderedObject{
 				{Key: "dir", Value: dirStr},
@@ -402,7 +471,7 @@ func (r *Runtime) opGitMultiStatus(v *vm.VM, args []value.Value) (value.Value, e
 			continue
 		}
 		if logCount > 0 {
-			if lg, lerr := r.gitLogDir(dirStr, logCount); lerr == nil {
+			if lg, lerr := r.gitLogDir(ctx, dirStr, logCount); lerr == nil {
 				for _, kv := range lg {
 					if kv.Key == "commits" {
 						st = append(st,
@@ -440,7 +509,7 @@ func (r *Runtime) opGitDiff(v *vm.VM, args []value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), err
 	}
-	gitArgs, err := r.buildGitDiffArgs(v, opts)
+	gitArgs, err := r.buildGitDiffArgs(v, opts, resolved)
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -483,8 +552,8 @@ func (r *Runtime) resolveGitDir(v *vm.VM, dir string) (GitRunner, string, error)
 	return runner, resolved, nil
 }
 
-func (r *Runtime) buildGitDiffArgs(v *vm.VM, opts map[string]any) ([]string, error) {
-	gitArgs := []string{"diff", "--no-ext-diff"}
+func (r *Runtime) buildGitDiffArgs(v *vm.VM, opts map[string]any, dir string) ([]string, error) {
+	gitArgs := []string{"diff", "--no-ext-diff", "--no-textconv"}
 	if optAnyBool(opts, "staged", "cached") {
 		gitArgs = append(gitArgs, "--cached")
 	}
@@ -498,7 +567,7 @@ func (r *Runtime) buildGitDiffArgs(v *vm.VM, opts map[string]any) ([]string, err
 	if ref != "" {
 		gitArgs = append(gitArgs, ref)
 	}
-	pathspecs, err := r.collectGitDiffPaths(v, opts)
+	pathspecs, err := r.collectGitDiffPaths(v, opts, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -509,14 +578,21 @@ func (r *Runtime) buildGitDiffArgs(v *vm.VM, opts map[string]any) ([]string, err
 	return gitArgs, nil
 }
 
-func (r *Runtime) collectGitDiffPaths(v *vm.VM, opts map[string]any) ([]string, error) {
+func (r *Runtime) collectGitDiffPaths(v *vm.VM, opts map[string]any, dir string) ([]string, error) {
 	var out []string
 	if spec, _ := optString(opts, "path"); spec != "" {
 		resolved, err := r.resolvePath(spec)
 		if err != nil {
 			return nil, v.ThrowError(err.Error())
 		}
-		out = append(out, r.relSlash(resolved))
+		rel, err := filepath.Rel(dir, resolved)
+		if err != nil {
+			return nil, v.ThrowError(err.Error())
+		}
+		if strings.HasPrefix(rel, ":") {
+			return nil, v.ThrowTypeError("lib.git.diff: pathspec magic is not allowed")
+		}
+		out = append(out, filepath.ToSlash(rel))
 	}
 	rawPaths, hasPaths := opts["paths"]
 	if !hasPaths || rawPaths == nil {
@@ -535,7 +611,14 @@ func (r *Runtime) collectGitDiffPaths(v *vm.VM, opts map[string]any) ([]string, 
 		if err != nil {
 			return nil, v.ThrowError(err.Error())
 		}
-		out = append(out, r.relSlash(resolved))
+		rel, err := filepath.Rel(dir, resolved)
+		if err != nil {
+			return nil, v.ThrowError(err.Error())
+		}
+		if strings.HasPrefix(rel, ":") {
+			return nil, v.ThrowTypeError("lib.git.diff: pathspec magic is not allowed")
+		}
+		out = append(out, filepath.ToSlash(rel))
 	}
 	return out, nil
 }
@@ -696,7 +779,7 @@ func buildChangedFilesArgs(staged bool, ref string) ([]string, bool) {
 	if !staged && ref == "" {
 		return []string{"status", "--porcelain"}, false
 	}
-	args := []string{"diff", "--no-ext-diff", "--name-status"}
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--name-status"}
 	if staged {
 		args = append(args, "--cached")
 	}
@@ -709,7 +792,8 @@ func buildChangedFilesArgs(staged bool, ref string) ([]string, bool) {
 func parseChangedFilesOutput(stdout string, diffMode bool, maxFiles int) ([]any, bool) {
 	seen := make(map[string]bool)
 	items := make([]changedFileItem, 0)
-	for _, line := range splitLines(stdout) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		item, ok := parseChangedFileLine(line, diffMode)
 		if !ok || seen[item.path] {
 			continue

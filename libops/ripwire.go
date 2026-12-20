@@ -19,6 +19,7 @@ import (
 )
 
 type execRipwireRunner struct {
+	workspace      *Runtime
 	timeout        time.Duration
 	maxOutputBytes int
 }
@@ -26,10 +27,15 @@ type execRipwireRunner struct {
 func (rw *execRipwireRunner) RunRipwire(ctx context.Context, dir string, args []string) (string, string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, rw.timeout)
 	defer cancel()
+	f, cwd, err := rw.workspace.openCommandDir(dir)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
 	fullArgs := make([]string, 0, len(args)+1)
-	fullArgs = append(fullArgs, dir)
+	fullArgs = append(fullArgs, ".")
 	fullArgs = append(fullArgs, args...)
-	return runBoundedCommand(runCtx, dir, "ripwire", fullArgs, nil, rw.maxOutputBytes)
+	return runBoundedCommand(runCtx, cwd, "ripwire", fullArgs, nil, rw.maxOutputBytes)
 }
 
 func (r *Runtime) bindRipwireHelpers(v *vm.VM, libObj value.Value) error {
@@ -416,7 +422,9 @@ func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
-	stdout, stderr, runErr := runner.RunRipwire(context.Background(), resolved, []string{"--quality-delta"})
+	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.CommandTimeout)
+	defer cancel()
+	stdout, stderr, runErr := runner.RunRipwire(ctx, resolved, []string{"--quality-delta"})
 	okFlag := runErr == nil
 	cleaned := r.clampOutput(stripRipwireLegend(stdout))
 	if cleaned == "" && stderr != "" {
@@ -425,7 +433,10 @@ func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 
 	checks := make([]any, 0, len(symbols))
 	for _, sym := range symbols {
-		ecOut, ecErrOut, ecErr := runner.RunRipwire(context.Background(), resolved, []string{"--edit-check=" + sym})
+		if ctx.Err() != nil {
+			return value.Undefined(), v.ThrowError(ctx.Err().Error())
+		}
+		ecOut, ecErrOut, ecErr := runner.RunRipwire(ctx, resolved, []string{"--edit-check=" + sym})
 		ecOK := ecErr == nil
 		if !ecOK {
 			okFlag = false
@@ -517,8 +528,11 @@ func (r *Runtime) opRWOpen(v *vm.VM, args []value.Value) (value.Value, error) {
 		if end-start+1 > maxLines {
 			end = start + maxLines - 1
 		}
-		sl, slErr := r.readLineSlice(targetPath, start, end, true)
+		sl, slErr := r.readLineSlice(v, targetPath, start, end, true)
 		if slErr != nil {
+			if isFuelError(slErr) {
+				return value.Undefined(), slErr
+			}
 			continue
 		}
 		sl["name"] = sym.Name
@@ -714,9 +728,14 @@ func (r *Runtime) opRWMultiCheck(v *vm.VM, args []value.Value) (value.Value, err
 	if err != nil {
 		return value.Undefined(), err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.CommandTimeout)
+	defer cancel()
 	results := make([]any, 0, len(resolvedDirs))
 	for _, resolved := range resolvedDirs {
-		results = append(results, r.runMultiCheckItem(runner, resolved))
+		if ctx.Err() != nil {
+			return value.Undefined(), v.ThrowError(ctx.Err().Error())
+		}
+		results = append(results, r.runMultiCheckItem(ctx, runner, resolved))
 	}
 	return r.toValue(v, results)
 }
@@ -742,8 +761,8 @@ func (r *Runtime) resolveMultiCheckDirs(v *vm.VM, elems []value.Value) ([]string
 	return resolvedDirs, nil
 }
 
-func (r *Runtime) runMultiCheckItem(runner RipwireRunner, resolved string) host.OrderedObject {
-	stdout, stderr, runErr := runner.RunRipwire(context.Background(), resolved, []string{"--quality-delta"})
+func (r *Runtime) runMultiCheckItem(ctx context.Context, runner RipwireRunner, resolved string) host.OrderedObject {
+	stdout, stderr, runErr := runner.RunRipwire(ctx, resolved, []string{"--quality-delta"})
 	cleaned := r.clampOutput(stripRipwireLegend(stdout))
 	if cleaned == "" && stderr != "" {
 		cleaned = r.clampOutput(strings.TrimSpace(stderr))

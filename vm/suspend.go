@@ -60,12 +60,12 @@ type SuspendedFrame struct {
 // clearState normalizes a completed SuspendedFrame into a reference-free tombstone,
 // releasing all arena handles and slice references so GC compaction can never leave
 // stale offsets behind for subsequent snapshot serialization.
-func (sf *SuspendedFrame) clearState() {
+func (vm *VM) clearSuspendedState(sf *SuspendedFrame) {
 	sf.State = SuspendCompleted
 	sf.ClosureOff = arena.NullOffset
 	sf.ConstsOff = arena.NullOffset
 	sf.ThisVal = value.Undefined()
-	sf.Locals = nil
+	vm.setSuspendedLocals(sf, nil)
 	sf.OperandStack = nil
 	sf.TryStack = nil
 	sf.Pending = nil
@@ -108,8 +108,11 @@ const (
 
 // captureFrame snapshots vm.frames[frameIdx] and its frame-local operand stack,
 // tryStack, and pending completions into sf, then pops the frame from vm.frames.
-func (vm *VM) captureFrame(frameIdx int, sf *SuspendedFrame) {
+func (vm *VM) captureFrame(frameIdx int, sf *SuspendedFrame) error {
 	f := &vm.frames[frameIdx]
+	if err := vm.chargeFrameLocals(len(vm.localsBuf), len(f.locals)); err != nil {
+		return err
+	}
 	sf.PC = f.pc
 	sf.ClosureOff = f.closureOff
 	sf.ConstsOff = f.constsOff
@@ -118,19 +121,19 @@ func (vm *VM) captureFrame(frameIdx int, sf *SuspendedFrame) {
 		n := len(f.locals)
 		if n > 0 {
 			if n <= len(sf.inlineLocals) {
-				sf.Locals = sf.inlineLocals[:n]
+				vm.setSuspendedLocals(sf, sf.inlineLocals[:n])
 			} else if cap(sf.Locals) >= n {
-				sf.Locals = sf.Locals[:n]
+				vm.setSuspendedLocals(sf, sf.Locals[:n])
 			} else {
-				sf.Locals = make([]value.Value, n)
+				vm.setSuspendedLocals(sf, make([]value.Value, n))
 			}
 			copy(sf.Locals, f.locals)
 		} else {
-			sf.Locals = nil
+			vm.setSuspendedLocals(sf, nil)
 		}
 		vm.localsBuf = vm.localsBuf[:f.baseLP]
 	} else {
-		sf.Locals = f.locals
+		vm.setSuspendedLocals(sf, f.locals)
 	}
 
 	// Copy frame-local operand stack slice.
@@ -190,6 +193,7 @@ func (vm *VM) captureFrame(frameIdx int, sf *SuspendedFrame) {
 
 	vm.frames = vm.frames[:frameIdx]
 	sf.State = SuspendSuspended
+	return nil
 }
 
 // restoreFrame pushes sf back onto vm.frames and restores its operand stack,
@@ -267,6 +271,96 @@ func (vm *VM) restoreFrame(sf *SuspendedFrame) int {
 
 // ---- Async Functions ----
 
+// Only plain async frames are private to the VM. Generators keep their
+// tombstones because a live iterator can still refer to the old frame ID.
+func (vm *VM) allocAsyncFrame() *SuspendedFrame {
+	if n := vm.freeAsyncFrameCount; n > 0 {
+		sf := vm.freeAsyncFrames[n-1]
+		vm.freeAsyncFrames[n-1] = nil
+		vm.freeAsyncFrameCount = n - 1
+		return sf
+	}
+	return new(SuspendedFrame)
+}
+
+func (vm *VM) addAsyncFrame(sf *SuspendedFrame) int32 {
+	for n := len(vm.freeAsyncSlots); n > 0; n-- {
+		id := vm.freeAsyncSlots[n-1]
+		vm.freeAsyncSlots = vm.freeAsyncSlots[:n-1]
+		if int(id) < len(vm.suspended) && vm.suspended[id] == nil {
+			vm.suspended[id] = sf
+			return id
+		}
+	}
+	id := int32(len(vm.suspended))
+	vm.suspended = append(vm.suspended, sf)
+	return id
+}
+
+func (vm *VM) recycleAsyncFrame(sf *SuspendedFrame) {
+	vm.setSuspendedLocals(sf, nil)
+	vm.suspended[sf.ID] = nil
+	if int(sf.ID)+1 == len(vm.suspended) {
+		vm.trimSuspendedFrames()
+	} else {
+		vm.freeAsyncSlots = append(vm.freeAsyncSlots, sf.ID)
+	}
+	// This also clears inline locals/stack and drops any overflow backing slices.
+	*sf = SuspendedFrame{}
+	if n := vm.freeAsyncFrameCount; n < len(vm.freeAsyncFrames) {
+		vm.freeAsyncFrames[n] = sf
+		vm.freeAsyncFrameCount = n + 1
+	}
+}
+
+const retainedSuspendedCap = 64
+
+// Only nil entries can be trimmed: even a completed generator's slot may
+// still be referenced by its iterator. A plain async frame's sole await
+// reaction has already been consumed when the frame completes.
+func (vm *VM) trimSuspendedFrames() {
+	n := len(vm.suspended)
+	for n > 0 && vm.suspended[n-1] == nil {
+		n--
+	}
+	vm.suspended = vm.suspended[:n]
+	if cap(vm.suspended) > retainedSuspendedCap && n <= cap(vm.suspended)/4 {
+		if n == 0 {
+			vm.suspended = nil
+		} else {
+			shrunk := make([]*SuspendedFrame, n, max(retainedSuspendedCap, n*2))
+			copy(shrunk, vm.suspended)
+			vm.suspended = shrunk
+		}
+	}
+	// Trimming can invalidate free-slot entries. The allocator skips them;
+	// also shed oversized buffers at the same threshold as the directory.
+	if cap(vm.freeAsyncSlots) > retainedSuspendedCap && n <= cap(vm.freeAsyncSlots)/4 {
+		free := vm.freeAsyncSlots
+		vm.freeAsyncSlots = nil
+		for _, id := range free {
+			if int(id) < n && vm.suspended[id] == nil {
+				vm.freeAsyncSlots = append(vm.freeAsyncSlots, id)
+			}
+		}
+	}
+}
+
+func (vm *VM) resetSuspendedFrames() {
+	vm.suspendedLocalSlots = 0
+	if cap(vm.freeAsyncSlots) > retainedSuspendedCap {
+		vm.freeAsyncSlots = nil
+	} else {
+		vm.freeAsyncSlots = vm.freeAsyncSlots[:0]
+	}
+	if cap(vm.suspended) > retainedSuspendedCap {
+		vm.suspended = nil
+	} else {
+		clear(vm.suspended)
+		vm.suspended = vm.suspended[:0]
+	}
+}
+
 // startAsyncFrame allocates a Promise + SuspendedFrame for an async function call
 // and pushes its initial callFrame onto vm.frames.
 func (vm *VM) startAsyncFrame(
@@ -315,8 +409,9 @@ func (vm *VM) startAsyncFrame(
 	closureOff = vm.pinOffs[po]
 	constsOff = vm.pinOffs[po+1]
 
-	sfID := int32(len(vm.suspended))
-	sf := &SuspendedFrame{
+	sf := vm.allocAsyncFrame()
+	sfID := vm.addAsyncFrame(sf)
+	*sf = SuspendedFrame{
 		ID:            sfID,
 		Kind:          SuspendAsync,
 		State:         SuspendRunning,
@@ -330,7 +425,6 @@ func (vm *VM) startAsyncFrame(
 		InitialCall:   true,
 		DelegatedIter: value.Undefined(),
 	}
-	vm.suspended = append(vm.suspended, sf)
 	frame.suspendID = sfID
 	vm.frames = append(vm.frames, frame)
 	return pid, nil
@@ -356,7 +450,9 @@ func (vm *VM) execAwait(stopDepth int, awaitedVal value.Value) (bool, value.Valu
 	}
 
 	// Re-fetch frameIdx (unchanged) and capture frame state.
-	vm.captureFrame(frameIdx, sf)
+	if err := vm.captureFrame(frameIdx, sf); err != nil {
+		return false, value.Undefined(), err
+	}
 
 	vm.attachReaction(awaitedPID, promiseReaction{
 		kind:         reactAsyncResume,
@@ -365,7 +461,7 @@ func (vm *VM) execAwait(stopDepth int, awaitedVal value.Value) (bool, value.Valu
 
 	if sf.InitialCall {
 		sf.InitialCall = false
-		pVal := value.ObjectRef(vm.promises[sf.PromiseID].objOff)
+		pVal := value.ObjectRef(vm.promiseAt(sf.PromiseID).objOff)
 		if len(vm.frames) == stopDepth {
 			return true, pVal, nil
 		}
@@ -405,6 +501,9 @@ func (vm *VM) resumeAsyncFrame(sfID int32, state promiseState, val value.Value) 
 
 	_, err := vm.runLoop(stopDepth)
 	if err != nil {
+		if int(sfID) >= len(vm.suspended) || vm.suspended[sfID] != sf {
+			return err // completion already detached the frame
+		}
 		return vm.handleAsyncResumeErr(sf, err)
 	}
 	return nil
@@ -435,7 +534,7 @@ func (vm *VM) handleAsyncResumeErr(sf *SuspendedFrame, err error) error {
 			reqPID := sf.PromiseID
 			genObj := sf.DelegatedIter
 			sf.PromiseID = -1
-			sf.clearState()
+			vm.clearSuspendedState(sf)
 			uGen := vm.pinVal(&genObj)
 			if reqPID >= 0 {
 				vm.rejectPromise(reqPID, sig.val)
@@ -444,8 +543,9 @@ func (vm *VM) handleAsyncResumeErr(sf *SuspendedFrame, err error) error {
 			uGen()
 			return err
 		}
-		sf.clearState()
-		vm.rejectPromise(sf.PromiseID, sig.val)
+		pid := sf.PromiseID
+		vm.recycleAsyncFrame(sf)
+		vm.rejectPromise(pid, sig.val)
 		return nil
 	}
 	return err
@@ -496,6 +596,9 @@ func (vm *VM) startGeneratorCall(
 			constsOff = f.constsOff
 			frame.thisVal = f.thisVal
 			if len(f.locals) > 0 {
+				if err := vm.chargeFrameLocals(len(vm.localsBuf), len(f.locals)); err != nil {
+					return value.Undefined(), err
+				}
 				sfLocals = append([]value.Value(nil), f.locals...)
 			}
 			vm.stack = vm.stack[:f.baseSP]
@@ -509,6 +612,10 @@ func (vm *VM) startGeneratorCall(
 		}
 	} else {
 		if len(frame.locals) > 0 {
+			if err := vm.chargeFrameLocals(len(vm.localsBuf), len(frame.locals)); err != nil {
+				vm.localsBuf = vm.localsBuf[:frame.baseLP]
+				return value.Undefined(), err
+			}
 			sfLocals = append([]value.Value(nil), frame.locals...)
 		}
 		if frame.baseLP >= 0 {
@@ -518,20 +625,21 @@ func (vm *VM) startGeneratorCall(
 
 	sfID := int32(len(vm.suspended))
 	sf := &SuspendedFrame{
-		ID:                 sfID,
-		Kind:               SuspendGenerator,
-		State:              SuspendStart,
-		ProtoID:            protoID,
-		ProtoBaseID:        protoBaseID,
-		ClosureOff:         closureOff,
-		ConstsOff:          constsOff,
-		ThisVal:            frame.thisVal,
-		PC:                 pc,
-		Locals:             sfLocals,
+		ID:          sfID,
+		Kind:        SuspendGenerator,
+		State:       SuspendStart,
+		ProtoID:     protoID,
+		ProtoBaseID: protoBaseID,
+		ClosureOff:  closureOff,
+		ConstsOff:   constsOff,
+		ThisVal:     frame.thisVal,
+		PC:          pc,
+
 		PromiseID:          -1,
 		DelegatedIter:      value.Undefined(),
 		DelegatedAsyncIter: value.Undefined(),
 	}
+	vm.setSuspendedLocals(sf, sfLocals)
 	vm.suspended = append(vm.suspended, sf)
 
 	genProto := vm.getWellKnown(wkGeneratorProto)
@@ -609,7 +717,9 @@ func (vm *VM) execYield(yieldedVal value.Value) error {
 	if sf.Kind != SuspendGenerator && sf.Kind != SuspendAsyncGenerator {
 		return vm.throwNewError("SyntaxError", "yield is only valid in generator functions")
 	}
-	vm.captureFrame(frameIdx, sf)
+	if err := vm.captureFrame(frameIdx, sf); err != nil {
+		return err
+	}
 	return genYieldSignal{val: yieldedVal}
 }
 
@@ -645,7 +755,9 @@ func (vm *VM) execYieldStar(iterable value.Value) error {
 		}
 		sf.DelegatedAsyncIter = it
 		sf.DelegateReqMode = genResumeNext
-		vm.captureFrame(frameIdx, sf)
+		if err := vm.captureFrame(frameIdx, sf); err != nil {
+			return err
+		}
 		return genYieldSignal{isYieldStar: true}
 	}
 
@@ -654,7 +766,9 @@ func (vm *VM) execYieldStar(iterable value.Value) error {
 		return err
 	}
 	sf.DelegatedIter = it
-	vm.captureFrame(frameIdx, sf)
+	if err := vm.captureFrame(frameIdx, sf); err != nil {
+		return err
+	}
 	return genYieldSignal{isYieldStar: true}
 }
 
@@ -709,10 +823,10 @@ func (vm *VM) resumeGeneratorStepRaw(sfID int32, mode genResumeMode, arg value.V
 	if sf.State == SuspendStart {
 		switch mode {
 		case genResumeReturn:
-			sf.clearState()
+			vm.clearSuspendedState(sf)
 			return arg, value.Undefined(), true, nil
 		case genResumeThrow:
-			sf.clearState()
+			vm.clearSuspendedState(sf)
 			return value.Undefined(), value.Undefined(), true, jsThrowSignal{val: arg}
 		case genResumeNext:
 			// First .next(v) ignores v and starts from PC=0.
@@ -765,7 +879,7 @@ func (vm *VM) resumeGeneratorStepRaw(sfID int32, mode genResumeMode, arg value.V
 			case genResumeThrow:
 				caught, _, _ := vm.handleThrowEx(stopDepth, arg)
 				if !caught {
-					sf.clearState()
+					vm.clearSuspendedState(sf)
 					return value.Undefined(), value.Undefined(), true, jsThrowSignal{val: arg}
 				}
 			case genResumeReturn:
@@ -774,7 +888,7 @@ func (vm *VM) resumeGeneratorStepRaw(sfID int32, mode genResumeMode, arg value.V
 					return value.Undefined(), value.Undefined(), true, err
 				}
 				if done {
-					sf.clearState()
+					vm.clearSuspendedState(sf)
 					return retVal, value.Undefined(), true, nil
 				}
 			}
@@ -795,12 +909,12 @@ func (vm *VM) resumeGeneratorStepRaw(sfID int32, mode genResumeMode, arg value.V
 			if isFatalVMError(err) {
 				return value.Undefined(), value.Undefined(), true, err
 			}
-			sf.clearState()
+			vm.clearSuspendedState(sf)
 			return value.Undefined(), value.Undefined(), true, err
 		}
 
 		// Generator returned normally.
-		sf.clearState()
+		vm.clearSuspendedState(sf)
 		return res, value.Undefined(), true, nil
 	}
 }
@@ -1052,6 +1166,9 @@ func (vm *VM) startAsyncGeneratorCall(
 			constsOff = f.constsOff
 			frame.thisVal = f.thisVal
 			if len(f.locals) > 0 {
+				if err := vm.chargeFrameLocals(len(vm.localsBuf), len(f.locals)); err != nil {
+					return value.Undefined(), err
+				}
 				sfLocals = append([]value.Value(nil), f.locals...)
 			}
 			vm.stack = vm.stack[:f.baseSP]
@@ -1065,6 +1182,10 @@ func (vm *VM) startAsyncGeneratorCall(
 		}
 	} else {
 		if len(frame.locals) > 0 {
+			if err := vm.chargeFrameLocals(len(vm.localsBuf), len(frame.locals)); err != nil {
+				vm.localsBuf = vm.localsBuf[:frame.baseLP]
+				return value.Undefined(), err
+			}
 			sfLocals = append([]value.Value(nil), frame.locals...)
 		}
 		if frame.baseLP >= 0 {
@@ -1074,20 +1195,21 @@ func (vm *VM) startAsyncGeneratorCall(
 
 	sfID := int32(len(vm.suspended))
 	sf := &SuspendedFrame{
-		ID:                 sfID,
-		Kind:               SuspendAsyncGenerator,
-		State:              SuspendStart,
-		ProtoID:            protoID,
-		ProtoBaseID:        protoBaseID,
-		ClosureOff:         closureOff,
-		ConstsOff:          constsOff,
-		ThisVal:            frame.thisVal,
-		PC:                 pc,
-		Locals:             sfLocals,
+		ID:          sfID,
+		Kind:        SuspendAsyncGenerator,
+		State:       SuspendStart,
+		ProtoID:     protoID,
+		ProtoBaseID: protoBaseID,
+		ClosureOff:  closureOff,
+		ConstsOff:   constsOff,
+		ThisVal:     frame.thisVal,
+		PC:          pc,
+
 		PromiseID:          -1,
 		DelegatedIter:      value.Undefined(),
 		DelegatedAsyncIter: value.Undefined(),
 	}
+	vm.setSuspendedLocals(sf, sfLocals)
 	vm.suspended = append(vm.suspended, sf)
 
 	agProto := vm.getWellKnown(wkAsyncGeneratorProto)
@@ -1311,7 +1433,7 @@ func (vm *VM) runAsyncGenStep(sfID int32, mode genResumeMode, arg value.Value) e
 			reqPID := sf.PromiseID
 			genObj := sf.DelegatedIter
 			sf.PromiseID = -1
-			sf.clearState()
+			vm.clearSuspendedState(sf)
 			uGen := vm.pinVal(&genObj)
 			if err := vm.settleCompletedAsyncGen(reqPID, mode, arg); err != nil {
 				uGen()
@@ -1383,7 +1505,7 @@ func (vm *VM) startAsyncGenAwaitReturn(genObj value.Value, sf *SuspendedFrame, a
 			return err2
 		}
 		sf.PromiseID = -1
-		sf.clearState()
+		vm.clearSuspendedState(sf)
 		vm.rejectPromise(reqPID, errVal)
 		return vm.drainAsyncGenQueueObj(genObj, sf)
 	}
@@ -1394,7 +1516,7 @@ func (vm *VM) startAsyncGenAwaitReturn(genObj value.Value, sf *SuspendedFrame, a
 		s := vm.suspended[sfID]
 		g := s.DelegatedIter
 		s.PromiseID = -1
-		s.clearState()
+		vm.clearSuspendedState(s)
 		uG := vm.pinVal(&g)
 		v := value.Undefined()
 		if len(args) > 0 {
@@ -1419,7 +1541,7 @@ func (vm *VM) startAsyncGenAwaitReturn(genObj value.Value, sf *SuspendedFrame, a
 		s := vm.suspended[sfID]
 		g := s.DelegatedIter
 		s.PromiseID = -1
-		s.clearState()
+		vm.clearSuspendedState(s)
 		uG := vm.pinVal(&g)
 		reason := value.Undefined()
 		if len(args) > 0 {
@@ -1533,7 +1655,7 @@ func (vm *VM) finishAsyncGenRunLoop(sf *SuspendedFrame, stopDepth int) error {
 		reqPID := sf.PromiseID
 		genObj := sf.DelegatedIter
 		sf.PromiseID = -1
-		sf.clearState()
+		vm.clearSuspendedState(sf)
 		uGen := vm.pinVal(&genObj)
 		if reqPID >= 0 {
 			vm.rejectPromise(reqPID, sig.val)
@@ -1570,7 +1692,7 @@ func (vm *VM) finishAsyncGenYield(sfID int32, reqPID int32, state promiseState, 
 	if state == promiseRejected {
 		genObj := sf.DelegatedIter
 		sf.PromiseID = -1
-		sf.clearState()
+		vm.clearSuspendedState(sf)
 		uGen := vm.pinVal(&genObj)
 		if reqPID >= 0 {
 			vm.rejectPromise(reqPID, val)

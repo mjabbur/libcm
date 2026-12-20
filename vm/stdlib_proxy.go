@@ -271,6 +271,23 @@ func (vm *VM) proxyGet(proxyOff uint32, keyVal, receiver value.Value) (value.Val
 	return trapRes, nil
 }
 
+// setProxyPropertyAtom keeps the key live through the trap for the strict
+// assignment error path. The trap can run arbitrary code and compact the arena.
+func (vm *VM) setProxyPropertyAtom(off, keyAtom uint32, val, receiver value.Value) error {
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, keyAtom)
+	ok, err := vm.proxySet(off, vm.keyAtomToValue(keyAtom), val, receiver)
+	keyAtom = vm.pinOffs[po]
+	vm.pinOffs = vm.pinOffs[:po]
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return vm.throwNewError("TypeError", fmt.Sprintf("'set' on proxy: trap returned falsish for property '%s'", vm.keyAtomLabel(keyAtom)))
+	}
+	return nil
+}
+
 func (vm *VM) proxySet(proxyOff uint32, keyVal, val, receiver value.Value) (bool, error) {
 	leave, err := vm.enterProxyOp()
 	if err != nil {
@@ -1667,6 +1684,7 @@ func (vm *VM) deletePropertyBool(obj, key value.Value) (bool, error) {
 			if err != nil {
 				return false, err
 			}
+			off = obj.RefOffset()
 		}
 		if (vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0) && (keyAtom == vm.atoms.length || keyAtom == vm.atoms.name) {
 			uK := vm.pinOff(&keyAtom)
@@ -1717,43 +1735,28 @@ func (vm *VM) ownKeysList(obj value.Value) ([]value.Value, error) {
 	case arena.KindProxy:
 		return vm.proxyOwnKeys(off)
 	case arena.KindArray:
-		names := vm.arrayOwnStringKeys(off, false, true)
-		var symKeys []uint32
-		if vm.arena.ArrayPropTable(off) != arena.NullOffset {
-			symKeys = vm.arena.ObjectSymbolKeys(off)
+		dense := vm.arena.ArrayDenseLen(off)
+		bytes, err := vm.reserveOwnKeys(uint64(dense) + uint64(vm.arena.ObjectCount(off)) + 1)
+		if err != nil {
+			return nil, err
 		}
-		out := make([]value.Value, 0, len(names)+len(symKeys))
-		savedPins := len(vm.pinnedVals)
-		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-		for _, ks := range names {
-			sOff, err := vm.internString(ks)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, value.StringRef(sOff))
-			vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
+		defer vm.releaseHeapScratch(bytes)
+		if vm.arena.ArrayPropTable(off) == arena.NullOffset {
+			return vm.materializeOwnKeys(obj, dense, true, []string{"length"}, nil)
 		}
-		for _, sk := range symKeys {
-			if (vm.arena.CellFlagsOf(sk) & arena.SymFlagPrivate) == 0 {
-				out = append(out, value.SymbolRef(sk))
-				vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
-			}
-		}
-		return out, nil
+		names := vm.arrayOwnStringKeysUnchecked(off, false, true)
+		return vm.materializeOwnKeys(obj, 0, false, names, vm.arena.ObjectSymbolKeys(off))
 	case arena.KindObject, arena.KindClosure:
 		if len(vm.modList) > 0 && vm.arena.CellKindOf(off) == arena.KindObject {
 			if mod, isDeferred := vm.findModuleNamespaceEx(off); mod != nil {
 				return vm.moduleNsOwnKeys(mod, isDeferred)
 			}
 		}
-		var taIndices []string
-		if vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagTypedArray) != 0 {
+		var indices uint32
+		if vm.arena.CellKindOf(off) == arena.KindObject && vm.arena.CellFlagsOf(off)&objFlagTypedArray != 0 {
 			_, _, _, elemLen, oob := vm.typedArrayOutOfBounds(off)
-			if !oob && elemLen > 0 {
-				taIndices = make([]string, elemLen)
-				for i := uint32(0); i < elemLen; i++ {
-					taIndices[i] = strconv.FormatUint(uint64(i), 10)
-				}
+			if !oob {
+				indices = elemLen
 			}
 		}
 		if vm.arena.CellKindOf(off) == arena.KindClosure || (vm.arena.CellFlagsOf(off)&objFlagNativeFn) != 0 {
@@ -1763,36 +1766,52 @@ func (vm *VM) ownKeysList(obj value.Value) ([]value.Value, error) {
 				return nil, err
 			}
 		}
-		names := vm.objectStringKeys(off, false)
-		symKeys := vm.arena.ObjectSymbolKeys(off)
-		out := make([]value.Value, 0, len(taIndices)+len(names)+len(symKeys))
-		savedPins := len(vm.pinnedVals)
-		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-		for _, ks := range taIndices {
-			sOff, err := vm.internString(ks)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, value.StringRef(sOff))
-			vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
+		bytes, err := vm.reserveOwnKeys(uint64(indices) + uint64(vm.arena.ObjectCount(off)))
+		if err != nil {
+			return nil, err
 		}
-		for _, ks := range names {
-			sOff, err := vm.internString(ks)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, value.StringRef(sOff))
-			vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
-		}
-		for _, sk := range symKeys {
-			if (vm.arena.CellFlagsOf(sk) & arena.SymFlagPrivate) == 0 {
-				out = append(out, value.SymbolRef(sk))
-				vm.pinnedVals = append(vm.pinnedVals, &out[len(out)-1])
-			}
-		}
-		return out, nil
+		defer vm.releaseHeapScratch(bytes)
+		return vm.materializeOwnKeys(obj, indices, false, vm.objectStringKeys(off, false), vm.arena.ObjectSymbolKeys(off))
 	}
 	return nil, nil
+}
+
+func (vm *VM) materializeOwnKeys(obj value.Value, indices uint32, denseArray bool, names []string, syms []uint32) ([]value.Value, error) {
+	// Pin symbol offsets before any interning can move the arena. Bulk roots
+	// live in pinVals, so GC does not need a pointer-deduplication map for them.
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, obj)
+	defer vm.popPinVals(pv)
+	for _, sk := range syms {
+		if vm.arena.CellFlagsOf(sk)&arena.SymFlagPrivate == 0 {
+			vm.pinVals = append(vm.pinVals, value.SymbolRef(sk))
+		}
+	}
+	stringsBase := len(vm.pinVals)
+	var digits [10]byte
+	for i := uint32(0); i < indices; i++ {
+		if denseArray {
+			if _, has := vm.arena.ArrayHasDenseElem(vm.pinVals[pv].RefOffset(), i); !has {
+				continue
+			}
+		}
+		sOff, err := vm.internString(string(strconv.AppendUint(digits[:0], uint64(i), 10)))
+		if err != nil {
+			return nil, err
+		}
+		vm.pinVals = append(vm.pinVals, value.StringRef(sOff))
+	}
+	for _, name := range names {
+		sOff, err := vm.internString(name)
+		if err != nil {
+			return nil, err
+		}
+		vm.pinVals = append(vm.pinVals, value.StringRef(sOff))
+	}
+	out := make([]value.Value, len(vm.pinVals)-pv-1)
+	n := copy(out, vm.pinVals[stringsBase:])
+	copy(out[n:], vm.pinVals[pv+1:stringsBase])
+	return out, nil
 }
 
 func (vm *VM) definePropertyBool(obj, key, desc value.Value) (bool, error) {

@@ -874,6 +874,7 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
 	}
 
+	fn.remapLiteralDataCounts(oldToNew)
 	for i, pc := range fn.DisposalAwaitPCs {
 		fn.DisposalAwaitPCs[i] = int(oldToNew[pc])
 	}
@@ -1212,6 +1213,8 @@ func peepholeOptimize(fn *FuncProto, s *resolveScratch) {
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
 	}
 
+	fn.remapLiteralDataCounts(oldToNew)
+
 	// Disposal await resume PCs are used to validate suspended snapshot frames.
 	for i, pc := range fn.DisposalAwaitPCs {
 		fn.DisposalAwaitPCs[i] = int(oldToNew[pc])
@@ -1239,4 +1242,17 @@ func peepholeOptimize(fn *FuncProto, s *resolveScratch) {
 	s.codeBuf = newCode[:0]
 	s.jFixups = jFixups[:0]
 	s.tFixups = tFixups[:0]
+}
+
+func (fn *FuncProto) remapLiteralDataCounts(oldToNew []int32) {
+	if len(fn.LiteralDataCounts) == 0 {
+		return
+	}
+	remapped := make(map[uint32]uint8, len(fn.LiteralDataCounts))
+	for pc, count := range fn.LiteralDataCounts {
+		if uint64(pc) < uint64(len(oldToNew)) && oldToNew[pc] >= 0 {
+			remapped[uint32(oldToNew[pc])] = count
+		}
+	}
+	fn.LiteralDataCounts = remapped
 }

@@ -20,10 +20,14 @@ func TestBuildBaseImageWithInit_ClosuresFrozenProtosAndHostSlots(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		uAdd := v.PinVal(&addVal)
+		defer uAdd()
 		secretSlot, secretVal, err = v.NewHostSlot("host.secret")
 		if err != nil {
 			return err
 		}
+		uSecret := v.PinVal(&secretVal)
+		defer uSecret()
 		if err := v.SetGlobal("__hostAdd", addVal); err != nil {
 			return err
 		}

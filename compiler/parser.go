@@ -95,6 +95,13 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 		},
 	}
 	p.opts = opts
+	// Raw offsets are conservative: occurrences in comments/strings can only
+	// trigger extra lookahead, never hide a real token.
+	p.lastArrow = strings.LastIndex(src, "=>")
+	p.lastSpread = strings.LastIndex(src, "...")
+	p.workLeft = 4096 + 24*int64(len(src))
+	p.regexWorkLeft = 1<<20 + 32*int64(len(src))
+	p.bigIntWorkLeft = 1<<20 + 32*int64(len(src))
 	if err := p.advance(); err != nil {
 		return nil, err
 	}
@@ -133,6 +140,9 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 		}
 	}
 
+	if p.workLeft < 0 {
+		return nil, errParserWork
+	}
 	if err := p.endDisposalScope(p.cur.Line); err != nil {
 		return nil, err
 	}
@@ -206,27 +216,30 @@ func (e *cfEntry) hasLabel(name string) bool {
 }
 
 type parser struct {
-	tailExprFn         *FuncProto // only collect call sites while parsing this function's return expression
-	lex                Lexer
-	opts               CompileOptions
-	cur                Token
-	fn                 *FuncProto
-	curScopeID         int
-	cfStack            []*cfEntry
-	tempSeq            int
-	classStack         []*classContext
-	superStack         []superContext
-	module             *ModuleMeta
-	inParams           bool
-	inFieldInit        bool
-	inStaticBlock      bool
-	inArrowAwaitParams bool
-	pendingClassName   string
-	stmtDepth          int
-	nestDepth          int
-	speculative        int
-	prevEnd            int
-	cs                 *compileScratch
+	tailExprFn              *FuncProto // only collect call sites while parsing this function's return expression
+	lex                     Lexer
+	opts                    CompileOptions
+	cur                     Token
+	fn                      *FuncProto
+	curScopeID              int
+	cfStack                 []*cfEntry
+	tempSeq                 int
+	classStack              []*classContext
+	superStack              []superContext
+	module                  *ModuleMeta
+	inParams                bool
+	inFieldInit             bool
+	inStaticBlock           bool
+	inArrowAwaitParams      bool
+	pendingClassName        string
+	stmtDepth               int
+	nestDepth               int
+	speculative             int
+	prevEnd                 int
+	lastArrow, lastSpread   int
+	workLeft, regexWorkLeft int64
+	bigIntWorkLeft          int64
+	cs                      *compileScratch
 }
 
 func (p *parser) newFuncProto(name string, parent *FuncProto) *FuncProto {
@@ -312,9 +325,19 @@ func (p *parser) emitUnwindTo(targetIdx int, line uint32) (uint16, uint16, error
 	return uint16(tryCount), uint16(outerStackPops), nil
 }
 
+var errParserWork = fmt.Errorf("%w: parser work limit exceeded", libcm.ErrSyntax)
+
 func (p *parser) advance() error {
+	// Work is intentionally not restored with a speculative checkpoint.
+	if p.workLeft < 0 {
+		return errParserWork
+	}
 	p.prevEnd = p.lex.state.pos
 	tok, err := p.lex.Next()
+	p.workLeft -= 1 + int64(p.lex.state.pos-p.prevEnd)
+	if p.workLeft < 0 {
+		return errParserWork
+	}
 	if err != nil {
 		return err
 	}
@@ -405,8 +428,8 @@ func propNameFromNumber(raw string) (string, error) {
 	return value.FormatNumber(f), nil
 }
 
-func propNameFromBigInt(raw string) (string, bool) {
-	bi, ok := parseBigIntLiteral(raw)
+func (p *parser) propNameFromBigInt(raw string) (string, bool) {
+	bi, ok := p.parseBigIntLiteral(raw)
 	if !ok {
 		return "", false
 	}
@@ -1649,7 +1672,7 @@ func (p *parser) emitBindPattern(kind varKind, isDecl bool, line uint32) error {
 					}
 				case TokBigInt:
 					var ok bool
-					propName, ok = propNameFromBigInt(p.cur.Lit)
+					propName, ok = p.propNameFromBigInt(p.cur.Lit)
 					if !ok {
 						return p.syntaxErr(fmt.Sprintf("invalid BigInt literal %qn", p.cur.Lit))
 					}
@@ -3726,8 +3749,14 @@ func TranslateRegExpPattern(pattern, flags string) (string, error) {
 }
 
 // validateRegExp validates ECMAScript RegExp flags and syntax at compile time.
-func validateRegExp(pattern, flags string, line, col uint32) error {
-	if err := jsregexp.Validate(pattern, flags); err != nil {
+func (p *parser) validateRegExp(pattern, flags string, line, col uint32) error {
+	if _, err := jsregexp.CompileWithFuel(pattern, flags, func(work uint64) error {
+		p.regexWorkLeft -= int64(work)
+		if p.regexWorkLeft < 0 {
+			return errParserWork
+		}
+		return nil
+	}); err != nil {
 		return fmt.Errorf("%w at line %d:%d", err, line, col)
 	}
 	return nil
@@ -3748,7 +3777,21 @@ func parseNumberLiteral(raw string) (float64, error) {
 			base = 8
 		}
 		if base != 0 {
-			digits := clean[2:]
+			digits := strings.TrimLeft(clean[2:], "0")
+			if digits == "" {
+				return 0, nil
+			}
+			// Even the smallest integer with this many significant digits
+			// is >= 2**1024. Keep math/big input bounded near float64 range.
+			maxDigits := 1024
+			if base == 16 {
+				maxDigits = 256
+			} else if base == 8 {
+				maxDigits = 342
+			}
+			if len(digits) > maxDigits {
+				return math.Inf(1), nil
+			}
 			u, err := strconv.ParseUint(digits, base, 64)
 			if err == nil {
 				return float64(u), nil

@@ -43,13 +43,13 @@ type HostCallStat struct {
 
 // ProfileSnapshot captures VM execution counters and optional detailed profiling histograms.
 type ProfileSnapshot struct {
-	Steps          uint64         `json:"steps"`
-	FuelUsed       uint64         `json:"fuel_used"`
-	ArenaUsedBytes uint32         `json:"arena_used_bytes"`
-	ArenaPeakBytes uint32         `json:"arena_peak_bytes"`
-	GCCount        uint32         `json:"gc_count"`
-	HostCallCount  uint64         `json:"host_call_count"`
-	HostCallNS     int64          `json:"host_call_ns"`
+	Steps          uint64 `json:"steps"`
+	FuelUsed       uint64 `json:"fuel_used"`
+	ArenaUsedBytes uint32 `json:"arena_used_bytes"`
+	ArenaPeakBytes uint32 `json:"arena_peak_bytes"`
+	GCCount        uint32 `json:"gc_count"`
+	HostCallCount  uint64 `json:"host_call_count"`
+	HostCallNS     int64  `json:"host_call_ns"`
 	// Populated only when ProfileDetailed was active:
 	OpcodeCounts []OpcodeCount  `json:"opcode_counts,omitempty"` // non-zero sorted desc, top N
 	HostCalls    []HostCallStat `json:"host_calls,omitempty"`    // sorted by TotalNS desc, top N
@@ -305,14 +305,13 @@ func (vm *VM) runLoopWithProf(stopDepth int) (retVal value.Value, retErr error) 
 	if p.enterJS() {
 		defer p.exitJS()
 	}
+	saved := vm.executionBoundary(stopDepth)
 	vm.nestingDepth++
 	if vm.restoredFromSnapshot {
 		defer func() {
 			vm.nestingDepth--
 			if r := recover(); r != nil {
-				if len(vm.frames) > stopDepth {
-					vm.frames = vm.frames[:stopDepth]
-				}
+				saved.restore(vm)
 				retVal = value.Undefined()
 				retErr = fmt.Errorf("%w: execution invariant violation: %v", libcm.ErrSnapshotCorrupt, r)
 			}

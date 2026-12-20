@@ -2,6 +2,8 @@ package jsregexp
 
 import (
 	"unsafe"
+
+	"github.com/mjabbur/libcm"
 )
 
 type backtrackKind uint8
@@ -89,12 +91,42 @@ const maxMatchScratchRetainBytes = 64 * 1024
 // steady-state RegExp execution performs zero heap allocations.
 // Callers MUST NOT share a MatchScratch concurrently or across reentrant calls.
 type MatchScratch struct {
-	Caps  []int
-	Loops []loopState
-	BT    []backtrackFrame
-	Undo  []undoEntry
-	LA    []lookaheadFrame
-	U16   []uint16
+	Caps          []int
+	Loops         []loopState
+	BT            []backtrackFrame
+	Undo          []undoEntry
+	LA            []lookaheadFrame
+	U16           []uint16
+	limit         uint64
+	externalBytes uint64
+}
+
+func scratchBytes[T any](buf []T) uint64 {
+	var elem T
+	return uint64(cap(buf)) * uint64(unsafe.Sizeof(elem))
+}
+
+func (s *MatchScratch) bytes() uint64 {
+	return scratchBytes(s.Caps) + scratchBytes(s.Loops) + scratchBytes(s.BT) +
+		scratchBytes(s.Undo) + scratchBytes(s.LA) + scratchBytes(s.U16) + s.externalBytes
+}
+
+func growScratch[T any](s *MatchScratch, buf *[]T, need int) error {
+	if need <= cap(*buf) {
+		return nil
+	}
+	var elem T
+	width := uint64(unsafe.Sizeof(elem))
+	// Include the old backing array while copying into the new one.
+	used := s.bytes()
+	if used > s.limit || uint64(need) > (s.limit-used)/width {
+		return libcm.ErrOutOfMemory
+	}
+	capacity := min(uint64(max(need, 2*cap(*buf), 8)), (s.limit-used)/width)
+	grown := make([]T, len(*buf), int(capacity))
+	copy(grown, *buf)
+	*buf = grown
+	return nil
 }
 
 // Reset clears active lengths and releases backing arrays exceeding 64 KiB.
@@ -137,13 +169,15 @@ func (s *MatchScratch) Reset() {
 // FindIndexInto searches u16 starting at startPos (in UTF-16 code units) using
 // caller-owned scratch buffers. On match, the returned caps slice aliases
 // scratch.Caps[:2*(NumCaptures+1)] and is valid only until the next call using
-// scratch or scratch.Reset().
+// scratch or scratch.Reset(). An optional byte limit includes the UTF-16 input
+// and all match backing arrays.
 func (p *Program) FindIndexInto(
 	u16 []uint16,
 	startPos int,
 	sticky bool,
 	scratch *MatchScratch,
 	consumeFuel func(uint64) error,
+	maxScratchBytes ...int,
 ) (caps []int, matched bool, err error) {
 	if startPos < 0 {
 		startPos = 0
@@ -164,6 +198,22 @@ func (p *Program) FindIndexInto(
 	if scratch == nil {
 		var local MatchScratch
 		scratch = &local
+	}
+
+	// The default is for non-VM callers; the VM supplies its heap budget.
+	scratch.limit = 32 << 20
+	if len(maxScratchBytes) != 0 {
+		scratch.limit = uint64(max(0, maxScratchBytes[0]))
+	}
+	scratch.externalBytes = scratchBytes(u16)
+	if len(u16) != 0 && len(scratch.U16) != 0 && &u16[0] == &scratch.U16[0] {
+		scratch.externalBytes = 0
+	}
+	if scratch.bytes() > scratch.limit {
+		scratch.Caps, scratch.Loops, scratch.BT, scratch.Undo, scratch.LA = nil, nil, nil, nil, nil
+		if scratch.bytes() > scratch.limit {
+			return nil, false, libcm.ErrOutOfMemory
+		}
 	}
 
 	fm := fuelMeter{consume: consumeFuel}
@@ -426,11 +476,10 @@ func (p *Program) findVMInto(u16 []uint16, startPos int, sticky bool, scratch *M
 		if !ok {
 			return nil, false, nil
 		}
-		if cap(scratch.Caps) < 2 {
-			scratch.Caps = make([]int, 2, 16)
-		} else {
-			scratch.Caps = scratch.Caps[:2]
+		if err := growScratch(scratch, &scratch.Caps, 2); err != nil {
+			return nil, false, err
 		}
+		scratch.Caps = scratch.Caps[:2]
 		scratch.Caps[0] = s
 		scratch.Caps[1] = e
 		return scratch.Caps, true, nil
@@ -444,59 +493,34 @@ func (p *Program) findVMInto(u16 []uint16, startPos int, sticky bool, scratch *M
 		if !ok {
 			return nil, false, nil
 		}
-		if cap(scratch.Caps) < 2 {
-			scratch.Caps = make([]int, 2, 16)
-		} else {
-			scratch.Caps = scratch.Caps[:2]
+		if err := growScratch(scratch, &scratch.Caps, 2); err != nil {
+			return nil, false, err
 		}
+		scratch.Caps = scratch.Caps[:2]
 		scratch.Caps[0] = s
 		scratch.Caps[1] = e
 		return scratch.Caps, true, nil
 	}
 
 	numSlots := 2 * (p.NumCaptures + 1)
-	if cap(scratch.Caps) < numSlots {
-		initCap := numSlots
-		if initCap < 16 {
-			initCap = 16
-		}
-		scratch.Caps = make([]int, numSlots, initCap)
-	} else {
-		scratch.Caps = scratch.Caps[:numSlots]
-	}
-	caps := scratch.Caps
-
-	var loops []loopState
-	if p.numLoops > 0 {
-		if cap(scratch.Loops) < p.numLoops {
-			initCap := p.numLoops
-			if initCap < 8 {
-				initCap = 8
-			}
-			scratch.Loops = make([]loopState, p.numLoops, initCap)
-		} else {
-			scratch.Loops = scratch.Loops[:p.numLoops]
-			clear(scratch.Loops)
-		}
-		loops = scratch.Loops
-	}
-
-	if err := fm.charge(1 + uint64(len(caps)+len(loops))); err != nil {
+	if err := fm.charge(1 + uint64(numSlots+p.numLoops)); err != nil {
 		return nil, false, err
 	}
+	if err := growScratch(scratch, &scratch.Caps, numSlots); err != nil {
+		return nil, false, err
+	}
+	scratch.Caps = scratch.Caps[:numSlots]
+	caps := scratch.Caps
+	if err := growScratch(scratch, &scratch.Loops, p.numLoops); err != nil {
+		return nil, false, err
+	}
+	scratch.Loops = scratch.Loops[:p.numLoops]
+	loops := scratch.Loops
+	clear(loops)
 	for i := range caps {
 		caps[i] = -1
 	}
 
-	if cap(scratch.BT) < 32 {
-		scratch.BT = make([]backtrackFrame, 0, 32)
-	}
-	if cap(scratch.Undo) < 32 {
-		scratch.Undo = make([]undoEntry, 0, 32)
-	}
-	if cap(scratch.LA) < 8 {
-		scratch.LA = make([]lookaheadFrame, 0, 8)
-	}
 	unicodeMode := p.ParsedFlags.FullUnicode()
 
 	st := runState{
@@ -607,6 +631,9 @@ func (st *runState) pushCapUndo(slot, oldVal int) error {
 	if len(st.scratch.Undo) >= maxCaptureUndoEntries {
 		return ErrBacktrackLimit
 	}
+	if err := growScratch(st.scratch, &st.scratch.Undo, len(st.scratch.Undo)+1); err != nil {
+		return err
+	}
 	st.scratch.Undo = append(st.scratch.Undo, undoEntry{
 		kind:   undoCap,
 		idx:    slot,
@@ -618,6 +645,9 @@ func (st *runState) pushCapUndo(slot, oldVal int) error {
 func (st *runState) pushLoopUndo(id int, ls loopState) error {
 	if len(st.scratch.Undo) >= maxCaptureUndoEntries {
 		return ErrBacktrackLimit
+	}
+	if err := growScratch(st.scratch, &st.scratch.Undo, len(st.scratch.Undo)+1); err != nil {
+		return err
 	}
 	st.scratch.Undo = append(st.scratch.Undo, undoEntry{
 		kind:     undoLoop,
@@ -647,6 +677,9 @@ func (st *runState) pushBranch(frame backtrackFrame) error {
 	}
 	if len(st.scratch.BT) >= maxBacktrackFrames {
 		return ErrBacktrackLimit
+	}
+	if err := growScratch(st.scratch, &st.scratch.BT, len(st.scratch.BT)+1); err != nil {
+		return err
 	}
 	st.scratch.BT = append(st.scratch.BT, frame)
 	return nil
@@ -848,10 +881,22 @@ func (st *runState) doBacktrack() (cont bool, err error) {
 
 func (st *runState) execStringSet(ss *compiledStringSet, reverse bool) (bool, error) {
 	u16 := st.u16
-	var matchBuf [16]int
-	matches := matchBuf[:0]
+	best := -1
 	if ss.hasEmpty {
-		matches = append(matches, st.pos)
+		best = st.pos
+	}
+	// Matches are found shortest first. Keep the longest in a local and
+	// push the shorter matches directly onto the budgeted backtrack stack.
+	recordMatch := func(pos int) error {
+		if best >= 0 {
+			if err := st.pushBranch(backtrackFrame{
+				kind: btBranch, pc: st.pc + 1, pos: best, undoLen: len(st.scratch.Undo),
+			}); err != nil {
+				return err
+			}
+		}
+		best = pos
+		return nil
 	}
 	var cp uint32
 	var w int
@@ -868,10 +913,12 @@ func (st *runState) execStringSet(ss *compiledStringSet, reverse bool) (bool, er
 
 	if canRead {
 		if ss.hasSingle && ss.single.matches(cp) {
+			pos := st.pos + w
 			if reverse {
-				matches = append(matches, st.pos-w)
-			} else {
-				matches = append(matches, st.pos+w)
+				pos = st.pos - w
+			}
+			if err := recordMatch(pos); err != nil {
+				return false, err
 			}
 		}
 		if len(ss.nodes) > 0 {
@@ -897,7 +944,9 @@ func (st *runState) execStringSet(ss *compiledStringSet, reverse bool) (bool, er
 				}
 				node := ss.nodes[nodeIdx]
 				if node.terminal {
-					matches = append(matches, curPos)
+					if err := recordMatch(curPos); err != nil {
+						return false, err
+					}
 				}
 				if node.edgeStart == node.edgeEnd {
 					break
@@ -917,23 +966,10 @@ func (st *runState) execStringSet(ss *compiledStringSet, reverse bool) (bool, er
 		}
 	}
 
-	if len(matches) == 0 {
+	if best < 0 {
 		return st.doBacktrack()
 	}
-	// Try longest match first; push shorter matches onto the backtrack stack
-	// in ascending length order so LIFO pops them in descending length order.
-	undoLen := len(st.scratch.Undo)
-	for i := 0; i < len(matches)-1; i++ {
-		if err := st.pushBranch(backtrackFrame{
-			kind:    btBranch,
-			pc:      st.pc + 1,
-			pos:     matches[i],
-			undoLen: undoLen,
-		}); err != nil {
-			return false, err
-		}
-	}
-	st.pos = matches[len(matches)-1]
+	st.pos = best
 	st.pc++
 	return true, nil
 }
@@ -1542,6 +1578,9 @@ func (st *runState) runAt(startPos int) (bool, error) {
 			}
 			if in.arg&2 != 0 {
 				st.fuel.lookbehindDepth++
+			}
+			if err := growScratch(sc, &sc.LA, len(sc.LA)+1); err != nil {
+				return false, err
 			}
 			sc.LA = append(sc.LA, lookaheadFrame{
 				lookbehind:   in.arg&2 != 0,

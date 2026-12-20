@@ -147,7 +147,7 @@ func WithUnhandledRejectionHandler(fn func(vm *VM, reason value.Value)) Option {
 // Object cell header flags (stored in the 16-bit CellHeader flags field of KindObject / KindArray).
 const (
 	objFlagFrozen      uint16 = 1 << 0
-	objFlagNativeFn    uint16 = 1 << 1
+	objFlagNativeFn    uint16 = arena.ObjectFlagNativeFn
 	objFlagMap         uint16 = 1 << 2
 	objFlagSet         uint16 = 1 << 3
 	objFlagRegExp      uint16 = 1 << 4
@@ -170,7 +170,7 @@ const (
 	arrFlagLengthNonWritable   uint16 = 1 << 4
 
 	// Proxy-only cell flags (stored in KindProxy CellHeader flags; bit 0 kept 0 so objFlagFrozen never collides).
-	proxyFlagCallable    uint16 = 1 << 1
+	proxyFlagCallable    uint16 = arena.ProxyFlagCallable
 	proxyFlagConstructor uint16 = 1 << 2
 
 	// Closure-only cell flags (KindClosure only uses objFlagFrozen on bit 0).
@@ -402,7 +402,7 @@ const (
 
 const (
 	maxRegexCacheEntries = 256
-	maxRegexPatternBytes = 64 * 1024
+	maxRegexPatternBytes = jsregexp.MaxPatternBytes
 	maxRegexCacheBytes   = 4 * 1024 * 1024
 	maxRepeatBytes       = 64 * 1024
 )
@@ -413,8 +413,9 @@ type regexCacheKey struct {
 }
 
 type regexCacheEntry struct {
-	prog  *jsregexp.Program
-	bytes int
+	prog   *jsregexp.Program
+	errMsg string
+	bytes  int
 }
 
 // NativeKind classifies a registered native function for snapshot binding verification.
@@ -530,14 +531,9 @@ type hotAtoms struct {
 	this                uint32
 }
 
-type unitCacheKey struct {
-	mode     compiler.CompileMode
-	filename string
-	src      string
-}
-
 type cachedUnit struct {
 	unit       *compiler.CompiledUnit
+	bytes      uint64
 	protoID    uint16
 	registered bool
 }
@@ -560,6 +556,7 @@ type tmplCacheEntry struct {
 }
 
 type nativeIDCacheEntry struct {
+	fn      nativeFn
 	off     uint32
 	epoch   uint32
 	nid     int32
@@ -572,12 +569,25 @@ type litPredictEntry struct {
 	count    uint8
 }
 
+// Only arena offsets (not Go pointers); the epoch makes these weak caches.
+type literalTemplate struct {
+	epoch, protoKey, pc uint32
+	capVal              uint32
+	costs               [8]uint32
+	count               uint8
+	keys                [8]uint32
+	slots               [8]uint8
+}
+
 type openLitState struct {
 	epoch    uint32
 	objOff   uint32
 	protoKey uint32
 	pc       uint32
 	count    uint8
+	want     uint8
+	matched  bool
+	keys     [8]uint32
 }
 
 type propICEntry struct {
@@ -587,6 +597,15 @@ type propICEntry struct {
 	constsOff uint32
 	atom      uint32
 	slot      uint32
+}
+
+type methodICEntry struct {
+	mutationEpoch uint64
+	gcEpoch       uint32
+	proto         uint32
+	atom          uint32
+	nid           int32
+	callee        value.Value
 }
 
 type vmHotCaches struct {
@@ -630,9 +649,13 @@ type vmHotCaches struct {
 	tmplCache          [64]tmplCacheEntry
 	nativeCache        [64]nativeIDCacheEntry
 	litPredict         [128]litPredictEntry
+	litTemplates       [128]literalTemplate
 	openLit            [4]openLitState
 	openLitTop         uint8
 	propIC             [256]propICEntry
+	methodIC           [64]methodICEntry
+	methodProtoGC      uint32
+	methodProtos       [5]uint32
 }
 
 const maxRegExpU16CacheLen = 16384
@@ -668,11 +691,13 @@ type VM struct {
 	fuelLimit uint64
 	nowFn     func() time.Time
 
-	frames    []callFrame
-	stack     []value.Value
-	localsBuf []value.Value // contiguous pool for callFrame.locals
-	tryStack  []tryHandler
-	pending   []pendingCompletion
+	frames              []callFrame
+	stack               []value.Value
+	suspendedLocalSlots int
+	heapScratch         uint64
+	localsBuf           []value.Value // contiguous pool for callFrame.locals
+	tryStack            []tryHandler
+	pending             []pendingCompletion
 
 	baseNatives []nativeEntry         // immutable stdlib native table shared with BaseImage (nil when created via New)
 	natives     []nativeEntry         // VM-local natives (all entries when baseNatives==nil, or post-base entries at id >= len(baseNatives))
@@ -688,6 +713,8 @@ type VM struct {
 	prof *vmProfiler
 
 	unitCache       map[unitCacheKey]cachedUnit
+	unitCacheOrder  []unitCacheKey
+	unitCacheBytes  uint64
 	regexCache      map[regexCacheKey]regexCacheEntry
 	regexOrder      []regexCacheKey
 	regexCacheBytes int
@@ -730,14 +757,20 @@ type VM struct {
 	restoredFromSnapshot bool
 
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
-	promises             []*promiseRecord
-	freePromiseIDs       []int32
-	livePromises         int
-	inPromiseSweepGC     bool
-	promiseSlab          []promiseRecord
-	promiseSlabPos       int
-	microtasks           []microtask
-	microtaskHead        int
+	promiseOOM    bool
+	reactionSlots int
+	promises      []*promiseRecord // live records in creation order
+
+	nextPromiseID          int32
+	freePromiseRecords     *promiseRecord
+	freePromiseRecordCount int
+	inPromiseSweepGC       bool
+	microtasks             []microtask
+	microtaskHead          int
+	freeAsyncFrames        [32]*SuspendedFrame
+	freeAsyncFrameCount    int
+	freeAsyncSlots         []int32 // reusable holes left by completed plain async frames
+
 	suspended            []*SuspendedFrame
 	pendingHostCalls     []PendingHostCall
 	pendingRejectCheck   []int32
@@ -773,6 +806,9 @@ type VM struct {
 	reFlagGetNativeIDs     [8]int32
 	reSymReplaceNativeID   int32
 	arrayIterNativeID      int32
+	arrayBatch             arrayCallbackBatch
+	abortedArrayBatch      arrayCallbackBatch
+	collectionIDs          collectionMethodIDs
 	mapIterNativeID        int32
 	setIterNativeID        int32
 	scriptHash             [32]byte
@@ -852,6 +888,7 @@ func getDefaultStdlibTemplate() (*BaseImage, error) {
 			reFlagGetNativeIDs:     v.reFlagGetNativeIDs,
 			reSymReplaceNativeID:   v.reSymReplaceNativeID,
 			arrayIterNativeID:      v.arrayIterNativeID,
+			collectionIDs:          v.collectionIDs,
 			mapIterNativeID:        v.mapIterNativeID,
 			setIterNativeID:        v.setIterNativeID,
 		}
@@ -1236,29 +1273,20 @@ func (vm *VM) Config() libcm.Config {
 
 // resetAfterPanic cleans up transient VM execution and pin stacks after catching
 // an unexpected panic at a public API boundary so the VM is left in a consistent state.
-func (vm *VM) resetAfterPanic(savedFrames, savedPV, savedPO, savedPPV, savedPPO int) {
-	if savedFrames == 0 {
-		vm.clearActiveExecution()
-		vm.status = StatusDone
-		vm.nestingDepth = 0
-		vm.nativeArgTop = 0
-		if vm.prof != nil {
-			vm.prof.stack = vm.prof.stackBuf[:0]
-		}
-	} else if len(vm.frames) > savedFrames {
-		vm.popFramesTo(savedFrames)
-	}
-	if len(vm.pinVals) > savedPV {
-		vm.pinVals = vm.pinVals[:savedPV]
-	}
-	if len(vm.pinOffs) > savedPO {
-		vm.pinOffs = vm.pinOffs[:savedPO]
-	}
-	if len(vm.pinnedVals) > savedPPV {
-		vm.pinnedVals = vm.pinnedVals[:savedPPV]
-	}
-	if len(vm.pinnedOffs) > savedPPO {
-		vm.pinnedOffs = vm.pinnedOffs[:savedPPO]
+func (vm *VM) resetAfterPanic() {
+	vm.clearActiveExecution()
+	vm.status = StatusDone
+	vm.nestingDepth = 0
+	vm.nativeArgTop = 0
+	vm.heapScratch = 0
+	vm.pinVals = vm.pinVals[:0]
+	vm.pinOffs = vm.pinOffs[:0]
+	clear(vm.pinnedVals[:cap(vm.pinnedVals)])
+	vm.pinnedVals = vm.pinnedVals[:0]
+	clear(vm.pinnedOffs[:cap(vm.pinnedOffs)])
+	vm.pinnedOffs = vm.pinnedOffs[:0]
+	if vm.prof != nil {
+		vm.prof.stack = vm.prof.stackBuf[:0]
 	}
 }
 
@@ -1287,7 +1315,7 @@ func (vm *VM) EvalJSON(src string, opts compiler.CompileOptions) (res any, retEr
 				if vm.cfg.PanicRecoveryDisabled() {
 					panic(r)
 				}
-				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				vm.resetAfterPanic()
 				res = nil
 				retErr = libcm.NewInternalPanicError(r)
 			}
@@ -1732,7 +1760,7 @@ func (vm *VM) collectGC() error {
 			} else {
 				useValMap = true
 				if vm.gcRemapValPtrs == nil {
-					vm.gcRemapValPtrs = make(map[*value.Value]struct{}, n)
+					vm.gcRemapValPtrs = make(map[*value.Value]struct{}, min(n, 256))
 				} else {
 					clear(vm.gcRemapValPtrs)
 				}
@@ -1770,7 +1798,7 @@ func (vm *VM) collectGC() error {
 			} else {
 				useOffMap = true
 				if vm.gcRemapOffPtrs == nil {
-					vm.gcRemapOffPtrs = make(map[*uint32]struct{}, n)
+					vm.gcRemapOffPtrs = make(map[*uint32]struct{}, min(n, 256))
 				} else {
 					clear(vm.gcRemapOffPtrs)
 				}
@@ -1931,7 +1959,8 @@ func (vm *VM) collectGC() error {
 					}
 				}
 
-				for i, pr := range vm.promises {
+				live := vm.promises[:0]
+				for _, pr := range vm.promises {
 					if pr == nil {
 						continue
 					}
@@ -1944,14 +1973,12 @@ func (vm *VM) collectGC() error {
 						if pr.result.IsRef() {
 							reclaimedRefResult = true
 						}
-						*pr = promiseRecord{}
-						vm.promises[i] = nil
-						if vm.livePromises > 0 {
-							vm.livePromises--
-						}
+
+						vm.recyclePromiseRecord(pr)
 						reclaimedAny = true
 						continue
 					}
+					live = append(live, pr)
 					remapValSlot(&pr.result)
 					if pr.hasFirstReaction {
 						remapReaction(&pr.firstReaction)
@@ -1961,26 +1988,15 @@ func (vm *VM) collectGC() error {
 					}
 				}
 				if pidDirty {
-					clear(vm.gcPinnedPIDs)
+					vm.gcPinnedPIDs = resetMap(vm.gcPinnedPIDs, 512)
 				}
 				if reclaimedAny {
-					for len(vm.promises) > 0 && vm.promises[len(vm.promises)-1] == nil {
-						vm.promises = vm.promises[:len(vm.promises)-1]
-					}
-					vm.freePromiseIDs = vm.freePromiseIDs[:0]
-					for i, pr := range vm.promises {
-						if pr == nil {
-							vm.freePromiseIDs = append(vm.freePromiseIDs, int32(i))
-						}
-					}
-					if len(vm.promises) == 0 && vm.promiseSlabPos > 0 {
-						clear(vm.promiseSlab[:vm.promiseSlabPos])
-						vm.promiseSlabPos = 0
-					}
+					clear(vm.promises[len(live):])
+					vm.promises = live
 					if len(vm.pendingRejectCheck) > 0 {
 						w := 0
 						for _, pid := range vm.pendingRejectCheck {
-							if pid >= 0 && int(pid) < len(vm.promises) && vm.promises[pid] != nil {
+							if vm.promiseAt(pid) != nil {
 								vm.pendingRejectCheck[w] = pid
 								w++
 							}
@@ -1997,7 +2013,7 @@ func (vm *VM) collectGC() error {
 				remapReaction(&mt.reaction)
 			}
 			if combDirty {
-				clear(vm.gcRemapCombinators)
+				vm.gcRemapCombinators = resetMap(vm.gcRemapCombinators, 512)
 			}
 		}
 		for _, sf := range vm.suspended {
@@ -2059,10 +2075,18 @@ func (vm *VM) collectGC() error {
 			remapOffSlot(&vm.modBoxGetters[i])
 		}
 		if useValMap {
-			clear(vm.gcRemapValPtrs)
+			if len(vm.gcRemapValPtrs) > 256 {
+				vm.gcRemapValPtrs = nil
+			} else {
+				clear(vm.gcRemapValPtrs)
+			}
 		}
 		if useOffMap {
-			clear(vm.gcRemapOffPtrs)
+			if len(vm.gcRemapOffPtrs) > 256 {
+				vm.gcRemapOffPtrs = nil
+			} else {
+				clear(vm.gcRemapOffPtrs)
+			}
 		}
 	})
 	if err != nil {
@@ -2100,6 +2124,8 @@ func (vm *VM) bumpGCEpoch() {
 func (vm *VM) resetHotPredictors() {
 	if vm.hot != nil {
 		clear(vm.hot.litPredict[:])
+		clear(vm.hot.litTemplates[:])
+		clear(vm.hot.nativeCache[:])
 		vm.hot.openLitTop = 0
 	}
 }
@@ -2119,7 +2145,7 @@ func (vm *VM) cachedRootProtos() (objProto, arrProto uint32) {
 	return objProto, arrProto
 }
 
-func (vm *VM) noteOpenLitProp(objOff uint32) {
+func (vm *VM) noteOpenLitProp(objOff, keyOff uint32) {
 	hot := vm.hot
 	for i := int(hot.openLitTop) - 1; i >= 0; i-- {
 		e := &hot.openLit[i]
@@ -2135,28 +2161,51 @@ func (vm *VM) noteOpenLitProp(objOff uint32) {
 				p.pc = e.pc
 				p.count = e.count
 			}
+			if keyOff == arena.NullOffset || e.matched {
+				e.matched, e.want = false, 0
+			}
+			if e.want != 0 && e.count <= e.want {
+				e.keys[e.count-1] = keyOff
+				if e.count == e.want {
+					vm.learnLiteralTemplate(&hot.litTemplates[pIdx], e)
+				}
+			}
 			return
 		}
 	}
 }
 
-func (vm *VM) allocLiteralObject(protoKey, opPC uint32) (uint32, error) {
+//go:noinline
+func (vm *VM) allocLiteralObject(protoKey, opPC uint32, proto *compiler.FuncProto) (uint32, error) {
 	objProto, _ := vm.cachedRootProtos()
 	hot := vm.hot
 	predIdx := ((protoKey * 2654435761) ^ opPC) & 127
 	pred := hot.litPredict[predIdx]
+	tpl := &hot.litTemplates[predIdx]
+	epoch := vm.gcEpoch
+	var want uint8
+	var matched bool
+	if len(vm.modList) == 0 && !vm.hasNonExtensible && !vm.restoredFromSnapshot {
+		matched = tpl.count != 0 && tpl.epoch == epoch && tpl.protoKey == protoKey && tpl.pc == opPC
+		if matched {
+			want = tpl.count
+		} else if count := proto.LiteralDataCounts[opPC]; count <= 8 {
+			want = count
+		}
+	}
+
 	var off uint32
 	var err error
-	if pred.protoKey == protoKey && pred.pc == opPC && pred.count >= 4 {
-		cnt := pred.count
-		if cnt > 64 {
-			cnt = 64
+	if matched || (pred.protoKey == protoKey && pred.pc == opPC && pred.count >= 4) {
+		capVal := tpl.capVal
+		if !matched {
+			capVal = arena.PropTableCapForCount(uint32(min(pred.count, 64)))
 		}
-		capVal := arena.PropTableCapForCount(uint32(cnt))
 		ptBytes := arena.PropTableByteSize(capVal)
 		if ptBytes < math.MaxUint32-1024 && vm.arena.RemainingBytes() >= ptBytes+1024 {
 			off, err = vm.allocObjectWithPropCap(objProto, capVal)
 		} else {
+			matched = false
 			off, err = vm.allocObject(objProto)
 		}
 	} else {
@@ -2170,7 +2219,8 @@ func (vm *VM) allocLiteralObject(protoKey, opPC uint32) (uint32, error) {
 		objOff:   off,
 		protoKey: protoKey,
 		pc:       opPC,
-		count:    0,
+		want:     want,
+		matched:  matched && epoch == vm.gcEpoch,
 	}
 	if hot.openLitTop < 4 {
 		hot.openLit[hot.openLitTop] = st
@@ -2247,6 +2297,9 @@ func (vm *VM) interruptErr() error {
 // ---- Fuel Metering & GC-Retrying Arena Wrappers ----
 
 func (vm *VM) chargeFuel(cost uint64) error {
+	if vm.promiseOOM {
+		return libcm.ErrOutOfMemory
+	}
 	if vm.interrupted.Load() {
 		return vm.interruptErr()
 	}
@@ -2548,6 +2601,10 @@ func (vm *VM) objectSet(objOff, keyAtom uint32, val value.Value) error {
 	if err := vm.chargeFuel(1); err != nil {
 		return err
 	}
+	return vm.objectSetNoFuel(objOff, keyAtom, val)
+}
+
+func (vm *VM) objectSetNoFuel(objOff, keyAtom uint32, val value.Value) error {
 	err := vm.arena.ObjectSet(objOff, keyAtom, val)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
 		po := len(vm.pinOffs)

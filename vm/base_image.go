@@ -17,21 +17,21 @@ import (
 // NewFromBase, which clones the sealed arena prefix in microseconds without
 // re-initializing the JS standard library.
 type BaseImage struct {
-	arena                *arena.Arena
-	atoms                hotAtoms
-	natives              []nativeEntry
-	protos               []*compiler.FuncProto
-	hostSlotCount        uint32
-	hostSlotNames        []string
-	hasNonExtensible     bool
-	arrayProtoIndexDirty bool
-	abiFingerprints      [3][32]byte
-	stdlibNativeCount    uint32
-	boundNativeID       int32
-	resolveNativeID     int32
-	rejectNativeID      int32
-	finallyPassNativeID int32
-	revokeProxyNativeID int32
+	arena                  *arena.Arena
+	atoms                  hotAtoms
+	natives                []nativeEntry
+	protos                 []*compiler.FuncProto
+	hostSlotCount          uint32
+	hostSlotNames          []string
+	hasNonExtensible       bool
+	arrayProtoIndexDirty   bool
+	abiFingerprints        [3][32]byte
+	stdlibNativeCount      uint32
+	boundNativeID          int32
+	resolveNativeID        int32
+	rejectNativeID         int32
+	finallyPassNativeID    int32
+	revokeProxyNativeID    int32
 	capExecNativeID        int32
 	combElemNativeID       int32
 	promiseThenNativeID    int32
@@ -42,6 +42,7 @@ type BaseImage struct {
 	reFlagGetNativeIDs     [8]int32
 	reSymReplaceNativeID   int32
 	arrayIterNativeID      int32
+	collectionIDs          collectionMethodIDs
 	mapIterNativeID        int32
 	setIterNativeID        int32
 }
@@ -150,6 +151,7 @@ func BuildBaseImageWithInit(cfg libcm.Config, initFn func(*VM) error) (*BaseImag
 		reFlagGetNativeIDs:     v.reFlagGetNativeIDs,
 		reSymReplaceNativeID:   v.reSymReplaceNativeID,
 		arrayIterNativeID:      v.arrayIterNativeID,
+		collectionIDs:          v.collectionIDs,
 		mapIterNativeID:        v.mapIterNativeID,
 		setIterNativeID:        v.setIterNativeID,
 	}, nil
@@ -241,6 +243,7 @@ func (vm *VM) applyBaseImageFields(img *BaseImage, cfg libcm.Config) {
 	vm.reFlagGetNativeIDs = img.reFlagGetNativeIDs
 	vm.reSymReplaceNativeID = img.reSymReplaceNativeID
 	vm.arrayIterNativeID = img.arrayIterNativeID
+	vm.collectionIDs = img.collectionIDs
 	vm.mapIterNativeID = img.mapIterNativeID
 	vm.setIterNativeID = img.setIterNativeID
 }
@@ -331,30 +334,34 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 		return err
 	}
 
-	clear(vm.frames)
-	vm.frames = vm.frames[:0]
-	vm.stack = vm.stack[:0]
-	vm.localsBuf = vm.localsBuf[:0]
-	vm.tryStack = vm.tryStack[:0]
-	vm.pending = vm.pending[:0]
+	vm.clearArrayBatch()
+	vm.heapScratch = 0
+	vm.promiseOOM = false
+	vm.frames = resetBuffer(vm.frames, 256)
+	vm.stack = resetBuffer(vm.stack, 1024)
+	vm.localsBuf = resetBuffer(vm.localsBuf, 1024)
+	vm.tryStack = resetBuffer(vm.tryStack, 256)
+	vm.pending = resetBuffer(vm.pending, 256)
 
-	clear(vm.protos)
-	vm.protos = vm.protos[:0]
+	vm.protos = resetBuffer(vm.protos, 512)
 
-	clear(vm.unitCache)
+	vm.clearUnitCache()
 	clear(vm.regexCache)
 	clear(vm.regexOrder)
 	vm.regexOrder = vm.regexOrder[:0]
 	vm.regexCacheBytes = 0
 
-	clear(vm.pinnedVals)
-	vm.pinnedVals = vm.pinnedVals[:0]
-	clear(vm.pinnedOffs)
-	vm.pinnedOffs = vm.pinnedOffs[:0]
-	vm.pinVals = vm.pinVals[:0]
-	vm.pinOffs = vm.pinOffs[:0]
+	vm.pinnedVals = resetBuffer(vm.pinnedVals, 256)
+	vm.pinnedOffs = resetBuffer(vm.pinnedOffs, 256)
+	vm.pinVals = resetBuffer(vm.pinVals, 256)
+	vm.pinOffs = resetBuffer(vm.pinOffs, 256)
 	vm.nativeArgTop = 0
-	vm.gcRootsBuf = vm.gcRootsBuf[:0]
+	vm.gcRootsBuf = resetBuffer(vm.gcRootsBuf, 512)
+	// Maps have no cap accessor. GC does not retain large remap maps.
+	vm.gcRemapValPtrs = resetMap(vm.gcRemapValPtrs, 256)
+	vm.gcRemapOffPtrs = resetMap(vm.gcRemapOffPtrs, 256)
+	vm.gcRemapCombinators = resetMap(vm.gcRemapCombinators, 512)
+	vm.gcPinnedPIDs = resetMap(vm.gcPinnedPIDs, 512)
 
 	vm.stepCount = 0
 	if vm.prof != nil {
@@ -371,25 +378,17 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 		clear(vm.collIdxFree[:vm.collIdxFreeLen])
 		vm.collIdxFreeLen = 0
 	}
-	vm.codeValidated = vm.codeValidated[:0]
+	vm.codeValidated = resetBuffer(vm.codeValidated, 512)
 	vm.arrayProtoIndexDirty = false
 	vm.hasNonExtensible = false
+	vm.resetPromiseRecords()
+	vm.nextPromiseID = 0 // A base image has no live promises or resolvers.
 	vm.restoredFromSnapshot = false
-
-	clear(vm.promises)
-	vm.promises = vm.promises[:0]
-	vm.freePromiseIDs = vm.freePromiseIDs[:0]
-	vm.livePromises = 0
-	if vm.promiseSlabPos > 0 {
-		clear(vm.promiseSlab[:vm.promiseSlabPos])
-		vm.promiseSlabPos = 0
-	}
 	vm.resetMicrotasks()
-	clear(vm.suspended)
-	vm.suspended = vm.suspended[:0]
-	clear(vm.pendingHostCalls)
-	vm.pendingHostCalls = vm.pendingHostCalls[:0]
-	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
+	vm.microtasks = resetBuffer(vm.microtasks, 512)
+	vm.resetSuspendedFrames()
+	vm.pendingHostCalls = resetBuffer(vm.pendingHostCalls, 128)
+	vm.pendingRejectCheck = resetBuffer(vm.pendingRejectCheck, 512)
 	vm.onUnhandledRejection = nil
 	vm.nextHostCallID = 0
 	vm.exited = false
@@ -405,11 +404,10 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.scriptProtoBase = 0
 	vm.hasScript = false
 
-	clear(vm.modules)
-	clear(vm.modList)
-	vm.modList = vm.modList[:0]
-	vm.modBoxGetters = vm.modBoxGetters[:0]
-	clear(vm.protoModuleIDs)
+	vm.modules = resetMap(vm.modules, 128)
+	vm.modList = resetBuffer(vm.modList, 128)
+	vm.modBoxGetters = resetBuffer(vm.modBoxGetters, 512)
+	vm.protoModuleIDs = resetMap(vm.protoModuleIDs, 512)
 	vm.nextAsyncEvalOrder = 0
 	vm.moduleSourceResolver = nil
 

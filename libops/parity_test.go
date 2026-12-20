@@ -28,6 +28,7 @@ func bindRuntime(t *testing.T, cfg libops.Config) (*vm.VM, *libops.Runtime) {
 	if err != nil {
 		t.Fatalf("libops.Bind: %v", err)
 	}
+	t.Cleanup(func() { rt.Close() })
 	return v, rt
 }
 
@@ -867,13 +868,13 @@ func TestGitParityHelpersMock(t *testing.T) {
 
 	evalScript(t, v, `lib.git.diff()`)
 	call := runner.lastCall()
-	if call.dir != realWS || !reflect.DeepEqual(call.args, []string{"diff", "--no-ext-diff"}) {
+	if call.dir != realWS || !reflect.DeepEqual(call.args, []string{"diff", "--no-ext-diff", "--no-textconv"}) {
 		t.Fatalf("diff argv mismatch: %#v", call)
 	}
 
 	evalScript(t, v, `lib.git.diff("src",{staged:true,stat:true,ref:"HEAD~1",paths:["src/util.go","src/engine.go"]})`)
 	call = runner.lastCall()
-	wantArgs := []string{"diff", "--no-ext-diff", "--cached", "--stat", "HEAD~1", "--", "src/util.go", "src/engine.go"}
+	wantArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat", "HEAD~1", "--", "util.go", "engine.go"}
 	if call.dir != filepath.Join(realWS, "src") || !reflect.DeepEqual(call.args, wantArgs) {
 		t.Fatalf("diff opts argv mismatch: %#v want %v", call, wantArgs)
 	}
@@ -886,7 +887,7 @@ func TestGitParityHelpersMock(t *testing.T) {
 
 	evalScript(t, v, `lib.git.changedFiles(".",{staged:true,ref:"main"})`)
 	call = runner.lastCall()
-	wantCF := []string{"diff", "--no-ext-diff", "--name-status", "--cached", "main"}
+	wantCF := []string{"diff", "--no-ext-diff", "--no-textconv", "--name-status", "--cached", "main"}
 	if !reflect.DeepEqual(call.args, wantCF) {
 		t.Fatalf("changedFiles diff argv mismatch: %#v want %v", call.args, wantCF)
 	}
@@ -965,4 +966,3 @@ func TestRWGrepArgOrders(t *testing.T) {
 		}
 	}
 }
-

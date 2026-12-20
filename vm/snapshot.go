@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -165,12 +166,16 @@ type SnapshotState struct {
 
 	Arena arena.Snapshot
 
-	HotAtoms       [40]uint32
-	Combinators    []CombinatorSnapshot
-	Promises       []PromiseSnapshot
-	Suspended      []SuspendedFrameSnapshot
+	HotAtoms    [40]uint32
+	Combinators []CombinatorSnapshot
+	Promises    []PromiseSnapshot
+	Suspended   []SuspendedFrameSnapshot
+	// Nonzero slot counts denote sparse directories: present entries only,
+	// ordered by ID. Zero retains the original positional representation.
+	PromiseSlots   int
+	SuspendedSlots int
 	PendingCalls   []PendingHostCallSnapshot
-	NextHostCallID uint32
+	NextHostCallID uint32 // next available ID (zero before the first call)
 	TopPromiseID   int32
 	LastResult     value.Value
 	Exited         bool
@@ -178,6 +183,68 @@ type SnapshotState struct {
 	FuelUsed       uint64
 	FuelLimit      uint64
 	StepCount      uint32
+}
+
+func (s *SnapshotState) PromiseSlotCount() int {
+	if s.PromiseSlots != 0 {
+		return s.PromiseSlots
+	}
+	return len(s.Promises)
+}
+
+func (s *SnapshotState) SuspendedSlotCount() int {
+	if s.SuspendedSlots != 0 {
+		return s.SuspendedSlots
+	}
+	return len(s.Suspended)
+}
+
+func (s *SnapshotState) promiseSnapshot(id int32) PromiseSnapshot {
+	if s.PromiseSlots == 0 {
+		if id >= 0 && int(id) < len(s.Promises) {
+			return s.Promises[id]
+		}
+	} else if i, ok := slices.BinarySearchFunc(s.Promises, id, func(p PromiseSnapshot, id int32) int { return cmp.Compare(p.ID, id) }); ok {
+		return s.Promises[i]
+	}
+	return PromiseSnapshot{}
+}
+
+func (s *SnapshotState) suspendedSnapshot(id int32) SuspendedFrameSnapshot {
+	if s.SuspendedSlots == 0 {
+		if id >= 0 && int(id) < len(s.Suspended) {
+			return s.Suspended[id]
+		}
+	} else if i, ok := slices.BinarySearchFunc(s.Suspended, id, func(f SuspendedFrameSnapshot, id int32) int { return cmp.Compare(f.ID, id) }); ok {
+		return s.Suspended[i]
+	}
+	return SuspendedFrameSnapshot{}
+}
+
+// ValidateDirectories checks limits and the ID ordering of a sparse state.
+func (s *SnapshotState) ValidateDirectories() error {
+	if s.PromiseSlots < 0 || s.SuspendedSlots < 0 || s.PromiseSlotCount() > MaxSnapshotPromiseEntries || s.SuspendedSlotCount() > MaxSnapshotSuspendedEntries {
+		return fmt.Errorf("%w: invalid async directory count", libcm.ErrSnapshotCorrupt)
+	}
+	if s.PromiseSlots != 0 {
+		prev := int32(-1)
+		for _, p := range s.Promises {
+			if !p.Present || p.ID <= prev || int(p.ID) >= s.PromiseSlots {
+				return fmt.Errorf("%w: invalid sparse promise ID", libcm.ErrSnapshotCorrupt)
+			}
+			prev = p.ID
+		}
+	}
+	if s.SuspendedSlots != 0 {
+		prev := int32(-1)
+		for _, f := range s.Suspended {
+			if !f.Present || f.ID <= prev || int(f.ID) >= s.SuspendedSlots {
+				return fmt.Errorf("%w: invalid sparse frame ID", libcm.ErrSnapshotCorrupt)
+			}
+			prev = f.ID
+		}
+	}
+	return nil
 }
 
 // computeABIFingerprint computes a deterministic SHA-256 digest of the executable
@@ -256,6 +323,14 @@ func (vm *VM) computeABIFingerprint(scriptMode compiler.CompileMode, preludeProt
 	return sum
 }
 
+// V3 stores dense ID directories, even when most slots are absent. These
+// ceilings bound each directory to a few MiB of host memory independently of
+// the arena budget and the number of live entries.
+const (
+	MaxSnapshotPromiseEntries   = 1 << 17
+	MaxSnapshotSuspendedEntries = 1 << 15
+)
+
 // ExportIdleState captures a deterministic, self-contained SnapshotState from a VM
 // paused at StatusIdle. Returns libcm.ErrNotIdle if any active execution state remains.
 func (vm *VM) ExportIdleState() (*SnapshotState, error) {
@@ -291,6 +366,14 @@ func (vm *VM) exportIdleState(copyArena bool) (*SnapshotState, error) {
 		return nil, fmt.Errorf("%w: snapshots are not supported when ES modules are loaded", libcm.ErrSnapshotUnsupported)
 	}
 
+	if vm.nextPromiseID > MaxSnapshotPromiseEntries {
+		return nil, fmt.Errorf("%w: snapshot promise directory exceeds %d entries", libcm.ErrOutOfMemory, MaxSnapshotPromiseEntries)
+	}
+	vm.trimSuspendedFrames()
+	if len(vm.suspended) > MaxSnapshotSuspendedEntries {
+		return nil, fmt.Errorf("%w: snapshot suspended directory exceeds %d entries", libcm.ErrOutOfMemory, MaxSnapshotSuspendedEntries)
+	}
+
 	// Capture registered host functions (everything after stdlib natives).
 	nTotal := vm.nativeCount()
 	hostCount := nTotal - int(vm.stdlibNativeCount)
@@ -317,10 +400,12 @@ func (vm *VM) exportIdleState(copyArena bool) (*SnapshotState, error) {
 	var combinators []CombinatorSnapshot
 	var combIndex map[*promiseCombinator]int32
 	var promises []PromiseSnapshot
-	if len(vm.promises) > 0 {
-		promises = make([]PromiseSnapshot, len(vm.promises))
+	// V3 indexes records by PID; trailing absent entries preserve the high-water
+	// mark without changing the wire format. The runtime table stays sparse.
+	if vm.nextPromiseID > 0 {
+		promises = make([]PromiseSnapshot, vm.nextPromiseID)
 	}
-	for i, pr := range vm.promises {
+	for _, pr := range vm.promises {
 		if pr == nil {
 			continue
 		}
@@ -376,7 +461,7 @@ func (vm *VM) exportIdleState(copyArena bool) (*SnapshotState, error) {
 				appendReaction(r)
 			}
 		}
-		promises[i] = ps
+		promises[pr.id] = ps
 	}
 
 	// Capture suspended frames.
@@ -500,10 +585,11 @@ func (vm *VM) exportIdleState(copyArena bool) (*SnapshotState, error) {
 // RestoreIdleState validates state against scriptSource and the host functions
 // already registered on vm, then restores the arena and VM execution state to StatusIdle.
 func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compileOpts *compiler.CompileOptions) error {
-	vm.bumpGCEpoch()
-	vm.resetHotPredictors()
 	if state == nil {
 		return fmt.Errorf("%w: nil snapshot state", libcm.ErrSnapshotCorrupt)
+	}
+	if err := state.ValidateDirectories(); err != nil {
+		return err
 	}
 	if state.ScriptMode > compiler.ModeAsyncFunction {
 		return fmt.Errorf("%w: invalid script mode %d", libcm.ErrSnapshotCorrupt, state.ScriptMode)
@@ -590,26 +676,10 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			return fmt.Errorf("%w: pre-existing proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, err)
 		}
 	}
-	var allProtos []*compiler.FuncProto
-	var newLocalProtos []*compiler.FuncProto
-	if preProtos == 0 {
-		allProtos = slices.Clone(rebuiltProtos)
-		newLocalProtos = allProtos
-	} else {
-		allProtos = make([]*compiler.FuncProto, 0, preProtos+len(rebuiltProtos))
-		allProtos = append(allProtos, vm.baseProtos...)
-		allProtos = append(allProtos, vm.protos...)
-		allProtos = append(allProtos, rebuiltProtos...)
-		if len(vm.baseProtos) == 0 {
-			newLocalProtos = allProtos
-		} else if len(vm.protos) == 0 {
-			newLocalProtos = slices.Clone(rebuiltProtos)
-		} else {
-			newLocalProtos = make([]*compiler.FuncProto, 0, len(vm.protos)+len(rebuiltProtos))
-			newLocalProtos = append(newLocalProtos, vm.protos...)
-			newLocalProtos = append(newLocalProtos, rebuiltProtos...)
-		}
-	}
+	// Own one writable local slice at commit. Validation can read the base
+	// segment directly instead of flattening/copying both segments.
+	newLocalProtos := slices.Concat(vm.protos, rebuiltProtos)
+	allProtos := restoreProtoTable{base: vm.baseProtos, local: newLocalProtos}
 
 	// 4. Match & remap host functions by (name, kind) into their exact snapshot NativeID slots.
 	var newNatives []nativeEntry
@@ -753,12 +823,35 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	// 5. Restore & structurally validate arena, enforcing host/default memory limits.
 	targetLimit := vm.cfg.MemoryLimitBytes &^ 7
 	if targetLimit == 0 {
-		defMem := libcm.DefaultConfig().MemoryLimitBytes &^ 7
-		if state.Arena.Limit >= arena.MinMemoryLimit && state.Arena.Limit < defMem {
-			targetLimit = state.Arena.Limit &^ 7
-		} else {
-			targetLimit = defMem
+		targetLimit = libcm.DefaultConfig().MemoryLimitBytes &^ 7
+	}
+	// Preflight Go-side directories against the destination budget before
+	// allocating any of their runtime counterparts.
+	promiseLimit := livePromiseLimit(targetLimit)
+	reactionsLimit := reactionLimit(targetLimit)
+	localLimit := localsLimit(targetLimit)
+	count, reactionSlots, localSlots := 0, 0, 0
+	for _, p := range state.Promises {
+		if !p.Present {
+			continue
 		}
+		if len(p.Reactions) > reactionsLimit-reactionSlots {
+			return fmt.Errorf("%w: promise reactions exceed VM limit", libcm.ErrSnapshotCorrupt)
+		}
+		reactionSlots += len(p.Reactions)
+		count++
+		if count > promiseLimit {
+			return fmt.Errorf("%w: live promise count exceeds VM limit (%d)", libcm.ErrSnapshotCorrupt, promiseLimit)
+		}
+	}
+	if len(state.Combinators) > reactionsLimit || state.SuspendedSlotCount() > localLimit {
+		return fmt.Errorf("%w: combinator or suspended directory exceeds VM limit", libcm.ErrSnapshotCorrupt)
+	}
+	for _, sf := range state.Suspended {
+		if len(sf.Locals) > localLimit-localSlots {
+			return fmt.Errorf("%w: suspended locals exceed VM limit", libcm.ErrSnapshotCorrupt)
+		}
+		localSlots += len(sf.Locals)
 	}
 	if state.Arena.Top >= 64 && state.Arena.Top <= state.Arena.Limit &&
 		(targetLimit < arena.MinMemoryLimit || state.Arena.Top > targetLimit) {
@@ -859,7 +952,8 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			return fmt.Errorf("%w: invalid hotAtom[%d] offset %d", libcm.ErrSnapshotCorrupt, i, off)
 		}
 	}
-	if err := validateRestoredObjects(newArena, usedBytes, state.HotAtoms, bufMaxLenAtom, bufImmutableAtom, allProtos, validCell, &disposal); err != nil {
+	genLinks := snapshotGeneratorLinks{state: state}
+	if err := vm.validateRestoredObjects(newArena, usedBytes, state.HotAtoms, bufMaxLenAtom, bufImmutableAtom, allProtos, validCell, &disposal, vm.combElemNativeID, nBase+len(newNatives), &genLinks); err != nil {
 		return err
 	}
 	if !validValRef(state.LastResult) {
@@ -869,7 +963,10 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	// 7. Reconstruct shared combinators.
 	combs := make([]*promiseCombinator, len(state.Combinators))
 	for i, cs := range state.Combinators {
-		if cs.TargetPID < 0 || int(cs.TargetPID) >= len(state.Promises) || !state.Promises[cs.TargetPID].Present {
+		if cs.Remaining < 0 {
+			return fmt.Errorf("%w: combinator[%d] negative remaining count", libcm.ErrSnapshotCorrupt, i)
+		}
+		if cs.TargetPID < 0 || int(cs.TargetPID) >= state.PromiseSlotCount() || !state.promiseSnapshot(cs.TargetPID).Present {
 			return fmt.Errorf("%w: combinator[%d] invalid targetPID %d", libcm.ErrSnapshotCorrupt, i, cs.TargetPID)
 		}
 		if cs.ResultsArrOff != arena.NullOffset && !validCell(cs.ResultsArrOff, arena.KindArray) {
@@ -884,21 +981,50 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 
 	// 8. Reconstruct promises.
-	promises := make([]*promiseRecord, len(state.Promises))
+	pidAtom, _ := newArena.FindInternedString(slotPromiseID)
+	nativeIDAtom, _ := newArena.FindInternedString(slotNativeID)
+
+	// The wire table may be sparse; allocate records for present slots only.
+	records := make([]promiseRecord, count)
+	promises := make([]*promiseRecord, 0, count)
 	for i, ps := range state.Promises {
 		if !ps.Present {
 			continue
 		}
+		if state.PromiseSlots != 0 {
+			i = int(ps.ID)
+		}
+		if ps.ID != int32(i) {
+			return fmt.Errorf("%w: promise[%d] ID %d != index", libcm.ErrSnapshotCorrupt, i, ps.ID)
+		}
 		if ps.State > uint8(promiseRejected) {
 			return fmt.Errorf("%w: promise[%d] invalid state %d", libcm.ErrSnapshotCorrupt, i, ps.State)
 		}
-		if ps.ObjOff != arena.NullOffset && !validCell(ps.ObjOff, arena.KindObject) {
-			return fmt.Errorf("%w: promise[%d] invalid objOff %d", libcm.ErrSnapshotCorrupt, i, ps.ObjOff)
+		if ps.State == uint8(promisePending) && ps.ObjOff == arena.NullOffset {
+			return fmt.Errorf("%w: pending promise[%d] lacks a backing object", libcm.ErrSnapshotCorrupt, i)
+		}
+		if ps.ObjOff != arena.NullOffset {
+			if !validCell(ps.ObjOff, arena.KindObject) {
+				return fmt.Errorf("%w: promise[%d] invalid objOff %d", libcm.ErrSnapshotCorrupt, i, ps.ObjOff)
+			}
+			flags := newArena.CellFlagsOf(ps.ObjOff)
+			if flags&objFlagPromise == 0 {
+				// The legacy finally continuation keeps a settled result in a
+				// record backed by its private native callback, not a Promise.
+				id, _ := newArena.ObjectGet(ps.ObjOff, nativeIDAtom)
+				if flags&objFlagNativeFn == 0 || !id.IsInt32() || id.AsInt32() != vm.finallyPassNativeID || ps.State == uint8(promisePending) {
+					return fmt.Errorf("%w: promise[%d] invalid finallyPass box", libcm.ErrSnapshotCorrupt, i)
+				}
+			}
+			if pid, ok := newArena.ObjectGet(ps.ObjOff, pidAtom); !ok || !pid.IsInt32() || pid.AsInt32() != ps.ID {
+				return fmt.Errorf("%w: promise[%d] object PID does not match", libcm.ErrSnapshotCorrupt, i)
+			}
 		}
 		if !validValRef(ps.Result) {
 			return fmt.Errorf("%w: promise[%d] invalid result value reference", libcm.ErrSnapshotCorrupt, i)
 		}
-		pr := &promiseRecord{
+		pr := &records[len(promises)]
+		*pr = promiseRecord{
 			id:       ps.ID,
 			objOff:   ps.ObjOff,
 			state:    promiseState(ps.State),
@@ -921,8 +1047,8 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				var comb *promiseCombinator
 				switch kind {
 				case reactDisposeResources:
-					if ps.State != uint8(promisePending) || rs.ChildPID < 0 || int(rs.ChildPID) >= len(state.Promises) ||
-						!state.Promises[rs.ChildPID].Present || state.Promises[rs.ChildPID].State != uint8(promisePending) {
+					if ps.State != uint8(promisePending) || rs.ChildPID < 0 || int(rs.ChildPID) >= state.PromiseSlotCount() ||
+						!state.promiseSnapshot(rs.ChildPID).Present || state.promiseSnapshot(rs.ChildPID).State != uint8(promisePending) {
 						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid disposal promise state", libcm.ErrSnapshotCorrupt, i, j)
 					}
 					if err := disposal.reaction(rs); err != nil {
@@ -934,9 +1060,9 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 							libcm.ErrSnapshotCorrupt, i, j, rs.CombinatorRef)
 					}
 					comb = combs[rs.CombinatorRef]
-					if (reactionKind(rs.Kind) == reactAll || reactionKind(rs.Kind) == reactAllSettled || reactionKind(rs.Kind) == reactAny) && comb.resultsArrOff == arena.NullOffset {
-						return fmt.Errorf("%w: promise[%d].reaction[%d] combinator missing results array",
-							libcm.ErrSnapshotCorrupt, i, j)
+					if kind != reactRace && (comb.resultsArrOff == arena.NullOffset ||
+						rs.CombinatorElemIdx >= newArena.ArrayLen(comb.resultsArrOff)) {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid combinator results index", libcm.ErrSnapshotCorrupt, i, j)
 					}
 				case reactAsyncResume:
 					if rs.CombinatorRef >= 0 {
@@ -946,23 +1072,30 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 						}
 						comb = combs[rs.CombinatorRef]
 					}
-					if rs.AsyncFrameID < 0 || int(rs.AsyncFrameID) >= len(state.Suspended) || !state.Suspended[rs.AsyncFrameID].Present {
+					if rs.AsyncFrameID < 0 || int(rs.AsyncFrameID) >= state.SuspendedSlotCount() || !state.suspendedSnapshot(rs.AsyncFrameID).Present {
 						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid asyncFrameID %d",
 							libcm.ErrSnapshotCorrupt, i, j, rs.AsyncFrameID)
 					}
-				case reactAsyncGenYield:
-					if rs.AsyncFrameID < 0 || int(rs.AsyncFrameID) >= len(state.Suspended) || !state.Suspended[rs.AsyncFrameID].Present {
-						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid asyncFrameID %d",
-							libcm.ErrSnapshotCorrupt, i, j, rs.AsyncFrameID)
+					sf := state.suspendedSnapshot(rs.AsyncFrameID)
+					if sf.Kind != uint8(SuspendAsync) && (sf.Kind != uint8(SuspendAsyncGenerator) || sf.PromiseID < 0) {
+						return fmt.Errorf("%w: await reaction targets wrong frame kind", libcm.ErrSnapshotCorrupt)
 					}
-					if rs.ChildPID >= 0 && (int(rs.ChildPID) >= len(state.Promises) || !state.Promises[rs.ChildPID].Present) {
-						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid childPID %d",
-							libcm.ErrSnapshotCorrupt, i, j, rs.ChildPID)
+					if err := genLinks.resume(ps, sf); err != nil {
+						return err
 					}
-				case reactAsyncGenDelegate, reactAsyncGenThrowClose:
-					if rs.AsyncFrameID < 0 || int(rs.AsyncFrameID) >= len(state.Suspended) || !state.Suspended[rs.AsyncFrameID].Present {
-						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid asyncFrameID %d",
-							libcm.ErrSnapshotCorrupt, i, j, rs.AsyncFrameID)
+				case reactAsyncGenYield, reactAsyncGenDelegate, reactAsyncGenThrowClose:
+					sf := state.suspendedSnapshot(rs.AsyncFrameID)
+					if !sf.Present || sf.Kind != uint8(SuspendAsyncGenerator) || sf.PromiseID < 0 || (kind == reactAsyncGenYield && rs.ChildPID != sf.PromiseID) {
+						return fmt.Errorf("%w: async generator reaction and request do not match", libcm.ErrSnapshotCorrupt)
+					}
+					if err := genLinks.resume(ps, sf); err != nil {
+						return err
+					}
+				case reactFromAsync:
+					if rs.CombinatorRef >= 0 || rs.CombinatorElemIdx > fromAsyncStepElem ||
+						rs.ChildPID < 0 || !state.promiseSnapshot(rs.ChildPID).Present ||
+						!validFromAsyncState(newArena, rs.OnFulfilled, rs.CombinatorElemIdx, validCell) {
+						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid Array.fromAsync state", libcm.ErrSnapshotCorrupt, i, j)
 					}
 				default:
 					if rs.CombinatorRef >= 0 {
@@ -972,7 +1105,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 						}
 						comb = combs[rs.CombinatorRef]
 					}
-					if rs.ChildPID < 0 || int(rs.ChildPID) >= len(state.Promises) || !state.Promises[rs.ChildPID].Present {
+					if rs.ChildPID < 0 || int(rs.ChildPID) >= state.PromiseSlotCount() || !state.promiseSnapshot(rs.ChildPID).Present {
 						return fmt.Errorf("%w: promise[%d].reaction[%d] invalid childPID %d",
 							libcm.ErrSnapshotCorrupt, i, j, rs.ChildPID)
 					}
@@ -995,15 +1128,19 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				}
 			}
 		}
-		promises[i] = pr
+		promises = append(promises, pr)
 	}
 
 	// 9. Reconstruct suspended frames.
-	suspended := make([]*SuspendedFrame, len(state.Suspended))
+	suspended := make([]*SuspendedFrame, state.SuspendedSlotCount())
 	var codeMaps map[uint16]*protoCodeMap
+	var stackDepths map[uint16]*snapshotStackInfo
 	for i, sfs := range state.Suspended {
 		if !sfs.Present {
 			continue
+		}
+		if state.SuspendedSlots != 0 {
+			i = int(sfs.ID)
 		}
 		if sfs.ID != int32(i) {
 			return fmt.Errorf("%w: suspended[%d] ID %d != index", libcm.ErrSnapshotCorrupt, i, sfs.ID)
@@ -1014,12 +1151,12 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		if sfs.State == uint8(SuspendRunning) || sfs.State == uint8(SuspendDelegating) {
 			return fmt.Errorf("%w: suspended[%d] cannot have active running/delegating state at StatusIdle", libcm.ErrSnapshotCorrupt, i)
 		}
-		if int(sfs.ProtoID) >= len(allProtos) {
+		if int(sfs.ProtoID) >= allProtos.count() {
 			return fmt.Errorf("%w: suspended[%d] protoID %d out of range (%d)",
-				libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, len(allProtos))
+				libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, allProtos.count())
 		}
-		proto := allProtos[sfs.ProtoID]
-		if int(sfs.ProtoBaseID) >= len(allProtos) || sfs.ProtoBaseID+proto.ProtoID != uint32(sfs.ProtoID) {
+		proto := allProtos.at(sfs.ProtoID)
+		if int(sfs.ProtoBaseID) >= allProtos.count() || sfs.ProtoBaseID+proto.ProtoID != uint32(sfs.ProtoID) {
 			return fmt.Errorf("%w: suspended[%d] protoBaseID %d inconsistent with protoID %d",
 				libcm.ErrSnapshotCorrupt, i, sfs.ProtoBaseID, sfs.ProtoID)
 		}
@@ -1044,16 +1181,36 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			return fmt.Errorf("%w: suspended[%d] invalid delegate request mode %d", libcm.ErrSnapshotCorrupt, i, sfs.DelegateReqMode)
 		}
 		if sfs.State == uint8(SuspendCompleted) {
-			if len(sfs.TryStack) > 0 || len(sfs.Pending) > 0 || len(sfs.OperandStack) > 0 {
+			if len(sfs.TryStack) > 0 || len(sfs.Pending) > 0 || len(sfs.OperandStack) > 0 || len(sfs.Locals) > 0 ||
+				sfs.ClosureOff != arena.NullOffset || sfs.ConstsOff != arena.NullOffset || !sfs.ThisVal.IsUndefined() ||
+				!sfs.DelegatedIter.IsUndefined() || !sfs.DelegatedAsyncIter.IsUndefined() || sfs.DelegateReqMode != uint8(genResumeNext) || sfs.PromiseID != -1 {
 				return fmt.Errorf("%w: suspended[%d] completed frame cannot retain active stack/handlers", libcm.ErrSnapshotCorrupt, i)
 			}
-			if err := validateProtoCode(proto.Code); err != nil {
-				return fmt.Errorf("%w: suspended[%d] proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, sfs.ProtoID, err)
+			if err := validateSuspendedPCs(proto, &sfs, i, &codeMaps); err != nil {
+				return err
 			}
 		} else {
 			if err := validateSuspendedPCs(proto, &sfs, i, &codeMaps); err != nil {
 				return err
 			}
+			if sfs.State == uint8(SuspendSuspended) {
+				depths, ok := stackDepths[sfs.ProtoID]
+				if !ok {
+					var err error
+					depths, err = snapshotStackDepths(proto.Code)
+					if err != nil {
+						return fmt.Errorf("suspended[%d]: %w", i, err)
+					}
+					if stackDepths == nil {
+						stackDepths = make(map[uint16]*snapshotStackInfo)
+					}
+					stackDepths[sfs.ProtoID] = depths
+				}
+				if err := depths.validate(&sfs); err != nil {
+					return fmt.Errorf("suspended[%d]: %w", i, err)
+				}
+			}
+
 			if sfs.State == uint8(SuspendStart) {
 				if len(sfs.OperandStack) != 0 || len(sfs.TryStack) != 0 || len(sfs.Pending) != 0 {
 					return fmt.Errorf("%w: suspended[%d] SuspendStart cannot have non-empty stack/handlers", libcm.ErrSnapshotCorrupt, i)
@@ -1067,6 +1224,9 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				return fmt.Errorf("%w: suspended[%d] operand stack length %d exceeds limit",
 					libcm.ErrSnapshotCorrupt, i, len(sfs.OperandStack))
 			}
+			if sfs.ClosureOff == arena.NullOffset && len(proto.Upvalues) != 0 {
+				return fmt.Errorf("%w: frame %d missing closure for upvalues", libcm.ErrSnapshotCorrupt, i)
+			}
 			if sfs.ClosureOff != arena.NullOffset {
 				if !validCell(sfs.ClosureOff, arena.KindClosure) {
 					return fmt.Errorf("%w: suspended[%d] invalid closureOff %d", libcm.ErrSnapshotCorrupt, i, sfs.ClosureOff)
@@ -1077,6 +1237,9 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 						libcm.ErrSnapshotCorrupt, i, newArena.CellFlagsOf(clTmpl), sfs.ProtoID)
 				}
 			}
+			if sfs.ConstsOff == arena.NullOffset && len(proto.Consts) != 0 {
+				return fmt.Errorf("%w: frame %d missing constants array", libcm.ErrSnapshotCorrupt, i)
+			}
 			if sfs.ConstsOff != arena.NullOffset {
 				if !validCell(sfs.ConstsOff, arena.KindValueArray) {
 					return fmt.Errorf("%w: suspended[%d] invalid constsOff %d", libcm.ErrSnapshotCorrupt, i, sfs.ConstsOff)
@@ -1085,24 +1248,40 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 					return fmt.Errorf("%w: suspended[%d] constsOff: %v", libcm.ErrSnapshotCorrupt, i, err)
 				}
 			}
-			if sfs.Kind == uint8(SuspendAsync) {
-				if sfs.PromiseID < 0 || int(sfs.PromiseID) >= len(promises) || promises[sfs.PromiseID] == nil {
-					return fmt.Errorf("%w: suspended[%d] invalid promiseID %d", libcm.ErrSnapshotCorrupt, i, sfs.PromiseID)
+			switch SuspendKind(sfs.Kind) {
+			case SuspendAsync:
+				if sfs.State != uint8(SuspendSuspended) || !genLinks.resumes[sfs.ID] {
+					return fmt.Errorf("%w: async frame %d lacks a pending resume", libcm.ErrSnapshotCorrupt, i)
 				}
-			} else if sfs.Kind == uint8(SuspendAsyncGenerator) {
-				if sfs.PromiseID != -1 && (sfs.PromiseID < 0 || int(sfs.PromiseID) >= len(promises) || promises[sfs.PromiseID] == nil) {
-					return fmt.Errorf("%w: suspended[%d] invalid async generator promiseID %d", libcm.ErrSnapshotCorrupt, i, sfs.PromiseID)
+				if err := genLinks.claimPromise(sfs.PromiseID); err != nil {
+					return err
 				}
-				if !sfs.DelegatedIter.IsObject() || newArena.CellKindOf(sfs.DelegatedIter.RefOffset()) != arena.KindObject ||
-					(newArena.CellFlagsOf(sfs.DelegatedIter.RefOffset())&objFlagAsyncGen) == 0 {
-					return fmt.Errorf("%w: suspended[%d] async generator missing valid DelegatedIter object", libcm.ErrSnapshotCorrupt, i)
+			case SuspendAsyncGenerator:
+				if sfs.PromiseID != -1 {
+					if !genLinks.resumes[sfs.ID] {
+						return fmt.Errorf("%w: async generator %d lacks a pending resume", libcm.ErrSnapshotCorrupt, i)
+					}
+					if err := genLinks.claimPromise(sfs.PromiseID); err != nil {
+						return err
+					}
+				}
+				if g, ok := genLinks.owners[sfs.ID]; !ok || sfs.DelegatedIter != value.ObjectRef(g) {
+					return fmt.Errorf("%w: async generator frame %d has the wrong backing object", libcm.ErrSnapshotCorrupt, i)
+				}
+			case SuspendGenerator:
+				if _, ok := genLinks.owners[sfs.ID]; !ok {
+					return fmt.Errorf("%w: sync generator frame %d lacks an owning object", libcm.ErrSnapshotCorrupt, i)
+				}
+				if sfs.PromiseID != -1 {
+					return fmt.Errorf("%w: sync generator frame %d has a promise", libcm.ErrSnapshotCorrupt, i)
 				}
 			}
+
 			if err := disposal.frame(proto, &sfs); err != nil {
 				return fmt.Errorf("suspended[%d]: %w", i, err)
 			}
 			for j, lv := range sfs.Locals {
-				if !validValRef(lv) {
+				if !validValRef(lv) || (j < len(proto.CapturedLocals) && proto.CapturedLocals[j] && !snapshotBoxRef(lv, validCell)) {
 					return fmt.Errorf("%w: suspended[%d].locals[%d] invalid reference", libcm.ErrSnapshotCorrupt, i, j)
 				}
 			}
@@ -1129,12 +1308,10 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			DelegateReqMode:    genResumeMode(sfs.DelegateReqMode),
 		}
 		if len(sfs.Locals) > 0 {
-			sf.Locals = make([]value.Value, len(sfs.Locals))
-			copy(sf.Locals, sfs.Locals)
+			sf.Locals = append(sf.inlineLocals[:0], sfs.Locals...)
 		}
 		if len(sfs.OperandStack) > 0 {
-			sf.OperandStack = make([]value.Value, len(sfs.OperandStack))
-			copy(sf.OperandStack, sfs.OperandStack)
+			sf.OperandStack = append(sf.inlineStack[:0], sfs.OperandStack...)
 		}
 		if len(sfs.TryStack) > 0 {
 			sf.TryStack = make([]tryHandler, len(sfs.TryStack))
@@ -1186,11 +1363,52 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 
 	// 10. Reconstruct pending host calls.
+	if len(state.PendingCalls) > count {
+		return fmt.Errorf("%w: more pending host calls than live promises", libcm.ErrSnapshotCorrupt)
+	}
 	pendingCalls := make([]PendingHostCall, len(state.PendingCalls))
+	callIDs := make(map[uint32]struct{}, len(pendingCalls))
+	callPIDs := make(map[int32]struct{}, len(pendingCalls))
+	var asyncNames map[string]struct{}
+	if len(state.PendingCalls) != 0 {
+		asyncNames = make(map[string]struct{})
+		for _, n := range vm.baseNatives {
+			if n.kind == NativeHostAsync && n.fn != nil {
+				asyncNames[n.name] = struct{}{}
+			}
+		}
+		for _, n := range newNatives {
+			if n.kind == NativeHostAsync && n.fn != nil {
+				asyncNames[n.name] = struct{}{}
+			}
+		}
+	}
+
 	for i, pc := range state.PendingCalls {
-		if pc.PromiseID < 0 || int(pc.PromiseID) >= len(promises) || promises[pc.PromiseID] == nil {
+		if _, ok := asyncNames[pc.Name]; !ok {
+			return fmt.Errorf("%w: pending host call %d does not name a registered async function", libcm.ErrSnapshotCorrupt, i)
+		}
+
+		if pc.PromiseID < 0 || int(pc.PromiseID) >= state.PromiseSlotCount() || !state.promiseSnapshot(pc.PromiseID).Present {
 			return fmt.Errorf("%w: pendingCall[%d] invalid promiseID %d", libcm.ErrSnapshotCorrupt, i, pc.PromiseID)
 		}
+		if state.promiseSnapshot(pc.PromiseID).State != uint8(promisePending) {
+			return fmt.Errorf("%w: pendingCall[%d] promise %d is settled", libcm.ErrSnapshotCorrupt, i, pc.PromiseID)
+		}
+		if pc.ID >= state.NextHostCallID {
+			return fmt.Errorf("%w: pendingCall[%d] ID %d is not below next host-call ID", libcm.ErrSnapshotCorrupt, i, pc.ID)
+		}
+		if _, exists := callIDs[pc.ID]; exists {
+			return fmt.Errorf("%w: duplicate pending host-call ID %d", libcm.ErrSnapshotCorrupt, pc.ID)
+		}
+		if _, exists := callPIDs[pc.PromiseID]; exists {
+			return fmt.Errorf("%w: duplicate pending host-call promise %d", libcm.ErrSnapshotCorrupt, pc.PromiseID)
+		}
+		if err := genLinks.claimPromise(pc.PromiseID); err != nil {
+			return err
+		}
+		callIDs[pc.ID] = struct{}{}
+		callPIDs[pc.PromiseID] = struct{}{}
 		for j, av := range pc.Args {
 			if !validValRef(av) {
 				return fmt.Errorf("%w: pendingCall[%d].args[%d] invalid reference", libcm.ErrSnapshotCorrupt, i, j)
@@ -1209,11 +1427,13 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		}
 	}
 
-	if state.TopPromiseID >= 0 && (int(state.TopPromiseID) >= len(promises) || promises[state.TopPromiseID] == nil) {
+	if state.TopPromiseID >= 0 && (int(state.TopPromiseID) >= state.PromiseSlotCount() || !state.promiseSnapshot(state.TopPromiseID).Present) {
 		return fmt.Errorf("%w: topPromiseID %d out of range", libcm.ErrSnapshotCorrupt, state.TopPromiseID)
 	}
 
 	// 11. Commit validated state atomically onto vm.
+	vm.bumpGCEpoch()
+	vm.resetHotPredictors()
 	if vm.arena != nil {
 		vm.arena.CommitSnapshot(state.Arena, targetLimit)
 	} else {
@@ -1268,21 +1488,19 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.arrayProtoIndexDirty = arrayProtoDirty
 	_, vm.hasNonExtensible = newArena.FindInternedString(slotNonExtensible)
 
-	livePromises := 0
-	var freePromiseIDs []int32
-	for i, pr := range promises {
-		if pr != nil {
-			livePromises++
-		} else {
-			freePromiseIDs = append(freePromiseIDs, int32(i))
+	vm.discardPromiseRecords()
+	vm.promises = promises
+	vm.promiseOOM = false
+	for _, pr := range promises {
+		vm.reactionSlots += cap(pr.reactions)
+		if pr.hasFirstReaction {
+			vm.reactionSlots++
 		}
 	}
-	vm.promises = promises
-	vm.livePromises = livePromises
-	vm.freePromiseIDs = freePromiseIDs
-	vm.promiseSlab = nil
-	vm.promiseSlabPos = 0
+	vm.nextPromiseID = int32(state.PromiseSlotCount())
 	vm.suspended = suspended
+	vm.suspendedLocalSlots = localSlots
+	vm.freeAsyncSlots = nil
 	vm.pendingHostCalls = pendingCalls
 	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
 	vm.nextHostCallID = state.NextHostCallID
@@ -1296,9 +1514,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	vm.codeValidated = vm.codeValidated[:0]
 	vm.restoredFromSnapshot = true
 
-	if len(vm.unitCache) > 0 {
-		clear(vm.unitCache)
-	}
+	vm.clearUnitCache()
 	if len(vm.regexCache) > 0 {
 		clear(vm.regexCache)
 	}
@@ -1312,15 +1528,48 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	return vm.assertIdleInvariant()
 }
 
-func validateRestoredObjects(
+// Array.fromAsync stores its continuation in a private dense array.
+func validFromAsyncState(a *arena.Arena, state value.Value, step uint32, validCell func(uint32, arena.CellKind) bool) bool {
+	off := state.RefOffset()
+	if !state.IsObject() || !validCell(off, arena.KindArray) || a.ArrayLen(off) < 8 {
+		return false
+	}
+	result, source, mapper := a.ArrayGet(off, 0), a.ArrayGet(off, 1), a.ArrayGet(off, 2)
+	arrayLike, index, length, plain := a.ArrayGet(off, 4), a.ArrayGet(off, 5), a.ArrayGet(off, 6), a.ArrayGet(off, 7)
+	validSource := source.IsObject() || (arrayLike.AsBool() && !source.IsUndefined() && !source.IsNull() && !source.IsInternal() && !source.IsHole())
+	return result.IsObject() && validSource && (mapper.IsUndefined() || isCallableInArena(a, mapper)) &&
+		!a.ArrayGet(off, 3).IsInternal() && arrayLike.IsBool() && plain.IsBool() &&
+		(!plain.AsBool() || validCell(result.RefOffset(), arena.KindArray)) &&
+		index.IsInt32() && index.AsInt32() >= 0 && length.IsInt32() && length.AsInt32() >= 0 &&
+		(!arrayLike.AsBool() || index.AsInt32() < length.AsInt32()) &&
+		(step == fromAsyncStepMap || (step == fromAsyncStepElem) == arrayLike.AsBool())
+}
+
+type restoreProtoTable struct {
+	base, local []*compiler.FuncProto
+}
+
+func (p restoreProtoTable) count() int { return len(p.base) + len(p.local) }
+
+func (p restoreProtoTable) at(id uint16) *compiler.FuncProto {
+	i := int(id)
+	if i < len(p.base) {
+		return p.base[i]
+	}
+	return p.local[i-len(p.base)]
+}
+
+func (vm *VM) validateRestoredObjects(
 	newArena *arena.Arena,
 	usedBytes uint32,
 	hotAtoms [40]uint32,
 	bufMaxLenAtom uint32,
 	bufImmutableAtom uint32,
-	allProtos []*compiler.FuncProto,
+	allProtos restoreProtoTable,
 	validCell func(uint32, arena.CellKind) bool,
 	disposal *restoredDisposal,
+	combElemNativeID int32, nativeCount int,
+	genLinks *snapshotGeneratorLinks,
 ) error {
 	asyncGenQueueAtom := hotAtoms[30]
 	bufDataAtom := hotAtoms[31]
@@ -1332,6 +1581,13 @@ func validateRestoredObjects(
 	syncStackAtom, _ := newArena.FindInternedString(slotDisposableStack)
 	asyncStackAtom, _ := newArena.FindInternedString(slotAsyncDisposableStack)
 	weakDataAtom, hasWeakDataAtom := newArena.FindInternedString(slotWeakData)
+	combGateAtom, _ := newArena.FindInternedString(combElemGateSlot)
+	combStateAtom, _ := newArena.FindInternedString(slotCapabilityState)
+	combIdxAtom, _ := newArena.FindInternedString(slotCombinatorIndex)
+	combModeAtom, _ := newArena.FindInternedString(slotCombinatorMode)
+	nativeIDAtom, _ := newArena.FindInternedString(slotNativeID)
+	genIDAtom, _ := newArena.FindInternedString(slotGenID)
+
 	var registryOwners map[uint32]struct{}
 
 	readBufMaxLen := func(bufOff uint32) (maxLen uint64, resizable bool, ok bool) {
@@ -1393,11 +1649,11 @@ func validateRestoredObjects(
 		}
 		if kind == arena.KindFuncTemplate {
 			pid := newArena.CellFlagsOf(off)
-			if int(pid) >= len(allProtos) {
+			if int(pid) >= allProtos.count() {
 				return fmt.Errorf("%w: FuncTemplate at %d protoID %d out of range (%d)",
-					libcm.ErrSnapshotCorrupt, off, pid, len(allProtos))
+					libcm.ErrSnapshotCorrupt, off, pid, allProtos.count())
 			}
-			proto := allProtos[pid]
+			proto := allProtos.at(pid)
 			nameAtom, bytecode, constsOff, linesOff := newArena.FuncTemplateHandles(off)
 			if (nameAtom != arena.NullOffset && !validCell(nameAtom, arena.KindString)) ||
 				(bytecode != arena.NullOffset && !validCell(bytecode, arena.KindByteArray)) ||
@@ -1420,7 +1676,7 @@ func validateRestoredObjects(
 				}
 				for ci := uint32(0); ci < uint32(len(proto.ChildFuncs)); ci++ {
 					cv := newArena.ValueArrayGet(linesOff, ci)
-					if !cv.IsInt32() || cv.AsInt32() < 0 || int(cv.AsInt32()) >= len(allProtos) {
+					if !cv.IsInt32() || cv.AsInt32() < 0 || int(cv.AsInt32()) >= allProtos.count() {
 						return fmt.Errorf("%w: FuncTemplate at %d invalid childID[%d]", libcm.ErrSnapshotCorrupt, off, ci)
 					}
 				}
@@ -1431,19 +1687,25 @@ func validateRestoredObjects(
 				return fmt.Errorf("%w: Closure at %d has invalid template %d", libcm.ErrSnapshotCorrupt, off, tmplOff)
 			}
 			pid := newArena.CellFlagsOf(tmplOff)
-			if int(pid) >= len(allProtos) {
-				return fmt.Errorf("%w: Closure at %d template protoID %d out of range (%d)", libcm.ErrSnapshotCorrupt, off, pid, len(allProtos))
+			if int(pid) >= allProtos.count() {
+				return fmt.Errorf("%w: Closure at %d template protoID %d out of range (%d)", libcm.ErrSnapshotCorrupt, off, pid, allProtos.count())
 			}
-			proto := allProtos[pid]
+			proto := allProtos.at(pid)
 			if len(proto.Upvalues) > 0 {
 				if uvOff == arena.NullOffset || !validCell(uvOff, arena.KindValueArray) ||
 					newArena.ValueArrayLen(uvOff) < uint32(len(proto.Upvalues)) {
 					return fmt.Errorf("%w: Closure at %d has invalid upvalues array for proto %d", libcm.ErrSnapshotCorrupt, off, pid)
 				}
 			}
+			for j := range proto.Upvalues {
+				if !snapshotBoxRef(newArena.ValueArrayGet(uvOff, uint32(j)), validCell) {
+					return fmt.Errorf("%w: closure %d upvalue %d is not a box", libcm.ErrSnapshotCorrupt, off, j)
+				}
+			}
+
 			if proto.IsArrow && uvOff != arena.NullOffset && newArena.ValueArrayLen(uvOff) >= uint32(len(proto.Upvalues))+3 {
 				thisBoxVal := newArena.ValueArrayGet(uvOff, uint32(len(proto.Upvalues)))
-				if thisBoxVal.IsInternal() && !validCell(thisBoxVal.RefOffset(), arena.KindBoxCell) {
+				if thisBoxVal.IsInternal() && !snapshotBoxRef(thisBoxVal, validCell) {
 					return fmt.Errorf("%w: Arrow Closure at %d has non-BoxCell thisBox slot", libcm.ErrSnapshotCorrupt, off)
 				}
 			}
@@ -1452,6 +1714,23 @@ func validateRestoredObjects(
 				return fmt.Errorf("Object at %d: %w", off, err)
 			}
 			flags := newArena.CellFlagsOf(off)
+			if flags&objFlagNativeFn != 0 {
+				id, desc, ok := newArena.ObjectGetEntry(off, nativeIDAtom)
+				if !ok || desc&arena.PropFlagAccessor != 0 || !id.IsInt32() || id.AsInt32() < 0 || int(id.AsInt32()) >= nativeCount {
+					return fmt.Errorf("%w: invalid native function at %d", libcm.ErrSnapshotCorrupt, off)
+				}
+				if id.AsInt32() == combElemNativeID {
+					if err := validCombElem(newArena, off, combGateAtom, combStateAtom, combIdxAtom, combModeAtom, validCell); err != nil {
+						return err
+					}
+				}
+			}
+			if flags&(objFlagGenerator|objFlagAsyncGen) != 0 {
+				if err := genLinks.object(newArena, off, flags, genIDAtom); err != nil {
+					return err
+				}
+			}
+
 			bufDataVal, hasBufData, viewBufVal, hasViewBuf, agqVal, hasAGQ := newArena.PropTableFindAny3Hashed(off, specialKeys)
 
 			if hasBufData || (flags&objFlagArrayBuffer) != 0 {
@@ -1549,6 +1828,23 @@ func validateRestoredObjects(
 				if newArena.ValueArrayLen(agqVal.RefOffset())%3 != 0 {
 					return fmt.Errorf("%w: AsyncGenerator at %d queue length not divisible by 3", libcm.ErrSnapshotCorrupt, off)
 				}
+				q := agqVal.RefOffset()
+				for j := uint32(0); j < newArena.ValueArrayLen(q); j += 3 {
+					mode := newArena.ValueArrayGet(q, j)
+					pid := newArena.ValueArrayGet(q, j+2)
+					if !mode.IsInt32() || mode.AsInt32() < 0 || mode.AsInt32() > int32(genResumeThrow) || !pid.IsInt32() {
+						return fmt.Errorf("%w: invalid async generator queue entry", libcm.ErrSnapshotCorrupt)
+					}
+					if err := genLinks.claimPromise(pid.AsInt32()); err != nil {
+						return err
+					}
+				}
+
+			}
+		}
+		if kind == arena.KindObject || kind == arena.KindArray || kind == arena.KindClosure {
+			if err := vm.validateRestoredSlots(newArena, off, kind, validCell); err != nil {
+				return err
 			}
 		}
 		off += sz
@@ -1814,7 +2110,144 @@ func validateConstsArray(a *arena.Arena, constsOff uint32, proto *compiler.FuncP
 	return nil
 }
 
-func validateVMRoots(newArena *arena.Arena, allProtos []*compiler.FuncProto, validCell func(uint32, arena.CellKind) bool) error {
+type snapshotWellKnownSpec struct {
+	tag                value.Tag
+	kind               arena.CellKind
+	callable, optional bool
+}
+
+var snapshotWellKnown = [wkCount]snapshotWellKnownSpec{
+	wkNumberProto:                 {tag: value.TagObject, kind: arena.KindObject},
+	wkBooleanProto:                {tag: value.TagObject, kind: arena.KindObject},
+	wkTypeErrorProto:              {tag: value.TagObject, kind: arena.KindObject},
+	wkRangeErrorProto:             {tag: value.TagObject, kind: arena.KindObject},
+	wkSyntaxErrorProto:            {tag: value.TagObject, kind: arena.KindObject},
+	wkReferenceErrorProto:         {tag: value.TagObject, kind: arena.KindObject},
+	wkMapProto:                    {tag: value.TagObject, kind: arena.KindObject},
+	wkSetProto:                    {tag: value.TagObject, kind: arena.KindObject},
+	wkRegExpProto:                 {tag: value.TagObject, kind: arena.KindObject},
+	wkDateProto:                   {tag: value.TagObject, kind: arena.KindObject},
+	wkObjectCtor:                  {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkArrayCtor:                   {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkFunctionCtor:                {tag: value.TagObject, kind: arena.KindObject, callable: true, optional: true},
+	wkStringCtor:                  {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkNumberCtor:                  {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkBooleanCtor:                 {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkErrorCtor:                   {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkTypeErrorCtor:               {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkRangeErrorCtor:              {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkSyntaxErrorCtor:             {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkReferenceErrorCtor:          {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkMapCtor:                     {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkSetCtor:                     {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkRegExpCtor:                  {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkDateCtor:                    {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkJSONObj:                     {tag: value.TagObject, kind: arena.KindObject},
+	wkMathObj:                     {tag: value.TagObject, kind: arena.KindObject},
+	wkConsoleObj:                  {tag: value.TagObject, kind: arena.KindObject},
+	wkPromiseProto:                {tag: value.TagObject, kind: arena.KindObject},
+	wkPromiseCtor:                 {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkGeneratorProto:              {tag: value.TagObject, kind: arena.KindObject},
+	wkSymbolProto:                 {tag: value.TagObject, kind: arena.KindObject},
+	wkSymbolCtor:                  {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkSymbolRegistry:              {tag: value.TagObject, kind: arena.KindObject},
+	wkSymIterator:                 {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymAsyncIterator:            {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymToStringTag:              {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymToPrimitive:              {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymHasInstance:              {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymIsConcatSpreadable:       {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymSpecies:                  {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkArgumentsIterFn:             {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkBigIntProto:                 {tag: value.TagObject, kind: arena.KindObject},
+	wkBigIntCtor:                  {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkAggregateErrorProto:         {tag: value.TagObject, kind: arena.KindObject},
+	wkAggregateErrorCtor:          {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkAsyncGeneratorProto:         {tag: value.TagObject, kind: arena.KindObject},
+	wkArrayBufferProto:            {tag: value.TagObject, kind: arena.KindObject},
+	wkArrayBufferCtor:             {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkTypedArrayProto:             {tag: value.TagObject, kind: arena.KindObject},
+	wkUint8ArrayProto:             {tag: value.TagObject, kind: arena.KindObject},
+	wkUint8ClampedArrayProto:      {tag: value.TagObject, kind: arena.KindObject},
+	wkInt8ArrayProto:              {tag: value.TagObject, kind: arena.KindObject},
+	wkInt16ArrayProto:             {tag: value.TagObject, kind: arena.KindObject},
+	wkUint16ArrayProto:            {tag: value.TagObject, kind: arena.KindObject},
+	wkInt32ArrayProto:             {tag: value.TagObject, kind: arena.KindObject},
+	wkUint32ArrayProto:            {tag: value.TagObject, kind: arena.KindObject},
+	wkFloat32ArrayProto:           {tag: value.TagObject, kind: arena.KindObject},
+	wkFloat64ArrayProto:           {tag: value.TagObject, kind: arena.KindObject},
+	wkDataViewProto:               {tag: value.TagObject, kind: arena.KindObject},
+	wkDataViewCtor:                {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkTextEncoderProto:            {tag: value.TagObject, kind: arena.KindObject},
+	wkTextEncoderCtor:             {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkTextDecoderProto:            {tag: value.TagObject, kind: arena.KindObject},
+	wkTextDecoderCtor:             {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkURLProto:                    {tag: value.TagObject, kind: arena.KindObject},
+	wkURLCtor:                     {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkURLSearchParamsProto:        {tag: value.TagObject, kind: arena.KindObject},
+	wkURLSearchParamsCtor:         {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkWeakMapProto:                {tag: value.TagObject, kind: arena.KindObject},
+	wkWeakMapCtor:                 {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkWeakSetProto:                {tag: value.TagObject, kind: arena.KindObject},
+	wkWeakSetCtor:                 {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkWeakRefProto:                {tag: value.TagObject, kind: arena.KindObject},
+	wkWeakRefCtor:                 {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkFinalizationRegistryProto:   {tag: value.TagObject, kind: arena.KindObject},
+	wkFinalizationRegistryCtor:    {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkProxyCtor:                   {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkReflectObj:                  {tag: value.TagObject, kind: arena.KindObject},
+	wkURIErrorProto:               {tag: value.TagObject, kind: arena.KindObject},
+	wkURIErrorCtor:                {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkEvalErrorProto:              {tag: value.TagObject, kind: arena.KindObject},
+	wkEvalErrorCtor:               {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkFloat16ArrayProto:           {tag: value.TagObject, kind: arena.KindObject},
+	wkTypedArrayCtor:              {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkIteratorProto:               {tag: value.TagObject, kind: arena.KindObject},
+	wkIteratorCtor:                {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkAsyncIteratorProto:          {tag: value.TagObject, kind: arena.KindObject},
+	wkIterNextFn:                  {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkAsyncIterNextFn:             {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkIterReturnFn:                {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkSymUnscopables:              {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkBigInt64ArrayProto:          {tag: value.TagObject, kind: arena.KindObject},
+	wkBigUint64ArrayProto:         {tag: value.TagObject, kind: arena.KindObject},
+	wkThrowTypeErrorFn:            {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkObjToStringFn:               {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkArrayIteratorProto:          {tag: value.TagObject, kind: arena.KindObject},
+	wkStringIteratorProto:         {tag: value.TagObject, kind: arena.KindObject},
+	wkMapIteratorProto:            {tag: value.TagObject, kind: arena.KindObject},
+	wkSetIteratorProto:            {tag: value.TagObject, kind: arena.KindObject},
+	wkArrayIterNextFn:             {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkArrayValuesFn:               {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkStringIterNextFn:            {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkMapIterNextFn:               {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkSetIterNextFn:               {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkGeneratorFunctionProto:      {tag: value.TagObject, kind: arena.KindObject},
+	wkAsyncGeneratorFunctionProto: {tag: value.TagObject, kind: arena.KindObject},
+	wkAsyncFunctionProto:          {tag: value.TagObject, kind: arena.KindObject},
+	wkWrapForValidIteratorProto:   {tag: value.TagObject, kind: arena.KindObject},
+	wkIteratorHelperProto:         {tag: value.TagObject, kind: arena.KindObject},
+	wkWrapIterNextFn:              {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkRegExpStringIteratorProto:   {tag: value.TagObject, kind: arena.KindObject},
+	wkSymMatch:                    {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymMatchAll:                 {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymReplace:                  {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymSearch:                   {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymSplit:                    {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkProxyPrivs:                  {tag: value.TagInternal, kind: arena.KindWeakMap, optional: true},
+	wkAbstractModuleSourceProto:   {tag: value.TagObject, kind: arena.KindObject},
+	wkAbstractModuleSourceCtor:    {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkSymDispose:                  {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSymAsyncDispose:             {tag: value.TagSymbol, kind: arena.KindSymbol},
+	wkSuppressedErrorProto:        {tag: value.TagObject, kind: arena.KindObject},
+	wkSuppressedErrorCtor:         {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkDisposableStackProto:        {tag: value.TagObject, kind: arena.KindObject},
+	wkDisposableStackCtor:         {tag: value.TagObject, kind: arena.KindObject, callable: true},
+	wkAsyncDisposableStackProto:   {tag: value.TagObject, kind: arena.KindObject},
+	wkAsyncDisposableStackCtor:    {tag: value.TagObject, kind: arena.KindObject, callable: true},
+}
+
+func validateVMRoots(newArena *arena.Arena, allProtos restoreProtoTable, validCell func(uint32, arena.CellKind) bool) error {
 	requiredRoots := [...]struct {
 		slot arena.RootSlot
 		kind arena.CellKind
@@ -1857,11 +2290,22 @@ func validateVMRoots(newArena *arena.Arena, allProtos []*compiler.FuncProto, val
 		return fmt.Errorf("%w: RootUser0 length %d < wkCount %d", libcm.ErrSnapshotCorrupt, newArena.ValueArrayLen(wkArr), wkCount)
 	}
 
-	tmplTbl := newArena.GetRoot(arena.RootUser1)
-	if newArena.ValueArrayLen(tmplTbl) < uint32(len(allProtos)) {
-		return fmt.Errorf("%w: RootUser1 length %d < proto count %d", libcm.ErrSnapshotCorrupt, newArena.ValueArrayLen(tmplTbl), len(allProtos))
+	for slot, spec := range snapshotWellKnown {
+		val := newArena.ValueArrayGet(wkArr, uint32(slot))
+		if spec.optional && (val == 0 || val.IsUndefined() || val.IsNull()) {
+			continue
+		}
+		ref := val.RefOffset()
+		if val.Tag() != spec.tag || !validCell(ref, spec.kind) || spec.callable && !isCallableInArena(newArena, val) {
+			return fmt.Errorf("%w: invalid RootUser0 slot %d", libcm.ErrSnapshotCorrupt, slot)
+		}
 	}
-	for pid := 0; pid < len(allProtos); pid++ {
+
+	tmplTbl := newArena.GetRoot(arena.RootUser1)
+	if newArena.ValueArrayLen(tmplTbl) < uint32(allProtos.count()) {
+		return fmt.Errorf("%w: RootUser1 length %d < proto count %d", libcm.ErrSnapshotCorrupt, newArena.ValueArrayLen(tmplTbl), allProtos.count())
+	}
+	for pid := 0; pid < allProtos.count(); pid++ {
 		tv := newArena.ValueArrayGet(tmplTbl, uint32(pid))
 		if !tv.IsInternal() || !validCell(tv.RefOffset(), arena.KindFuncTemplate) {
 			return fmt.Errorf("%w: RootUser1[%d] is not a valid FuncTemplate", libcm.ErrSnapshotCorrupt, pid)

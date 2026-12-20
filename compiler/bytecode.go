@@ -633,7 +633,11 @@ type FuncProto struct {
 	SourceText        string   // ECMAScript [[SourceText]] for Function.prototype.toString()
 
 	// Derived from source when recompiling for snapshot restore; not serialized.
-	DisposalLocals   []DisposalLocal
+	DisposalLocals []DisposalLocal
+	// LiteralDataCounts is optional compiler-only optimization metadata. It is
+	// not serialized; older/restored bytecode uses the normal literal path.
+	LiteralDataCounts map[uint32]uint8
+
 	DisposalAwaitPCs []int // resume PCs for compiler-generated disposal awaits
 
 	// Unexported Phase-1 metadata used by resolve.go and cleared after resolution.

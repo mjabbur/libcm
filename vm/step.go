@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 
@@ -141,31 +142,43 @@ func (vm *VM) RegisterHostFunc(name string, fn HostFunc) error {
 // records a PendingHostCall on the VM to be resolved when Step() returns StatusIdle.
 func (vm *VM) NewAsyncHostFunc(name string) (value.Value, error) {
 	off, err := vm.registerNativeKind(name, NativeHostAsync, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
-		savedVals := len(vm.pinnedVals)
-		argsCopy := make([]value.Value, len(args))
-		copy(argsCopy, args)
-		for i := range argsCopy {
-			vm.pinnedVals = append(vm.pinnedVals, &argsCopy[i])
-		}
-		defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
-
-		pid, pVal, err := vm.newPromise()
-		if err != nil {
-			return value.Undefined(), err
-		}
-		vm.nextHostCallID++
-		vm.pendingHostCalls = append(vm.pendingHostCalls, PendingHostCall{
-			ID:        vm.nextHostCallID,
-			Name:      name,
-			Args:      argsCopy,
-			PromiseID: pid,
-		})
-		return pVal, nil
+		return vm.queueAsyncHostCall(name, args)
 	})
 	if err != nil {
 		return value.Undefined(), err
 	}
 	return value.ObjectRef(off), nil
+}
+
+func (vm *VM) queueAsyncHostCall(name string, args []value.Value) (value.Value, error) {
+	// Zero is the initial sentinel; issue IDs starting at 1. Keep a
+	// strictly greater next ID representable even at exhaustion.
+	id := max(vm.nextHostCallID, 1)
+	if id == math.MaxUint32 {
+		return value.Undefined(), libcm.ErrOutOfMemory
+	}
+	// Reserve before allocating. Gaps are harmless if allocation fails;
+	// reusing an issued ID is not.
+	vm.nextHostCallID = id + 1
+	savedVals := len(vm.pinnedVals)
+	argsCopy := make([]value.Value, len(args))
+	copy(argsCopy, args)
+	for i := range argsCopy {
+		vm.pinnedVals = append(vm.pinnedVals, &argsCopy[i])
+	}
+	defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
+
+	pid, pVal, err := vm.newPromise()
+	if err != nil {
+		return value.Undefined(), err
+	}
+	vm.pendingHostCalls = append(vm.pendingHostCalls, PendingHostCall{
+		ID:        id,
+		Name:      name,
+		Args:      argsCopy,
+		PromiseID: pid,
+	})
+	return pVal, nil
 }
 
 // RegisterAsyncHostFunc registers an asynchronous host function as a global variable.
@@ -248,26 +261,7 @@ func (vm *VM) BindAsyncHostSlot(id HostSlotID, fn AsyncHostFunc) error {
 		name = vm.hostSlotNames[id]
 	}
 	vm.hostSlots[id] = func(v *VM, args []value.Value) (value.Value, error) {
-		savedVals := len(v.pinnedVals)
-		argsCopy := make([]value.Value, len(args))
-		copy(argsCopy, args)
-		for i := range argsCopy {
-			v.pinnedVals = append(v.pinnedVals, &argsCopy[i])
-		}
-		defer func() { v.pinnedVals = v.pinnedVals[:savedVals] }()
-
-		pid, pVal, err := v.newPromise()
-		if err != nil {
-			return value.Undefined(), err
-		}
-		v.nextHostCallID++
-		v.pendingHostCalls = append(v.pendingHostCalls, PendingHostCall{
-			ID:        v.nextHostCallID,
-			Name:      name,
-			Args:      argsCopy,
-			PromiseID: pid,
-		})
-		return pVal, nil
+		return v.queueAsyncHostCall(name, args)
 	}
 	return nil
 }
@@ -352,7 +346,7 @@ func (vm *VM) RejectHostCall(callID uint32, reason value.Value) error {
 		return fmt.Errorf("libcm: unknown pending host call ID %d", callID)
 	}
 	vm.rejectPromise(call.PromiseID, reason)
-	return nil
+	return vm.promiseBudgetError()
 }
 
 // RejectHostCallError rejects the Promise associated with callID with a JS Error
@@ -380,7 +374,7 @@ func (vm *VM) RejectHostCallTypedError(callID uint32, errName, msg string) error
 		return err
 	}
 	vm.rejectPromise(call.PromiseID, errObj)
-	return nil
+	return vm.promiseBudgetError()
 }
 
 // ---- Step-Based Execution & Deadlock Detection ----
@@ -394,7 +388,7 @@ func (vm *VM) Start(src string, opts compiler.CompileOptions) (retErr error) {
 				if vm.cfg.PanicRecoveryDisabled() {
 					panic(r)
 				}
-				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				vm.resetAfterPanic()
 				retErr = libcm.NewInternalPanicError(r)
 			}
 		}()
@@ -405,7 +399,10 @@ func (vm *VM) Start(src string, opts compiler.CompileOptions) (retErr error) {
 	if opts.MaxSourceBytes > 0 && len(src) > opts.MaxSourceBytes {
 		return fmt.Errorf("%w: source size %d exceeds maximum %d bytes", libcm.ErrSyntax, len(src), opts.MaxSourceBytes)
 	}
-	cacheKey := unitCacheKey{mode: opts.Mode, filename: opts.Filename, src: src}
+	if vm.unitCacheBytes > vm.unitCacheLimit() {
+		vm.clearUnitCache()
+	}
+	cacheKey := unitCacheKey{mode: opts.Mode, src: src, filename: opts.Filename}
 	cu, ok := vm.unitCache[cacheKey]
 	if !ok {
 		unit, err := compiler.Compile(src, opts)
@@ -413,10 +410,10 @@ func (vm *VM) Start(src string, opts compiler.CompileOptions) (retErr error) {
 			return err
 		}
 		cu = cachedUnit{unit: unit}
-		if vm.unitCache == nil {
-			vm.unitCache = make(map[unitCacheKey]cachedUnit, 4)
+		ok = vm.cacheUnit(cacheKey, cu)
+		if ok {
+			cu = vm.unitCache[cacheKey]
 		}
-		vm.unitCache[cacheKey] = cu
 	}
 	vm.lastSrc = src
 	vm.scriptHashValid = false
@@ -424,9 +421,13 @@ func (vm *VM) Start(src string, opts compiler.CompileOptions) (retErr error) {
 	vm.hasScript = true
 	protoID, registered, err := vm.startUnitCached(cu)
 	if err != nil {
+		if errors.Is(err, libcm.ErrOutOfMemory) {
+			vm.clearActiveExecution()
+			vm.clearUnitCache()
+		}
 		return err
 	}
-	if registered && !cu.registered {
+	if ok && registered && !cu.registered {
 		cu.protoID = protoID
 		cu.registered = true
 		vm.unitCache[cacheKey] = cu
@@ -445,7 +446,7 @@ func (vm *VM) StartCompiled(unit *compiler.CompiledUnit) (retErr error) {
 				if vm.cfg.PanicRecoveryDisabled() {
 					panic(r)
 				}
-				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				vm.resetAfterPanic()
 				retErr = libcm.NewInternalPanicError(r)
 			}
 		}()
@@ -640,6 +641,9 @@ func (vm *VM) resolveTailCallee(pinBase int) (value.Value, value.Value, []value.
 }
 
 func (vm *VM) replaceTailFrame(frameIdx int, proto *compiler.FuncProto, protoBaseID, closureOff, constsOff uint32, recv value.Value, args []value.Value) error {
+	if vm.arrayBatch.kind != 0 && vm.arrayBatch.depth == frameIdx {
+		vm.arrayBatch.replaced = true
+	}
 	f := &vm.frames[frameIdx]
 	// The only handlers allowed here are a catch already entered (with no
 	// finally) and synthetic finally-body guards. A tail return overrides any
@@ -688,15 +692,18 @@ func (vm *VM) StartCall(fn, thisVal value.Value, args ...value.Value) (retErr er
 				if vm.cfg.PanicRecoveryDisabled() {
 					panic(r)
 				}
-				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				vm.resetAfterPanic()
 				retErr = libcm.NewInternalPanicError(r)
 			}
 		}()
 	}
+	vm.promiseOOM = false
+	vm.clearArrayBatch()
 	vm.status = StatusReady
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
 	vm.localsBuf = vm.localsBuf[:0]
+	vm.trimLocalsBuf(vm.localsLimit())
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
 	vm.resetMicrotasks()
@@ -831,16 +838,17 @@ func (vm *VM) StartCall(fn, thisVal value.Value, args ...value.Value) (retErr er
 func (vm *VM) Call(fn, thisVal value.Value, args ...value.Value) (retVal value.Value, retErr error) {
 	if !vm.cfg.PanicRecoveryDisabledFast() {
 		savedFrames := len(vm.frames)
-		savedPV := len(vm.pinVals)
-		savedPO := len(vm.pinOffs)
-		savedPPV := len(vm.pinnedVals)
-		savedPPO := len(vm.pinnedOffs)
+		saved := vm.executionBoundary(savedFrames)
 		defer func() {
 			if r := recover(); r != nil {
 				if vm.cfg.PanicRecoveryDisabled() {
 					panic(r)
 				}
-				vm.resetAfterPanic(savedFrames, savedPV, savedPO, savedPPV, savedPPO)
+				if savedFrames != 0 {
+					saved.restore(vm)
+				} else {
+					vm.resetAfterPanic()
+				}
 				retVal = value.Undefined()
 				retErr = libcm.NewInternalPanicError(r)
 			}
@@ -862,8 +870,12 @@ func (vm *VM) Call(fn, thisVal value.Value, args ...value.Value) (retVal value.V
 			}
 			defer func() { vm.pinnedVals = vm.pinnedVals[:savedVals] }()
 		}
+		saved := vm.executionBoundary(len(vm.frames))
 		res, err := vm.callValue(fn, thisVal, callArgs)
 		if err != nil {
+			if len(vm.frames) > saved.frames || len(vm.stack) != saved.stack || len(vm.tryStack) != saved.tries {
+				saved.restore(vm)
+			}
 			var sig jsThrowSignal
 			if errors.As(err, &sig) {
 				return value.Undefined(), vm.makeRuntimeError(sig.val)
@@ -878,18 +890,16 @@ func (vm *VM) Call(fn, thisVal value.Value, args ...value.Value) (retVal value.V
 	}
 	st, val, err := vm.Step()
 	if err != nil {
-		if errors.Is(err, libcm.ErrDeadlock) && vm.topPromiseID >= 0 && int(vm.topPromiseID) < len(vm.promises) {
-			if pr := vm.promises[vm.topPromiseID]; pr != nil && pr.objOff != arena.NullOffset {
+		if errors.Is(err, libcm.ErrDeadlock) {
+			if pr := vm.promiseAt(vm.topPromiseID); pr != nil && pr.objOff != arena.NullOffset {
 				return value.ObjectRef(pr.objOff), nil
 			}
 		}
 		return value.Undefined(), err
 	}
 	if st == StatusIdle {
-		if vm.topPromiseID >= 0 && int(vm.topPromiseID) < len(vm.promises) {
-			if pr := vm.promises[vm.topPromiseID]; pr != nil && pr.objOff != arena.NullOffset {
-				return value.ObjectRef(pr.objOff), nil
-			}
+		if pr := vm.promiseAt(vm.topPromiseID); pr != nil && pr.objOff != arena.NullOffset {
+			return value.ObjectRef(pr.objOff), nil
 		}
 		return vm.lastResult, nil
 	}
@@ -898,6 +908,9 @@ func (vm *VM) Call(fn, thisVal value.Value, args ...value.Value) (retVal value.V
 		case PromiseFulfilled:
 			return res, nil
 		case PromiseRejected:
+			if pid, ok := vm.getPromiseID(val); ok {
+				vm.promiseAt(pid).handled = true
+			}
 			return value.Undefined(), vm.makeRuntimeError(res)
 		default:
 			return val, nil
@@ -937,10 +950,13 @@ func (vm *VM) canReclaimAsyncTables() bool {
 
 func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	unit := cu.unit
+	vm.promiseOOM = false
+	vm.clearArrayBatch()
 	vm.status = StatusReady
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
 	vm.localsBuf = vm.localsBuf[:0]
+	vm.trimLocalsBuf(vm.localsLimit())
 	vm.tryStack = vm.tryStack[:0]
 	vm.pending = vm.pending[:0]
 	vm.resetMicrotasks()
@@ -954,17 +970,11 @@ func (vm *VM) startUnitCached(cu cachedUnit) (uint16, bool, error) {
 	// Reclaim completed promise and suspended-frame metadata when no pending
 	// async operations or active generators remain, preventing unbounded growth
 	// across repeated warm Eval() calls on a reused VM.
-	if len(vm.suspended) > 0 && vm.canReclaimSuspendedFrames() {
-		clear(vm.suspended)
-		vm.suspended = vm.suspended[:0]
+	if (len(vm.suspended) > 0 || cap(vm.suspended) > retainedSuspendedCap) && vm.canReclaimSuspendedFrames() {
+		vm.resetSuspendedFrames()
 	}
 	if len(vm.promises) > 0 && vm.canReclaimAsyncTables() {
-		clear(vm.promises)
-		vm.promises = vm.promises[:0]
-		vm.freePromiseIDs = vm.freePromiseIDs[:0]
-		vm.livePromises = 0
-		clear(vm.promiseSlab[:vm.promiseSlabPos])
-		vm.promiseSlabPos = 0
+		vm.clearPromiseRecords()
 	}
 
 	if unit == nil || unit.Main == nil {
@@ -1054,7 +1064,7 @@ func (vm *VM) Step() (st Status, val value.Value, err error) {
 				if vm.cfg.PanicRecoveryDisabled() {
 					panic(r)
 				}
-				vm.resetAfterPanic(0, 0, 0, 0, 0)
+				vm.resetAfterPanic()
 				st = StatusDone
 				val = value.Undefined()
 				err = libcm.NewInternalPanicError(r)
@@ -1087,6 +1097,8 @@ func (vm *VM) Step() (st Status, val value.Value, err error) {
 				return StatusOutOfFuel, value.Undefined(), libcm.ErrOutOfFuel
 			}
 			if errors.Is(err, libcm.ErrOutOfMemory) {
+				vm.clearActiveExecution()
+				vm.clearUnitCache()
 				return StatusOutOfMemory, value.Undefined(), libcm.ErrOutOfMemory
 			}
 			var settled asyncSettledSignal
@@ -1115,17 +1127,20 @@ func (vm *VM) Step() (st Status, val value.Value, err error) {
 			return StatusOutOfFuel, value.Undefined(), libcm.ErrOutOfFuel
 		}
 		if errors.Is(err, libcm.ErrOutOfMemory) {
+			vm.clearActiveExecution()
+			vm.clearUnitCache()
 			return StatusOutOfMemory, value.Undefined(), libcm.ErrOutOfMemory
 		}
 		return StatusDone, value.Undefined(), err
 	}
 
 	if vm.topPromiseID >= 0 {
-		pr := vm.promises[vm.topPromiseID]
+		pr := vm.promiseAt(vm.topPromiseID)
 		switch pr.state {
 		case promiseFulfilled:
 			return StatusDone, pr.result, nil
 		case promiseRejected:
+			pr.handled = true // the rejection is delivered to the caller
 			return StatusDone, value.Undefined(), vm.makeRuntimeError(pr.result)
 		default:
 			if len(vm.pendingHostCalls) > 0 {
@@ -1156,6 +1171,8 @@ func (vm *VM) RunAsync(src string, opts compiler.CompileOptions) (Status, value.
 }
 
 func (vm *VM) clearActiveExecution() {
+	vm.clearArrayBatch()
+	clear(vm.frames)
 	vm.frames = vm.frames[:0]
 	vm.stack = vm.stack[:0]
 	vm.localsBuf = vm.localsBuf[:0]
@@ -1649,10 +1666,10 @@ const (
 // When state is PromisePending, result is value.Undefined().
 func (vm *VM) PromiseInfo(v value.Value) (state PromiseState, result value.Value, ok bool) {
 	pid, isP := vm.getPromiseID(v)
-	if !isP || int(pid) < 0 || int(pid) >= len(vm.promises) {
+	if !isP {
 		return 0, value.Undefined(), false
 	}
-	pr := vm.promises[pid]
+	pr := vm.promiseAt(pid)
 	if pr == nil {
 		return 0, value.Undefined(), false
 	}

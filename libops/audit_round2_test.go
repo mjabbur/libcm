@@ -27,6 +27,7 @@ func bindAuditRuntime(t *testing.T, cfg Config) (*vm.VM, *Runtime) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { rt.Close() })
 	return v, rt
 }
 

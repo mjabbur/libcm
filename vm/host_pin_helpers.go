@@ -55,22 +55,58 @@ func (vm *VM) ObjectSetPinned(objPinIdx int, key string, val value.Value) error 
 
 // ObjectSetPinnedAtom sets property key on the pinned object and returns its interned keyAtom.
 func (vm *VM) ObjectSetPinnedAtom(objPinIdx int, key string, val value.Value) (uint32, error) {
-	po := len(vm.pinOffs)
+	return vm.objectSetPinnedAtom(objPinIdx, key, val, false)
+}
+
+// ObjectSetPinnedFreshAtom interns key and inserts into an unpublished object.
+func (vm *VM) ObjectSetPinnedFreshAtom(objPinIdx int, key string, val value.Value) (uint32, error) {
+	return vm.objectSetPinnedAtom(objPinIdx, key, val, true)
+}
+
+func (vm *VM) objectSetPinnedAtom(objPinIdx int, key string, val value.Value, fresh bool) (uint32, error) {
 	pv := len(vm.pinVals)
-	vm.pinOffs = append(vm.pinOffs, vm.pinOffs[objPinIdx])
 	vm.pinVals = append(vm.pinVals, val)
 	keyAtom, err := vm.internString(key)
-	objOff := vm.pinOffs[po]
+	objOff := vm.pinOffs[objPinIdx]
 	val = vm.pinVals[pv]
-	vm.pinOffs = vm.pinOffs[:po]
 	vm.pinVals = vm.pinVals[:pv]
 	if err != nil {
 		return arena.NullOffset, err
 	}
-	if err := vm.objectSet(objOff, keyAtom, val); err != nil {
+	epoch := vm.gcEpoch
+	if fresh {
+		if err := vm.chargeFuel(1); err != nil {
+			return arena.NullOffset, err
+		}
+		if vm.arena.TryInsertFreshProp(objOff, keyAtom, val) {
+			return keyAtom, nil
+		}
+		err = vm.objectSetNoFuel(objOff, keyAtom, val)
+	} else {
+		err = vm.objectSet(objOff, keyAtom, val)
+	}
+	if err != nil {
 		return arena.NullOffset, err
 	}
+	if vm.gcEpoch != epoch {
+		// A slow insertion can compact after interning. The table now
+		// contains the reloaded key; don't return the pre-GC atom.
+		keyAtom, _ = vm.arena.FindInternedString(key)
+	}
 	return keyAtom, nil
+}
+
+// ObjectSetPinnedFreshWithAtom inserts into an unpublished, pre-sized object.
+// keyAtom and val must be current (the object is rooted by objPinIdx).
+func (vm *VM) ObjectSetPinnedFreshWithAtom(objPinIdx int, keyAtom uint32, keyLen int, val value.Value) error {
+	if err := vm.chargeFuel(2 + uint64(keyLen)/32); err != nil {
+		return err
+	}
+	objOff := vm.pinOffs[objPinIdx]
+	if vm.arena.TryInsertFreshProp(objOff, keyAtom, val) {
+		return nil
+	}
+	return vm.objectSetNoFuel(objOff, keyAtom, val)
 }
 
 // ObjectSetPinnedWithAtom sets property keyAtom on the pinned object, charging the same interning fuel.

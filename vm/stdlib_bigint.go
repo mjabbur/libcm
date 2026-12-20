@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"math/bits"
 	"strings"
 
 	"github.com/mjabbur/libcm"
@@ -53,7 +54,40 @@ func (vm *VM) allocBigIntRaw(neg bool, mag []byte) (value.Value, error) {
 	return value.BigIntRef(off), nil
 }
 
+// Estimate limb operations rather than the size of the result. This also
+// bounds individual math/big calls when a host supplies very large fuel.
+const maxBigIntWork = 1 << 27
+
+func (vm *VM) chargeBigIntWork(work uint64) error {
+	if work > maxBigIntWork {
+		return libcm.ErrOutOfFuel
+	}
+	return vm.chargeFuel(1 + work/16)
+}
+
+func (vm *VM) bigIntLimbs(v value.Value) uint64 {
+	return (uint64(len(vm.arena.BigIntBytes(v.RefOffset()))) + bits.UintSize/8 - 1) / (bits.UintSize / 8)
+}
+
+func (vm *VM) chargeBigIntConversion(limbs uint64, radix int) error {
+	if radix&(radix-1) == 0 {
+		return vm.chargeBigIntWork(limbs)
+	}
+	return vm.chargeBigIntWork(limbs + limbs*limbs/4)
+}
+
 func (vm *VM) allocBigIntFromDecimal(decStr string) (value.Value, error) {
+	// Serialized bytecode constants use signed decimal, not JS prefix syntax.
+	if err := vm.chargeFuel(1 + uint64(len(decStr))/32); err != nil {
+		return value.Undefined(), err
+	}
+	digits := strings.TrimLeft(strings.TrimLeft(decStr, "+-"), "0")
+	if uint64(len(digits)) > uint64(vm.maxBigIntBits())/3+1 {
+		return value.Undefined(), libcm.ErrOutOfMemory
+	}
+	if err := vm.chargeBigIntConversion((uint64(len(digits))+15)/16, 10); err != nil {
+		return value.Undefined(), err
+	}
 	bi, ok := new(big.Int).SetString(decStr, 10)
 	if !ok {
 		return value.Undefined(), libcm.ErrSyntax
@@ -80,8 +114,25 @@ func (vm *VM) bigIntIsZero(v value.Value) bool {
 	return len(vm.arena.BigIntBytes(v.RefOffset())) == 0
 }
 
-func (vm *VM) bigIntToString(v value.Value, radix int) string {
-	return vm.valueToBigInt(v).Text(radix)
+func (vm *VM) bigIntToString(v value.Value, radix int) (string, error) {
+	n := uint64(len(vm.arena.BigIntBytes(v.RefOffset())))
+	if n*8/uint64(bits.Len(uint(radix))-1)+1 > uint64(vm.memoryBudget()) {
+		return "", libcm.ErrOutOfMemory
+	}
+	if err := vm.chargeBigIntConversion(vm.bigIntLimbs(v), radix); err != nil {
+		return "", err
+	}
+	return vm.valueToBigInt(v).Text(radix), nil
+}
+
+// Diagnostic formatting has no error channel. Avoid doing expensive work
+// when formatting a thrown value after fuel has already been exhausted.
+func (vm *VM) bigIntDiagnostic(v value.Value) string {
+	s, err := vm.bigIntToString(v, 10)
+	if err != nil {
+		return "[BigInt]"
+	}
+	return s
 }
 
 // toBigIntVal implements ES262 ToBigInt(argument).
@@ -100,7 +151,10 @@ func (vm *VM) toBigIntVal(v value.Value) (value.Value, error) {
 		return vm.allocBigInt(new(big.Int))
 	}
 	if prim.IsString() {
-		bi, ok := vm.parseBigIntString(vm.arena.ReadString(prim.RefOffset()))
+		bi, ok, err := vm.parseBigIntString(unsafeBytesString(vm.arena.StringBytes(prim.RefOffset())))
+		if err != nil {
+			return value.Undefined(), err
+		}
 		if !ok {
 			return value.Undefined(), vm.throwNewError("SyntaxError", "Cannot convert string to a BigInt")
 		}
@@ -191,17 +245,22 @@ func (vm *VM) bigIntEqualNumber(biVal value.Value, f float64) bool {
 	return ok && cmp == 0
 }
 
-func (vm *VM) parseBigIntString(s string) (*big.Int, bool) {
+func (vm *VM) parseBigIntString(s string) (*big.Int, bool, error) {
+	if err := vm.chargeFuel(1 + uint64(len(s))/32); err != nil {
+		return nil, false, err
+	}
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return new(big.Int), true
+		return new(big.Int), true, nil
 	}
 	neg := false
+	signed := false
 	if s[0] == '+' || s[0] == '-' {
 		neg = s[0] == '-'
+		signed = true
 		s = s[1:]
 		if s == "" {
-			return nil, false
+			return nil, false, nil
 		}
 	}
 	// ECMAScript StringToBigInt does not allow signs before 0x/0b/0o.
@@ -210,52 +269,68 @@ func (vm *VM) parseBigIntString(s string) (*big.Int, bool) {
 	if len(s) >= 2 && s[0] == '0' {
 		switch s[1] {
 		case 'x', 'X':
-			if neg {
-				return nil, false
+			if signed {
+				return nil, false, nil
 			}
 			base = 16
 			digits = s[2:]
 		case 'b', 'B':
-			if neg {
-				return nil, false
+			if signed {
+				return nil, false, nil
 			}
 			base = 2
 			digits = s[2:]
 		case 'o', 'O':
-			if neg {
-				return nil, false
+			if signed {
+				return nil, false, nil
 			}
 			base = 8
 			digits = s[2:]
 		}
 	}
 	if digits == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	// Reject underscores or signs inside digits.
 	for i := 0; i < len(digits); i++ {
 		c := digits[i]
 		if c == '_' || c == '+' || c == '-' {
-			return nil, false
+			return nil, false, nil
 		}
 	}
-	// Quick upper bound check before parsing huge strings.
-	if int64(len(digits))*4 > vm.maxBigIntBits()+64 {
-		return nil, false
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return new(big.Int), true, nil
+	}
+	// Number of bits per digit, rounded down for decimal size rejection.
+	bitsPerDigit := bits.Len(uint(base - 1))
+	minBitsPerDigit := bits.Len(uint(base)) - 1
+	if uint64(len(digits)-1)*uint64(minBitsPerDigit) >= uint64(vm.maxBigIntBits()) {
+		return nil, false, libcm.ErrOutOfMemory
+	}
+	limbs := (uint64(len(digits))*uint64(bitsPerDigit) + 63) / 64
+	if err := vm.chargeBigIntConversion(limbs, base); err != nil {
+		return nil, false, err
 	}
 	bi, ok := new(big.Int).SetString(digits, base)
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	if neg && bi.Sign() != 0 {
 		bi.Neg(bi)
 	}
-	return bi, true
+	if int64(bi.BitLen()) > vm.maxBigIntBits() {
+		return nil, false, libcm.ErrOutOfMemory
+	}
+	return bi, true, nil
 }
 
 // ---- BigInt Operators ----
 
 func (vm *VM) bigIntBinaryOp(op func(a, b *big.Int) (*big.Int, error), aVal, bVal value.Value) (value.Value, error) {
+	if err := vm.chargeBigIntWork(vm.bigIntLimbs(aVal) + vm.bigIntLimbs(bVal)); err != nil {
+		return value.Undefined(), err
+	}
 	a := vm.valueToBigInt(aVal)
 	b := vm.valueToBigInt(bVal)
 	res, err := op(a, b)
@@ -288,6 +363,9 @@ func (vm *VM) opBigIntMul(a, b value.Value) (value.Value, error) {
 		if x.Sign() != 0 && y.Sign() != 0 && int64(x.BitLen())+int64(y.BitLen()) > vm.maxBigIntBits()+64 {
 			return nil, libcm.ErrOutOfMemory
 		}
+		if err := vm.chargeBigIntWork(uint64(len(x.Bits())) * uint64(len(y.Bits()))); err != nil {
+			return nil, err
+		}
 		return new(big.Int).Mul(x, y), nil
 	}, a, b)
 }
@@ -297,6 +375,9 @@ func (vm *VM) opBigIntDiv(a, b value.Value) (value.Value, error) {
 		if y.Sign() == 0 {
 			return nil, vm.throwNewError("RangeError", "Division by zero")
 		}
+		if err := vm.chargeBigIntWork(uint64(len(x.Bits())) * uint64(len(y.Bits()))); err != nil {
+			return nil, err
+		}
 		return new(big.Int).Quo(x, y), nil
 	}, a, b)
 }
@@ -305,6 +386,9 @@ func (vm *VM) opBigIntMod(a, b value.Value) (value.Value, error) {
 	return vm.bigIntBinaryOp(func(x, y *big.Int) (*big.Int, error) {
 		if y.Sign() == 0 {
 			return nil, vm.throwNewError("RangeError", "Division by zero")
+		}
+		if err := vm.chargeBigIntWork(uint64(len(x.Bits())) * uint64(len(y.Bits()))); err != nil {
+			return nil, err
 		}
 		return new(big.Int).Rem(x, y), nil
 	}, a, b)
@@ -338,6 +422,12 @@ func (vm *VM) opBigIntExp(a, b value.Value) (value.Value, error) {
 		baseBits := int64(x.BitLen() - 1)
 		if exp < 0 || exp > maxBits || (baseBits > 0 && exp > maxBits/baseBits) {
 			return nil, libcm.ErrOutOfMemory
+		}
+		// The sum of squared operand sizes over repeated squaring is
+		// dominated by its largest term. Include exponent bit processing.
+		limbs := (uint64(exp)*uint64(x.BitLen()) + 63) / 64
+		if err := vm.chargeBigIntWork(limbs*limbs + uint64(y.BitLen())); err != nil {
+			return nil, err
 		}
 		return new(big.Int).Exp(x, y, nil), nil
 	}, a, b)
@@ -485,7 +575,11 @@ func (vm *VM) initBigIntStdlib() error {
 			}
 			radix = int(r)
 		}
-		off, err := vm.allocString(vm.bigIntToString(biVal, radix))
+		text, err := vm.bigIntToString(biVal, radix)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		off, err := vm.allocString(text)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -506,7 +600,11 @@ func (vm *VM) initBigIntStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		sOff, err := vm.allocString(vm.bigIntToString(biVal, 10))
+		text, err := vm.bigIntToString(biVal, 10)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		sOff, err := vm.allocString(text)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -562,7 +660,10 @@ func (vm *VM) initBigIntStdlib() error {
 			return vm.allocBigInt(bi)
 		}
 		if prim.IsString() {
-			bi, ok := vm.parseBigIntString(vm.arena.ReadString(prim.RefOffset()))
+			bi, ok, err := vm.parseBigIntString(unsafeBytesString(vm.arena.StringBytes(prim.RefOffset())))
+			if err != nil {
+				return value.Undefined(), err
+			}
 			if !ok {
 				return value.Undefined(), vm.throwNewError("SyntaxError", "Cannot convert string to a BigInt")
 			}

@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 var errPathIsDir = errors.New("path is a directory")
@@ -59,68 +62,19 @@ func (r *Runtime) resolvePath(relOrAbs string) (string, error) {
 	if !isWithinRoot(r.resolvedRoot, candidate) {
 		return "", fmt.Errorf("%w: %q", ErrSandboxEscape, relOrAbs)
 	}
-	if candidate == r.resolvedRoot {
-		return candidate, nil
+	if err := r.checkWorkspaceRoot(); err != nil {
+		return "", err
 	}
-	if len(r.resolvedRoot) > 1 && len(candidate) > len(r.resolvedRoot)+1 && candidate[len(r.resolvedRoot)] == os.PathSeparator && strings.HasPrefix(candidate, r.resolvedRoot) {
-		rel := candidate[len(r.resolvedRoot)+1:]
-		allRegular := true
-		for i := 0; i <= len(rel); i++ {
-			if i == len(rel) || rel[i] == os.PathSeparator {
-				sub := candidate[:len(r.resolvedRoot)+1+i]
-				info, lerr := os.Lstat(sub)
-				if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
-					allRegular = false
-					break
-				}
-			}
-		}
-		if allRegular {
-			return candidate, nil
-		}
+	root, rel, err := r.openWorkspacePath(candidate)
+	if err != nil {
+		return "", err
 	}
-
-	// Resolve symlinks on candidate if it exists, otherwise on its nearest existing ancestor.
-	resolved, err := filepath.EvalSymlinks(candidate)
-	if err == nil {
-		resolved = filepath.Clean(resolved)
-		if !isWithinRoot(r.resolvedRoot, resolved) {
-			return "", fmt.Errorf("%w: symlink %q resolves outside workspace", ErrSandboxEscape, relOrAbs)
-		}
-		return resolved, nil
+	// Check existing symlinks through Root for consistent escape errors. This
+	// check is not authorization: every caller must also perform I/O via Root.
+	if _, err := root.Stat(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("%w: %q: %v", ErrSandboxEscape, relOrAbs, err)
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("%w: cannot resolve %q: %v", ErrSandboxEscape, relOrAbs, err)
-	}
-
-	// Walk up to the nearest existing ancestor to ensure no intermediate symlink escapes.
-	cur := candidate
-	var suffix []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("%w: %q", ErrSandboxEscape, relOrAbs)
-		}
-		suffix = append(suffix, filepath.Base(cur))
-		cur = parent
-		if realAnc, aerr := filepath.EvalSymlinks(cur); aerr == nil {
-			realAnc = filepath.Clean(realAnc)
-			if !isWithinRoot(r.resolvedRoot, realAnc) {
-				return "", fmt.Errorf("%w: symlink ancestor of %q resolves outside workspace", ErrSandboxEscape, relOrAbs)
-			}
-			// Reconstruct resolved path with remaining non-existent suffix.
-			parts := make([]string, 0, len(suffix)+1)
-			parts = append(parts, realAnc)
-			for i := len(suffix) - 1; i >= 0; i-- {
-				parts = append(parts, suffix[i])
-			}
-			final := filepath.Clean(filepath.Join(parts...))
-			if !isWithinRoot(r.resolvedRoot, final) {
-				return "", fmt.Errorf("%w: %q", ErrSandboxEscape, relOrAbs)
-			}
-			return final, nil
-		}
-	}
+	return candidate, nil
 }
 
 func isWithinRoot(root, target string) bool {
@@ -176,16 +130,19 @@ func (r *Runtime) readResolvedFileBoundedInto(resolved, origLabel string, maxByt
 	if maxBytes <= 0 || maxBytes > r.cfg.MaxBytes {
 		maxBytes = r.cfg.MaxBytes
 	}
-	f, err := os.Open(resolved)
+	root, rel, err := r.openWorkspacePath(resolved)
+	if err != nil {
+		return nil, false, err
+	}
+	return r.readRootFile(root, rel, origLabel, maxBytes, scratch)
+}
+
+func (r *Runtime) readRootFile(root *os.Root, rel, origLabel string, maxBytes int, scratch []byte) ([]byte, bool, error) {
+	f, info, err := openWorkspaceEntry(root, rel)
 	if err != nil {
 		return nil, false, err
 	}
 	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, false, err
-	}
 	if info.IsDir() {
 		return nil, false, fmt.Errorf("%w: %q", errPathIsDir, origLabel)
 	}
@@ -203,10 +160,7 @@ func (r *Runtime) readResolvedFileBoundedInto(resolved, origLabel string, maxByt
 		return buf, false, nil
 	}
 
-	capHint := int(size)
-	if capHint > maxBytes {
-		capHint = maxBytes
-	}
+	capHint := int(min(size, int64(maxBytes)))
 	var buf []byte
 	if cap(scratch) >= capHint+1 {
 		buf = scratch[:0]
@@ -217,7 +171,7 @@ func (r *Runtime) readResolvedFileBoundedInto(resolved, origLabel string, maxByt
 		if len(buf) == cap(buf) {
 			break
 		}
-		n, rerr := f.Read(buf[len(buf):cap(buf)])
+		n, rerr := f.Read(buf[len(buf) : capHint+1])
 		buf = buf[:len(buf)+n]
 		if rerr == io.EOF {
 			break
@@ -411,28 +365,165 @@ func (lb *limitedBuffer) Write(p []byte) (int, error) {
 func runBoundedCommand(ctx context.Context, dir, bin string, args []string, extraEnv []string, maxOutputBytes int) (string, string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
-	if len(extraEnv) > 0 {
-		baseEnv := os.Environ()
-		filtered := make([]string, 0, len(baseEnv)+len(extraEnv))
-		for _, entry := range baseEnv {
-			skip := false
-			for _, ex := range extraEnv {
-				if eq := strings.IndexByte(ex, '='); eq > 0 && strings.HasPrefix(entry, ex[:eq+1]) {
-					skip = true
-					break
-				}
-			}
-			if !skip {
-				filtered = append(filtered, entry)
-			}
-		}
-		filtered = append(filtered, extraEnv...)
-		cmd.Env = filtered
-	}
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent", "XDG_CONFIG_HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "LC_ALL=C"}, extraEnv...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	configureCommand(cmd)
 	stdout := &limitedBuffer{maxBytes: maxOutputBytes}
 	stderr := &limitedBuffer{maxBytes: maxOutputBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.Process != nil && cmd.Cancel != nil {
+		_ = cmd.Cancel()
+	}
 	return stdout.buf.String(), stderr.buf.String(), err
+}
+
+// openWorkspacePath converts a previously checked absolute name to a rooted path.
+// All actual filesystem access must use the returned root, never the absolute name.
+func (r *Runtime) openWorkspacePath(abs string) (*os.Root, string, error) {
+	if r.resolvedRoot == "" || !isWithinRoot(r.resolvedRoot, abs) {
+		return nil, "", fmt.Errorf("%w: %q", ErrSandboxEscape, abs)
+	}
+	rel, err := filepath.Rel(r.resolvedRoot, abs)
+	if err != nil {
+		return nil, "", err
+	}
+	return r.root, rel, nil
+}
+
+func (r *Runtime) checkWorkspaceRoot() error {
+	// Preserve the fail-closed root replacement check at operation entry. A
+	// later replacement cannot redirect the rooted filesystem operations.
+	info, err := os.Stat(r.resolvedRoot)
+	if err != nil || !os.SameFile(info, r.rootInfo) {
+		return fmt.Errorf("%w: workspace root identity changed", ErrSandboxEscape)
+	}
+	return nil
+}
+
+func openWorkspaceEntry(root *os.Root, name string) (*os.File, fs.FileInfo, error) {
+	before, err := root.Lstat(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !before.Mode().IsRegular() && !before.IsDir() {
+		return nil, nil, fmt.Errorf("unsupported workspace file type: %q", name)
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|workspaceNonblock, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	after, err := f.Stat()
+	if err == nil && (!os.SameFile(before, after) || (!after.Mode().IsRegular() && !after.IsDir())) {
+		err = fmt.Errorf("workspace entry changed type or identity: %q", name)
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, after, nil
+}
+
+func (r *Runtime) workspaceStat(abs string) (fs.FileInfo, error) {
+	root, rel, err := r.openWorkspacePath(abs)
+	if err != nil {
+		return nil, err
+	}
+	info, err := root.Lstat(rel)
+	if err == nil && !info.Mode().IsRegular() && !info.IsDir() {
+		return nil, fmt.Errorf("unsupported workspace file type: %q", rel)
+	}
+	return info, err
+}
+
+func (r *Runtime) workspaceReadDir(abs string, charge func(uint64) error) ([]fs.DirEntry, error) {
+	root, rel, err := r.openWorkspacePath(abs)
+	if err != nil {
+		return nil, err
+	}
+	return fs.ReadDir(workspaceFS{root: root, charge: charge}, filepath.ToSlash(rel))
+}
+
+type workspaceFS struct {
+	root   *os.Root
+	charge func(uint64) error
+}
+
+func (w workspaceFS) Open(name string) (fs.File, error) {
+	if !fs.ValidPath(name) {
+		return nil, fs.ErrInvalid
+	}
+	f, _, err := openWorkspaceEntry(w.root, filepath.FromSlash(name))
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// Charge while enumerating, before sorting, even for entries a caller filters
+// out or never visits because it reaches its result limit.
+func (w workspaceFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if w.charge == nil {
+		// Hide ReadDir from the generic helper to use the normal fs fallback.
+		return fs.ReadDir(struct{ fs.FS }{w}, name)
+	}
+	if err := w.charge(1); err != nil {
+		return nil, err
+	}
+	file, err := w.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	var entries []fs.DirEntry
+	for {
+		batch, err := file.(*os.File).ReadDir(64)
+		if fuelErr := w.charge(uint64(len(batch))); fuelErr != nil {
+			return nil, fuelErr
+		}
+		entries = append(entries, batch...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, nil
+}
+
+func (r *Runtime) workspaceWalkDir(abs string, charge func(uint64) error, visit fs.WalkDirFunc) error {
+	root, rel, err := r.openWorkspacePath(abs)
+	if err != nil {
+		return err
+	}
+	return fs.WalkDir(workspaceFS{root: root, charge: charge}, filepath.ToSlash(rel), func(name string, d fs.DirEntry, err error) error {
+		return visit(filepath.Join(r.resolvedRoot, filepath.FromSlash(name)), d, err)
+	})
+}
+
+func (r *Runtime) openCommandDir(abs string) (*os.File, string, error) {
+	root, rel, err := r.openWorkspacePath(abs)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := r.checkWorkspaceRoot(); err != nil {
+		return nil, "", err
+	}
+	f, info, err := openWorkspaceEntry(root, rel)
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.IsDir() {
+		f.Close()
+		return nil, "", fmt.Errorf("workspace command requires a directory: %q", abs)
+	}
+	cwd, err := pinnedCommandDir(f, abs, info)
+	if err != nil {
+		f.Close()
+		return nil, "", err
+	}
+	return f, cwd, nil
 }

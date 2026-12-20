@@ -124,7 +124,10 @@ func (r *Runtime) opHeadTail(v *vm.VM, args []value.Value) (value.Value, error) 
 	if len(args) == 0 || args[0].IsUndefined() || args[0].IsNull() {
 		return v.NewString("")
 	}
-	text := v.ToString(args[0])
+	text, err := boundedText(v, args[0], maxTextBytes)
+	if err != nil {
+		return value.Undefined(), err
+	}
 	head := 20
 	tail := 10
 	customSep := ""
@@ -149,7 +152,10 @@ func (r *Runtime) opHeadTail(v *vm.VM, args []value.Value) (value.Value, error) 
 		}
 	}
 
-	lines := splitLines(text)
+	lines, err := meteredSplitLines(v, text)
+	if err != nil {
+		return value.Undefined(), err
+	}
 	if head > len(lines) {
 		head = len(lines)
 	}
@@ -181,7 +187,10 @@ func (r *Runtime) opNumberLines(v *vm.VM, args []value.Value) (value.Value, erro
 	if len(args) == 0 || args[0].IsUndefined() || args[0].IsNull() {
 		return v.NewString("")
 	}
-	text := v.ToString(args[0])
+	text, err := boundedText(v, args[0], maxTextBytes)
+	if err != nil {
+		return value.Undefined(), err
+	}
 	start := 1
 	sep := ": "
 	pad := false
@@ -212,12 +221,19 @@ func (r *Runtime) opNumberLines(v *vm.VM, args []value.Value) (value.Value, erro
 		}
 	}
 
-	lines := splitLines(text)
-	out := formatNumberedLines(lines, start, sep, pad)
+	lines, err := meteredSplitLines(v, text)
+	if err != nil {
+		return value.Undefined(), err
+	}
+	out := formatNumberedLinesLimit(lines, start, sep, pad, r.cfg.MaxOutputBytes+4)
 	return v.NewString(r.clampOutput(out))
 }
 
 func formatNumberedLines(lines []string, start int, sep string, pad bool) string {
+	return formatNumberedLinesLimit(lines, start, sep, pad, 0)
+}
+
+func formatNumberedLinesLimit(lines []string, start int, sep string, pad bool, limit int) string {
 	if len(lines) == 0 {
 		return ""
 	}
@@ -236,8 +252,24 @@ func formatNumberedLines(lines []string, start int, sep string, pad bool) string
 			sb.WriteString(strings.Repeat(" ", width-len(numStr)))
 		}
 		sb.WriteString(numStr)
+		if limit > 0 {
+			remaining := max(0, limit-sb.Len())
+			if len(sep) > remaining {
+				sb.WriteString(sep[:remaining])
+				break
+			}
+			remaining -= len(sep)
+			if len(line) > remaining {
+				sb.WriteString(sep)
+				sb.WriteString(line[:remaining])
+				break
+			}
+		}
 		sb.WriteString(sep)
 		sb.WriteString(line)
+		if limit > 0 && sb.Len() >= limit {
+			break
+		}
 	}
 	return sb.String()
 }
@@ -334,22 +366,21 @@ func (r *Runtime) tryGroupByKeyFast(v *vm.VM, arrVal, keyArg value.Value) (value
 	poOut := v.PushPinOff(outObj.RefOffset())
 
 	type groupEntry struct {
-		key     string
-		keyAtom uint32
-		arrOff  uint32
+		key    string
+		arrOff uint32
 	}
 	var stackGroups [8]groupEntry
 	groups := stackGroups[:0]
 	gcGroups := v.Arena().GCCount()
 	refreshGroups := func() {
-		outCur := v.GetPinOff(poOut)
-		curA := v.Arena()
+		outCur := value.ObjectRef(v.GetPinOff(poOut))
 		for g := range groups {
-			if gv, ok := curA.ObjectGet(outCur, groups[g].keyAtom); ok {
-				groups[g].arrOff = gv.RefOffset()
-			}
+			// Both the arrays and their key atoms can move. Resolve by
+			// name rather than using the previous epoch's key offset.
+			gv, _ := v.ObjectGet(outCur, groups[g].key)
+			groups[g].arrOff = gv.RefOffset()
 		}
-		gcGroups = curA.GCCount()
+		gcGroups = v.Arena().GCCount()
 	}
 
 	for i := uint32(0); i < tLen; i++ {
@@ -402,22 +433,17 @@ func (r *Runtime) tryGroupByKeyFast(v *vm.VM, arrVal, keyArg value.Value) (value
 				v.PopPinOff(poSrc)
 				return value.Undefined(), true, err
 			}
-			keyAtom, err := v.ObjectSetPinnedAtom(poOut, gk, gArr)
-			if err != nil {
+			if err := v.ObjectSetPinned(poOut, gk, gArr); err != nil {
 				v.PopPinOff(poEl)
 				v.PopPinOff(poOut)
 				v.PopPinOff(poSrc)
 				return value.Undefined(), true, err
 			}
-			// Always refresh if GC ran during NewArray or ObjectSetPinnedAtom.
+			grpIdx = len(groups)
+			groups = append(groups, groupEntry{key: gk, arrOff: gArr.RefOffset()})
 			if v.Arena().GCCount() != gcGroups {
 				refreshGroups()
-				if gv, ok := v.Arena().ObjectGet(v.GetPinOff(poOut), keyAtom); ok {
-					gArr = gv
-				}
 			}
-			grpIdx = len(groups)
-			groups = append(groups, groupEntry{key: gk, keyAtom: keyAtom, arrOff: gArr.RefOffset()})
 		}
 
 		// Clone element object directly inside the arena (lex-sorted keys to match ValueToGo->GoToValue).
@@ -1046,6 +1072,34 @@ func scalarKeyString(v any) string {
 	}
 }
 
+const maxTextBytes = 1 << 20
+const maxSplitLines = 64 << 10
+
+func boundedText(v *vm.VM, val value.Value, maxBytes int) (string, error) {
+	if val.IsString() && uint64(v.Arena().StringLen(val.RefOffset())) > uint64(maxBytes) {
+		return "", v.ThrowRangeError("text input exceeds byte limit")
+	}
+	s := v.ToString(val)
+	if len(s) > maxBytes {
+		return "", v.ThrowRangeError("text input exceeds byte limit")
+	}
+	return s, nil
+}
+
+func meteredSplitLines(v *vm.VM, s string) ([]string, error) {
+	if len(s) > maxTextBytes {
+		return nil, v.ThrowRangeError("text input exceeds byte limit")
+	}
+	if err := v.ChargeFuel(1 + uint64(len(s))/64); err != nil {
+		return nil, err
+	}
+	if strings.Count(s, "\n") >= maxSplitLines {
+		return nil, v.ThrowRangeError("text input exceeds line limit")
+	}
+	return splitLines(s), nil
+}
+
+// splitLines is only used after meteredSplitLines has enforced both caps.
 func splitLines(s string) []string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	if s == "" {

@@ -714,7 +714,11 @@ func (vm *VM) prepareArrayIter(thisVal *value.Value, args []value.Value, method 
 }
 
 func (vm *VM) forEachArrayLike(thisVal *value.Value, isArr bool, n int64, skipHoles bool, fn func(idx int64, el *value.Value) (bool, error)) error {
-	for i := int64(0); i < n; i++ {
+	return vm.forEachArrayLikeFrom(thisVal, isArr, 0, n, skipHoles, fn)
+}
+
+func (vm *VM) forEachArrayLikeFrom(thisVal *value.Value, isArr bool, start, n int64, skipHoles bool, fn func(idx int64, el *value.Value) (bool, error)) error {
+	for i := start; i < n; i++ {
 		if skipHoles && n-i > sparseSkipThreshold {
 			nextIdx, found, canSkip := vm.nextSparseIndex(*thisVal, i, n)
 			if canSkip {
@@ -788,7 +792,15 @@ func (vm *VM) arrayMap(thisVal value.Value, args []value.Value) (value.Value, er
 	vm.pinVals[pv+3] = resVal
 	plan := vm.prepareSimpleCallback(cb, cbThis)
 
-	for i := int64(0); i < n; i++ {
+	var start int64
+	if isArr && isPlainArr {
+		start, _, err = vm.execSimpleCallbackBatch(&plan, batchMap, pv, 0, n)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thisVal, cb, cbThis, resVal = vm.pinVals[pv], vm.pinVals[pv+1], vm.pinVals[pv+2], vm.pinVals[pv+3]
+	}
+	for i := start; i < n; i++ {
 		if n-i > sparseSkipThreshold {
 			nextIdx, found, canSkip := vm.nextSparseIndex(thisVal, i, n)
 			if canSkip {
@@ -914,8 +926,15 @@ func (vm *VM) arrayFilter(thisVal value.Value, args []value.Value) (value.Value,
 	vm.pinVals[pv+3] = resVal
 	plan := vm.prepareSimpleCallback(cb, cbThis)
 
-	var outIdx int64
-	for i := int64(0); i < n; i++ {
+	var start, outIdx int64
+	if isArr && isPlainArr {
+		start, outIdx, err = vm.execSimpleCallbackBatch(&plan, batchFilter, pv, 0, n)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thisVal, cb, cbThis, resVal = vm.pinVals[pv], vm.pinVals[pv+1], vm.pinVals[pv+2], vm.pinVals[pv+3]
+	}
+	for i := start; i < n; i++ {
 		if n-i > sparseSkipThreshold {
 			nextIdx, found, canSkip := vm.nextSparseIndex(thisVal, i, n)
 			if canSkip {
@@ -1120,6 +1139,14 @@ func (vm *VM) arrayReduce(thisVal value.Value, args []value.Value, right bool) (
 
 	plan := vm.prepareSimpleCallback(cb, value.Undefined())
 
+	if isArr && !right {
+		idx, _, err = vm.execSimpleCallbackBatch(&plan, batchReduce, pv, idx, end)
+		if err != nil {
+			return value.Undefined(), err
+		}
+		thisVal, cb, acc = vm.pinVals[pv], vm.pinVals[pv+1], vm.pinVals[pv+2]
+	}
+
 	for idx != end {
 		var okJump bool
 		idx, okJump = vm.arrayReduceAdvance(thisVal, idx, end, right)
@@ -1233,8 +1260,8 @@ func (vm *VM) compareArrayElements(x, y, cmp value.Value, hasCmp bool) (float64,
 }
 
 // sortIndexedProperties implements ES2023 SortIndexedProperties(obj, len, SortCompare, holes).
-// Returns a newly allocated Go slice of sorted values (caller must pin if invoking JS after return).
-func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, cmp *value.Value, hasCmp bool, skipHoles bool) ([]value.Value, error) {
+// Returns an arena array of sorted values; callers pin the offset during writeback.
+func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, cmp *value.Value, hasCmp bool, skipHoles bool) (uint32, error) {
 	initCap := uint32(0)
 	if !skipHoles && n > 0 && n <= 4096 {
 		initCap = uint32(n)
@@ -1246,7 +1273,7 @@ func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, c
 	}
 	tmpOff, err := vm.allocArray(initCap)
 	if err != nil {
-		return nil, err
+		return arena.NullOffset, err
 	}
 	uTmp := vm.pinOff(&tmpOff)
 	defer uTmp()
@@ -1262,12 +1289,12 @@ func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, c
 			}
 		}
 		if err := vm.chargeFuel(1); err != nil {
-			return nil, err
+			return arena.NullOffset, err
 		}
 		if skipHoles {
 			has, err := vm.arrayLikeHas(thisVal, isArr, k)
 			if err != nil {
-				return nil, err
+				return arena.NullOffset, err
 			}
 			if !has {
 				continue
@@ -1275,35 +1302,28 @@ func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, c
 		}
 		el, err := vm.arrayLikeGet(thisVal, isArr, k)
 		if err != nil {
-			return nil, err
+			return arena.NullOffset, err
 		}
 		if el.IsHole() {
 			el = value.Undefined()
 		}
 		if _, err := vm.arrayPush(tmpOff, el); err != nil {
-			return nil, err
+			return arena.NullOffset, err
 		}
 	}
 
 	itemCount := int(vm.arena.ArrayLen(tmpOff))
-	if itemCount == 0 {
-		return nil, nil
-	}
-	if err := vm.checkArrayAllocLimit(uint64(itemCount), 24); err != nil {
-		return nil, err
-	}
-	items := make([]value.Value, itemCount)
-	for i := 0; i < itemCount; i++ {
-		items[i] = vm.arena.ArrayGet(tmpOff, uint32(i))
-	}
 	if itemCount <= 1 {
-		return items, nil
+		return tmpOff, nil
 	}
-	savedPins := len(vm.pinnedVals)
-	for i := range items {
-		vm.pinnedVals = append(vm.pinnedVals, &items[i])
+	bytes, err := vm.reserveHeapScratch(uint64(itemCount), 16)
+	if err != nil {
+		return arena.NullOffset, err
 	}
-	defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+	defer vm.releaseHeapScratch(bytes)
+	if err := vm.chargeFuel(1 + uint64(itemCount)/16); err != nil {
+		return arena.NullOffset, err
+	}
 
 	order := make([]int, itemCount)
 	for i := range order {
@@ -1324,7 +1344,7 @@ func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, c
 		}
 		l, r, k := 0, mid, 0
 		for l < mid && r < len(s) {
-			v, err := vm.compareArrayElements(items[s[r]], items[s[l]], *cmp, hasCmp)
+			v, err := vm.compareArrayElements(vm.arena.ArrayGet(tmpOff, uint32(s[r])), vm.arena.ArrayGet(tmpOff, uint32(s[l])), *cmp, hasCmp)
 			if err != nil {
 				sortErr = err
 				return
@@ -1352,7 +1372,7 @@ func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, c
 	}
 	msort(order)
 	if sortErr != nil {
-		return nil, sortErr
+		return arena.NullOffset, sortErr
 	}
 	// Permute items in-place according to order (no JS/GC calls can occur here).
 	for i := range tmp {
@@ -1362,20 +1382,24 @@ func (vm *VM) sortIndexedProperties(thisVal *value.Value, isArr bool, n int64, c
 		if tmp[i] != 0 || order[i] == i {
 			continue
 		}
-		saved := items[i]
+		saved := vm.arena.ArrayGet(tmpOff, uint32(i))
 		cur := i
 		for {
 			tmp[cur] = 1
 			next := order[cur]
 			if next == i {
-				items[cur] = saved
+				if err := vm.arena.ArraySet(tmpOff, uint32(cur), saved); err != nil {
+					return arena.NullOffset, err
+				}
 				break
 			}
-			items[cur] = items[next]
+			if err := vm.arena.ArraySet(tmpOff, uint32(cur), vm.arena.ArrayGet(tmpOff, uint32(next))); err != nil {
+				return arena.NullOffset, err
+			}
 			cur = next
 		}
 	}
-	return items, nil
+	return tmpOff, nil
 }
 
 func (vm *VM) initArrayStdlib() error {
@@ -2560,7 +2584,20 @@ func (vm *VM) initArrayStdlib() error {
 		defer uCb()
 		uCt := vm.pinVal(&cbThis)
 		defer uCt()
-		if err := vm.forEachArrayLike(&thisVal, isArr, n, true, func(i int64, el *value.Value) (bool, error) {
+		var start int64
+		if isArr {
+			plan := vm.prepareSimpleCallback(cb, cbThis)
+			if plan.valid {
+				pv := len(vm.pinVals)
+				vm.pinVals = append(vm.pinVals, thisVal, cb, cbThis)
+				start, _, err = vm.execSimpleCallbackBatch(&plan, batchForEach, pv, 0, n)
+				vm.pinVals = vm.pinVals[:pv]
+				if err != nil {
+					return value.Undefined(), err
+				}
+			}
+		}
+		if err := vm.forEachArrayLikeFrom(&thisVal, isArr, start, n, true, func(i int64, el *value.Value) (bool, error) {
 			_, err := vm.callValue(cb, cbThis, []value.Value{*el, value.NumberOrInt32(float64(i)), thisVal})
 			return err == nil, err
 		}); err != nil {
@@ -2751,22 +2788,18 @@ func (vm *VM) initArrayStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		items, err := vm.sortIndexedProperties(&thisVal, isArr, n, &cmp, hasCmp, true)
+		itemsOff, err := vm.sortIndexedProperties(&thisVal, isArr, n, &cmp, hasCmp, true)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		savedPins := len(vm.pinnedVals)
-		for i := range items {
-			vm.pinnedVals = append(vm.pinnedVals, &items[i])
-		}
-		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
+		defer vm.pinOff(&itemsOff)()
 
-		itemCount := int64(len(items))
+		itemCount := int64(vm.arena.ArrayLen(itemsOff))
 		for j := int64(0); j < itemCount; j++ {
 			if err := vm.chargeFuel(1); err != nil {
 				return value.Undefined(), err
 			}
-			if err := vm.arrayLikeSet(&thisVal, isArr, j, items[j]); err != nil {
+			if err := vm.arrayLikeSet(&thisVal, isArr, j, vm.arena.ArrayGet(itemsOff, uint32(j))); err != nil {
 				return value.Undefined(), err
 			}
 		}
@@ -3180,17 +3213,13 @@ func (vm *VM) initArrayStdlib() error {
 		if err := vm.checkArrayAllocLimit(uint64(n), 8); err != nil {
 			return value.Undefined(), err
 		}
-		items, err := vm.sortIndexedProperties(&thisVal, isArr, n, &cmp, hasCmp, false)
+		itemsOff, err := vm.sortIndexedProperties(&thisVal, isArr, n, &cmp, hasCmp, false)
 		if err != nil {
 			return value.Undefined(), err
 		}
-		savedPins := len(vm.pinnedVals)
-		for i := range items {
-			vm.pinnedVals = append(vm.pinnedVals, &items[i])
-		}
-		defer func() { vm.pinnedVals = vm.pinnedVals[:savedPins] }()
-		for i, it := range items {
-			if err := vm.arraySet(resOff, uint32(i), it); err != nil {
+		defer vm.pinOff(&itemsOff)()
+		for i, count := uint32(0), vm.arena.ArrayLen(itemsOff); i < count; i++ {
+			if err := vm.arraySet(resOff, i, vm.arena.ArrayGet(itemsOff, i)); err != nil {
 				return value.Undefined(), err
 			}
 		}

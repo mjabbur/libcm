@@ -470,6 +470,9 @@ func (vm *VM) initMathNumStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
+		if err := vm.chargeFuel(1 + uint64(len(rawStr))/32); err != nil {
+			return value.Undefined(), err
+		}
 		s := strings.TrimSpace(rawStr)
 		if s == "" {
 			return value.Number(math.NaN()), nil
@@ -527,6 +530,9 @@ func (vm *VM) initMathNumStdlib() error {
 		}
 		rawStr, err := vm.toStringVal(args[0])
 		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.chargeFuel(1 + uint64(len(rawStr))/32); err != nil {
 			return value.Undefined(), err
 		}
 		s := strings.TrimSpace(rawStr)

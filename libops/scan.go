@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -102,7 +101,7 @@ func (r *Runtime) resolveScanRoot(patternOrDir, cwd string) (searchRoot, globPat
 	if err != nil {
 		return "", "", "", err
 	}
-	info, err := os.Stat(resolved)
+	info, err := r.workspaceStat(resolved)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -124,7 +123,7 @@ func (r *Runtime) walkGlobMatches(searchRoot, globPat string, limit int) ([]stri
 	results := make([]string, 0, min(limit, 64))
 	truncated := false
 	errLimit := errors.New("limit reached")
-	walkErr := filepath.WalkDir(searchRoot, func(path string, d fs.DirEntry, err error) error {
+	walkErr := r.workspaceWalkDir(searchRoot, nil, func(path string, d fs.DirEntry, err error) error {
 		return r.visitGlobEntry(searchRoot, gm, path, d, err, limit, &results, &truncated, errLimit)
 	})
 	if walkErr != nil && !errors.Is(walkErr, errLimit) {
@@ -148,12 +147,10 @@ func (r *Runtime) visitGlobEntry(searchRoot string, gm globMatcher, path string,
 			return nil
 		}
 	}
-	if d.Type()&os.ModeSymlink != 0 {
-		// WalkDir does not follow symlinks. Escaping links are skipped.
-		if _, serr := r.resolvePath(path); serr != nil {
-			return nil
-		}
+	if !d.IsDir() && !d.Type().IsRegular() {
+		return nil
 	}
+
 	if d.IsDir() {
 		if isDefaultSkippedDir(d.Name()) {
 			return filepath.SkipDir
@@ -224,7 +221,7 @@ func (r *Runtime) resolveInputPath(v *vm.VM, el value.Value, cwd string) (string
 	if err != nil {
 		return "", false, err
 	}
-	info, err := os.Stat(resolved)
+	info, err := r.workspaceStat(resolved)
 	if err != nil {
 		return "", false, err
 	}
@@ -278,7 +275,7 @@ func (r *Runtime) buildScanEntry(rel string, maxBytes, previewLines int) (host.O
 	if err != nil {
 		return nil, false, err
 	}
-	info, err := os.Stat(resolved)
+	info, err := r.workspaceStat(resolved)
 	if err != nil || info.IsDir() {
 		return nil, false, nil
 	}
@@ -465,7 +462,7 @@ func (r *Runtime) parseDeclarativeScanOpts(v *vm.VM, optsVal value.Value) declar
 	return d
 }
 
-func (r *Runtime) scanFileMatchingLines(data []byte, matchLine func(string) bool, remaining int) ([]any, bool) {
+func (r *Runtime) scanFileMatchingLines(data []byte, matchLine *textMatcher, remaining int) ([]any, bool) {
 	text := string(data)
 	var fileMatches []any
 	lineNum := 0
@@ -487,7 +484,7 @@ func (r *Runtime) scanFileMatchingLines(data []byte, matchLine func(string) bool
 		if len(line) == 0 && pos > len(text) && len(data) > 0 && data[len(data)-1] == '\n' {
 			break
 		}
-		if matchLine(line) {
+		if matchLine.match(line) {
 			if len(fileMatches) >= remaining {
 				return fileMatches, true
 			}
@@ -504,7 +501,7 @@ func (r *Runtime) opScanFilesDeclarative(v *vm.VM, targetVal, optsVal, patVal va
 	d := r.parseDeclarativeScanOpts(v, optsVal)
 	matchLine, err := buildMatcher(v, patVal, d.forceRegex, d.caseSensitive)
 	if err != nil {
-		return value.Undefined(), v.ThrowTypeError(err.Error())
+		return value.Undefined(), matcherTypeError(v, err)
 	}
 
 	relPaths, truncated, err := r.resolveScanTargets(v, targetVal, d.cwd, d.maxFiles, "lib.scanFiles")
@@ -530,8 +527,8 @@ func (r *Runtime) opScanFilesDeclarative(v *vm.VM, targetVal, optsVal, patVal va
 		if tr || bytes.IndexByte(data, 0) >= 0 {
 			continue
 		}
-		if err := v.ChargeFuel(1 + uint64(len(data))/256); err != nil {
-			return value.Undefined(), err
+		if !matchLine.allow(len(data)) {
+			return value.Undefined(), matchLine.err
 		}
 		scanned++
 
@@ -636,7 +633,7 @@ func boundedLiteralReplace(s, search, replacement string, limit, maxBytes int) (
 	return b.String(), count, more, nil
 }
 
-func boundedRegexReplace(re *regexp.Regexp, s, replacement string, limit, maxBytes int) (string, int, bool, error) {
+func boundedRegexReplace(re *boundedRE2, s, replacement string, limit, maxBytes int) (string, int, bool, error) {
 	if limit <= 0 {
 		return s, 0, false, nil
 	}
@@ -695,8 +692,11 @@ func (r *Runtime) opBatchReplace(v *vm.VM, args []value.Value) (value.Value, err
 	// and optionally committing it are one serialized state transition.
 	r.stageMu.Lock()
 	defer r.stageMu.Unlock()
-	plan, planTrunc, err := r.buildBatchPlanLocked(relPaths, regex, literal, replaceStr, isRegex)
+	plan, planTrunc, err := r.buildBatchPlanLocked(v, relPaths, regex, literal, replaceStr, isRegex)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	filesOut, totalReplacements, diffStr, diffTrunc, err := r.applyBatchPlanLocked(plan, apply)
@@ -733,11 +733,11 @@ func (r *Runtime) parseBatchReplaceOpts(v *vm.VM, args []value.Value) (scanOpts,
 	return so, apply, nil
 }
 
-func parseReplaceMatcher(v *vm.VM, searchVal value.Value) (*regexp.Regexp, string, bool, error) {
+func parseReplaceMatcher(v *vm.VM, searchVal value.Value) (*boundedRE2, string, bool, error) {
 	if pat, flags, ok := v.RegExpParts(searchVal); ok {
-		re, err := compileRE2(pat, flags)
+		re, err := compileRE2(v, pat, flags)
 		if err != nil {
-			return nil, "", false, v.ThrowTypeError(err.Error())
+			return nil, "", false, matcherTypeError(v, err)
 		}
 		return re, "", true, nil
 	}
@@ -747,7 +747,7 @@ func parseReplaceMatcher(v *vm.VM, searchVal value.Value) (*regexp.Regexp, strin
 	return nil, "", false, v.ThrowTypeError("lib.batchReplace search must be a string or RegExp")
 }
 
-func (r *Runtime) buildBatchPlanLocked(relPaths []string, regex *regexp.Regexp, literal, replaceStr string, isRegex bool) ([]plannedWrite, bool, error) {
+func (r *Runtime) buildBatchPlanLocked(v *vm.VM, relPaths []string, regex *boundedRE2, literal, replaceStr string, isRegex bool) ([]plannedWrite, bool, error) {
 	plan := make([]plannedWrite, 0, len(relPaths))
 	remainingMatches := r.cfg.MaxMatches
 	truncated := false
@@ -756,7 +756,7 @@ func (r *Runtime) buildBatchPlanLocked(relPaths []string, regex *regexp.Regexp, 
 			truncated = true
 			break
 		}
-		pw, changed, fileTrunc, err := r.planBatchFileLocked(rel, regex, literal, replaceStr, isRegex, remainingMatches)
+		pw, changed, fileTrunc, err := r.planBatchFileLocked(v, rel, regex, literal, replaceStr, isRegex, remainingMatches)
 		if err != nil {
 			return nil, false, err
 		}
@@ -771,12 +771,12 @@ func (r *Runtime) buildBatchPlanLocked(relPaths []string, regex *regexp.Regexp, 
 	return plan, truncated, nil
 }
 
-func (r *Runtime) planBatchFileLocked(rel string, regex *regexp.Regexp, literal, replaceStr string, isRegex bool, remainingMatches int) (plannedWrite, bool, bool, error) {
+func (r *Runtime) planBatchFileLocked(v *vm.VM, rel string, regex *boundedRE2, literal, replaceStr string, isRegex bool, remainingMatches int) (plannedWrite, bool, bool, error) {
 	resolved, err := r.resolvePath(rel)
 	if err != nil {
 		return plannedWrite{}, false, false, err
 	}
-	info, err := os.Stat(resolved)
+	info, err := r.workspaceStat(resolved)
 	if err != nil || info.IsDir() {
 		return plannedWrite{}, false, false, err
 	}
@@ -786,6 +786,14 @@ func (r *Runtime) planBatchFileLocked(rel string, regex *regexp.Regexp, literal,
 	}
 	if tr || bytes.IndexByte(data, 0) >= 0 {
 		return plannedWrite{}, false, tr, nil
+	}
+	complexity := 1
+	if regex != nil {
+		complexity = regex.complexity
+	}
+	m := textMatcher{v: v, complexity: complexity}
+	if !m.allow(len(data)) {
+		return plannedWrite{}, false, false, m.err
 	}
 	content := string(data)
 	newContent, count, wasTruncated, err := applyReplaceText(regex, literal, content, replaceStr, isRegex, remainingMatches, r.cfg.MaxBytes)
@@ -810,7 +818,7 @@ func (r *Runtime) readBatchTargetLocked(rel string) (original, data []byte, trun
 	return cloneBytes(data), data, false, nil
 }
 
-func applyReplaceText(regex *regexp.Regexp, literal, content, replaceStr string, isRegex bool, limit, maxBytes int) (string, int, bool, error) {
+func applyReplaceText(regex *boundedRE2, literal, content, replaceStr string, isRegex bool, limit, maxBytes int) (string, int, bool, error) {
 	if isRegex {
 		return boundedRegexReplace(regex, content, replaceStr, limit, maxBytes)
 	}

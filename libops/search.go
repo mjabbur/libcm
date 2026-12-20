@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"math"
-	"os"
 	"strings"
 	"unsafe"
 
@@ -58,7 +57,7 @@ func (r *Runtime) isExistingWorkspacePath(p string) bool {
 	if err != nil {
 		return false
 	}
-	_, err = os.Stat(abs)
+	_, err = r.workspaceStat(abs)
 	return err == nil
 }
 
@@ -240,7 +239,7 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 	}
 	matcher, err := buildMatcher(v, ga.queryVal, ga.isRegex, ga.caseSensitive)
 	if err != nil {
-		return value.Undefined(), v.ThrowTypeError(err.Error())
+		return value.Undefined(), matcherTypeError(v, err)
 	}
 	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
 	if err != nil {
@@ -250,7 +249,7 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 	if ga.maxFiles > 64 || r.cfg.Limits != host.DefaultConvertLimits() {
 		res, err := r.grepSummaryFromFiles(ga, files, filesTrunc, matcher)
 		if err != nil {
-			return value.Undefined(), v.ThrowError(err.Error())
+			return value.Undefined(), err
 		}
 		return r.toValue(v, res)
 	}
@@ -278,6 +277,10 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 			fileLimit = 0
 		}
 		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
+		if matcher.err != nil {
+			v.PopPinOff(poArr)
+			return value.Undefined(), matcher.err
+		}
 		if fileTrunc {
 			truncated = true
 		}
@@ -377,7 +380,7 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 	return resOut, nil
 }
 
-func (r *Runtime) grepSummaryCore(v *vm.VM, ga grepArgs, matcher func(string) bool) (host.OrderedObject, error) {
+func (r *Runtime) grepSummaryCore(v *vm.VM, ga grepArgs, matcher *textMatcher) (host.OrderedObject, error) {
 	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
 	if err != nil {
 		return nil, err
@@ -385,7 +388,7 @@ func (r *Runtime) grepSummaryCore(v *vm.VM, ga grepArgs, matcher func(string) bo
 	return r.grepSummaryFromFiles(ga, files, filesTrunc, matcher)
 }
 
-func (r *Runtime) grepSummaryFromFiles(ga grepArgs, files []string, filesTrunc bool, matcher func(string) bool) (host.OrderedObject, error) {
+func (r *Runtime) grepSummaryFromFiles(ga grepArgs, files []string, filesTrunc bool, matcher *textMatcher) (host.OrderedObject, error) {
 
 	matchedFiles := make([]any, 0)
 	totalMatches := 0
@@ -404,6 +407,9 @@ func (r *Runtime) grepSummaryFromFiles(ga grepArgs, files []string, filesTrunc b
 			fileLimit = 0
 		}
 		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
+		if matcher.err != nil {
+			return nil, matcher.err
+		}
 		if fileTrunc {
 			truncated = true
 		}
@@ -431,7 +437,7 @@ func (r *Runtime) grepSummaryFromFiles(ga grepArgs, files []string, filesTrunc b
 	}, nil
 }
 
-func (r *Runtime) scanFileMatchesBuf(relPath string, matcher func(string) bool, literalQuery string, maxMatches int, bp *[]byte) (count, firstLine int, preview string, hitCap, fileTrunc bool) {
+func (r *Runtime) scanFileMatchesBuf(relPath string, matcher *textMatcher, literalQuery string, maxMatches int, bp *[]byte) (count, firstLine int, preview string, hitCap, fileTrunc bool) {
 	resolved, rerr := r.resolvePath(relPath)
 	if rerr != nil {
 		return 0, 0, "", false, false
@@ -445,6 +451,9 @@ func (r *Runtime) scanFileMatchesBuf(relPath string, matcher func(string) bool, 
 	}
 	if len(data) == 0 {
 		return 0, 0, "", false, fileTrunc
+	}
+	if !matcher.allow(len(data)) {
+		return
 	}
 	if literalQuery != "" {
 		sAll := unsafe.String(unsafe.SliceData(data), len(data))
@@ -484,7 +493,7 @@ func (r *Runtime) scanFileMatchesBuf(relPath string, matcher func(string) bool, 
 		if literalQuery != "" {
 			matched = strings.Contains(line, literalQuery)
 		} else {
-			matched = matcher(line)
+			matched = matcher.match(line)
 		}
 		if matched {
 			if count >= maxMatches {
@@ -522,7 +531,7 @@ func (r *Runtime) opGrepCount(v *vm.VM, args []value.Value) (value.Value, error)
 	}
 	matcher, err := buildMatcher(v, ga.queryVal, ga.isRegex, ga.caseSensitive)
 	if err != nil {
-		return value.Undefined(), v.ThrowTypeError(err.Error())
+		return value.Undefined(), matcherTypeError(v, err)
 	}
 	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
 	if err != nil {
@@ -530,6 +539,9 @@ func (r *Runtime) opGrepCount(v *vm.VM, args []value.Value) (value.Value, error)
 	}
 
 	count, matchedFiles, breakdown, truncated := r.grepCountFiles(files, matcher, ga)
+	if matcher.err != nil {
+		return value.Undefined(), matcher.err
+	}
 	truncated = truncated || filesTrunc
 	var filesVal any = matchedFiles
 	if perFile {
@@ -563,7 +575,7 @@ func (r *Runtime) parseGrepPerFileOpt(v *vm.VM, args []value.Value) (bool, error
 	return perFile, nil
 }
 
-func (r *Runtime) grepCountFiles(files []string, matcher func(string) bool, ga grepArgs) (count, matchedFiles int, breakdown []any, truncated bool) {
+func (r *Runtime) grepCountFiles(files []string, matcher *textMatcher, ga grepArgs) (count, matchedFiles int, breakdown []any, truncated bool) {
 	breakdown = make([]any, 0)
 	bp := getFileBuf()
 	defer putFileBuf(bp)
@@ -577,6 +589,9 @@ func (r *Runtime) grepCountFiles(files []string, matcher func(string) bool, ga g
 			fileLimit = 0
 		}
 		fileCount, _, _, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
+		if matcher.err != nil {
+			return
+		}
 		if fileTrunc {
 			truncated = true
 		}
@@ -688,10 +703,13 @@ func (r *Runtime) runMultiGrepQuery(v *vm.VM, el value.Value, opts multiGrepOpts
 	}
 	matcher, err := buildMatcher(v, el, ga.isRegex, ga.caseSensitive)
 	if err != nil {
-		return nil, v.ThrowTypeError(err.Error())
+		return nil, matcherTypeError(v, err)
 	}
 	res, err := r.grepSummaryCore(v, ga, matcher)
 	if err != nil {
+		if matcher.err != nil {
+			return nil, matcher.err
+		}
 		return nil, v.ThrowError(err.Error())
 	}
 	return res, nil
@@ -713,7 +731,7 @@ func (r *Runtime) opGrepContext(v *vm.VM, args []value.Value) (value.Value, erro
 	}
 	matcher, err := buildMatcher(v, ga.queryVal, ga.isRegex, ga.caseSensitive)
 	if err != nil {
-		return value.Undefined(), v.ThrowTypeError(err.Error())
+		return value.Undefined(), matcherTypeError(v, err)
 	}
 
 	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
@@ -724,6 +742,9 @@ func (r *Runtime) opGrepContext(v *vm.VM, args []value.Value) (value.Value, erro
 	st := contextScanState{hits: make([]any, 0), truncated: filesTrunc}
 	for _, relPath := range files {
 		r.scanContextFile(relPath, matcher, ga, &st)
+		if matcher.err != nil {
+			return value.Undefined(), matcher.err
+		}
 		if st.stop {
 			break
 		}
@@ -738,7 +759,7 @@ func (r *Runtime) opGrepContext(v *vm.VM, args []value.Value) (value.Value, erro
 	return r.toValue(v, res)
 }
 
-func (r *Runtime) scanContextFile(relPath string, matcher func(string) bool, ga grepArgs, st *contextScanState) {
+func (r *Runtime) scanContextFile(relPath string, matcher *textMatcher, ga grepArgs, st *contextScanState) {
 	data, fileTrunc, _, rerr := r.readFileBounded(relPath, r.cfg.MaxBytes)
 	if rerr != nil || bytes.IndexByte(data, 0) >= 0 {
 		return
@@ -746,10 +767,17 @@ func (r *Runtime) scanContextFile(relPath string, matcher func(string) bool, ga 
 	if fileTrunc {
 		st.truncated = true
 	}
-	lines := splitLines(string(data))
+	if !matcher.allow(len(data)) {
+		return
+	}
+	lines, err := meteredSplitLines(matcher.v, string(data))
+	if err != nil {
+		matcher.err = err
+		return
+	}
 	fileMatched := false
 	for i, line := range lines {
-		if !matcher(line) {
+		if !matcher.match(line) {
 			continue
 		}
 		if (!fileMatched && st.matchedFiles >= ga.maxFiles) || len(st.hits) >= ga.maxMatches {

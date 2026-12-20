@@ -195,6 +195,7 @@ func installSlotGroup(v *vm.VM, poTarget int, specs []slotSpec, slots *BaseSlots
 // BindSlots binds a fresh per-run Runtime for cfg into the pre-allocated HostSlotIDs
 // on v (created or reset from a BaseImage prepared with PrepareBaseImage).
 // This performs zero arena allocations and executes zero JS prelude bytecode.
+// Close the returned Runtime after the run, before reusing the VM.
 func BindSlots(v *vm.VM, slots *BaseSlots, cfg Config) (*Runtime, error) {
 	if v == nil {
 		return nil, fmt.Errorf("libcm/libops: nil vm")
@@ -208,6 +209,7 @@ func BindSlots(v *vm.VM, slots *BaseSlots, cfg Config) (*Runtime, error) {
 	}
 	for _, entry := range slots.entries {
 		if err := v.BindHostSlot(entry.id, entry.bind(rt)); err != nil {
+			rt.Close()
 			return nil, err
 		}
 	}

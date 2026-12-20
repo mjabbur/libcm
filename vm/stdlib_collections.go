@@ -18,6 +18,10 @@ import (
 	"github.com/mjabbur/libcm/value"
 )
 
+func (vm *VM) isRegExpObj(off uint32) bool {
+	return vm.arena.CellKindOf(off) == arena.KindObject && vm.arena.CellFlagsOf(off)&objFlagRegExp != 0
+}
+
 func (vm *VM) initCollectionsStdlib() error {
 	if err := vm.initErrorStdlib(); err != nil {
 		return err
@@ -550,17 +554,8 @@ func (vm *VM) hashSameValueZero(v value.Value) uint32 {
 		}
 		mag := vm.arena.BigIntBytes(off)
 		h = (h ^ uint32(len(mag))) * 16777619
-		if len(mag) <= 64 {
-			for _, b := range mag {
-				h = (h ^ uint32(b)) * 16777619
-			}
-		} else {
-			for i := 0; i < 32; i++ {
-				h = (h ^ uint32(mag[i])) * 16777619
-			}
-			for i := len(mag) - 32; i < len(mag); i++ {
-				h = (h ^ uint32(mag[i])) * 16777619
-			}
+		for _, b := range mag {
+			h = (h ^ uint32(b)) * 16777619
 		}
 		return h
 	}
@@ -576,27 +571,77 @@ func nextPow2AtLeast(n, minVal int) int {
 	return capVal
 }
 
-func (vm *VM) collIndexInsertFresh(buckets []uint64, key value.Value, pos uint32) {
-	h := vm.hashSameValueZero(key)
-	mask := uint32(len(buckets) - 1)
-	b := h & mask
-	for buckets[b] != 0 {
-		b = (b + 1) & mask
+func (vm *VM) collectionKeyBytes(v value.Value) int {
+	if v.IsBigInt() {
+		return len(vm.arena.BigIntBytes(v.RefOffset()))
 	}
-	buckets[b] = (uint64(h) << 32) | uint64(pos+1)
+	if v.IsString() {
+		return len(vm.arena.StringBytes(v.RefOffset()))
+	}
+	return 0
 }
 
-func (vm *VM) getOrBuildCollIndex(objOff, va, n, stride uint32) *collHashIdx {
+// Fuel must not depend on whether moving GC discarded the optional hash index.
+// Prepay a linear work allowance for probes, cache build/rehash, and equality
+// against large keys. Cache construction abandons the index if it exceeds its
+// share of the allowance; the authoritative backing array remains unchanged.
+func (vm *VM) chargeCollectionLookup(n uint32, key value.Value) error {
+	keyUnits := uint64(vm.collectionKeyBytes(key)) / 32
+	return vm.chargeFuel(1 + uint64(n)/8 + (1+uint64(n))*keyUnits)
+}
+
+func (vm *VM) fillCollBuckets(buckets []uint64, va, n, stride uint32) (int32, bool, error) {
+	remaining := int64(n)*8 + 64
+	mask := uint32(len(buckets) - 1)
+	var live int32
+	for i := uint32(0); i < n; i += stride {
+		if i&31 == 0 {
+			if err := vm.chargeFuel(0); err != nil {
+				return 0, false, err
+			}
+		}
+		key := vm.arena.ValueArrayGet(va, i)
+		if key.IsHole() {
+			continue
+		}
+		remaining -= 1 + int64(vm.collectionKeyBytes(key))/8
+		if remaining < 0 {
+			return 0, false, nil
+		}
+		h := vm.hashSameValueZero(key)
+		b := h & mask
+		for probe := 0; buckets[b] != 0; probe++ {
+			remaining--
+			if remaining < 0 {
+				return 0, false, nil
+			}
+			if probe&31 == 31 {
+				if err := vm.chargeFuel(0); err != nil {
+					return 0, false, err
+				}
+			}
+			b = (b + 1) & mask
+		}
+		buckets[b] = uint64(h)<<32 | uint64(i+1)
+		live++
+	}
+	return live, true, nil
+}
+
+func (vm *VM) getOrBuildCollIndex(objOff, va, n, stride uint32) (*collHashIdx, error) {
+	if vm.fuelUsed == vm.fuelLimit {
+		return nil, nil // The authoritative scan charges before doing any work.
+	}
 	if vm.collIndex != nil {
 		if idx := vm.collIndex[objOff]; idx != nil {
 			if idx.vaOff == va && idx.stride == stride {
-				return idx
+				return idx, nil
 			}
 			vm.invalidateCollIndex(objOff)
 		}
 	}
 	if n < collIndexMinEntries*stride {
-		return nil
+		return nil, nil
 	}
 	var live int32
 	for i := uint32(0); i < n; i += stride {
@@ -607,14 +652,11 @@ func (vm *VM) getOrBuildCollIndex(objOff, va, n, stride uint32) *collHashIdx {
 	bSize := nextPow2AtLeast(int(live)*2+1, 16)
 	buckets := vm.allocCollBuckets(bSize)
 	if buckets == nil {
-		return nil
+		return nil, nil
 	}
-	for i := uint32(0); i < n; i += stride {
-		k := vm.arena.ValueArrayGet(va, i)
-		if k.IsHole() {
-			continue
-		}
-		vm.collIndexInsertFresh(buckets, k, i)
+	if _, built, err := vm.fillCollBuckets(buckets, va, n, stride); err != nil || !built {
+		vm.releaseCollBuckets(buckets)
+		return nil, err
 	}
 	idx := vm.allocCollIdxMeta()
 	idx.buckets = buckets
@@ -626,20 +668,28 @@ func (vm *VM) getOrBuildCollIndex(objOff, va, n, stride uint32) *collHashIdx {
 		vm.collIndex = make(map[uint32]*collHashIdx, 4)
 	}
 	vm.collIndex[objOff] = idx
-	return idx
+	return idx, nil
 }
 
-func (vm *VM) collIndexFind(idx *collHashIdx, va uint32, key value.Value) (pos uint32, bucket uint32, firstTomb int32, keyHash uint32, found bool) {
-	buckets := idx.buckets
+func (vm *VM) collIndexFind(objOff uint32, index **collHashIdx, va uint32, key value.Value) (pos uint32, bucket uint32, firstTomb int32, keyHash uint32, found bool, err error) {
+	buckets := (*index).buckets
 	mask := uint32(len(buckets) - 1)
 	keyHash = vm.hashSameValueZero(key)
 	hHi := uint64(keyHash) << 32
 	b := keyHash & mask
 	firstTomb = -1
-	for {
+	// The hash index is optional. Never spend more than this share of the
+	// prepaid work on a cluster (including tombstones), even if it has no
+	// empty bucket. The caller will use the metered scan on abandonment.
+	for probe := 0; probe < min(64, len(buckets)); probe++ {
+		if probe&31 == 31 {
+			if err = vm.chargeFuel(0); err != nil {
+				return
+			}
+		}
 		entry := buckets[b]
 		if entry == 0 {
-			return 0, b, firstTomb, keyHash, false
+			return 0, b, firstTomb, keyHash, false, nil
 		}
 		slot := int32(entry)
 		if slot < 0 {
@@ -650,14 +700,17 @@ func (vm *VM) collIndexFind(idx *collHashIdx, va uint32, key value.Value) (pos u
 			p := uint32(slot - 1)
 			k := vm.arena.ValueArrayGet(va, p)
 			if !k.IsHole() && vm.sameValueZero(k, key) {
-				return p, b, firstTomb, keyHash, true
+				return p, b, firstTomb, keyHash, true, nil
 			}
 		}
 		b = (b + 1) & mask
 	}
+	vm.invalidateCollIndex(objOff)
+	*index = nil
+	return
 }
 
-func (vm *VM) collIndexRehash(objOff uint32, idx *collHashIdx, va, n uint32) bool {
+func (vm *VM) collIndexRehash(objOff uint32, idx *collHashIdx, va, n uint32) error {
 	newSize := nextPow2AtLeast(int(idx.liveCount)*2+1, 16)
 	oldBuckets := idx.buckets
 	// Temporarily release old buckets accounting so rehash within budget can succeed.
@@ -671,7 +724,14 @@ func (vm *VM) collIndexRehash(objOff uint32, idx *collHashIdx, va, n uint32) boo
 		// Budget exceeded: return oldBuckets to pool and drop index for this collection.
 		vm.collIndexBytes += oldBytes
 		vm.invalidateCollIndex(objOff)
-		return false
+		return nil
+	}
+	live, built, err := vm.fillCollBuckets(newBuckets, va, n, idx.stride)
+	if err != nil || !built {
+		vm.releaseCollBuckets(newBuckets)
+		vm.collIndexBytes += oldBytes
+		vm.invalidateCollIndex(objOff)
+		return err
 	}
 	// Pool oldBuckets if room remains.
 	limit := vm.collIndexByteLimit()
@@ -679,28 +739,17 @@ func (vm *VM) collIndexRehash(objOff uint32, idx *collHashIdx, va, n uint32) boo
 		vm.collSlabPool = append(vm.collSlabPool, oldBuckets[:0])
 		vm.collPoolBytes += oldBytes
 	}
-	stride := idx.stride
-	var live int32
-	for i := uint32(0); i < n; i += stride {
-		k := vm.arena.ValueArrayGet(va, i)
-		if k.IsHole() {
-			continue
-		}
-		vm.collIndexInsertFresh(newBuckets, k, i)
-		live++
-	}
 	idx.buckets = newBuckets
 	idx.vaOff = va
 	idx.used = uint32(live)
 	idx.liveCount = live
-	return true
+	return nil
 }
 
-func (vm *VM) collIndexPutNew(objOff uint32, idx *collHashIdx, va, n uint32, keyHash uint32, pos uint32, emptyBucket uint32, firstTomb int32) {
+func (vm *VM) collIndexPutNew(objOff uint32, idx *collHashIdx, va, n uint32, keyHash uint32, pos uint32, emptyBucket uint32, firstTomb int32) error {
 	if (idx.used+1)*4 > uint32(len(idx.buckets))*3 {
 		// Rehash directly from the updated ValueArray (which already includes pos at n-stride).
-		vm.collIndexRehash(objOff, idx, va, n)
-		return
+		return vm.collIndexRehash(objOff, idx, va, n)
 	}
 	packed := (uint64(keyHash) << 32) | uint64(pos+1)
 	if firstTomb >= 0 {
@@ -710,6 +759,7 @@ func (vm *VM) collIndexPutNew(objOff uint32, idx *collHashIdx, va, n uint32, key
 		idx.used++
 	}
 	idx.liveCount++
+	return nil
 }
 
 // ---- Map ----
@@ -721,9 +771,13 @@ func (vm *VM) requireMap(v value.Value, method string) (uint32, error) {
 	return v.RefOffset(), nil
 }
 
+func (vm *VM) isValueArrayRef(v value.Value) bool {
+	return v.IsInternal() && vm.arena.CellKindOf(v.RefOffset()) == arena.KindValueArray
+}
+
 func (vm *VM) mapSize(mapOff uint32) (int32, error) {
 	ev, ok := vm.arena.ObjectGet(mapOff, vm.atoms.slotMapEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		return 0, nil
 	}
 	va := ev.RefOffset()
@@ -755,27 +809,39 @@ func (vm *VM) mapSize(mapOff uint32) (int32, error) {
 
 func (vm *VM) mapGetEntry(mapOff uint32, key value.Value) (value.Value, bool, error) {
 	ev, ok := vm.arena.ObjectGet(mapOff, vm.atoms.slotMapEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		return value.Undefined(), false, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
+	if err := vm.chargeCollectionLookup(n, key); err != nil {
+		return value.Undefined(), false, err
+	}
 	if n == 0 {
 		return value.Undefined(), false, nil
 	}
 	if n >= collIndexMinEntries*2 {
-		if idx := vm.getOrBuildCollIndex(mapOff, va, n, 2); idx != nil {
-			pos, _, _, _, found := vm.collIndexFind(idx, va, key)
-			if found {
-				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
-					return value.Undefined(), false, err
-				}
-				return vm.arena.ValueArrayGet(va, pos+1), true, nil
-			}
-			if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+		idx, err := vm.getOrBuildCollIndex(mapOff, va, n, 2)
+		if err != nil {
+			return value.Undefined(), false, err
+		}
+		if idx != nil {
+			pos, _, _, _, found, err := vm.collIndexFind(mapOff, &idx, va, key)
+			if err != nil {
 				return value.Undefined(), false, err
 			}
-			return value.Undefined(), false, nil
+			if idx != nil {
+				if found {
+					if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
+						return value.Undefined(), false, err
+					}
+					return vm.arena.ValueArrayGet(va, pos+1), true, nil
+				}
+				if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+					return value.Undefined(), false, err
+				}
+				return value.Undefined(), false, nil
+			}
 		}
 	}
 	for i := uint32(0); i < n; i += 2 {
@@ -794,31 +860,43 @@ func (vm *VM) mapGetEntry(mapOff uint32, key value.Value) (value.Value, bool, er
 
 func (vm *VM) mapDeleteEntry(mapOff uint32, key value.Value) (bool, error) {
 	ev, ok := vm.arena.ObjectGet(mapOff, vm.atoms.slotMapEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		return false, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
+	if err := vm.chargeCollectionLookup(n, key); err != nil {
+		return false, err
+	}
 	if n == 0 {
 		return false, nil
 	}
 	if n >= collIndexMinEntries*2 {
-		if idx := vm.getOrBuildCollIndex(mapOff, va, n, 2); idx != nil {
-			pos, b, _, _, found := vm.collIndexFind(idx, va, key)
-			if found {
-				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
-					return false, err
-				}
-				vm.arena.ValueArraySet(va, pos, value.Hole())
-				vm.arena.ValueArraySet(va, pos+1, value.Hole())
-				idx.buckets[b] = collBucketTombstone
-				idx.liveCount--
-				return true, nil
-			}
-			if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+		idx, err := vm.getOrBuildCollIndex(mapOff, va, n, 2)
+		if err != nil {
+			return false, err
+		}
+		if idx != nil {
+			pos, b, _, _, found, err := vm.collIndexFind(mapOff, &idx, va, key)
+			if err != nil {
 				return false, err
 			}
-			return false, nil
+			if idx != nil {
+				if found {
+					if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
+						return false, err
+					}
+					vm.arena.ValueArraySet(va, pos, value.Hole())
+					vm.arena.ValueArraySet(va, pos+1, value.Hole())
+					idx.buckets[b] = collBucketTombstone
+					idx.liveCount--
+					return true, nil
+				}
+				if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
 		}
 	}
 	for i := uint32(0); i < n; i += 2 {
@@ -847,7 +925,7 @@ func (vm *VM) mapSetEntryVal(mapVal, key, val value.Value) (value.Value, error) 
 	key = vm.normalizeSetKey(key)
 	mapOff := mapVal.RefOffset()
 	ev, ok := vm.arena.ObjectGet(mapOff, vm.atoms.slotMapEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		pv := len(vm.pinVals)
 		vm.pinVals = append(vm.pinVals, mapVal, key, val)
 		va, err := vm.allocValueArrayCap(2, 8)
@@ -867,30 +945,43 @@ func (vm *VM) mapSetEntryVal(mapVal, key, val value.Value) (value.Value, error) 
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
+	if err := vm.chargeCollectionLookup(n, key); err != nil {
+		return mapVal, err
+	}
 
 	var idx *collHashIdx
 	var emptyBucket uint32
 	var firstTomb int32 = -1
 	var keyHash uint32
 	if n >= collIndexMinEntries*2 {
-		idx = vm.getOrBuildCollIndex(mapOff, va, n, 2)
-	}
-	if idx != nil {
-		pos, b, ft, kh, found := vm.collIndexFind(idx, va, key)
-		if found {
-			if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
-				return mapVal, err
-			}
-			vm.arena.ValueArraySet(va, pos+1, val)
-			return mapVal, nil
-		}
-		if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+		var err error
+		idx, err = vm.getOrBuildCollIndex(mapOff, va, n, 2)
+		if err != nil {
 			return mapVal, err
 		}
-		emptyBucket = b
-		firstTomb = ft
-		keyHash = kh
-	} else {
+	}
+	if idx != nil {
+		pos, b, ft, kh, found, err := vm.collIndexFind(mapOff, &idx, va, key)
+		if err != nil {
+			return mapVal, err
+		}
+		if idx != nil {
+			if found {
+				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
+					return mapVal, err
+				}
+				vm.arena.ValueArraySet(va, pos+1, val)
+				return mapVal, nil
+			}
+			if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+				return mapVal, err
+			}
+			emptyBucket = b
+			firstTomb = ft
+			keyHash = kh
+		}
+	}
+	if idx == nil {
 		for i := uint32(0); i < n; i += 2 {
 			if (i & 63) == 0 {
 				if err := vm.chargeFuel(1); err != nil {
@@ -948,7 +1039,9 @@ func (vm *VM) mapSetEntryVal(mapVal, key, val value.Value) (value.Value, error) 
 			if curIdx := vm.collIndex[mapOff]; curIdx != nil {
 				if curIdx == idx {
 					curIdx.vaOff = newVA
-					vm.collIndexPutNew(mapOff, curIdx, newVA, n+2, keyHash, n, emptyBucket, firstTomb)
+					if err := vm.collIndexPutNew(mapOff, curIdx, newVA, n+2, keyHash, n, emptyBucket, firstTomb); err != nil {
+						return mapVal, err
+					}
 				} else {
 					vm.invalidateCollIndex(mapOff)
 				}
@@ -960,7 +1053,9 @@ func (vm *VM) mapSetEntryVal(mapVal, key, val value.Value) (value.Value, error) 
 	vm.arena.ValueArraySet(va, n, key)
 	vm.arena.ValueArraySet(va, n+1, val)
 	if idx != nil {
-		vm.collIndexPutNew(mapOff, idx, va, n+2, keyHash, n, emptyBucket, firstTomb)
+		if err := vm.collIndexPutNew(mapOff, idx, va, n+2, keyHash, n, emptyBucket, firstTomb); err != nil {
+			return mapVal, err
+		}
 	}
 	return mapVal, nil
 }
@@ -982,7 +1077,8 @@ func (vm *VM) initMapStdlib() error {
 	}); err != nil {
 		return err
 	}
-	_ = vm.setMethodLen(mp, "get", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	vm.collectionIDs.mapGet = int32(vm.nativeCount())
+	if err := vm.setMethodLen(mp, "get", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireMap(thisVal, "get")
 		if err != nil {
 			return value.Undefined(), err
@@ -996,8 +1092,11 @@ func (vm *VM) initMapStdlib() error {
 			return value.Undefined(), err
 		}
 		return v, nil
-	})
-	_ = vm.setMethodLen(mp, "set", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	}); err != nil {
+		return err
+	}
+	vm.collectionIDs.mapSet = int32(vm.nativeCount())
+	if err := vm.setMethodLen(mp, "set", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireMap(thisVal, "set"); err != nil {
 			return value.Undefined(), err
 		}
@@ -1009,8 +1108,11 @@ func (vm *VM) initMapStdlib() error {
 			val = args[1]
 		}
 		return vm.mapSetEntryVal(thisVal, key, val)
-	})
-	_ = vm.setMethodLen(mp, "has", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	}); err != nil {
+		return err
+	}
+	vm.collectionIDs.mapHas = int32(vm.nativeCount())
+	if err := vm.setMethodLen(mp, "has", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireMap(thisVal, "has")
 		if err != nil {
 			return value.Undefined(), err
@@ -1024,8 +1126,11 @@ func (vm *VM) initMapStdlib() error {
 			return value.Undefined(), err
 		}
 		return value.Bool(ok), nil
-	})
-	_ = vm.setMethodLen(mp, "delete", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	}); err != nil {
+		return err
+	}
+	vm.collectionIDs.mapDelete = int32(vm.nativeCount())
+	if err := vm.setMethodLen(mp, "delete", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireMap(thisVal, "delete")
 		if err != nil {
 			return value.Undefined(), err
@@ -1039,14 +1144,16 @@ func (vm *VM) initMapStdlib() error {
 			return value.Undefined(), err
 		}
 		return value.Bool(deleted), nil
-	})
+	}); err != nil {
+		return err
+	}
 	_ = vm.setMethod(mp, "clear", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireMap(thisVal, "clear")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		vm.invalidateCollIndex(off)
-		if ev, ok := vm.arena.ObjectGet(off, vm.atoms.slotMapEntries); ok && ev.IsInternal() {
+		if ev, ok := vm.arena.ObjectGet(off, vm.atoms.slotMapEntries); ok && vm.isValueArrayRef(ev) {
 			vm.arena.SetValueArrayLen(ev.RefOffset(), 0)
 		}
 		return value.Undefined(), nil
@@ -1160,7 +1267,7 @@ func (vm *VM) initMapStdlib() error {
 				}
 			}
 			ev, ok := vm.objectGetName(thisVal.RefOffset(), slotMapEntries)
-			if !ok || !ev.IsInternal() {
+			if !ok || !vm.isValueArrayRef(ev) {
 				break
 			}
 			va := ev.RefOffset()
@@ -1382,7 +1489,7 @@ func (vm *VM) requireSet(v value.Value, method string) (uint32, error) {
 
 func (vm *VM) setSize(setOff uint32) (int32, error) {
 	ev, ok := vm.arena.ObjectGet(setOff, vm.atoms.slotSetEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		return 0, nil
 	}
 	va := ev.RefOffset()
@@ -1430,27 +1537,39 @@ func (vm *VM) newEmptySet() (value.Value, error) {
 
 func (vm *VM) setHasValue(setOff uint32, val value.Value) (bool, error) {
 	ev, ok := vm.arena.ObjectGet(setOff, vm.atoms.slotSetEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		return false, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
+	if err := vm.chargeCollectionLookup(n, val); err != nil {
+		return false, err
+	}
 	if n == 0 {
 		return false, nil
 	}
 	if n >= collIndexMinEntries {
-		if idx := vm.getOrBuildCollIndex(setOff, va, n, 1); idx != nil {
-			pos, _, _, _, found := vm.collIndexFind(idx, va, val)
-			if found {
-				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
-					return false, err
-				}
-				return true, nil
-			}
-			if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+		idx, err := vm.getOrBuildCollIndex(setOff, va, n, 1)
+		if err != nil {
+			return false, err
+		}
+		if idx != nil {
+			pos, _, _, _, found, err := vm.collIndexFind(setOff, &idx, va, val)
+			if err != nil {
 				return false, err
 			}
-			return false, nil
+			if idx != nil {
+				if found {
+					if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
+						return false, err
+					}
+					return true, nil
+				}
+				if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
 		}
 	}
 	for i := uint32(0); i < n; i++ {
@@ -1469,30 +1588,42 @@ func (vm *VM) setHasValue(setOff uint32, val value.Value) (bool, error) {
 
 func (vm *VM) setRemoveValue(setOff uint32, val value.Value) (bool, error) {
 	ev, ok := vm.arena.ObjectGet(setOff, vm.atoms.slotSetEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		return false, nil
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
+	if err := vm.chargeCollectionLookup(n, val); err != nil {
+		return false, err
+	}
 	if n == 0 {
 		return false, nil
 	}
 	if n >= collIndexMinEntries {
-		if idx := vm.getOrBuildCollIndex(setOff, va, n, 1); idx != nil {
-			pos, b, _, _, found := vm.collIndexFind(idx, va, val)
-			if found {
-				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
-					return false, err
-				}
-				vm.arena.ValueArraySet(va, pos, value.Hole())
-				idx.buckets[b] = collBucketTombstone
-				idx.liveCount--
-				return true, nil
-			}
-			if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+		idx, err := vm.getOrBuildCollIndex(setOff, va, n, 1)
+		if err != nil {
+			return false, err
+		}
+		if idx != nil {
+			pos, b, _, _, found, err := vm.collIndexFind(setOff, &idx, va, val)
+			if err != nil {
 				return false, err
 			}
-			return false, nil
+			if idx != nil {
+				if found {
+					if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
+						return false, err
+					}
+					vm.arena.ValueArraySet(va, pos, value.Hole())
+					idx.buckets[b] = collBucketTombstone
+					idx.liveCount--
+					return true, nil
+				}
+				if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
 		}
 	}
 	for i := uint32(0); i < n; i++ {
@@ -1514,7 +1645,7 @@ func (vm *VM) copySetEntriesTo(srcOff uint32, dst *value.Value) error {
 	uSrc := vm.pinOff(&srcOff)
 	defer uSrc()
 	ev, ok := vm.objectGetName(srcOff, slotSetEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		return nil
 	}
 	n := vm.arena.ValueArrayLen(ev.RefOffset())
@@ -1525,7 +1656,7 @@ func (vm *VM) copySetEntriesTo(srcOff uint32, dst *value.Value) error {
 			}
 		}
 		ev, ok = vm.objectGetName(srcOff, slotSetEntries)
-		if !ok || !ev.IsInternal() || i >= vm.arena.ValueArrayLen(ev.RefOffset()) {
+		if !ok || !vm.isValueArrayRef(ev) || i >= vm.arena.ValueArrayLen(ev.RefOffset()) {
 			break
 		}
 		v := vm.arena.ValueArrayGet(ev.RefOffset(), i)
@@ -1650,7 +1781,7 @@ func (vm *VM) setAddEntryVal(setVal, val value.Value) (value.Value, error) {
 	val = vm.normalizeSetKey(val)
 	setOff := setVal.RefOffset()
 	ev, ok := vm.arena.ObjectGet(setOff, vm.atoms.slotSetEntries)
-	if !ok || !ev.IsInternal() {
+	if !ok || !vm.isValueArrayRef(ev) {
 		pv := len(vm.pinVals)
 		vm.pinVals = append(vm.pinVals, setVal, val)
 		va, err := vm.allocValueArrayCap(1, 8)
@@ -1668,29 +1799,42 @@ func (vm *VM) setAddEntryVal(setVal, val value.Value) (value.Value, error) {
 	}
 	va := ev.RefOffset()
 	n := vm.arena.ValueArrayLen(va)
+	if err := vm.chargeCollectionLookup(n, val); err != nil {
+		return setVal, err
+	}
 
 	var idx *collHashIdx
 	var emptyBucket uint32
 	var firstTomb int32 = -1
 	var valHash uint32
 	if n >= collIndexMinEntries {
-		idx = vm.getOrBuildCollIndex(setOff, va, n, 1)
-	}
-	if idx != nil {
-		pos, b, ft, vh, found := vm.collIndexFind(idx, va, val)
-		if found {
-			if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
-				return setVal, err
-			}
-			return setVal, nil
-		}
-		if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+		var err error
+		idx, err = vm.getOrBuildCollIndex(setOff, va, n, 1)
+		if err != nil {
 			return setVal, err
 		}
-		emptyBucket = b
-		firstTomb = ft
-		valHash = vh
-	} else {
+	}
+	if idx != nil {
+		pos, b, ft, vh, found, err := vm.collIndexFind(setOff, &idx, va, val)
+		if err != nil {
+			return setVal, err
+		}
+		if idx != nil {
+			if found {
+				if err := vm.chargeFuel(1 + uint64(pos)/64); err != nil {
+					return setVal, err
+				}
+				return setVal, nil
+			}
+			if err := vm.chargeFuel(uint64(n+63) / 64); err != nil {
+				return setVal, err
+			}
+			emptyBucket = b
+			firstTomb = ft
+			valHash = vh
+		}
+	}
+	if idx == nil {
 		for i := uint32(0); i < n; i++ {
 			if (i & 63) == 0 {
 				if err := vm.chargeFuel(1); err != nil {
@@ -1745,7 +1889,9 @@ func (vm *VM) setAddEntryVal(setVal, val value.Value) (value.Value, error) {
 			if curIdx := vm.collIndex[setOff]; curIdx != nil {
 				if curIdx == idx {
 					curIdx.vaOff = newVA
-					vm.collIndexPutNew(setOff, curIdx, newVA, n+1, valHash, n, emptyBucket, firstTomb)
+					if err := vm.collIndexPutNew(setOff, curIdx, newVA, n+1, valHash, n, emptyBucket, firstTomb); err != nil {
+						return setVal, err
+					}
 				} else {
 					vm.invalidateCollIndex(setOff)
 				}
@@ -1756,7 +1902,9 @@ func (vm *VM) setAddEntryVal(setVal, val value.Value) (value.Value, error) {
 	vm.arena.SetValueArrayLen(va, n+1)
 	vm.arena.ValueArraySet(va, n, val)
 	if idx != nil {
-		vm.collIndexPutNew(setOff, idx, va, n+1, valHash, n, emptyBucket, firstTomb)
+		if err := vm.collIndexPutNew(setOff, idx, va, n+1, valHash, n, emptyBucket, firstTomb); err != nil {
+			return setVal, err
+		}
 	}
 	return setVal, nil
 }
@@ -1769,7 +1917,7 @@ func (vm *VM) forEachSetLive(thisSet *value.Value, fn func(v value.Value) (bool,
 			}
 		}
 		ev, ok := vm.objectGetName(thisSet.RefOffset(), slotSetEntries)
-		if !ok || !ev.IsInternal() {
+		if !ok || !vm.isValueArrayRef(ev) {
 			return nil
 		}
 		va := ev.RefOffset()
@@ -1807,7 +1955,8 @@ func (vm *VM) initSetStdlib() error {
 	}); err != nil {
 		return err
 	}
-	_ = vm.setMethodLen(sp, "add", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	vm.collectionIDs.setAdd = int32(vm.nativeCount())
+	if err := vm.setMethodLen(sp, "add", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if _, err := vm.requireSet(thisVal, "add"); err != nil {
 			return value.Undefined(), err
 		}
@@ -1816,8 +1965,11 @@ func (vm *VM) initSetStdlib() error {
 			val = args[0]
 		}
 		return vm.setAddEntryVal(thisVal, val)
-	})
-	_ = vm.setMethodLen(sp, "has", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	}); err != nil {
+		return err
+	}
+	vm.collectionIDs.setHas = int32(vm.nativeCount())
+	if err := vm.setMethodLen(sp, "has", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireSet(thisVal, "has")
 		if err != nil {
 			return value.Undefined(), err
@@ -1831,8 +1983,11 @@ func (vm *VM) initSetStdlib() error {
 			return value.Undefined(), err
 		}
 		return value.Bool(has), nil
-	})
-	_ = vm.setMethodLen(sp, "delete", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
+	}); err != nil {
+		return err
+	}
+	vm.collectionIDs.setDelete = int32(vm.nativeCount())
+	if err := vm.setMethodLen(sp, "delete", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireSet(thisVal, "delete")
 		if err != nil {
 			return value.Undefined(), err
@@ -1846,14 +2001,17 @@ func (vm *VM) initSetStdlib() error {
 			return value.Undefined(), err
 		}
 		return value.Bool(removed), nil
-	})
+	}); err != nil {
+		return err
+	}
+	vm.collectionIDs.ready = true
 	_ = vm.setMethod(sp, "clear", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		off, err := vm.requireSet(thisVal, "clear")
 		if err != nil {
 			return value.Undefined(), err
 		}
 		vm.invalidateCollIndex(off)
-		if ev, ok := vm.arena.ObjectGet(off, vm.atoms.slotSetEntries); ok && ev.IsInternal() {
+		if ev, ok := vm.arena.ObjectGet(off, vm.atoms.slotSetEntries); ok && vm.isValueArrayRef(ev) {
 			vm.arena.SetValueArrayLen(ev.RefOffset(), 0)
 		}
 		return value.Undefined(), nil
@@ -1900,12 +2058,17 @@ func (vm *VM) initSetStdlib() error {
 		defer uCt()
 		for idx := uint32(0); ; idx++ {
 			ev, ok := vm.objectGetName(thisVal.RefOffset(), slotSetEntries)
-			if !ok || !ev.IsInternal() {
+			if !ok || !vm.isValueArrayRef(ev) {
 				break
 			}
 			va := ev.RefOffset()
 			if idx >= vm.arena.ValueArrayLen(va) {
 				break
+			}
+			if idx&31 == 0 {
+				if err := vm.chargeFuel(1); err != nil {
+					return value.Undefined(), err
+				}
 			}
 			v := vm.arena.ValueArrayGet(va, idx)
 			if v.IsHole() {
@@ -2695,12 +2858,18 @@ func (vm *VM) regExpSymbolReplaceUnmodified(thisVal, sVal, replArg value.Value, 
 		return value.Undefined(), err
 	}
 
+	if len(srcUnsafe) > int(vm.memoryBudget())/2 {
+		return value.Undefined(), libcm.ErrOutOfMemory
+	}
 	sc, scIdx := vm.acquireRegExpScratch()
 	u16, relCache := vm.decodeRegExpUTF16(srcOff, true, srcUnsafe, sc)
 	defer vm.releaseRegExpScratchWithCache(scIdx, relCache)
 
 	srcLenU16 := len(u16)
 	isASCII := len(srcBytes) == srcLenU16
+	if err := vm.chargeFuel(1 + uint64(len(replUnsafe))/32); err != nil {
+		return value.Undefined(), err
+	}
 	replIsASCII := isASCIIWTF8(replUnsafe)
 
 	curPos := 0
@@ -2735,7 +2904,7 @@ func (vm *VM) regExpSymbolReplaceUnmodified(thisVal, sVal, replArg value.Value, 
 			}
 			break
 		}
-		caps, matched, err := prog.FindIndexInto(u16, curPos, sticky, sc, rs.chargeFuel)
+		caps, matched, err := prog.FindIndexInto(u16, curPos, sticky, sc, rs.chargeFuel, int(vm.memoryBudget()))
 		if err != nil {
 			if cap(buf) <= 64*1024 {
 				rs.replaceBuf = buf[:0]
@@ -2856,14 +3025,14 @@ func (vm *VM) regexCacheByteLimit() int {
 	if mem := vm.maxGoAllocBytes() / 4; mem > 0 && mem < limit {
 		limit = mem
 	}
-	if limit < 64*1024 {
-		limit = 64 * 1024
+	if limit < maxRegexPatternBytes+2048 {
+		limit = maxRegexPatternBytes + 2048
 	}
 	return limit
 }
 
 func (vm *VM) compileJSRegExp(pattern, flags string) (*jsregexp.Program, error) {
-	if len(pattern) > maxRegexPatternBytes {
+	if len(pattern) > maxRegexPatternBytes || len(flags) > 8 {
 		return nil, vm.throwNewError("SyntaxError", "Regular expression pattern exceeds maximum length")
 	}
 	if err := vm.chargeFuel(1 + uint64(len(pattern))/64); err != nil {
@@ -2871,26 +3040,40 @@ func (vm *VM) compileJSRegExp(pattern, flags string) (*jsregexp.Program, error) 
 	}
 	cacheKey := regexCacheKey{flags: flags, pattern: pattern}
 	if entry, ok := vm.regexCache[cacheKey]; ok {
-		return entry.prog, nil
+		return vm.regexCacheResult(entry)
 	}
 	return vm.compileJSRegExpMiss(pattern, flags)
 }
 
-func (vm *VM) compileJSRegExpMiss(pattern, flags string) (*jsregexp.Program, error) {
-	if err := vm.chargeFuel(1 + uint64(len(pattern))/8); err != nil {
-		return nil, err
+func (vm *VM) regexCacheResult(entry regexCacheEntry) (*jsregexp.Program, error) {
+	if entry.errMsg != "" {
+		return nil, vm.throwNewError("SyntaxError", entry.errMsg)
 	}
-	prog, err := jsregexp.Compile(pattern, flags)
-	if err != nil {
-		return nil, vm.throwNewError("SyntaxError", err.Error())
-	}
-	if err := vm.chargeFuel(uint64(len(prog.Instructions)) / 8); err != nil {
-		return nil, err
-	}
+	return entry.prog, nil
+}
 
+func (vm *VM) compileJSRegExpMiss(pattern, flags string) (*jsregexp.Program, error) {
+	prog, err := jsregexp.CompileWithFuel(pattern, flags, vm.chargeFuel)
+	entry := regexCacheEntry{prog: prog}
+	if err != nil {
+		if !errors.Is(err, libcm.ErrSyntax) {
+			return nil, err // Do not cache transient fuel/interrupt failures.
+		}
+		entry.errMsg = err.Error()
+	}
 	cacheKey := regexCacheKey{flags: flags, pattern: pattern}
-	entryBytes := len(flags) + len(pattern) + 1 + prog.ApproxBytes()
+	keyBytes := 128 + len(flags) + len(pattern)
 	byteLimit := vm.regexCacheByteLimit()
+	if keyBytes+prog.ApproxBytes() > byteLimit && prog != nil {
+		entry.prog = nil
+		entry.errMsg = "Regular expression compiled program exceeds maximum size"
+	}
+	// Even the largest legal key must fit in the bounded negative cache.
+	if len(entry.errMsg) > 1024 {
+		entry.errMsg = "Invalid regular expression"
+	}
+	entryBytes := keyBytes + len(entry.errMsg) + entry.prog.ApproxBytes()
+	entry.bytes = entryBytes
 	if entryBytes <= byteLimit {
 		for len(vm.regexOrder) > 0 && (len(vm.regexOrder) >= maxRegexCacheEntries || vm.regexCacheBytes+entryBytes > byteLimit) {
 			evict := vm.regexOrder[0]
@@ -2906,11 +3089,11 @@ func (vm *VM) compileJSRegExpMiss(pattern, flags string) (*jsregexp.Program, err
 		if vm.regexCache == nil {
 			vm.regexCache = make(map[regexCacheKey]regexCacheEntry)
 		}
-		vm.regexCache[cacheKey] = regexCacheEntry{prog: prog, bytes: entryBytes}
+		vm.regexCache[cacheKey] = entry
 		vm.regexCacheBytes += entryBytes
 		vm.regexOrder = append(vm.regexOrder, cacheKey)
 	}
-	return prog, nil
+	return vm.regexCacheResult(entry)
 }
 
 func appendWTF8(buf []byte, s string) []byte {
@@ -2984,26 +3167,35 @@ func (vm *VM) newRegExpObject(pattern, flags string) (value.Value, error) {
 		return value.Undefined(), err
 	}
 	vm.arena.SetCellFlags(objOff, objFlagRegExp)
-	uO := vm.pinOff(&objOff)
-	defer uO()
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, objOff)
+	defer vm.popPinOffs(po)
 	srcOff, err := vm.allocString(pattern)
 	if err != nil {
 		return value.Undefined(), err
 	}
-	if err := vm.objectSetName(objOff, slotRegexSource, value.StringRef(srcOff)); err != nil {
+	// These atoms are already interned and rooted by the VM. Retain the
+	// internString fuel charge even though we can skip the intern lookup.
+	if err := vm.chargeFuel(1 + uint64(len(slotRegexSource))/32); err != nil {
+		return value.Undefined(), err
+	}
+	if err := vm.objectSet(vm.pinOffs[po], vm.atoms.slotRegexSource, value.StringRef(srcOff)); err != nil {
 		return value.Undefined(), err
 	}
 	flgOff, err := vm.allocString(flags)
 	if err != nil {
 		return value.Undefined(), err
 	}
-	if err := vm.objectSetName(objOff, slotRegexFlags, value.StringRef(flgOff)); err != nil {
+	if err := vm.chargeFuel(1 + uint64(len(slotRegexFlags))/32); err != nil {
 		return value.Undefined(), err
 	}
-	if err := vm.objectDefineProp(objOff, vm.atoms.lastIndex, value.Int32(0), arena.PropFlagWritable); err != nil {
+	if err := vm.objectSet(vm.pinOffs[po], vm.atoms.slotRegexFlags, value.StringRef(flgOff)); err != nil {
 		return value.Undefined(), err
 	}
-	return value.ObjectRef(objOff), nil
+	if err := vm.objectDefineProp(vm.pinOffs[po], vm.atoms.lastIndex, value.Int32(0), arena.PropFlagWritable); err != nil {
+		return value.Undefined(), err
+	}
+	return value.ObjectRef(vm.pinOffs[po]), nil
 }
 
 func (vm *VM) getCompiledRegExpProg(reOff uint32) (*jsregexp.Program, error) {
@@ -3012,7 +3204,7 @@ func (vm *VM) getCompiledRegExpProg(reOff uint32) (*jsregexp.Program, error) {
 	if srcV.IsString() && flgV.IsString() {
 		patBytes := vm.arena.StringBytes(srcV.RefOffset())
 		flgBytes := vm.arena.StringBytes(flgV.RefOffset())
-		if len(patBytes) > maxRegexPatternBytes {
+		if len(patBytes) > maxRegexPatternBytes || len(flgBytes) > 8 {
 			return nil, vm.throwNewError("SyntaxError", "Regular expression pattern exceeds maximum length")
 		}
 		if err := vm.chargeFuel(1 + uint64(len(patBytes))/64); err != nil {
@@ -3024,7 +3216,7 @@ func (vm *VM) getCompiledRegExpProg(reOff uint32) (*jsregexp.Program, error) {
 			pattern: unsafeBytesString(patBytes),
 		}
 		if entry, ok := vm.regexCache[lookupKey]; ok {
-			return entry.prog, nil
+			return vm.regexCacheResult(entry)
 		}
 		// Copy to Go strings on miss before inserting into cache.
 		return vm.compileJSRegExpMiss(string(patBytes), string(flgBytes))
@@ -3302,7 +3494,7 @@ func (vm *VM) regExpBuiltinExec(thisVal value.Value, input string) (value.Value,
 }
 
 func (vm *VM) regExpBuiltinExecVal(thisVal, inputVal value.Value, input string) (value.Value, error) {
-	if !thisVal.IsObject() || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagRegExp) == 0 {
+	if !thisVal.IsObject() || !vm.isRegExpObj(thisVal.RefOffset()) {
 		return value.Undefined(), vm.throwNewError("TypeError", "RegExpBuiltinExec called on non-RegExp")
 	}
 	pv := len(vm.pinVals)
@@ -3347,6 +3539,9 @@ func (vm *VM) regExpBuiltinExecVal(thisVal, inputVal value.Value, input string) 
 	if err := vm.chargeFuel(1 + uint64(len(inputSlice))/32); err != nil {
 		return value.Undefined(), err
 	}
+	if len(inputSlice) > int(vm.memoryBudget())/2 {
+		return value.Undefined(), libcm.ErrOutOfMemory
+	}
 	sc, scIdx := vm.acquireRegExpScratch()
 	var inOff uint32
 	if inputVal.IsString() {
@@ -3364,7 +3559,7 @@ func (vm *VM) regExpBuiltinExecVal(thisVal, inputVal value.Value, input string) 
 		}
 		return value.Null(), nil
 	}
-	caps, matched, err := prog.FindIndexInto(u16, int(lastIndex), isSticky, sc, vm.reScratch.chargeFuel)
+	caps, matched, err := prog.FindIndexInto(u16, int(lastIndex), isSticky, sc, vm.reScratch.chargeFuel, int(vm.memoryBudget()))
 	if err != nil {
 		if err == jsregexp.ErrOutOfFuel || err == libcm.ErrOutOfFuel || errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
 			return value.Undefined(), libcm.ErrOutOfFuel
@@ -3464,17 +3659,20 @@ func (vm *VM) getSubstitutionUTF16Bounded(matched, str string, strLenU16, posU16
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
-	out := make([]byte, 0, min(len(repl), maxBytes))
+	// Charge the replacement scan even for templates that emit no bytes.
+	if err := vm.chargeFuel(1 + uint64(len(repl))/32); err != nil {
+		return "", err
+	}
+	var out []byte
+	noNamedEnd := false
 	nCaps := len(captures)
 	matchedLenU16 := -1
 	appendChunk := func(chunk string) error {
 		if len(chunk) > maxBytes-len(out) {
 			return libcm.ErrOutOfMemory
 		}
-		if len(chunk) >= 32 {
-			if err := vm.chargeFuel(uint64(len(chunk)) / 32); err != nil {
-				return err
-			}
+		if err := vm.chargeFuel(1 + uint64(len(chunk))/32); err != nil {
+			return err
 		}
 		out = appendWTF8(out, chunk)
 		return nil
@@ -3528,6 +3726,9 @@ func (vm *VM) getSubstitutionUTF16Bounded(matched, str string, strLenU16, posU16
 			i++
 		case next == '\'':
 			if matchedLenU16 < 0 {
+				if err := vm.chargeFuel(1 + uint64(len(matched))/32); err != nil {
+					return "", err
+				}
 				matchedLenU16 = utf16Len(matched)
 			}
 			tailU16 := posU16 + matchedLenU16
@@ -3572,7 +3773,7 @@ func (vm *VM) getSubstitutionUTF16Bounded(matched, str string, strLenU16, posU16
 				}
 			}
 		case next == '<':
-			if !namedCaptures.IsObject() {
+			if !namedCaptures.IsObject() || noNamedEnd {
 				if err := appendChunk("$<"); err != nil {
 					return "", err
 				}
@@ -3581,6 +3782,8 @@ func (vm *VM) getSubstitutionUTF16Bounded(matched, str string, strLenU16, posU16
 			}
 			end := strings.IndexByte(repl[i+2:], '>')
 			if end < 0 {
+				// After an unsuccessful search no later $< can have a closing >.
+				noNamedEnd = true
 				if err := appendChunk("$<"); err != nil {
 					return "", err
 				}
@@ -3627,7 +3830,7 @@ func (vm *VM) initRegExpStdlib() error {
 			}
 			return value.StringRef(sOff), nil
 		}
-		if (vm.arena.CellFlagsOf(thisVal.RefOffset()) & objFlagRegExp) == 0 {
+		if !vm.isRegExpObj(thisVal.RefOffset()) {
 			return value.Undefined(), vm.throwNewError("TypeError", "get RegExp.prototype.source called on incompatible receiver")
 		}
 		sv, _ := vm.objectGetName(thisVal.RefOffset(), slotRegexSource)
@@ -3702,7 +3905,7 @@ func (vm *VM) initRegExpStdlib() error {
 			if thisVal.RefOffset() == vm.getWellKnown(wkRegExpProto) {
 				return value.Undefined(), nil
 			}
-			if (vm.arena.CellFlagsOf(thisVal.RefOffset()) & objFlagRegExp) == 0 {
+			if !vm.isRegExpObj(thisVal.RefOffset()) {
 				return value.Undefined(), vm.throwNewError("TypeError", "get RegExp.prototype."+fg.name+" called on incompatible receiver")
 			}
 			fv, _ := vm.arena.ObjectGet(thisVal.RefOffset(), vm.atoms.slotRegexFlags)
@@ -3792,6 +3995,9 @@ func (vm *VM) initRegExpStdlib() error {
 			if err := vm.chargeFuel(1 + uint64(len(inputSlice))/32); err != nil {
 				return value.Undefined(), err
 			}
+			if len(inputSlice) > int(vm.memoryBudget())/2 {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
 			sc, scIdx := vm.acquireRegExpScratch()
 			var inOff uint32
 			if inVal.IsString() {
@@ -3805,7 +4011,7 @@ func (vm *VM) initRegExpStdlib() error {
 				}
 				return value.Bool(false), nil
 			}
-			caps, matched, err := prog.FindIndexInto(u16, int(lastIndex), isSticky, sc, vm.reScratch.chargeFuel)
+			caps, matched, err := prog.FindIndexInto(u16, int(lastIndex), isSticky, sc, vm.reScratch.chargeFuel, int(vm.memoryBudget()))
 			if err != nil {
 				if err == jsregexp.ErrOutOfFuel || err == libcm.ErrOutOfFuel || errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
 					return value.Undefined(), libcm.ErrOutOfFuel
@@ -3878,7 +4084,7 @@ func (vm *VM) initRegExpStdlib() error {
 	})
 
 	_ = vm.setMethodLen(rp, "exec", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
-		if !thisVal.IsObject() || (vm.arena.CellFlagsOf(thisVal.RefOffset())&objFlagRegExp) == 0 {
+		if !thisVal.IsObject() || !vm.isRegExpObj(thisVal.RefOffset()) {
 			return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype.exec called on non-RegExp")
 		}
 		if len(args) > 0 && args[0].IsString() {
@@ -4856,7 +5062,7 @@ func (vm *VM) initRegExpStdlib() error {
 					return ret, nil
 				}
 			}
-			if args[0].IsObject() && (vm.arena.CellFlagsOf(args[0].RefOffset())&objFlagRegExp) != 0 {
+			if args[0].IsObject() && vm.isRegExpObj(args[0].RefOffset()) {
 				sv, _ := vm.objectGetName(args[0].RefOffset(), slotRegexSource)
 				fv, _ := vm.objectGetName(args[0].RefOffset(), slotRegexFlags)
 				pat = vm.toStringNoAlloc(sv)
@@ -5698,7 +5904,11 @@ func (vm *VM) initDateStdlib() error {
 					return value.Undefined(), err
 				}
 				if v.IsString() {
-					ms = parseDateString(vm.arena.ReadString(v.RefOffset()))
+					date := unsafeBytesString(vm.arena.StringBytes(v.RefOffset()))
+					if err := vm.chargeFuel(1 + uint64(len(date))/32); err != nil {
+						return value.Undefined(), err
+					}
+					ms = parseDateString(date)
 				} else {
 					tv, err := vm.toNumberVal(v)
 					if err != nil {
@@ -5779,6 +5989,9 @@ func (vm *VM) initDateStdlib() error {
 		}
 		s, err := vm.toStringVal(args[0])
 		if err != nil {
+			return value.Undefined(), err
+		}
+		if err := vm.chargeFuel(1 + uint64(len(s))/32); err != nil {
 			return value.Undefined(), err
 		}
 		return value.Number(parseDateString(s)), nil
@@ -5880,22 +6093,38 @@ func hexDigitVal(b byte) (byte, bool) {
 	return 0, false
 }
 
-func encodeURIString(s string, keepReserved bool) (string, bool) {
+var errMalformedURI = errors.New("URI malformed")
+
+func encodeURIString(s string, keepReserved bool, maxBytes int) (string, error) {
 	const hex = "0123456789ABCDEF"
-	// Fast scan: if every byte is unescaped (or allowed reserved), return s with zero allocations.
-	allSafe := true
-	for i := 0; i < len(s); i++ {
+	// Count exact output bytes before allocating a builder. Validate all
+	// non-ASCII input (including rejecting lone WTF-8 surrogates).
+	size := 0
+	for i := 0; i < len(s); {
 		b := s[i]
-		if b >= 0x80 || (!isURIUnescaped(b) && !(keepReserved && isURIReservedOrHash(b))) {
-			allSafe = false
-			break
+		if isURIUnescaped(b) || (keepReserved && isURIReservedOrHash(b)) {
+			size++
+			i++
+		} else {
+			w := 1
+			if b >= 128 {
+				_, w = utf8.DecodeRuneInString(s[i:])
+				if w == 1 {
+					return "", errMalformedURI
+				}
+			}
+			size += 3 * w
+			i += w
 		}
 	}
-	if allSafe {
-		return s, true
+	if size == len(s) {
+		return s, nil
+	}
+	if size > maxBytes {
+		return "", libcm.ErrOutOfMemory
 	}
 	var sb strings.Builder
-	sb.Grow(len(s))
+	sb.Grow(size)
 	for i := 0; i < len(s); {
 		b := s[i]
 		if b < 0x80 {
@@ -5911,10 +6140,10 @@ func encodeURIString(s string, keepReserved bool) (string, bool) {
 		}
 		r, width := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && width == 1 {
-			return "", false
+			return "", errMalformedURI
 		}
 		if r >= 0xD800 && r <= 0xDFFF {
-			return "", false
+			return "", errMalformedURI
 		}
 		for j := 0; j < width; j++ {
 			c := s[i+j]
@@ -5924,7 +6153,7 @@ func encodeURIString(s string, keepReserved bool) (string, bool) {
 		}
 		i += width
 	}
-	return sb.String(), true
+	return sb.String(), nil
 }
 
 func decodeURIString(s string, keepReserved bool) (string, bool) {
@@ -6015,15 +6244,29 @@ func (vm *VM) initURIStdlib() error {
 					}
 				}
 			}
-			var out string
-			var ok bool
-			if encode {
-				out, ok = encodeURIString(in, keepReserved)
-			} else {
-				out, ok = decodeURIString(in, keepReserved)
+			if err := vm.chargeFuel(1 + uint64(len(in))/32); err != nil {
+				return value.Undefined(), err
 			}
-			if !ok {
-				return value.Undefined(), vm.throwNewError("URIError", "URI malformed")
+			limit := int(vm.memoryBudget())
+			if len(in) > limit {
+				return value.Undefined(), libcm.ErrOutOfMemory
+			}
+			var out string
+			if encode {
+				var err error
+				out, err = encodeURIString(in, keepReserved, limit)
+				if err != nil && err != errMalformedURI {
+					return value.Undefined(), err
+				}
+				if err == errMalformedURI {
+					return value.Undefined(), vm.throwNewError("URIError", "URI malformed")
+				}
+			} else {
+				var ok bool
+				out, ok = decodeURIString(in, keepReserved)
+				if !ok {
+					return value.Undefined(), vm.throwNewError("URIError", "URI malformed")
+				}
 			}
 			if argIsStr && out == in {
 				return args[0], nil
@@ -6059,6 +6302,12 @@ func (vm *VM) initURIStdlib() error {
 				return value.Undefined(), err
 			}
 		}
+		if err := vm.chargeFuel(1 + uint64(len(in))/32); err != nil {
+			return value.Undefined(), err
+		}
+		if uint64(len(in))*8 > uint64(vm.memoryBudget()) {
+			return value.Undefined(), libcm.ErrOutOfMemory
+		}
 		out := escapeUTF16String(in)
 		off, err := vm.allocString(out)
 		if err != nil {
@@ -6076,6 +6325,12 @@ func (vm *VM) initURIStdlib() error {
 			if err != nil {
 				return value.Undefined(), err
 			}
+		}
+		if err := vm.chargeFuel(1 + uint64(len(in))/32); err != nil {
+			return value.Undefined(), err
+		}
+		if uint64(len(in))*9 > uint64(vm.memoryBudget()) {
+			return value.Undefined(), libcm.ErrOutOfMemory
 		}
 		out := unescapeUTF16String(in)
 		off, err := vm.allocString(out)
@@ -6095,7 +6350,7 @@ func isEscapeSafe(c uint16) bool {
 
 func escapeUTF16String(s string) string {
 	const hex = "0123456789ABCDEF"
-	u16 := utf16.Encode([]rune(s))
+	u16 := decodeWTF8ToUTF16(s)
 	var sb strings.Builder
 	sb.Grow(len(u16))
 	for _, c := range u16 {
@@ -6138,8 +6393,8 @@ func parseHexU16(u16 []uint16, pos, count int) (uint16, bool) {
 }
 
 func unescapeUTF16String(s string) string {
-	u16 := utf16.Encode([]rune(s))
-	out := make([]uint16, 0, len(u16))
+	u16 := decodeWTF8ToUTF16(s)
+	out := u16[:0]
 	for k := 0; k < len(u16); k++ {
 		c := u16[k]
 		if c == '%' {
@@ -6155,5 +6410,5 @@ func unescapeUTF16String(s string) string {
 		}
 		out = append(out, c)
 	}
-	return string(utf16.Decode(out))
+	return EncodeUTF16ToWTF8(out)
 }

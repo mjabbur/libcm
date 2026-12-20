@@ -33,6 +33,9 @@ func makePanicTestSnapshot(t *testing.T) ([]byte, string) {
 }
 
 func TestSnapshotRestore_PanicRecoveryDefault(t *testing.T) {
+	if libcm.EnvPanicRecoveryDisabled() {
+		t.Skip("default recovery is disabled by LIBCM_NO_RECOVER")
+	}
 	blob, src := makePanicTestSnapshot(t)
 	_, err := snapshot.Restore(blob, src, snapshot.RestoreOptions{
 		Config: libcm.DefaultConfig(),

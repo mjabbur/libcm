@@ -2,6 +2,9 @@ package vm
 
 import (
 	"errors"
+	"fmt"
+	"math"
+	"unsafe"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -58,6 +61,7 @@ type promiseReaction struct {
 }
 
 type promiseRecord struct {
+	nextFree         *promiseRecord // non-nil only on the VM-local free list
 	id               int32
 	objOff           uint32 // KindObject in arena (rooted while pending)
 	state            promiseState
@@ -91,9 +95,42 @@ type microtask struct {
 	importAttrs []compiler.ImportAttribute
 }
 
+// Record the hard resource failure without panicking from settlement (which
+// also runs across host and async boundaries). Execution checkpoints propagate
+// it as ErrOOM, never as a guest rejection.
+func (vm *VM) failPromiseBudget() {
+	vm.promiseOOM = true
+	vm.clearUnitCache()
+}
+
+func (vm *VM) promiseBudgetError() error {
+	if vm.promiseOOM {
+		return libcm.ErrOutOfMemory
+	}
+	return nil
+}
+
 func (vm *VM) enqueueMicrotask(mt microtask) {
-	if cap(vm.microtasks) == 0 {
-		vm.microtasks = make([]microtask, 0, 8)
+	if vm.promiseOOM {
+		return
+	}
+	limit := int(uint64(vm.memoryBudget()) / (2 * uint64(unsafe.Sizeof(mt))))
+	if len(vm.microtasks) >= limit {
+		if vm.microtaskHead > 0 {
+			n := copy(vm.microtasks, vm.microtasks[vm.microtaskHead:])
+			clear(vm.microtasks[n:])
+			vm.microtasks = vm.microtasks[:n]
+			vm.microtaskHead = 0
+		}
+		if len(vm.microtasks) >= limit {
+			vm.failPromiseBudget()
+			return
+		}
+	}
+	if len(vm.microtasks) == cap(vm.microtasks) {
+		grown := make([]microtask, len(vm.microtasks), min(limit, max(8, 2*cap(vm.microtasks))))
+		copy(grown, vm.microtasks)
+		vm.microtasks = grown
 	}
 	vm.microtasks = append(vm.microtasks, mt)
 }
@@ -110,22 +147,117 @@ func (vm *VM) resetMicrotasks() {
 	vm.microtaskHead = 0
 }
 
+// Promise records, not IDs, are recyclable. Chunk growth keeps record pointers
+// stable while reactions and GC may still be using them.
 func (vm *VM) allocPromiseRecord() *promiseRecord {
-	if vm.promiseSlabPos >= len(vm.promiseSlab) {
-		vm.promiseSlab = make([]promiseRecord, 8)
-		vm.promiseSlabPos = 0
+	if vm.freePromiseRecords == nil {
+		chunk := new([32]promiseRecord)
+		for i := range chunk {
+			vm.recyclePromiseRecord(&chunk[i])
+		}
 	}
-	pr := &vm.promiseSlab[vm.promiseSlabPos]
-	vm.promiseSlabPos++
+	pr := vm.freePromiseRecords
+	vm.freePromiseRecords = pr.nextFree
+	vm.freePromiseRecordCount--
+	pr.nextFree = nil
 	return pr
 }
 
-func (vm *VM) maxLivePromises() int {
-	limit := int(vm.cfg.MemoryLimitBytes) / 256
-	if limit < 64 {
-		limit = 64
+const retainedPromiseRecords = 512
+
+// Within a running VM, retain as many records as the live-record budget
+// allows so the pool can cover the interval between arena collections. A
+// base reset drops the pool if it outgrew the small warm-reset allowance.
+func (vm *VM) recyclePromiseRecord(pr *promiseRecord) {
+	vm.releaseReactions(pr)
+	if vm.freePromiseRecordCount >= vm.maxLivePromises() {
+		*pr = promiseRecord{}
+		return
 	}
-	return limit
+	vm.freePromiseRecordCount++
+	*pr = promiseRecord{nextFree: vm.freePromiseRecords}
+	vm.freePromiseRecords = pr
+}
+
+// Drop whole generations at reset/restore: a free-list pointer into a
+// restored record slice would keep its entire backing array alive.
+func (vm *VM) discardPromiseRecords() {
+	vm.promises = nil
+	vm.freePromiseRecords = nil
+	vm.freePromiseRecordCount = 0
+	vm.reactionSlots = 0
+}
+
+func (vm *VM) resetPromiseRecords() {
+	// A record from snapshot restore can point into a single large generation.
+	// Avoid retaining any part of such a generation through the freelist.
+	if vm.restoredFromSnapshot || vm.freePromiseRecordCount > retainedPromiseRecords {
+		vm.freePromiseRecords = nil
+		vm.freePromiseRecordCount = 0
+	} else if len(vm.promises) <= retainedPromiseRecords {
+		for _, pr := range vm.promises {
+			if vm.freePromiseRecordCount >= retainedPromiseRecords {
+				break
+			}
+			vm.recyclePromiseRecord(pr)
+		}
+	}
+	vm.promises = resetBuffer(vm.promises, retainedPromiseRecords)
+	vm.reactionSlots = 0
+}
+
+func (vm *VM) clearPromiseRecords() {
+	for _, pr := range vm.promises {
+		vm.recyclePromiseRecord(pr)
+	}
+	clear(vm.promises)
+	vm.promises = vm.promises[:0]
+}
+
+func (vm *VM) addPromiseRecord(pr *promiseRecord) {
+	vm.promises = append(vm.promises, pr)
+	vm.nextPromiseID++
+}
+
+// promiseAt uses the dense suffix of recently allocated records in O(1).
+// After GC leaves a gap, older IDs can still be found in the ordered live
+// table without retaining any entries proportional to the PID high-water mark.
+func (vm *VM) promiseAt(pid int32) *promiseRecord {
+	ps := vm.promises
+	if pid >= 0 && len(ps) != 0 {
+		idx := len(ps) - 1 - int(ps[len(ps)-1].id-pid)
+		if uint(idx) < uint(len(ps)) && ps[idx].id == pid {
+			return ps[idx]
+		}
+		return searchPromiseRecord(ps, pid)
+	}
+	return nil
+}
+
+//go:noinline
+func searchPromiseRecord(ps []*promiseRecord, pid int32) *promiseRecord {
+	lo, hi := 0, len(ps)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		pr := ps[mid]
+		if pr.id == pid {
+			return pr
+		}
+		if pr.id < pid {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return nil
+}
+
+func (vm *VM) maxLivePromises() int {
+	return livePromiseLimit(vm.memoryBudget())
+}
+
+func livePromiseLimit(memoryBudget uint32) int {
+	return max(64, int(memoryBudget/256))
 }
 
 func (vm *VM) isPromiseReclaimable(pr *promiseRecord) bool {
@@ -140,11 +272,11 @@ func (vm *VM) isPromiseReclaimable(pr *promiseRecord) bool {
 // newPromise allocates a new pending JS Promise object and its backing promiseRecord.
 func (vm *VM) newPromise() (int32, value.Value, error) {
 	maxPromises := vm.maxLivePromises()
-	if vm.livePromises >= maxPromises {
+	if len(vm.promises) >= maxPromises {
 		if err := vm.collectGC(); err != nil {
 			return -1, value.Undefined(), err
 		}
-		if vm.livePromises >= maxPromises {
+		if len(vm.promises) >= maxPromises {
 			return -1, value.Undefined(), libcm.ErrOutOfMemory
 		}
 	}
@@ -157,14 +289,10 @@ func (vm *VM) newPromise() (int32, value.Value, error) {
 	if err := vm.chargeFuel(1); err != nil {
 		return -1, value.Undefined(), err
 	}
-	var pid int32
-	reused := false
-	if nFree := len(vm.freePromiseIDs); nFree > 0 {
-		pid = vm.freePromiseIDs[nFree-1]
-		reused = true
-	} else {
-		pid = int32(len(vm.promises))
+	if vm.nextPromiseID == math.MaxInt32 {
+		return -1, value.Undefined(), libcm.ErrOutOfMemory
 	}
+	pid := vm.nextPromiseID
 	if err := vm.arena.ObjectSet(objOff, vm.atoms.slotPromiseID, value.Int32(pid)); err != nil {
 		return -1, value.Undefined(), err
 	}
@@ -175,16 +303,7 @@ func (vm *VM) newPromise() (int32, value.Value, error) {
 		state:  promisePending,
 		result: value.Undefined(),
 	}
-	if reused {
-		vm.freePromiseIDs = vm.freePromiseIDs[:len(vm.freePromiseIDs)-1]
-		vm.promises[pid] = pr
-	} else {
-		if cap(vm.promises) == 0 {
-			vm.promises = make([]*promiseRecord, 0, 8)
-		}
-		vm.promises = append(vm.promises, pr)
-	}
-	vm.livePromises++
+	vm.addPromiseRecord(pr)
 	return pid, value.ObjectRef(objOff), nil
 }
 
@@ -201,7 +320,7 @@ func (vm *VM) getPromiseID(v value.Value) (int32, bool) {
 		return -1, false
 	}
 	pid := pidVal.AsInt32()
-	if int(pid) < 0 || int(pid) >= len(vm.promises) || vm.promises[pid] == nil || vm.promises[pid].objOff != off {
+	if pr := vm.promiseAt(pid); pr == nil || pr.objOff != off {
 		return -1, false
 	}
 	return pid, true
@@ -219,7 +338,7 @@ func (vm *VM) PromiseState(v value.Value) (string, value.Value, bool) {
 	if !ok {
 		return "", value.Undefined(), false
 	}
-	pr := vm.promises[pid]
+	pr := vm.promiseAt(pid)
 	switch pr.state {
 	case promiseFulfilled:
 		return "fulfilled", pr.result, true
@@ -249,8 +368,8 @@ func (vm *VM) makeResolvingFunctions(pid int32) (value.Value, value.Value, error
 	if err := vm.objectSetName(resolveOff, slotPromiseID, value.Int32(pid)); err != nil {
 		return value.Undefined(), value.Undefined(), err
 	}
-	if int(pid) >= 0 && int(pid) < len(vm.promises) && vm.promises[pid] != nil && vm.promises[pid].objOff != arena.NullOffset {
-		if err := vm.objectSetName(resolveOff, slotPromiseObj, value.ObjectRef(vm.promises[pid].objOff)); err != nil {
+	if pr := vm.promiseAt(pid); pr != nil && pr.objOff != arena.NullOffset {
+		if err := vm.objectSetName(resolveOff, slotPromiseObj, value.ObjectRef(pr.objOff)); err != nil {
 			return value.Undefined(), value.Undefined(), err
 		}
 	}
@@ -267,8 +386,8 @@ func (vm *VM) makeResolvingFunctions(pid int32) (value.Value, value.Value, error
 	if err := vm.objectSetName(rejectOff, slotPromiseID, value.Int32(pid)); err != nil {
 		return value.Undefined(), value.Undefined(), err
 	}
-	if int(pid) >= 0 && int(pid) < len(vm.promises) && vm.promises[pid] != nil && vm.promises[pid].objOff != arena.NullOffset {
-		if err := vm.objectSetName(rejectOff, slotPromiseObj, value.ObjectRef(vm.promises[pid].objOff)); err != nil {
+	if pr := vm.promiseAt(pid); pr != nil && pr.objOff != arena.NullOffset {
+		if err := vm.objectSetName(rejectOff, slotPromiseObj, value.ObjectRef(pr.objOff)); err != nil {
 			return value.Undefined(), value.Undefined(), err
 		}
 	}
@@ -286,11 +405,12 @@ func (vm *VM) invokeResolvingFunc(calleeOff uint32, isResolve bool, val value.Va
 		return nil
 	}
 	pid := pidVal.AsInt32()
-	if int(pid) < 0 || int(pid) >= len(vm.promises) || vm.promises[pid] == nil {
+	pr := vm.promiseAt(pid)
+	if pr == nil {
 		return nil
 	}
 	if pObj, ok := vm.objectGetName(calleeOff, slotPromiseObj); ok && pObj.IsObject() {
-		if vm.promises[pid].objOff != pObj.RefOffset() {
+		if pr.objOff != pObj.RefOffset() {
 			return nil
 		}
 	}
@@ -307,11 +427,22 @@ func (vm *VM) invokeResolvingFunc(calleeOff uint32, isResolve bool, val value.Va
 		return vm.resolvePromise(pid, val)
 	}
 	vm.rejectPromise(pid, val)
-	return nil
+	return vm.promiseBudgetError()
 }
 
 // invokePromiseInternalNative handles fixed-ID promise helper functions whose state
 // lives in the arena/promise table rather than Go closures, ensuring snapshot portability.
+const (
+	combElemGateSlot    = "\x00cd"
+	slotFinallyMode     = "\x00fm"
+	slotFinallyCtor     = "\x00fc"
+	slotFinallyHandler  = "\x00ff"
+	slotFinallyValue    = "\x00fv"
+	slotCapabilityState = "\x00cs"
+	slotCombinatorIndex = "\x00ci"
+	slotCombinatorMode  = "\x00ck"
+)
+
 func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []value.Value) (value.Value, bool, error) {
 	switch nid {
 	case vm.resolveNativeID:
@@ -327,7 +458,7 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 		}
 		return value.Undefined(), true, vm.invokeResolvingFunc(calleeOff, false, reason)
 	case vm.finallyPassNativeID:
-		if modeVal, ok := vm.objectGetName(calleeOff, "\x00fm"); ok && modeVal.IsInt32() {
+		if modeVal, ok := vm.objectGetName(calleeOff, slotFinallyMode); ok && modeVal.IsInt32() {
 			switch modeVal.AsInt32() {
 			case 1, 2:
 				isCatch := modeVal.AsInt32() == 2
@@ -335,8 +466,8 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 				if len(args) > 0 {
 					arg0 = args[0]
 				}
-				cVal, _ := vm.objectGetName(calleeOff, "\x00fc")
-				onFin, _ := vm.objectGetName(calleeOff, "\x00ff")
+				cVal, _ := vm.objectGetName(calleeOff, slotFinallyCtor)
+				onFin, _ := vm.objectGetName(calleeOff, slotFinallyHandler)
 				pv := len(vm.pinVals)
 				vm.pinVals = append(vm.pinVals, arg0, cVal, onFin)
 				defer vm.popPinVals(pv)
@@ -361,11 +492,11 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 				}
 				po := len(vm.pinOffs)
 				vm.pinOffs = append(vm.pinOffs, thunkOff)
-				if err := vm.objectSetName(vm.pinOffs[po], "\x00fm", value.Int32(thunkMode)); err != nil {
+				if err := vm.objectSetName(vm.pinOffs[po], slotFinallyMode, value.Int32(thunkMode)); err != nil {
 					vm.pinOffs = vm.pinOffs[:po]
 					return value.Undefined(), true, err
 				}
-				if err := vm.objectSetName(vm.pinOffs[po], "\x00fv", vm.pinVals[pv]); err != nil {
+				if err := vm.objectSetName(vm.pinOffs[po], slotFinallyValue, vm.pinVals[pv]); err != nil {
 					vm.pinOffs = vm.pinOffs[:po]
 					return value.Undefined(), true, err
 				}
@@ -390,10 +521,10 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 				out, err := vm.callValue(thenFn, pVal, []value.Value{thunkVal})
 				return out, true, err
 			case 3:
-				fv, _ := vm.objectGetName(calleeOff, "\x00fv")
+				fv, _ := vm.objectGetName(calleeOff, slotFinallyValue)
 				return fv, true, nil
 			case 4:
-				fv, _ := vm.objectGetName(calleeOff, "\x00fv")
+				fv, _ := vm.objectGetName(calleeOff, slotFinallyValue)
 				return value.Undefined(), true, jsThrowSignal{val: fv}
 			}
 		}
@@ -402,10 +533,10 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 			return value.Undefined(), true, nil
 		}
 		boxPID := pidVal.AsInt32()
-		if int(boxPID) < 0 || int(boxPID) >= len(vm.promises) || vm.promises[boxPID] == nil {
+		bp := vm.promiseAt(boxPID)
+		if bp == nil {
 			return value.Undefined(), true, nil
 		}
-		bp := vm.promises[boxPID]
 		if bp.state == promiseFulfilled {
 			return bp.result, true, nil
 		}
@@ -425,7 +556,7 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 		}
 		return value.Undefined(), true, nil
 	case vm.capExecNativeID:
-		stateVal, ok := vm.objectGetName(calleeOff, "\x00cs")
+		stateVal, ok := vm.objectGetName(calleeOff, slotCapabilityState)
 		if !ok || !stateVal.IsObject() || vm.arena.CellKindOf(stateVal.RefOffset()) != arena.KindArray {
 			return value.Undefined(), true, nil
 		}
@@ -451,26 +582,46 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 		}
 		return value.Undefined(), true, nil
 	case vm.combElemNativeID:
-		gateVal, ok := vm.objectGetName(calleeOff, "\x00cd")
-		if ok && gateVal.IsInternal() {
-			if cur := vm.arena.BoxGet(gateVal.RefOffset()); cur.IsBool() && cur.AsBool() {
-				return value.Undefined(), true, nil
-			}
-			vm.arena.BoxSet(gateVal.RefOffset(), value.Bool(true))
+		gateVal, ok := vm.objectGetName(calleeOff, combElemGateSlot)
+		if !ok || !gateVal.IsInternal() || !vm.arena.IsBoxCell(gateVal.RefOffset()) {
+			return value.Undefined(), true, vm.throwNewError("TypeError", "invalid promise combinator gate")
 		}
-		stateVal, ok := vm.objectGetName(calleeOff, "\x00cs")
-		if !ok || !stateVal.IsObject() || vm.arena.CellKindOf(stateVal.RefOffset()) != arena.KindArray {
+		if cur := vm.arena.BoxGet(gateVal.RefOffset()); cur.IsBool() && cur.AsBool() {
 			return value.Undefined(), true, nil
 		}
-		idxVal, _ := vm.objectGetName(calleeOff, "\x00ci")
-		modeVal, _ := vm.objectGetName(calleeOff, "\x00ck")
+		vm.arena.BoxSet(gateVal.RefOffset(), value.Bool(true))
+		stateVal, ok := vm.objectGetName(calleeOff, slotCapabilityState)
+		if !ok || !stateVal.IsObject() || vm.arena.CellKindOf(stateVal.RefOffset()) != arena.KindArray {
+			return value.Undefined(), true, fmt.Errorf("%w: invalid promise combinator state", libcm.ErrSnapshotCorrupt)
+		}
+		idxVal, ok := vm.objectGetName(calleeOff, slotCombinatorIndex)
+		if !ok || !idxVal.IsInt32() || idxVal.AsInt32() < 0 {
+			return value.Undefined(), true, fmt.Errorf("%w: invalid promise combinator index", libcm.ErrSnapshotCorrupt)
+		}
+		modeVal, ok := vm.objectGetName(calleeOff, slotCombinatorMode)
+		if !ok || !modeVal.IsInt32() || modeVal.AsInt32() < 0 || modeVal.AsInt32() > 6 {
+			return value.Undefined(), true, fmt.Errorf("%w: invalid promise combinator mode", libcm.ErrSnapshotCorrupt)
+		}
 		idx := uint32(idxVal.AsInt32())
 		mode := modeVal.AsInt32()
+		minStateLen := uint32(4)
+		if mode == 4 || mode == 5 || mode == 6 {
+			minStateLen = 5
+		}
+		if vm.arena.ArrayLen(stateVal.RefOffset()) < minStateLen {
+			return value.Undefined(), true, fmt.Errorf("%w: truncated promise combinator state", libcm.ErrSnapshotCorrupt)
+		}
 		arg0 := value.Undefined()
 		if len(args) > 0 {
 			arg0 = args[0]
 		}
 		resArrVal := vm.arena.ArrayGet(stateVal.RefOffset(), 0)
+		if !resArrVal.IsObject() || vm.arena.CellKindOf(resArrVal.RefOffset()) != arena.KindArray {
+			return value.Undefined(), true, fmt.Errorf("%w: invalid promise combinator results array", libcm.ErrSnapshotCorrupt)
+		}
+		if remVal := vm.arena.ArrayGet(stateVal.RefOffset(), 3); !remVal.IsInt32() || remVal.AsInt32() <= 0 {
+			return value.Undefined(), true, fmt.Errorf("%w: invalid promise combinator remaining count", libcm.ErrSnapshotCorrupt)
+		}
 		pv := len(vm.pinVals)
 		vm.pinVals = append(vm.pinVals, stateVal, arg0, resArrVal)
 		defer vm.popPinVals(pv)
@@ -564,16 +715,13 @@ func (vm *VM) invokePromiseInternalNative(nid int32, calleeOff uint32, args []va
 
 // resolvePromise implements Promise Resolve Functions (ES §27.2.1.3.2).
 func (vm *VM) resolvePromise(pid int32, val value.Value) error {
-	if int(pid) < 0 || int(pid) >= len(vm.promises) {
-		return nil
-	}
-	pr := vm.promises[pid]
+	pr := vm.promiseAt(pid)
 	if pr == nil || pr.state != promisePending {
-		return nil
+		return vm.promiseBudgetError()
 	}
 	if !val.IsObject() {
 		vm.fulfillPromise(pid, val)
-		return nil
+		return vm.promiseBudgetError()
 	}
 
 	pv := len(vm.pinVals)
@@ -588,7 +736,7 @@ func (vm *VM) resolvePromise(pid int32, val value.Value) error {
 			return err
 		}
 		vm.rejectPromise(pid, errObj)
-		return nil
+		return vm.promiseBudgetError()
 	}
 
 	// ES §27.2.1.3.2 step 8: always read Get(resolution, "then") even for Promise instances.
@@ -599,7 +747,7 @@ func (vm *VM) resolvePromise(pid int32, val value.Value) error {
 		var sig jsThrowSignal
 		if errors.As(err, &sig) {
 			vm.rejectPromise(pid, sig.val)
-			return nil
+			return vm.promiseBudgetError()
 		}
 		return err
 	}
@@ -609,7 +757,7 @@ func (vm *VM) resolvePromise(pid int32, val value.Value) error {
 				kind:     reactAdopt,
 				childPID: pid,
 			})
-			return nil
+			return vm.promiseBudgetError()
 		}
 	}
 	if vm.isCallable(thenVal) {
@@ -619,21 +767,19 @@ func (vm *VM) resolvePromise(pid int32, val value.Value) error {
 			thenFn:    thenVal,
 			promiseID: pid,
 		})
-		return nil
+		return vm.promiseBudgetError()
 	}
 
 	vm.fulfillPromise(pid, val)
-	return nil
+	return vm.promiseBudgetError()
 }
 
 func (vm *VM) fulfillPromise(pid int32, val value.Value) {
-	if int(pid) < 0 || int(pid) >= len(vm.promises) {
-		return
-	}
-	pr := vm.promises[pid]
+	pr := vm.promiseAt(pid)
 	if pr == nil || pr.state != promisePending {
 		return
 	}
+	vm.releaseReactions(pr)
 	pr.state = promiseFulfilled
 	pr.result = val
 	if pr.hasFirstReaction {
@@ -659,13 +805,11 @@ func (vm *VM) fulfillPromise(pid int32, val value.Value) {
 }
 
 func (vm *VM) rejectPromise(pid int32, reason value.Value) {
-	if int(pid) < 0 || int(pid) >= len(vm.promises) {
-		return
-	}
-	pr := vm.promises[pid]
+	pr := vm.promiseAt(pid)
 	if pr == nil || pr.state != promisePending {
 		return
 	}
+	vm.releaseReactions(pr)
 	pr.state = promiseRejected
 	pr.result = reason
 	if !pr.handled && pr.objOff != arena.NullOffset {
@@ -693,20 +837,70 @@ func (vm *VM) rejectPromise(pid int32, reason value.Value) {
 	}
 }
 
+func reactionLimit(memoryBudget uint32) int {
+	return int(uint64(memoryBudget) / (2 * uint64(unsafe.Sizeof(promiseReaction{}))))
+}
+
+func (vm *VM) releaseReactions(pr *promiseRecord) {
+	vm.reactionSlots -= cap(pr.reactions)
+	if pr.hasFirstReaction {
+		vm.reactionSlots--
+	}
+}
+
+// An intrinsic race with an already settled target still observes resolve,
+// iterator steps, and custom then methods. For intrinsic .then only, a reaction
+// whose sole effect is a no-op can be elided, but mark the input handled.
+func (vm *VM) raceTargetSettled(pid int32) bool {
+	pr := vm.promiseAt(pid)
+	return pr != nil && pr.state != promisePending
+}
+
+func (vm *VM) attachCombinatorReaction(pid int32, r promiseReaction) {
+	if r.kind == reactRace {
+		if vm.raceTargetSettled(r.childPID) {
+			if in := vm.promiseAt(pid); in != nil {
+				in.handled = true
+			}
+			return
+		}
+	}
+	vm.attachReaction(pid, r)
+}
+
 func (vm *VM) attachReaction(pid int32, r promiseReaction) {
-	if int(pid) < 0 || int(pid) >= len(vm.promises) {
+	if vm.promiseOOM {
 		return
 	}
-	pr := vm.promises[pid]
+	pr := vm.promiseAt(pid)
 	if pr == nil {
 		return
 	}
 	pr.handled = true
 	if pr.state == promisePending {
+		limit := reactionLimit(vm.memoryBudget())
 		if !pr.hasFirstReaction {
+			if vm.reactionSlots >= limit {
+				vm.failPromiseBudget()
+				return
+			}
+			vm.reactionSlots++
 			pr.firstReaction = r
 			pr.hasFirstReaction = true
 		} else {
+			if len(pr.reactions) == cap(pr.reactions) {
+				oldCap := cap(pr.reactions)
+				available := limit - vm.reactionSlots
+				if available <= 0 {
+					vm.failPromiseBudget()
+					return
+				}
+				newCap := oldCap + min(available, max(1, oldCap))
+				grown := make([]promiseReaction, len(pr.reactions), newCap)
+				copy(grown, pr.reactions)
+				pr.reactions = grown
+				vm.reactionSlots += newCap - oldCap
+			}
 			pr.reactions = append(pr.reactions, r)
 		}
 		return
@@ -762,6 +956,9 @@ func (vm *VM) DrainFinalizers() error {
 // drainMicrotasks executes queued microtasks and pending FinalizationRegistry
 // callbacks in FIFO order until both queues are empty or a fatal error occurs.
 func (vm *VM) drainMicrotasks() error {
+	if err := vm.promiseBudgetError(); err != nil {
+		return err
+	}
 	for vm.microtaskHead < len(vm.microtasks) || vm.arena.HasFinalizers() {
 		if vm.interrupted.Load() {
 			return vm.interruptErr()
@@ -809,7 +1006,7 @@ func (vm *VM) drainMicrotasks() error {
 		}
 	}
 	vm.checkUnhandledRejections()
-	return nil
+	return vm.promiseBudgetError()
 }
 
 // checkUnhandledRejections runs at the end of a microtask checkpoint and marks
@@ -821,13 +1018,10 @@ func (vm *VM) checkUnhandledRejections() {
 	pending := vm.pendingRejectCheck
 	vm.pendingRejectCheck = vm.pendingRejectCheck[:0]
 	for _, pid := range pending {
-		if int(pid) < 0 || int(pid) >= len(vm.promises) {
-			continue
-		}
 		if pid == vm.topPromiseID {
 			continue
 		}
-		pr := vm.promises[pid]
+		pr := vm.promiseAt(pid)
 		if pr == nil || pr.state != promiseRejected || pr.handled || pr.reported || pr.objOff == arena.NullOffset {
 			continue
 		}
@@ -1562,10 +1756,13 @@ func (vm *VM) fromAsyncCloseIterBestEffort(stateOff uint32) {
 }
 
 func (vm *VM) handleFromAsyncReaction(outPID int32, stateVal value.Value, step uint32, state promiseState, val value.Value) error {
-	if !stateVal.IsObject() {
-		return nil
+	if !stateVal.IsObject() || step > fromAsyncStepElem {
+		return fmt.Errorf("%w: invalid Array.fromAsync reaction", libcm.ErrSnapshotCorrupt)
 	}
 	stateOff := stateVal.RefOffset()
+	if vm.arena.CellKindOf(stateOff) != arena.KindArray || vm.arena.ArrayLen(stateOff) < 8 {
+		return fmt.Errorf("%w: invalid Array.fromAsync state", libcm.ErrSnapshotCorrupt)
+	}
 	uState := vm.pinOff(&stateOff)
 	defer uState()
 	uVal := vm.pinVal(&val)
@@ -1692,19 +1889,19 @@ func (vm *VM) attachFinallyContinuation(finPID, childPID int32, origState promis
 	uOrig := vm.pinVal(&origVal)
 	defer uOrig()
 	var finObjOff uint32
-	if finPID >= 0 && int(finPID) < len(vm.promises) && vm.promises[finPID] != nil {
-		finObjOff = vm.promises[finPID].objOff
+	if pr := vm.promiseAt(finPID); pr != nil {
+		finObjOff = pr.objOff
 	}
 	if finObjOff != arena.NullOffset {
 		uFin := vm.pinOff(&finObjOff)
 		defer uFin()
 	}
 	maxPromises := vm.maxLivePromises()
-	if vm.livePromises >= maxPromises {
+	if len(vm.promises) >= maxPromises {
 		if err := vm.collectGC(); err != nil {
 			return err
 		}
-		if vm.livePromises >= maxPromises {
+		if len(vm.promises) >= maxPromises {
 			return libcm.ErrOutOfMemory
 		}
 	}
@@ -1716,14 +1913,10 @@ func (vm *VM) attachFinallyContinuation(finPID, childPID int32, origState promis
 	defer uFn()
 	// Create a tiny internal box promise that holds (origState, origVal) cleanly in vm.promises.
 	// Bind objOff to fnOff so GC keeps this box alive while fnOff is reachable and reclaims it once dead.
-	var boxPID int32
-	reused := false
-	if nFree := len(vm.freePromiseIDs); nFree > 0 {
-		boxPID = vm.freePromiseIDs[nFree-1]
-		reused = true
-	} else {
-		boxPID = int32(len(vm.promises))
+	if vm.nextPromiseID == math.MaxInt32 {
+		return libcm.ErrOutOfMemory
 	}
+	boxPID := vm.nextPromiseID
 	if err := vm.objectSetName(fnOff, slotPromiseID, value.Int32(boxPID)); err != nil {
 		return err
 	}
@@ -1735,13 +1928,7 @@ func (vm *VM) attachFinallyContinuation(finPID, childPID int32, origState promis
 		result:  origVal,
 		handled: true,
 	}
-	if reused {
-		vm.freePromiseIDs = vm.freePromiseIDs[:len(vm.freePromiseIDs)-1]
-		vm.promises[boxPID] = bpr
-	} else {
-		vm.promises = append(vm.promises, bpr)
-	}
-	vm.livePromises++
+	vm.addPromiseRecord(bpr)
 	vm.attachReaction(finPID, promiseReaction{
 		kind:        reactThen,
 		childPID:    childPID,
@@ -1958,13 +2145,13 @@ func (vm *VM) initPromiseStdlib() error {
 				if isCatch {
 					mode = 2
 				}
-				if err := vm.objectSetName(fnOff, "\x00fm", value.Int32(mode)); err != nil {
+				if err := vm.objectSetName(fnOff, slotFinallyMode, value.Int32(mode)); err != nil {
 					return value.Undefined(), err
 				}
-				if err := vm.objectSetName(fnOff, "\x00fc", cVal); err != nil {
+				if err := vm.objectSetName(fnOff, slotFinallyCtor, cVal); err != nil {
 					return value.Undefined(), err
 				}
-				if err := vm.objectSetName(fnOff, "\x00ff", onFin); err != nil {
+				if err := vm.objectSetName(fnOff, slotFinallyHandler, onFin); err != nil {
 					return value.Undefined(), err
 				}
 				return value.ObjectRef(fnOff), nil
@@ -2467,7 +2654,7 @@ func (vm *VM) newPromiseCapability(ctor value.Value) (pVal, capResolve, capRejec
 		return value.Undefined(), value.Undefined(), value.Undefined(), -1, err
 	}
 	uEx := vm.pinOff(&execOff)
-	if err := vm.objectSetName(execOff, "\x00cs", value.ObjectRef(stateOff)); err != nil {
+	if err := vm.objectSetName(execOff, slotCapabilityState, value.ObjectRef(stateOff)); err != nil {
 		uEx()
 		return value.Undefined(), value.Undefined(), value.Undefined(), -1, err
 	}
@@ -2499,16 +2686,16 @@ func (vm *VM) makeCombElemFunc(stateVal value.Value, idx uint32, mode int32, gat
 	}
 	uF := vm.pinOff(&fnOff)
 	defer uF()
-	if err := vm.objectSetName(fnOff, "\x00cs", stateVal); err != nil {
+	if err := vm.objectSetName(fnOff, slotCapabilityState, stateVal); err != nil {
 		return value.Undefined(), err
 	}
-	if err := vm.objectSetName(fnOff, "\x00ci", value.Int32(int32(idx))); err != nil {
+	if err := vm.objectSetName(fnOff, slotCombinatorIndex, value.Int32(int32(idx))); err != nil {
 		return value.Undefined(), err
 	}
-	if err := vm.objectSetName(fnOff, "\x00ck", value.Int32(mode)); err != nil {
+	if err := vm.objectSetName(fnOff, slotCombinatorMode, value.Int32(mode)); err != nil {
 		return value.Undefined(), err
 	}
-	if err := vm.objectSetName(fnOff, "\x00cd", value.InternalRef(gateOff)); err != nil {
+	if err := vm.objectSetName(fnOff, combElemGateSlot, value.InternalRef(gateOff)); err != nil {
 		return value.Undefined(), err
 	}
 	return value.ObjectRef(fnOff), nil
@@ -2997,7 +3184,7 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 						fastComb.remaining++
 						fastComb.resultsArrOff = resultsArrVal.RefOffset()
 					}
-					vm.attachReaction(itemPID, promiseReaction{
+					vm.attachCombinatorReaction(itemPID, promiseReaction{
 						kind:          kind,
 						childPID:      pid,
 						combinator:    fastComb,
@@ -3024,7 +3211,7 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 						fastComb.remaining++
 						fastComb.resultsArrOff = resultsArrVal.RefOffset()
 					}
-					vm.attachReaction(itemPID, promiseReaction{
+					vm.attachCombinatorReaction(itemPID, promiseReaction{
 						kind:          kind,
 						childPID:      pid,
 						combinator:    fastComb,
@@ -3041,36 +3228,52 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 						it = vm.pinVals[pv+6]
 						return vm.combinatorCloseAndReject(pv, fastArrIter, idx+1, it, pid, pVal, capReject, typeErr)
 					}
-					vm.pinVals = append(vm.pinVals, thenFn)
-					bridgePID, bridgeVal, err := vm.newPromise()
-					if err != nil {
-						return value.Undefined(), err
-					}
-					vm.pinVals = append(vm.pinVals, bridgeVal)
-					bRes, bRej, err := vm.makeResolvingFunctions(bridgePID)
-					if err != nil {
-						return value.Undefined(), err
-					}
-					resultsArrVal = vm.pinVals[pv+8]
-					if kind != reactRace {
-						fastComb.remaining++
-						fastComb.resultsArrOff = resultsArrVal.RefOffset()
-					}
-					vm.attachReaction(bridgePID, promiseReaction{
-						kind:          kind,
-						childPID:      pid,
-						combinator:    fastComb,
-						combinatorIdx: idx,
-					})
-					thenFn = vm.pinVals[pvStep+2]
-					nextPromise = vm.pinVals[pvStep+1]
-					_, err = vm.callValue(thenFn, nextPromise, []value.Value{bRes, bRej})
-					vm.pinVals = vm.pinVals[:pvStep]
-					if err != nil {
-						pVal = vm.pinVals[pv+2]
-						capReject = vm.pinVals[pv+4]
-						it = vm.pinVals[pv+6]
-						return vm.combinatorCloseAndReject(pv, fastArrIter, idx+1, it, pid, pVal, capReject, err)
+					if kind == reactRace && vm.raceTargetSettled(pid) {
+						vm.pinVals = append(vm.pinVals, thenFn)
+						if !vm.pinVals[pv+3].IsObject() {
+							onFul, onRej, err := vm.makeResolvingFunctions(pid)
+							if err != nil {
+								return value.Undefined(), err
+							}
+							vm.pinVals[pv+3], vm.pinVals[pv+4] = onFul, onRej
+						}
+						_, err := vm.callValue(vm.pinVals[pvStep+2], vm.pinVals[pvStep+1], vm.pinVals[pv+3:pv+5])
+						vm.pinVals = vm.pinVals[:pvStep]
+						if err != nil {
+							return vm.combinatorCloseAndReject(pv, fastArrIter, idx+1, vm.pinVals[pv+6], pid, vm.pinVals[pv+2], vm.pinVals[pv+4], err)
+						}
+					} else {
+						vm.pinVals = append(vm.pinVals, thenFn)
+						bridgePID, bridgeVal, err := vm.newPromise()
+						if err != nil {
+							return value.Undefined(), err
+						}
+						vm.pinVals = append(vm.pinVals, bridgeVal)
+						bRes, bRej, err := vm.makeResolvingFunctions(bridgePID)
+						if err != nil {
+							return value.Undefined(), err
+						}
+						resultsArrVal = vm.pinVals[pv+8]
+						if kind != reactRace {
+							fastComb.remaining++
+							fastComb.resultsArrOff = resultsArrVal.RefOffset()
+						}
+						vm.attachReaction(bridgePID, promiseReaction{
+							kind:          kind,
+							childPID:      pid,
+							combinator:    fastComb,
+							combinatorIdx: idx,
+						})
+						thenFn = vm.pinVals[pvStep+2]
+						nextPromise = vm.pinVals[pvStep+1]
+						_, err = vm.callValue(thenFn, nextPromise, []value.Value{bRes, bRej})
+						vm.pinVals = vm.pinVals[:pvStep]
+						if err != nil {
+							pVal = vm.pinVals[pv+2]
+							capReject = vm.pinVals[pv+4]
+							it = vm.pinVals[pv+6]
+							return vm.combinatorCloseAndReject(pv, fastArrIter, idx+1, it, pid, pVal, capReject, err)
+						}
 					}
 				}
 			}
@@ -3255,6 +3458,11 @@ func (vm *VM) promiseCombinatorCall(thisVal value.Value, args []value.Value, kin
 // returns a null-prototype object populated with writable/enumerable/configurable data properties
 // in the exact key order recorded during PerformPromiseAllKeyed.
 func (vm *VM) createKeyedPromiseCombinatorResultObject(keysArrVal, valuesArrVal value.Value) (value.Value, error) {
+	if !keysArrVal.IsObject() || vm.arena.CellKindOf(keysArrVal.RefOffset()) != arena.KindArray ||
+		!valuesArrVal.IsObject() || vm.arena.CellKindOf(valuesArrVal.RefOffset()) != arena.KindArray ||
+		vm.arena.ArrayLen(keysArrVal.RefOffset()) != vm.arena.ArrayLen(valuesArrVal.RefOffset()) {
+		return value.Undefined(), fmt.Errorf("%w: invalid keyed promise combinator arrays", libcm.ErrSnapshotCorrupt)
+	}
 	uK := vm.pinVal(&keysArrVal)
 	defer uK()
 	uV := vm.pinVal(&valuesArrVal)

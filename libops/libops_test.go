@@ -96,9 +96,11 @@ func newBoundVM(t *testing.T, cfg libops.Config) *vm.VM {
 	if err != nil {
 		t.Fatalf("vm.New: %v", err)
 	}
-	if _, err := libops.Bind(v, cfg); err != nil {
+	rt, err := libops.Bind(v, cfg)
+	if err != nil {
 		t.Fatalf("libops.Bind: %v", err)
 	}
+	t.Cleanup(func() { rt.Close() })
 	return v
 }
 
@@ -545,9 +547,11 @@ func TestPreludeBatchSequenceParallel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := libops.Bind(v, libops.DefaultConfig("")); err != nil {
+	rt, err := libops.Bind(v, libops.DefaultConfig(""))
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer rt.Close()
 
 	src := `
 		// 1. Sync batch (returns array directly without requiring await)
@@ -668,9 +672,11 @@ func TestAgentPipelineEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := libops.Bind(v, libops.DefaultConfig(ws)); err != nil {
+	rt, err := libops.Bind(v, libops.DefaultConfig(ws))
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer rt.Close()
 
 	script := `
 		const goFiles = lib.glob("**/*.go");
@@ -790,10 +796,12 @@ func BenchmarkLibops_AgentPipeline(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, err := libops.Bind(v, libops.DefaultConfig(ws)); err != nil {
+		rt, err := libops.Bind(v, libops.DefaultConfig(ws))
+		if err != nil {
 			b.Fatal(err)
 		}
 		status, _, err := v.RunAsync(script, compiler.CompileOptions{Mode: compiler.ModeAsyncFunction})
+		rt.Close()
 		if err != nil || status != vm.StatusDone {
 			b.Fatalf("pipeline failed: status=%v err=%v", status, err)
 		}
@@ -887,9 +895,11 @@ func TestRegression_P1_AggregateCapsAndToValueOOM(t *testing.T) {
 	oomCfg := libops.DefaultConfig(ws)
 	oomCfg.MaxBytes = 256 * 1024
 	oomCfg.MaxOutputBytes = 256 * 1024
-	if _, err := libops.Bind(oomVM, oomCfg); err != nil {
+	rt, err := libops.Bind(oomVM, oomCfg)
+	if err != nil {
 		t.Fatalf("libops.Bind: %v", err)
 	}
+	defer rt.Close()
 	st, _, runErr := oomVM.RunAsync(`try { lib.read("docs/HUGE.txt"); } catch (e) { "caught:" + e.name; }`, compiler.CompileOptions{Mode: compiler.ModeScript})
 	if st != vm.StatusOutOfMemory || !errors.Is(runErr, libcm.ErrOutOfMemory) {
 		t.Fatalf("expected StatusOutOfMemory/ErrOutOfMemory from lib.read OOM, got status=%v err=%v", st, runErr)

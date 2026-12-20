@@ -1362,11 +1362,17 @@ func (vm *VM) initStringStdlib() error {
 				maxOut = vm.cfg.MaxOutputBytes
 			}
 			var ok bool
-			a, ok = unicodeNormalizeWTF8Bounded(a, "NFD", maxOut)
+			a, ok, err = unicodeNormalizeWTF8WithBudget(a, "NFD", maxOut, int(vm.memoryBudget()), vm.chargeFuel)
+			if err != nil {
+				return value.Undefined(), err
+			}
 			if !ok {
 				return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.localeCompare normalization exceeds output limit")
 			}
-			b, ok = unicodeNormalizeWTF8Bounded(b, "NFD", maxOut)
+			b, ok, err = unicodeNormalizeWTF8WithBudget(b, "NFD", maxOut, int(vm.memoryBudget()), vm.chargeFuel)
+			if err != nil {
+				return value.Undefined(), err
+			}
 			if !ok {
 				return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.localeCompare normalization exceeds output limit")
 			}
@@ -1442,7 +1448,10 @@ func (vm *VM) initStringStdlib() error {
 		if vm.cfg.MaxOutputBytes > 0 && vm.cfg.MaxOutputBytes < maxOut {
 			maxOut = vm.cfg.MaxOutputBytes
 		}
-		normStr, ok := unicodeNormalizeWTF8Bounded(s, form, maxOut)
+		normStr, ok, err := unicodeNormalizeWTF8WithBudget(s, form, maxOut, int(vm.memoryBudget()), vm.chargeFuel)
+		if err != nil {
+			return value.Undefined(), err
+		}
 		if !ok {
 			return value.Undefined(), vm.throwNewError("RangeError", "String.prototype.normalize output exceeds MaxOutputBytes")
 		}
