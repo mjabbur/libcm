@@ -330,7 +330,10 @@ type Program struct {
 	stringSets       []compiledStringSet
 	numLoops         int
 	mustStartZero    bool
+	hasReverse       bool
+	canFastASCII     bool
 	pureLiteral      []uint32
+	pureLiteralBytes []byte
 	pureLiteralMods  Modifiers
 	hasPureLiteral   bool
 	pureLiteralASCII bool
@@ -347,7 +350,7 @@ func (p *Program) ApproxBytes() int {
 	if p == nil {
 		return 0
 	}
-	n := 256 + len(p.Flags) + len(p.Instructions)*80 + len(p.pureLiteral)*4
+	n := 256 + len(p.Flags) + len(p.Instructions)*80 + len(p.pureLiteral)*4 + cap(p.pureLiteralBytes)
 	for i := range p.classes {
 		cc := &p.classes[i]
 		n += 96 + len(cc.ranges)*8 + len(cc.builtins)*4 + len(cc.props)*24
@@ -429,7 +432,32 @@ func compile(pattern, flags string, w *compileWork) (*Program, error) {
 			}
 		}
 		prog.pureLiteralASCII = ascii
+		if ascii && !mods.IgnoreCase {
+			b := make([]byte, len(lit))
+			for i, cp := range lit {
+				b[i] = byte(cp)
+			}
+			prog.pureLiteralBytes = b
+		}
 	}
+	hasReverse := false
+	canFastASCII := !prog.ParsedFlags.FullUnicode()
+	for i := range prog.Instructions {
+		in := &prog.Instructions[i]
+		if in.reverse {
+			hasReverse = true
+			canFastASCII = false
+		}
+		if in.mods.IgnoreCase {
+			canFastASCII = false
+		}
+		switch in.op {
+		case opStringSet, opBackref, opLookaheadStart, opLookaheadEnd, opRepeatSeqGreedy, opRepeatSeqLazy:
+			canFastASCII = false
+		}
+	}
+	prog.hasReverse = hasReverse
+	prog.canFastASCII = canFastASCII
 	prog.startFilter = computeStartFilter(prog)
 	if prog.NumCaptures == 0 && len(prog.Instructions) == 5 &&
 		prog.Instructions[0].op == opSaveStart && prog.Instructions[0].arg == 0 &&

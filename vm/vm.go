@@ -571,32 +571,34 @@ type litPredictEntry struct {
 
 // Only arena offsets (not Go pointers); the epoch makes these weak caches.
 type literalTemplate struct {
+	seq                 uint64
 	epoch, protoKey, pc uint32
 	capVal              uint32
-	costs               [8]uint32
-	count               uint8
 	keys                [8]uint32
+	costs               [8]uint16
 	slots               [8]uint8
+	count               uint8
 }
 
 type openLitState struct {
+	tplSeq   uint64
 	epoch    uint32
 	objOff   uint32
+	ptOff    uint32
 	protoKey uint32
 	pc       uint32
+	capVal   uint32
 	count    uint8
 	want     uint8
+	tplIdx   uint8
 	matched  bool
-	keys     [8]uint32
 }
 
 type propICEntry struct {
-	epoch     uint32
-	protoKey  uint32
-	pc        uint32
-	constsOff uint32
-	atom      uint32
-	slot      uint32
+	siteKey uint64 // (uint64(protoKey) << 32) | uint64(pc)
+	envKey  uint64 // (uint64(epoch) << 32) | uint64(constsOff)
+	atom    uint32
+	slot    uint32
 }
 
 type methodICEntry struct {
@@ -608,54 +610,130 @@ type methodICEntry struct {
 	callee        value.Value
 }
 
+type collHotEntry struct {
+	gcEpoch uint32
+	objOff  uint32
+	vaOff   uint32
+	stride  uint32
+	idx     *collHashIdx
+}
+
+type strIntCacheEntry struct {
+	strOff uint32
+	resOff uint32
+	n      uint8
+	cost   uint8
+}
+
+type globalICEntry struct {
+	nameOff uint32
+	gcEpoch uint32
+	slot    uint16
+}
+
+type reProgHotEntry struct {
+	prog    *jsregexp.Program
+	reOff   uint32
+	gcEpoch uint32
+	liSlot  uint32
+	patFuel uint32
+}
+
 type vmHotCaches struct {
-	fnProtoCache       uint32
-	fnProtoEpoch       uint32
-	rootObjectProtoOff uint32
-	rootArrayProtoOff  uint32
-	rootProtosEpoch    uint32
-	toJSONAtom         uint32
-	toJSONEpoch        uint32
-	primValAtom        uint32
-	primValEpoch       uint32
-	primValAtomCount   uint32
-	noExtAtom          uint32
-	noExtEpoch         uint32
-	resolveAtom        uint32
-	resolveEpoch       uint32
-	nextAtom           uint32
-	nextEpoch          uint32
-	returnAtom         uint32
-	returnEpoch        uint32
-	returnAtomCount    uint32
-	thenAtom           uint32
-	thenEpoch          uint32
-	execAtom           uint32
-	execEpoch          uint32
-	indexAtom          uint32
-	indexEpoch         uint32
-	inputAtom          uint32
-	inputEpoch         uint32
-	groupsAtom         uint32
-	groupsEpoch        uint32
-	hasIndicesAtom     uint32
-	hasIndicesEpoch    uint32
-	dotAllAtom         uint32
-	dotAllEpoch        uint32
-	unicodeAtom        uint32
-	unicodeEpoch       uint32
-	unicodeSetsAtom    uint32
-	unicodeSetsEpoch   uint32
-	tmplCache          [64]tmplCacheEntry
-	nativeCache        [64]nativeIDCacheEntry
-	litPredict         [128]litPredictEntry
-	litTemplates       [128]literalTemplate
-	openLit            [4]openLitState
-	openLitTop         uint8
-	propIC             [256]propICEntry
-	methodIC           [64]methodICEntry
-	methodProtoGC      uint32
-	methodProtos       [5]uint32
+	fnProtoCache           uint32
+	fnProtoEpoch           uint32
+	rootObjectProtoOff     uint32
+	rootArrayProtoOff      uint32
+	rootProtosEpoch        uint32
+	toJSONAtom             uint32
+	toJSONEpoch            uint32
+	primValAtom            uint32
+	primValEpoch           uint32
+	primValAtomCount       uint32
+	noExtAtom              uint32
+	noExtEpoch             uint32
+	resolveAtom            uint32
+	resolveEpoch           uint32
+	nextAtom               uint32
+	nextEpoch              uint32
+	returnAtom             uint32
+	returnEpoch            uint32
+	returnAtomCount        uint32
+	thenAtom               uint32
+	thenEpoch              uint32
+	execAtom               uint32
+	execEpoch              uint32
+	indexAtom              uint32
+	indexEpoch             uint32
+	inputAtom              uint32
+	inputEpoch             uint32
+	groupsAtom             uint32
+	groupsEpoch            uint32
+	hasIndicesAtom         uint32
+	hasIndicesEpoch        uint32
+	dotAllAtom             uint32
+	dotAllEpoch            uint32
+	unicodeAtom            uint32
+	unicodeEpoch           uint32
+	unicodeSetsAtom        uint32
+	unicodeSetsEpoch       uint32
+	tmplCache              [64]tmplCacheEntry
+	nativeCache            [64]nativeIDCacheEntry
+	litPredict             [128]litPredictEntry
+	litTemplates           [128]literalTemplate
+	litPlans               [4]literalPlan
+	litTplSeq              uint64
+	openLit                [4]openLitState
+	openLitKeys            [4][8]uint32
+	openLitTop             uint8
+	litPredictDirty        bool
+	propIC                 [256]propICEntry
+	globalIC               [8]globalICEntry
+	methodIC               [64]methodICEntry
+	arrIterNoReturnEpoch   uint64
+	arraySpeciesProtoEpoch uint64
+	promisePristineEpoch   uint64
+	reProtoEpoch           uint64
+	arrPushProtoEpoch      uint64
+	arrPushEpoch           uint32
+	arrPushAtom            uint32
+	arrPushProto           uint32
+	jsonProtoEpoch         uint64
+	jsonProtoGC            uint32
+	jsonObjProto           uint32
+	jsonArrProto           uint32
+	jsonObjProtoNoToJSON   bool
+	jsonArrProtoNoToJSON   bool
+	methodProtos           [10]uint32
+	methodProtoGC          uint32
+	arrIterNoReturnGC      uint32
+	arraySpeciesGCEpoch    uint32
+	arraySpeciesArrProto   uint32
+	arraySpeciesArrCtor    uint32
+	arraySpeciesSym        uint32
+	arraySpeciesAccOff     uint32
+	arraySpeciesGetter     uint32
+	promisePristineGC      uint32
+	reProtoGCEpoch         uint32
+	promiseProtoPristine   bool
+	promiseThenPristine    bool
+	reProtoExecOK          bool
+	reProtoFlagsOK         bool
+	reProtoReplaceOK       bool
+	collHot                [4]collHotEntry
+	collHotNext            uint8
+	arrIterPristine        bool
+	mapIterPristine        bool
+	setIterPristine        bool
+	iterPristineEpoch      uint64
+	iterPristineGC         uint32
+	mapIterProto           uint32
+	setIterProto           uint32
+	arrProtoNoThenEpoch    uint64
+	arrProtoNoThenGC       uint32
+	arrProtoNoThen         bool
+	strIntEpoch            uint32
+	strIntCache            [256]strIntCacheEntry
 }
 
 const maxRegExpU16CacheLen = 16384
@@ -670,6 +748,8 @@ type vmRegExpScratch struct {
 	u16CacheEpoch uint32
 	u16CacheInUse bool
 	u16CacheBuf   []uint16
+	reProgHot     [8]reProgHotEntry
+	reProgHotNext uint8
 }
 
 type jsonKeyCacheEntry struct {
@@ -680,7 +760,7 @@ type jsonKeyCacheEntry struct {
 }
 
 type jsonKeyCache struct {
-	slots [32]jsonKeyCacheEntry
+	slots [128]jsonKeyCacheEntry
 }
 
 // VM is a stackless, arena-bounded JavaScript/TypeScript virtual machine.
@@ -724,8 +804,7 @@ type VM struct {
 	collIndexBytes int
 	collSlabPool   [][]uint64
 	collPoolBytes  int
-	collIdxFree    [8]*collHashIdx
-	collIdxFreeLen int
+	collIdxFree    []*collHashIdx
 
 	// Lazily-allocated reentrant 2-deep RegExp scratch and persistent JSON key-atom cache.
 	reScratch *vmRegExpScratch
@@ -741,30 +820,25 @@ type VM struct {
 	nativeArgTop int
 
 	// Reusable GC root scratch buffer and remap dedup scratch maps.
-	gcRootsBuf         []uint32
-	gcRemapValPtrs     map[*value.Value]struct{}
-	gcRemapOffPtrs     map[*uint32]struct{}
-	gcRemapCombinators map[*promiseCombinator]struct{}
-	gcPinnedPIDs       map[int32]struct{}
+	gcRootsBuf     []uint32
+	gcRemapValPtrs map[*value.Value]struct{}
+	gcRemapOffPtrs map[*uint32]struct{}
+	gcRemapEpoch   uint64
 
 	// Instruction counter for periodic safepoint GC checks and profiling.
-	stepCount            uint64
-	gcEpoch              uint32
-	hot                  *vmHotCaches
-	codeValidated        []bool
-	arrayProtoIndexDirty bool
-	hasNonExtensible     bool
-	restoredFromSnapshot bool
+	stepCount     uint64
+	hot           *vmHotCaches
+	codeValidated []bool
+	gcEpoch       uint32
+	nextPromiseID int32
 
 	// Phase 4A: Promises, microtasks, suspended frames, async host calls & step state.
-	promiseOOM    bool
-	reactionSlots int
-	promises      []*promiseRecord // live records in creation order
-
-	nextPromiseID          int32
+	reactionSlots          int
+	promises               []*promiseRecord // live records in creation order
 	freePromiseRecords     *promiseRecord
 	freePromiseRecordCount int
-	inPromiseSweepGC       bool
+	freeCombinators        *promiseCombinator
+	freeCombinatorCount    int
 	microtasks             []microtask
 	microtaskHead          int
 	freeAsyncFrames        [32]*SuspendedFrame
@@ -775,12 +849,19 @@ type VM struct {
 	pendingHostCalls     []PendingHostCall
 	pendingRejectCheck   []int32
 	onUnhandledRejection func(vm *VM, reason value.Value)
-	nextHostCallID       uint32
-	topPromiseID         int32
 	lastResult           value.Value
-	exited               bool
 	exitCode             int
 	nestingDepth         int
+	nextHostCallID       uint32
+	topPromiseID         int32
+	arrayProtoIndexDirty bool
+	hasNonExtensible     bool
+	restoredFromSnapshot bool
+	promiseOOM           bool
+	inPromiseSweepGC     bool
+	exited               bool
+	hasBaseABIFP         bool
+	scriptHashValid      bool
 
 	// Cooperative host interrupt state (thread-safe via atomics).
 	interrupted  atomic.Bool
@@ -790,7 +871,6 @@ type VM struct {
 	status                 Status
 	stdlibNativeCount      uint32
 	baseABIFP              [3][32]byte
-	hasBaseABIFP           bool
 	boundNativeID          int32
 	resolveNativeID        int32
 	rejectNativeID         int32
@@ -813,7 +893,6 @@ type VM struct {
 	setIterNativeID        int32
 	scriptHash             [32]byte
 	lastSrc                string
-	scriptHashValid        bool
 	scriptMode             compiler.CompileMode
 	scriptProtoBase        uint32
 	hasScript              bool
@@ -860,7 +939,7 @@ func getDefaultStdlibTemplate() (*BaseImage, error) {
 			defaultStdlibErr = err
 			return
 		}
-		v.arena.ResetGCCount()
+		v.arena.SealBaseImage()
 		nativesCopy := make([]nativeEntry, len(v.natives))
 		copy(nativesCopy, v.natives)
 		var abiFPs [3][32]byte
@@ -1882,45 +1961,29 @@ func (vm *VM) collectGC() error {
 		// Remap Phase 4A roots.
 		remapValSlot(&vm.lastResult)
 		if len(vm.promises) > 0 || vm.microtaskHead < len(vm.microtasks) {
-			combDirty := false
+			vm.gcRemapEpoch++
+			remapEpoch := vm.gcRemapEpoch
 			remapReaction := func(r *promiseReaction) {
 				remapValSlot(&r.onFulfilled)
 				remapValSlot(&r.onRejected)
 				remapValSlot(&r.onFinally)
-				if r.combinator != nil {
-					if !combDirty {
-						combDirty = true
-						if vm.gcRemapCombinators == nil {
-							vm.gcRemapCombinators = make(map[*promiseCombinator]struct{}, 4)
-						} else {
-							clear(vm.gcRemapCombinators)
-						}
-					}
-					if _, done := vm.gcRemapCombinators[r.combinator]; !done {
-						vm.gcRemapCombinators[r.combinator] = struct{}{}
-						remapOffSlot(&r.combinator.resultsArrOff)
-					}
+				if r.combinator != nil && r.combinator.gcRemapEpoch != remapEpoch {
+					r.combinator.gcRemapEpoch = remapEpoch
+					remapOffSlot(&r.combinator.resultsArrOff)
 				}
 			}
 			if len(vm.promises) > 0 {
 				reclaimedAny := false
-				// Collect all promise IDs still referenced by internal VM state (combinators,
+				// Mark all promise IDs still referenced by internal VM state (combinators,
 				// reactions, microtasks, modules, suspended frames, pending host calls) so
 				// GC never reclaims a promise record that is still referenced by ID.
-				pidDirty := false
 				markPID := func(pid int32) {
 					if pid < 0 {
 						return
 					}
-					if !pidDirty {
-						pidDirty = true
-						if vm.gcPinnedPIDs == nil {
-							vm.gcPinnedPIDs = make(map[int32]struct{}, 8)
-						} else {
-							clear(vm.gcPinnedPIDs)
-						}
+					if pr := vm.promiseAt(pid); pr != nil {
+						pr.gcPinned = true
 					}
-					vm.gcPinnedPIDs[pid] = struct{}{}
 				}
 				markReactionPIDs := func(r *promiseReaction) {
 					markPID(r.childPID)
@@ -1965,10 +2028,8 @@ func (vm *VM) collectGC() error {
 						continue
 					}
 					remapOffSlot(&pr.objOff)
-					pidReferenced := false
-					if pidDirty {
-						_, pidReferenced = vm.gcPinnedPIDs[pr.id]
-					}
+					pidReferenced := pr.gcPinned
+					pr.gcPinned = false
 					if !pidReferenced && vm.isPromiseReclaimable(pr) {
 						if pr.result.IsRef() {
 							reclaimedRefResult = true
@@ -1986,9 +2047,6 @@ func (vm *VM) collectGC() error {
 					for j := range pr.reactions {
 						remapReaction(&pr.reactions[j])
 					}
-				}
-				if pidDirty {
-					vm.gcPinnedPIDs = resetMap(vm.gcPinnedPIDs, 512)
 				}
 				if reclaimedAny {
 					clear(vm.promises[len(live):])
@@ -2011,9 +2069,6 @@ func (vm *VM) collectGC() error {
 				remapValSlot(&mt.thenable)
 				remapValSlot(&mt.thenFn)
 				remapReaction(&mt.reaction)
-			}
-			if combDirty {
-				vm.gcRemapCombinators = resetMap(vm.gcRemapCombinators, 512)
 			}
 		}
 		for _, sf := range vm.suspended {
@@ -2106,6 +2161,10 @@ func (vm *VM) bumpGCEpoch() {
 	if vm.hot != nil {
 		vm.hot.openLitTop = 0
 	}
+	if vm.reScratch != nil {
+		clear(vm.reScratch.reProgHot[:])
+		vm.reScratch.reProgHotNext = 0
+	}
 	vm.gcEpoch++
 	if vm.gcEpoch == 0 {
 		vm.gcEpoch = 1
@@ -2117,6 +2176,8 @@ func (vm *VM) bumpGCEpoch() {
 		}
 		if vm.reScratch != nil {
 			vm.reScratch.u16CacheEpoch = 0
+			clear(vm.reScratch.reProgHot[:])
+			vm.reScratch.reProgHotNext = 0
 		}
 	}
 }
@@ -2125,8 +2186,10 @@ func (vm *VM) resetHotPredictors() {
 	if vm.hot != nil {
 		clear(vm.hot.litPredict[:])
 		clear(vm.hot.litTemplates[:])
+		clear(vm.hot.litPlans[:])
 		clear(vm.hot.nativeCache[:])
 		vm.hot.openLitTop = 0
+		vm.hot.litPredictDirty = false
 	}
 }
 
@@ -2160,19 +2223,88 @@ func (vm *VM) noteOpenLitProp(objOff, keyOff uint32) {
 				p.protoKey = e.protoKey
 				p.pc = e.pc
 				p.count = e.count
+				hot.litPredictDirty = true
 			}
 			if keyOff == arena.NullOffset || e.matched {
 				e.matched, e.want = false, 0
 			}
 			if e.want != 0 && e.count <= e.want {
-				e.keys[e.count-1] = keyOff
+				hot.openLitKeys[i][e.count-1] = keyOff
 				if e.count == e.want {
-					vm.learnLiteralTemplate(&hot.litTemplates[pIdx], e)
+					vm.learnLiteralTemplate(&hot.litTemplates[pIdx], e, &hot.openLitKeys[i])
+					hot.openLitTop = uint8(i)
 				}
 			}
 			return
 		}
 	}
+}
+
+//go:noinline
+func (vm *VM) pushOpenLitOverflow(st openLitState) {
+	hot := vm.hot
+	hot.openLit[0] = hot.openLit[1]
+	hot.openLit[1] = hot.openLit[2]
+	hot.openLit[2] = hot.openLit[3]
+	hot.openLit[3] = st
+	hot.openLitKeys[0] = hot.openLitKeys[1]
+	hot.openLitKeys[1] = hot.openLitKeys[2]
+	hot.openLitKeys[2] = hot.openLitKeys[3]
+}
+
+// allocLiteralObjectFast returns the new object (or NullOffset on a miss),
+// the resume PC, and steps and fuel beyond the NewObject dispatch itself.
+func (vm *VM) allocLiteralObjectFast(protoKey, opPC uint32, fuelRem uint64) (obj uint32, nextPC int, steps, cost uint64) {
+	hot := vm.hot
+	epoch := vm.gcEpoch
+	if fuelRem < 2 || hot.rootProtosEpoch != epoch || len(vm.modList) != 0 || vm.hasNonExtensible || vm.restoredFromSnapshot || vm.interrupted.Load() {
+		return arena.NullOffset, 0, 0, 0
+	}
+	predIdx := ((protoKey * 2654435761) ^ opPC) & 127
+	tpl := &hot.litTemplates[predIdx]
+	if tpl.count == 0 || tpl.epoch != epoch || tpl.protoKey != protoKey || tpl.pc != opPC {
+		return arena.NullOffset, 0, 0, 0
+	}
+	off, ptOff, ok := vm.arena.TryAllocLiteralObjectWithPT(hot.rootObjectProtoOff, tpl.capVal)
+	if !ok {
+		return arena.NullOffset, 0, 0, 0
+	}
+	// Check after allocation: it may have requested a collection. The plan
+	// does not allocate or run JS, and checks interruption before commit,
+	// so it can span an opcode poll without deferring GC or interrupts.
+	if !vm.arena.GCPending() && (vm.prof == nil || vm.prof.mode == ProfileOff) {
+		f := &vm.frames[len(vm.frames)-1]
+		p := &hot.litPlans[predIdx&3]
+		if p.seq != tpl.seq || p.constsOff != f.constsOff {
+			vm.prepareLiteralPlan(p, tpl, f)
+		}
+		if p.endPC != 0 {
+			pt := vm.arena.Bytes()[ptOff : ptOff+arena.PtEntriesOff+tpl.capVal*arena.PtEntrySize]
+			if cost, ok := vm.fillLiteral(p, tpl, f, pt, fuelRem-2); ok {
+				return off, int(p.endPC), uint64(p.steps), cost + 2
+			}
+			clear(pt[arena.PtEntriesOff:])
+		}
+	}
+	st := openLitState{
+		tplSeq:   tpl.seq,
+		epoch:    epoch,
+		objOff:   off,
+		ptOff:    ptOff,
+		protoKey: protoKey,
+		pc:       opPC,
+		capVal:   tpl.capVal,
+		want:     tpl.count,
+		tplIdx:   uint8(predIdx),
+		matched:  true,
+	}
+	if hot.openLitTop < 4 {
+		hot.openLit[hot.openLitTop] = st
+		hot.openLitTop++
+	} else {
+		vm.pushOpenLitOverflow(st)
+	}
+	return off, int(opPC) + 1, 0, 2
 }
 
 //go:noinline
@@ -2214,13 +2346,29 @@ func (vm *VM) allocLiteralObject(protoKey, opPC uint32, proto *compiler.FuncProt
 	if err != nil {
 		return arena.NullOffset, err
 	}
+	isMatched := matched && epoch == vm.gcEpoch
+	var ptOff, capVal uint32
+	var tplSeq uint64
+	if isMatched {
+		ptOff = vm.arena.PropTableOffOf(off, arena.KindObject)
+		if off <= vm.arena.MaxWatchedPrototype() || ptOff < vm.arena.BaseEnd() {
+			isMatched = false
+		} else {
+			capVal = tpl.capVal
+			tplSeq = tpl.seq
+		}
+	}
 	st := openLitState{
+		tplSeq:   tplSeq,
 		epoch:    vm.gcEpoch,
 		objOff:   off,
+		ptOff:    ptOff,
 		protoKey: protoKey,
 		pc:       opPC,
+		capVal:   capVal,
 		want:     want,
-		matched:  matched && epoch == vm.gcEpoch,
+		tplIdx:   uint8(predIdx),
+		matched:  isMatched,
 	}
 	if hot.openLitTop < 4 {
 		hot.openLit[hot.openLitTop] = st
@@ -2230,6 +2378,9 @@ func (vm *VM) allocLiteralObject(protoKey, opPC uint32, proto *compiler.FuncProt
 		hot.openLit[1] = hot.openLit[2]
 		hot.openLit[2] = hot.openLit[3]
 		hot.openLit[3] = st
+		hot.openLitKeys[0] = hot.openLitKeys[1]
+		hot.openLitKeys[1] = hot.openLitKeys[2]
+		hot.openLitKeys[2] = hot.openLitKeys[3]
 	}
 	return off, nil
 }
@@ -2256,6 +2407,8 @@ func (vm *VM) resetRegExpScratch() {
 	} else {
 		rs.u16CacheBuf = rs.u16CacheBuf[:0]
 	}
+	clear(rs.reProgHot[:])
+	rs.reProgHotNext = 0
 }
 
 // Interrupt cooperatively interrupts VM execution from any goroutine.
@@ -2296,20 +2449,25 @@ func (vm *VM) interruptErr() error {
 
 // ---- Fuel Metering & GC-Retrying Arena Wrappers ----
 
-func (vm *VM) chargeFuel(cost uint64) error {
+//go:noinline
+func (vm *VM) chargeFuelSlow(cost uint64) error {
 	if vm.promiseOOM {
 		return libcm.ErrOutOfMemory
 	}
 	if vm.interrupted.Load() {
 		return vm.interruptErr()
 	}
-	if vm.fuelUsed > vm.fuelLimit || cost > vm.fuelLimit-vm.fuelUsed {
-		if next := vm.fuelUsed + cost; next > vm.fuelUsed {
-			vm.fuelUsed = next
-		} else {
-			vm.fuelUsed = math.MaxUint64
-		}
-		return libcm.ErrOutOfFuel
+	if next := vm.fuelUsed + cost; next > vm.fuelUsed {
+		vm.fuelUsed = next
+	} else {
+		vm.fuelUsed = math.MaxUint64
+	}
+	return libcm.ErrOutOfFuel
+}
+
+func (vm *VM) chargeFuel(cost uint64) error {
+	if vm.promiseOOM || vm.interrupted.Load() || vm.fuelUsed > vm.fuelLimit || cost > vm.fuelLimit-vm.fuelUsed {
+		return vm.chargeFuelSlow(cost)
 	}
 	vm.fuelUsed += cost
 	return nil
@@ -2425,6 +2583,9 @@ func (vm *VM) allocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
 	if err := vm.chargeFuel(2); err != nil {
 		return arena.NullOffset, err
 	}
+	if off, ok := vm.arena.TryAllocLiteralObject(proto, propCap); ok {
+		return off, nil
+	}
 	off, err := vm.arena.AllocObjectWithPropCap(proto, propCap)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
 		po := len(vm.pinOffs)
@@ -2436,6 +2597,89 @@ func (vm *VM) allocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
 			return arena.NullOffset, gcErr
 		}
 		off, err = vm.arena.AllocObjectWithPropCap(proto, propCap)
+	}
+	return off, err
+}
+
+func (vm *VM) allocObjectWithSinglePropFlags(
+	proto, propCap, keyAtom uint32,
+	val value.Value,
+	propFlags uint32,
+	objFlags uint16,
+) (uint32, error) {
+	if err := vm.chargeFuel(2); err != nil {
+		return arena.NullOffset, err
+	}
+	if off, ok := vm.arena.TryAllocObjectWithSingleProp(proto, propCap, keyAtom, val, propFlags, objFlags); ok {
+		return off, nil
+	}
+	off, err := vm.arena.AllocObjectWithSinglePropFlags(proto, propCap, keyAtom, val, propFlags, objFlags)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		vm.pinOffs = append(vm.pinOffs, proto, keyAtom)
+		pv := len(vm.pinVals)
+		if val.IsRef() {
+			vm.pinVals = append(vm.pinVals, val)
+		}
+		gcErr := vm.collectGC()
+		proto = vm.pinOffs[po]
+		keyAtom = vm.pinOffs[po+1]
+		vm.pinOffs = vm.pinOffs[:po]
+		if len(vm.pinVals) > pv {
+			val = vm.pinVals[pv]
+			vm.pinVals = vm.pinVals[:pv]
+		}
+		if gcErr != nil {
+			return arena.NullOffset, gcErr
+		}
+		off, err = vm.arena.AllocObjectWithSinglePropFlags(proto, propCap, keyAtom, val, propFlags, objFlags)
+	}
+	return off, err
+}
+
+func (vm *VM) setArrayThreeProps(
+	arrOff uint32,
+	k1 uint32, v1 value.Value,
+	k2 uint32, v2 value.Value,
+	k3 uint32, v3 value.Value,
+) (uint32, bool, error) {
+	if err := vm.chargeFuel(3); err != nil {
+		return arrOff, false, err
+	}
+	ok, err := vm.arena.SetArrayThreeProps(arrOff, k1, v1, k2, v2, k3, v3)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		po := len(vm.pinOffs)
+		pv := len(vm.pinVals)
+		vm.pinOffs = append(vm.pinOffs, arrOff, k1, k2, k3)
+		vm.pinVals = append(vm.pinVals, v1, v2, v3)
+		gcErr := vm.collectGC()
+		arrOff = vm.pinOffs[po]
+		k1 = vm.pinOffs[po+1]
+		k2 = vm.pinOffs[po+2]
+		k3 = vm.pinOffs[po+3]
+		v1 = vm.pinVals[pv]
+		v2 = vm.pinVals[pv+1]
+		v3 = vm.pinVals[pv+2]
+		vm.pinOffs = vm.pinOffs[:po]
+		vm.pinVals = vm.pinVals[:pv]
+		if gcErr != nil {
+			return arrOff, false, gcErr
+		}
+		ok, err = vm.arena.SetArrayThreeProps(arrOff, k1, v1, k2, v2, k3, v3)
+	}
+	return arrOff, ok, err
+}
+
+func (vm *VM) allocDenseArray(n uint32) (uint32, error) {
+	if err := vm.chargeFuel(2 + uint64(n)/8); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocDenseArray(n)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
+		off, err = vm.arena.AllocDenseArray(n)
 	}
 	return off, err
 }
@@ -2454,10 +2698,38 @@ func (vm *VM) allocArray(initialCap uint32) (uint32, error) {
 	return off, err
 }
 
+// allocArrayWithCapHint allocates an empty KindArray whose logical fuel cost
+// matches allocArray(logicalCap) while speculatively reserving capHint slots
+// when arena space allows. On OOM it falls back to logicalCap so capacity hints
+// never change observable fuel or memory boundaries.
+func (vm *VM) allocArrayWithCapHint(logicalCap, capHint uint32) (uint32, error) {
+	if capHint <= logicalCap {
+		return vm.allocArray(logicalCap)
+	}
+	if err := vm.chargeFuel(2 + uint64(logicalCap)/8); err != nil {
+		return arena.NullOffset, err
+	}
+	off, err := vm.arena.AllocArray(capHint)
+	if errors.Is(err, libcm.ErrOutOfMemory) {
+		if err := vm.collectGC(); err != nil {
+			return arena.NullOffset, err
+		}
+		off, err = vm.arena.AllocArray(capHint)
+		if errors.Is(err, libcm.ErrOutOfMemory) {
+			off, err = vm.arena.AllocArray(logicalCap)
+		}
+	}
+	return off, err
+}
+
 func (vm *VM) allocPairArray(a0, a1 value.Value) (uint32, error) {
 	if err := vm.chargeFuel(2); err != nil {
 		return arena.NullOffset, err
 	}
+	return vm.allocPairArrayNoFuel(a0, a1)
+}
+
+func (vm *VM) allocPairArrayNoFuel(a0, a1 value.Value) (uint32, error) {
 	off, err := vm.arena.AllocPairArray(a0, a1)
 	if errors.Is(err, libcm.ErrOutOfMemory) {
 		pv := len(vm.pinVals)
@@ -2821,13 +3093,12 @@ func (vm *VM) arraySetNoFuel(arrOff, idx uint32, val value.Value) error {
 }
 
 func (vm *VM) arrayProtoChainHasIndexProp(arrOff uint32) bool {
-	p := vm.protoOf(arrOff)
+	p := vm.arena.ArrayProto(arrOff)
 	if p == arena.NullOffset {
 		return false
 	}
-	arrProto := vm.arena.GetRoot(arena.RootArrayProto)
-	objProto := vm.arena.GetRoot(arena.RootObjectProto)
-	if p == arrProto && vm.protoOf(p) == objProto && vm.protoOf(objProto) == arena.NullOffset {
+	objProto, arrProto := vm.cachedRootProtos()
+	if p == arrProto && vm.arena.ArrayProto(p) == objProto && vm.arena.ObjectProto(objProto) == arena.NullOffset {
 		return vm.arrayProtoIndexDirty
 	}
 	return true

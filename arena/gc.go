@@ -115,6 +115,16 @@ func remapValFast(pageIdx []uint32, fwd []fwdEntry, fwdMap []uint32, compactStar
 //
 // If pending finalizers would exceed the memory budget, Collect returns OOM
 // without changing the heap, the pending queue, or any caller-held roots.
+func (a *Arena) remapCollectedOffset(oldOff uint32) uint32 {
+	if oldOff < a.gcRemapCompactStart || oldOff >= a.gcRemapTop {
+		return oldOff
+	}
+	if a.gcRemapUseMap {
+		return a.gcFwdMap[(oldOff-a.gcRemapCompactStart)>>3]
+	}
+	return remapOffset(a.gcPageIdx, a.gcFwd, a.gcRemapCompactStart, a.gcRemapTop, oldOff)
+}
+
 func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32) uint32)) error {
 	compactStart := a.baseEnd
 	if compactStart < rootsCellSize {
@@ -261,7 +271,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	var n int
 	dst := compactStart
 	for cur := compactStart; cur+8 <= top; {
-		hdr := binary.LittleEndian.Uint64(buf[cur : cur+8])
+		hdr := LEU64(buf[cur:])
 		sz := uint32(hdr >> 32)
 		if sz < CellHeaderSize {
 			break
@@ -543,18 +553,17 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 
 	// Rewrite caller-held roots.
 	if updateExtra != nil {
-		if len(fwdMap) > 0 {
-			updateExtra(func(oldOff uint32) uint32 {
-				if oldOff < compactStart || oldOff >= top {
-					return oldOff
-				}
-				return fwdMap[(oldOff-compactStart)>>3]
-			})
-		} else {
-			updateExtra(func(oldOff uint32) uint32 {
-				return remapOffset(pageIdx, fwd, compactStart, top, oldOff)
-			})
+		if a.gcRemapFn == nil {
+			a.gcRemapFn = a.remapCollectedOffset
 		}
+		a.gcFwd = fwd
+		a.gcFwdMap = fwdMap
+		a.gcPageIdx = pageIdx
+		a.gcRemapCompactStart = compactStart
+		a.gcRemapTop = top
+		a.gcRemapUseMap = len(fwdMap) > 0
+		updateExtra(a.gcRemapFn)
+		a.gcRemapUseMap = false
 	}
 
 	// ---- Pass 4: Slide Live Cells In Place ----
@@ -1011,43 +1020,43 @@ func updateCellFlatDynamic(buf []byte, off uint32, fwdMap []uint32, compactStart
 		flatRemapU32(buf, off+objProtoOff, fwdMap, compactStart, top)
 		flatRemapU32(buf, off+objPropTableOff, fwdMap, compactStart, top)
 	case KindPropTable:
-		capVal := binary.LittleEndian.Uint32(buf[off+ptCapOff : off+ptCapOff+4])
+		capVal := LEU32(buf[off+ptCapOff:])
 		base := off + ptEntriesOff
 		for i := uint32(0); i < capVal; i++ {
 			eOff := base + i*ptEntrySize
-			k := binary.LittleEndian.Uint32(buf[eOff+ptEntryKeyOff : eOff+ptEntryKeyOff+4])
+			k := LEU32(buf[eOff+ptEntryKeyOff:])
 			if k == NullOffset {
 				continue
 			}
 			if k >= compactStart && k < top {
 				nk := fwdMap[(k-compactStart)>>3]
 				if nk != k {
-					binary.LittleEndian.PutUint32(buf[eOff+ptEntryKeyOff:eOff+ptEntryKeyOff+4], nk)
+					LEPutU32(buf[eOff+ptEntryKeyOff:], nk)
 				}
 			}
-			v := value.Value(binary.LittleEndian.Uint64(buf[eOff+ptEntryValOff : eOff+ptEntryValOff+8]))
+			v := value.Value(LEU64(buf[eOff+ptEntryValOff:]))
 			if v.IsRef() {
 				oldOff := v.RefOffset()
 				if oldOff >= compactStart && oldOff < top {
 					newOff := fwdMap[(oldOff-compactStart)>>3]
 					if newOff != oldOff {
-						binary.LittleEndian.PutUint64(buf[eOff+ptEntryValOff:eOff+ptEntryValOff+8], uint64(v.WithRefOffset(newOff)))
+						LEPutU64(buf[eOff+ptEntryValOff:], uint64(v.WithRefOffset(newOff)))
 					}
 				}
 			}
 		}
 	case KindValueArray:
-		n := binary.LittleEndian.Uint32(buf[off+vaLenOff : off+vaLenOff+4])
+		n := LEU32(buf[off+vaLenOff:])
 		base := off + vaDataOff
 		for i := uint32(0); i < n; i++ {
 			slotOff := base + i*8
-			v := value.Value(binary.LittleEndian.Uint64(buf[slotOff : slotOff+8]))
+			v := value.Value(LEU64(buf[slotOff:]))
 			if v.IsRef() {
 				oldOff := v.RefOffset()
 				if oldOff >= compactStart && oldOff < top {
 					newOff := fwdMap[(oldOff-compactStart)>>3]
 					if newOff != oldOff {
-						binary.LittleEndian.PutUint64(buf[slotOff:slotOff+8], uint64(v.WithRefOffset(newOff)))
+						LEPutU64(buf[slotOff:], uint64(v.WithRefOffset(newOff)))
 					}
 				}
 			}

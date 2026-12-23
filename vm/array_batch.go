@@ -86,7 +86,13 @@ func (vm *VM) arrayBatchOutput(b *arrayCallbackBatch, result value.Value) (idx u
 	case batchMap:
 		return uint32(b.i), result, true
 	case batchFilter:
-		if vm.isTruthy(result) {
+		var truthy bool
+		if result.IsBool() {
+			truthy = result.AsBool()
+		} else {
+			truthy = vm.isTruthy(result)
+		}
+		if truthy {
 			return uint32(b.out), vm.pinVals[b.pv+4], true
 		}
 	case batchReduce:
@@ -109,44 +115,171 @@ func (vm *VM) finishArrayBatchResult(b *arrayCallbackBatch, result value.Value) 
 	return nil
 }
 
-// advanceArrayBatch runs at the callback's return boundary, after the normal
-// frame/operand/locals pop. The reusable frame slot retains its immutable
-// metadata; the next callback resets locals and pc before making it live.
+// advanceArrayBatch runs at the callback's return boundary with the operand
+// stack reset to f.baseSP. On the fast path (mode == 2), vm.frames and
+// vm.localsBuf remain untouched and locals are reset in place so runLoopImpl
+// can jump directly to pc = 0 without reloading frame state. When slow growth
+// runs (mode == 1), the frame is popped prior to vm.arraySet and re-opened so
+// runLoopImpl reloads via continue frames. On completion/error (mode == 0),
+// the callback frame and its locals are popped.
 //
 //go:noinline
-func (vm *VM) advanceArrayBatch(result value.Value, fuelLimit, fuelRem, stepCount uint64) (uint64, bool, error) {
+func (vm *VM) advanceArrayBatch(f *callFrame, locals []value.Value, result value.Value, fuelLimit, fuelRem, stepCount uint64) (uint64, uint8, error) {
 	b := &vm.arrayBatch
-	idx, val, write := vm.arrayBatchOutput(b, result)
-	if write {
-		resOff := vm.pinVals[b.pv+3].RefOffset()
-		if fuelRem != 0 && !vm.interrupted.Load() && vm.arena.TryAppendDense(resOff, idx, val) {
-			fuelRem--
+	var idx uint32
+	var val value.Value
+	var write bool
+	switch b.kind {
+	case batchMap:
+		idx, val, write = uint32(b.i), result, true
+	case batchFilter:
+		var truthy bool
+		if result.IsBool() {
+			truthy = result.AsBool()
 		} else {
+			truthy = vm.isTruthy(result)
+		}
+		if truthy {
+			idx, val, write = uint32(b.out), vm.pinVals[b.pv+4], true
+		}
+	case batchReduce:
+		vm.pinVals[b.pv+2] = result
+	}
+
+	interrupted := vm.interrupted.Load()
+	buf := vm.arena.Bytes()
+	popped := false
+	if write {
+		resOff := uint32(vm.pinVals[b.pv+3])
+		appended := false
+		baseEnd := vm.arena.BaseEnd()
+		if fuelRem != 0 && !interrupted && resOff > vm.arena.MaxWatchedPrototype() && resOff >= baseEnd &&
+			arena.LEU32(buf[resOff+arena.ArrPropTableOff:]) == arena.NullOffset {
+			elems := arena.LEU32(buf[resOff+arena.ArrElemsOff:])
+			if elems >= baseEnd && elems != arena.NullOffset {
+				lc := arena.LEU64(buf[elems+arena.VaLenOff:])
+				vaLen, vaCap := uint32(lc), uint32(lc>>32)
+				if idx == vaLen && idx < vaCap {
+					arena.LEPutU64(buf[elems+arena.VaDataOff+idx*8:], uint64(val))
+					arena.LEPutU32(buf[elems+arena.VaLenOff:], idx+1)
+					if idx >= arena.LEU32(buf[resOff+arena.ArrLenOff:]) {
+						arena.LEPutU32(buf[resOff+arena.ArrLenOff:], idx+1)
+					}
+					fuelRem--
+					appended = true
+				}
+			}
+		}
+		if !appended {
+			if f.baseLP >= 0 {
+				vm.localsBuf = vm.localsBuf[:f.baseLP]
+			}
+			vm.frames = vm.frames[:b.depth]
+			popped = true
 			vm.fuelUsed, vm.stepCount = fuelLimit-fuelRem, stepCount
 			if err := vm.arraySet(resOff, idx, val); err != nil {
-				return 0, false, err
+				if b.kind == batchFilter {
+					vm.pinVals[b.pv+4] = value.Undefined()
+				}
+				return 0, 0, err
 			}
 			fuelRem = fuelLimit - vm.fuelUsed
+			buf = vm.arena.Bytes()
 		}
 		b.out++
+	}
+	b.i++
+	if !b.replaced && b.i < b.end && vm.gcEpoch == b.epoch && vm.arena.PrototypeEpoch() == b.protoEpoch && fuelRem >= 2 && !interrupted {
+		src := vm.pinVals[b.pv]
+		off := uint32(src)
+		if arena.LEU32(buf[off+arena.ArrPropTableOff:]) == arena.NullOffset &&
+			arena.LEU32(buf[off+arena.ArrProtoOff:]) == b.sourceProto {
+			el64 := arena.LEU64(buf[off+arena.ArrElemsOff:])
+			elems, arrLen := uint32(el64), uint32(el64>>32)
+			nextIdx := uint32(b.i)
+			if int64(arrLen) >= b.end && elems != arena.NullOffset && nextIdx < arena.LEU32(buf[elems+arena.VaLenOff:]) {
+				el := value.Value(arena.LEU64(buf[elems+arena.VaDataOff+nextIdx*8:]))
+				if el != value.Hole() {
+					if popped {
+						vm.reuseArrayCallbackFrame(el, src)
+						return fuelRem - 2, 1, nil
+					}
+					if b.kind != batchReduce {
+						if b.kind == batchFilter {
+							vm.pinVals[b.pv+4] = el
+						}
+						if b.locals == 1 && b.params >= 1 {
+							locals[0] = el
+							return fuelRem - 2, 2, nil
+						}
+					} else if b.locals == 2 && b.params >= 2 {
+						locals[0] = vm.pinVals[b.pv+2]
+						locals[1] = el
+						return fuelRem - 2, 2, nil
+					}
+					vm.resetArrayCallbackLocals(b, locals, el, src)
+					return fuelRem - 2, 2, nil
+				}
+			}
+		}
 	}
 	if b.kind == batchFilter {
 		vm.pinVals[b.pv+4] = value.Undefined()
 	}
-	b.i++
-	if !b.replaced && b.i < b.end && vm.gcEpoch == b.epoch && vm.arena.PrototypeEpoch() == b.protoEpoch && fuelRem >= 2 && !vm.interrupted.Load() {
-		src := vm.pinVals[b.pv]
-		off := src.RefOffset()
-		if vm.arena.ArrayPropTable(off) == arena.NullOffset && vm.arena.ArrayProto(off) == b.sourceProto && int64(vm.arena.ArrayLen(off)) >= b.end {
-			if el, ok := vm.arena.ArrayHasDenseElem(off, uint32(b.i)); ok {
-				vm.reuseArrayCallbackFrame(el, src)
-				return fuelRem - 2, true, nil // per-index and locals initialization
-			}
+	if !popped {
+		if f.baseLP >= 0 {
+			vm.localsBuf = vm.localsBuf[:f.baseLP]
 		}
+		vm.frames = vm.frames[:b.depth]
 	}
 	vm.fuelUsed, vm.stepCount = fuelLimit-fuelRem, stepCount
 	b.finished = true
-	return fuelRem, false, nil
+	return fuelRem, 0, nil
+}
+
+func (vm *VM) resetArrayCallbackLocals(b *arrayCallbackBatch, locals []value.Value, el, src value.Value) {
+	if b.kind == batchFilter {
+		vm.pinVals[b.pv+4] = el
+	}
+	if b.kind != batchReduce {
+		switch b.params {
+		case 0:
+		case 1:
+			locals[0] = el
+		case 2:
+			locals[0] = el
+			locals[1] = value.Int32(int32(b.i))
+		default:
+			locals[0] = el
+			locals[1] = value.Int32(int32(b.i))
+			locals[2] = src
+		}
+		if n := min(3, b.params); b.locals > n {
+			copy(locals[n:], b.initial[n:b.locals])
+		}
+		return
+	}
+	acc := vm.pinVals[b.pv+2]
+	switch b.params {
+	case 0:
+	case 1:
+		locals[0] = acc
+	case 2:
+		locals[0] = acc
+		locals[1] = el
+	case 3:
+		locals[0] = acc
+		locals[1] = el
+		locals[2] = value.Int32(int32(b.i))
+	default:
+		locals[0] = acc
+		locals[1] = el
+		locals[2] = value.Int32(int32(b.i))
+		locals[3] = src
+	}
+	if n := min(4, b.params); b.locals > n {
+		copy(locals[n:], b.initial[n:b.locals])
+	}
 }
 
 func (vm *VM) reuseArrayCallbackFrame(el, src value.Value) {
@@ -155,18 +288,9 @@ func (vm *VM) reuseArrayCallbackFrame(el, src value.Value) {
 	f := &vm.frames[b.depth]
 	f.pc = 0
 	vm.localsBuf = vm.localsBuf[:f.baseLP+b.locals]
-	f.locals = vm.localsBuf[f.baseLP:]
-	args := [4]value.Value{el, value.Int32(int32(b.i)), src}
-	argc := 3
-	if b.kind == batchReduce {
-		args = [4]value.Value{vm.pinVals[b.pv+2], el, args[1], src}
-		argc = 4
-	} else if b.kind == batchFilter {
-		vm.pinVals[b.pv+4] = el
-	}
-	n := min(argc, b.params)
-	copy(f.locals[:n], args[:n])
-	copy(f.locals[n:], b.initial[n:b.locals])
+	locals := vm.localsBuf[f.baseLP:]
+	f.locals = locals
+	vm.resetArrayCallbackLocals(b, locals, el, src)
 }
 
 func (vm *VM) abandonArrayBatch(stopDepth int) {

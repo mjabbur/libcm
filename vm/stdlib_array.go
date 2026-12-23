@@ -187,9 +187,102 @@ func (vm *VM) isArrayValue(v value.Value) (bool, error) {
 	return vm.arena.CellKindOf(cur) == arena.KindArray, nil
 }
 
+// isPristineArraySpecies returns true when orig is an ordinary dense-header KindArray
+// inheriting directly from Array.prototype, Array.prototype.constructor === Array, and
+// Array[Symbol.species] is still the original built-in getter.
+func (vm *VM) isPristineArraySpecies(orig value.Value) bool {
+	if !orig.IsObject() || !vm.collectionIDs.ready || vm.restoredFromSnapshot {
+		return false
+	}
+	off := orig.RefOffset()
+	if vm.arena.CellKindOf(off) != arena.KindArray || vm.arena.ArrayPropTable(off) != arena.NullOffset {
+		return false
+	}
+	hot := vm.hot
+	gcEpoch := vm.gcEpoch
+	protoEpoch := vm.arena.PrototypeEpoch()
+	if hot.arraySpeciesGCEpoch == gcEpoch && hot.arraySpeciesProtoEpoch == protoEpoch {
+		if vm.arena.ArrayProto(off) != hot.arraySpeciesArrProto {
+			return false
+		}
+		spVal, spFlags, ok := vm.arena.ObjectGetEntry(hot.arraySpeciesArrCtor, hot.arraySpeciesSym)
+		if !ok || (spFlags&arena.PropFlagAccessor) == 0 || !spVal.IsInternal() || spVal.RefOffset() != hot.arraySpeciesAccOff {
+			return false
+		}
+		g, _ := vm.arena.AccessorHandles(hot.arraySpeciesAccOff)
+		return g == hot.arraySpeciesGetter
+	}
+	return vm.checkAndCachePristineArraySpecies(off, gcEpoch)
+}
+
+//go:noinline
+func (vm *VM) checkAndCachePristineArraySpecies(off, gcEpoch uint32) bool {
+	hot := vm.hot
+	if !vm.ensureMethodProtosWatched(gcEpoch) {
+		return false
+	}
+	arrProto := hot.methodProtos[1]
+	if vm.arena.ArrayProto(off) != arrProto {
+		return false
+	}
+	arrCtor := vm.getWellKnown(wkArrayCtor)
+	if arrCtor == arena.NullOffset {
+		return false
+	}
+	ctorVal, ctorFlags, ok := vm.arena.ObjectGetEntry(arrProto, vm.atoms.constructor)
+	if !ok || (ctorFlags&arena.PropFlagAccessor) != 0 || !ctorVal.IsObject() || ctorVal.RefOffset() != arrCtor {
+		return false
+	}
+	symSpecies := vm.getWellKnown(wkSymSpecies)
+	if symSpecies == arena.NullOffset {
+		return false
+	}
+	spVal, spFlags, ok := vm.arena.ObjectGetEntry(arrCtor, symSpecies)
+	if !ok || (spFlags&arena.PropFlagAccessor) == 0 || !spVal.IsInternal() {
+		return false
+	}
+	accOff := spVal.RefOffset()
+	if vm.arena.CellKindOf(accOff) != arena.KindAccessor {
+		return false
+	}
+	getterOff, _ := vm.arena.AccessorHandles(accOff)
+	if getterOff == arena.NullOffset {
+		return false
+	}
+	nidVal, ok := vm.arena.ObjectGet(getterOff, vm.atoms.slotNativeID)
+	if !ok || !nidVal.IsInt32() || nidVal.AsInt32() != vm.collectionIDs.arraySpecies {
+		return false
+	}
+	hot.arraySpeciesGCEpoch = gcEpoch
+	hot.arraySpeciesProtoEpoch = vm.arena.PrototypeEpoch()
+	hot.arraySpeciesArrProto = arrProto
+	hot.arraySpeciesArrCtor = arrCtor
+	hot.arraySpeciesSym = symSpecies
+	hot.arraySpeciesAccOff = accOff
+	hot.arraySpeciesGetter = getterOff
+	return true
+}
+
 // arraySpeciesCreate implements ES262 ArraySpeciesCreate(originalArray, length).
 // Returns (resultObj, isPlainArray, err).
 func (vm *VM) arraySpeciesCreate(orig value.Value, length int64) (value.Value, bool, error) {
+	return vm.arraySpeciesCreateWithCap(orig, length, 0)
+}
+
+func (vm *VM) arraySpeciesCreateWithCap(orig value.Value, length int64, capHint uint32) (value.Value, bool, error) {
+	if vm.isPristineArraySpecies(orig) {
+		var arrOff uint32
+		var err error
+		if length == 0 && capHint > 0 {
+			arrOff, err = vm.allocArrayWithCapHint(0, capHint)
+		} else {
+			arrOff, err = vm.arrayCreateWithLen(length)
+		}
+		if err != nil {
+			return value.Undefined(), false, err
+		}
+		return value.ObjectRef(arrOff), true, nil
+	}
 	pv := len(vm.pinVals)
 	vm.pinVals = append(vm.pinVals, orig, value.Undefined())
 	defer vm.popPinVals(pv)
@@ -916,7 +1009,11 @@ func (vm *VM) arrayFilter(thisVal value.Value, args []value.Value) (value.Value,
 		return value.Undefined(), vm.throwNewError("TypeError", "filter requires a callback")
 	}
 
-	resVal, isPlainArr, err := vm.arraySpeciesCreate(thisVal, 0)
+	var capHint uint32
+	if isArr && n > 0 {
+		capHint = uint32(min(n, 64))
+	}
+	resVal, isPlainArr, err := vm.arraySpeciesCreateWithCap(thisVal, 0, capHint)
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -1407,6 +1504,7 @@ func (vm *VM) initArrayStdlib() error {
 	uAP := vm.pinOff(&ap)
 	defer uAP()
 
+	vm.collectionIDs.arrayPush = int32(vm.nativeCount())
 	if err := vm.setMethodLen(ap, "push", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if thisVal.IsObject() {
 			off := thisVal.RefOffset()
@@ -1448,13 +1546,12 @@ func (vm *VM) initArrayStdlib() error {
 		if len(args) > 0 {
 			vm.pinVals = append(vm.pinVals, args...)
 		}
-		tv := vm.pinVals[pv]
-		n, isArr, err := vm.arrayLikeLen(&tv, "push")
-		vm.pinVals[pv] = tv
+		n, isArr, err := vm.arrayLikeLenPin(pv, "push")
 		if err != nil {
 			vm.pinVals = vm.pinVals[:pv]
 			return value.Undefined(), err
 		}
+		tv := vm.pinVals[pv]
 		argCount := int64(len(args))
 		if n+argCount > maxSafeInt {
 			vm.pinVals = vm.pinVals[:pv]
@@ -3456,6 +3553,15 @@ func (vm *VM) initArrayStdlib() error {
 	}
 	if err := vm.defineSpeciesGetter(ctorOff); err != nil {
 		return err
+	}
+	if symSpecies := vm.getWellKnown(wkSymSpecies); symSpecies != arena.NullOffset {
+		if accVal, fl, ok := vm.arena.ObjectGetEntry(ctorOff, symSpecies); ok && (fl&arena.PropFlagAccessor) != 0 && accVal.IsInternal() {
+			if getterOff, _ := vm.arena.AccessorHandles(accVal.RefOffset()); getterOff != arena.NullOffset {
+				if nidVal, ok := vm.arena.ObjectGet(getterOff, vm.atoms.slotNativeID); ok && nidVal.IsInt32() {
+					vm.collectionIDs.arraySpecies = nidVal.AsInt32()
+				}
+			}
+		}
 	}
 	if err := vm.setMethodLen(ctorOff, "isArray", 1, func(vm *VM, _ value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if len(args) == 0 {

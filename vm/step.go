@@ -571,13 +571,42 @@ func (vm *VM) execTailCall(op compiler.Opcode, frameIdx int, code []byte) error 
 		nameIdx, argc := readU16(code, f.pc), int(readU16(code, f.pc+2))
 		f.pc += 4
 		base = n - argc - 1
+		recv = vm.stack[base]
 		name := vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-		var err error
-		callee, err = vm.getPropertyAtom(vm.stack[base], name)
-		if err != nil {
+		resolved := false
+		var resolvedNID int32 = -1
+		if recv.IsObject() {
+			rOff := recv.RefOffset()
+			if vm.arena.CellKindOf(rOff) == arena.KindArray && vm.arena.ArrayPropTable(rOff) == arena.NullOffset && name != vm.atoms.length {
+				if ic := vm.builtinMethodEntry(vm.arena.ArrayProto(rOff), name); ic != nil {
+					callee, resolved, resolvedNID = ic.callee, true, ic.nid
+				}
+			}
+		}
+		if !resolved {
+			var err error
+			callee, err = vm.getPropertyAtom(recv, name)
+			if err != nil {
+				return err
+			}
+			recv = vm.stack[base]
+		}
+		args = vm.stack[base+1 : n]
+		if resolved && resolvedNID >= 0 && resolvedNID != vm.boundNativeID &&
+			callee.IsObject() && vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
+			cOff := callee.RefOffset()
+			var natArgs []value.Value
+			natBase := vm.nativeArgTop
+			if argc > 0 {
+				vm.nativeArgTop = natBase + argc
+				natArgs = vm.nativeArgBuf[natBase:vm.nativeArgTop]
+				copy(natArgs, args)
+			}
+			vm.stack = vm.stack[:base]
+			err := vm.invokeNativePinned(cOff, callee, recv, natArgs)
+			vm.nativeArgTop = natBase
 			return err
 		}
-		recv, args = vm.stack[base], vm.stack[base+1:n]
 	case compiler.OpTailCallSpread:
 		base = n - 3
 		var err error

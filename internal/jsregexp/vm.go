@@ -1,6 +1,7 @@
 package jsregexp
 
 import (
+	"bytes"
 	"unsafe"
 
 	"github.com/mjabbur/libcm"
@@ -67,20 +68,44 @@ type fuelMeter struct {
 
 func (m *fuelMeter) charge(n uint64) error {
 	if m.lookbehindDepth > 0 {
-		if n > maxLookbehindSteps-m.lookbehindSteps {
-			return ErrBacktrackLimit
-		}
-		m.lookbehindSteps += n
+		return m.chargeLookbehind(n)
 	}
+	m.pending += n
+	if m.pending >= 16 {
+		return m.flush()
+	}
+	return nil
+}
+
+//go:noinline
+func (m *fuelMeter) chargeLookbehind(n uint64) error {
+	if n > maxLookbehindSteps-m.lookbehindSteps {
+		return ErrBacktrackLimit
+	}
+	m.lookbehindSteps += n
 	if m.consume == nil {
 		return nil
 	}
 	m.pending += n
 	if m.pending >= 16 {
-		ticks := m.pending >> 4
-		m.pending &= 15
-		m.charged = true
-		return m.consume(ticks)
+		return m.flush()
+	}
+	return nil
+}
+
+//go:noinline
+func (m *fuelMeter) flush() error {
+	if m.consume == nil {
+		m.pending = 0
+		return nil
+	}
+	ticks := m.pending >> 4
+	m.pending &= 15
+	m.charged = true
+	for ; ticks > 0; ticks-- {
+		if err := m.consume(1); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -228,6 +253,752 @@ func (p *Program) FindIndexInto(
 		}
 	}
 	return caps, matched, err
+}
+
+// FindIndexASCIIInto searches pure-ASCII bytes (every byte < 0x80) starting at
+// startPos using caller-owned scratch buffers, skipping UTF-16 decoding when
+// the program is eligible for the direct ASCII execution paths.
+func (p *Program) FindIndexASCIIInto(
+	ascii []byte,
+	startPos int,
+	sticky bool,
+	scratch *MatchScratch,
+	consumeFuel func(uint64) error,
+	maxScratchBytes ...int,
+) (caps []int, matched bool, err error) {
+	if startPos < 0 {
+		startPos = 0
+	}
+	if startPos > len(ascii) || (p.mustStartZero && startPos > 0) {
+		if consumeFuel != nil {
+			if fErr := consumeFuel(1); fErr != nil {
+				return nil, false, fErr
+			}
+		}
+		return nil, false, nil
+	}
+	if scratch == nil {
+		var local MatchScratch
+		scratch = &local
+	}
+
+	canDirectPureLit := p.hasPureLiteral && !p.ParsedFlags.FullUnicode() && !p.pureLiteralMods.IgnoreCase && p.pureLiteralASCII
+	canDirectSimple := p.simpleGreedyRun && !p.ParsedFlags.FullUnicode() && !p.simpleGreedyAtom.mods.IgnoreCase
+	if !canDirectPureLit && !canDirectSimple && !p.canFastASCII {
+		scratch.limit = 32 << 20
+		if len(maxScratchBytes) != 0 {
+			scratch.limit = uint64(max(0, maxScratchBytes[0]))
+		}
+		scratch.externalBytes = 0
+		if err := growScratch(scratch, &scratch.U16, len(ascii)); err != nil {
+			return nil, false, err
+		}
+		u16 := scratch.U16[:len(ascii)]
+		for i, b := range ascii {
+			u16[i] = uint16(b)
+		}
+		scratch.U16 = u16
+		return p.FindIndexInto(u16, startPos, sticky, scratch, consumeFuel, maxScratchBytes...)
+	}
+
+	scratch.limit = 32 << 20
+	if len(maxScratchBytes) != 0 {
+		scratch.limit = uint64(max(0, maxScratchBytes[0]))
+	}
+	scratch.externalBytes = uint64(len(ascii))
+	if scratch.bytes() > scratch.limit {
+		scratch.Caps, scratch.Loops, scratch.BT, scratch.Undo, scratch.LA = nil, nil, nil, nil, nil
+		if scratch.bytes() > scratch.limit {
+			return nil, false, libcm.ErrOutOfMemory
+		}
+	}
+
+	fm := fuelMeter{consume: consumeFuel}
+	if canDirectPureLit {
+		s, e, ok, fErr := p.findPureLiteralASCII(ascii, startPos, sticky, &fm)
+		err = fErr
+		if err == nil && ok {
+			if cap(scratch.Caps) < 2 {
+				err = growScratch(scratch, &scratch.Caps, 2)
+			}
+			if err == nil {
+				scratch.Caps = scratch.Caps[:2]
+				scratch.Caps[0] = s
+				scratch.Caps[1] = e
+				caps = scratch.Caps
+				matched = true
+			}
+		}
+	} else if canDirectSimple {
+		s, e, ok, fErr := p.findSimpleGreedyRunASCII(ascii, startPos, sticky, &fm)
+		err = fErr
+		if err == nil && ok {
+			if cap(scratch.Caps) < 2 {
+				err = growScratch(scratch, &scratch.Caps, 2)
+			}
+			if err == nil {
+				scratch.Caps = scratch.Caps[:2]
+				scratch.Caps[0] = s
+				scratch.Caps[1] = e
+				caps = scratch.Caps
+				matched = true
+			}
+		}
+	} else {
+		caps, matched, err = p.findVMASCIIInto(ascii, startPos, sticky, scratch, &fm)
+	}
+
+	if fm.consume != nil && (fm.pending > 0 || !fm.charged) {
+		if err == nil || err == ErrBacktrackLimit {
+			fm.pending = 0
+			fm.charged = true
+			if fErr := fm.consume(1); fErr != nil {
+				return nil, false, fErr
+			}
+		}
+	}
+	return caps, matched, err
+}
+
+func (p *Program) findPureLiteralASCII(ascii []byte, startPos int, sticky bool, fm *fuelMeter) (s, e int, ok bool, err error) {
+	lit := p.pureLiteralBytes
+	litLen := len(lit)
+	if litLen == 0 {
+		if err := fm.charge(1); err != nil {
+			return 0, 0, false, err
+		}
+		return startPos, startPos, true, nil
+	}
+	if startPos+litLen > len(ascii) {
+		return 0, 0, false, nil
+	}
+	first := lit[0]
+	if sticky {
+		if err := fm.charge(1); err != nil {
+			return 0, 0, false, err
+		}
+		if ascii[startPos] != first {
+			return 0, 0, false, nil
+		}
+		for i := 1; i < litLen; i++ {
+			if err := fm.charge(1); err != nil {
+				return 0, 0, false, err
+			}
+			if ascii[startPos+i] != lit[i] {
+				return 0, 0, false, nil
+			}
+		}
+		return startPos, startPos + litLen, true, nil
+	}
+	pos := startPos
+	limit := len(ascii) - litLen
+	for pos <= limit {
+		idx := bytes.IndexByte(ascii[pos:limit+1], first)
+		if idx < 0 {
+			if err := fm.charge(uint64(limit + 1 - pos)); err != nil {
+				return 0, 0, false, err
+			}
+			return 0, 0, false, nil
+		}
+		if err := fm.charge(uint64(idx + 1)); err != nil {
+			return 0, 0, false, err
+		}
+		hit := pos + idx
+		matched := true
+		for i := 1; i < litLen; i++ {
+			if err := fm.charge(1); err != nil {
+				return 0, 0, false, err
+			}
+			if ascii[hit+i] != lit[i] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return hit, hit + litLen, true, nil
+		}
+		pos = hit + 1
+	}
+	return 0, 0, false, nil
+}
+
+func (p *Program) findSimpleGreedyRunASCII(ascii []byte, startPos int, sticky bool, fm *fuelMeter) (int, int, bool, error) {
+	atom := p.simpleGreedyAtom
+	minQ := p.simpleGreedyMin
+	maxQ := p.simpleGreedyMax
+	n := len(ascii)
+	pos := startPos
+
+	switch atom.op {
+	case opClass:
+		cc := &p.classes[atom.arg]
+		bm0, bm1 := cc.asciiBitmap[0], cc.asciiBitmap[1]
+		for pos < n {
+			if !sticky {
+				scanStart := pos
+				for pos < n {
+					c := ascii[pos]
+					var bit uint64
+					if c < 64 {
+						bit = bm0 & (1 << c)
+					} else {
+						bit = bm1 & (1 << (c - 64))
+					}
+					if bit != 0 {
+						break
+					}
+					pos++
+					if (pos-scanStart)&255 == 0 {
+						if err := fm.charge(256); err != nil {
+							return 0, 0, false, err
+						}
+					}
+				}
+				if rem := uint64((pos - scanStart) & 255); rem > 0 {
+					if err := fm.charge(rem); err != nil {
+						return 0, 0, false, err
+					}
+				}
+				if pos >= n {
+					return 0, 0, false, nil
+				}
+			}
+			if uint64(n-pos) < minQ {
+				return 0, 0, false, nil
+			}
+			limitPos := n
+			if maxQ >= 0 && uint64(limitPos-pos) > uint64(maxQ) {
+				limitPos = pos + int(maxQ)
+			}
+			cur := pos
+			for cur < limitPos {
+				c := ascii[cur]
+				var bit uint64
+				if c < 64 {
+					bit = bm0 & (1 << c)
+				} else {
+					bit = bm1 & (1 << (c - 64))
+				}
+				if bit == 0 {
+					break
+				}
+				cur++
+				if (cur-pos)&255 == 0 {
+					if err := fm.charge(256); err != nil {
+						return 0, 0, false, err
+					}
+				}
+			}
+			count := uint64(cur - pos)
+			rem := count & 255
+			if cur < limitPos {
+				rem++
+			}
+			if rem > 0 {
+				if err := fm.charge(rem); err != nil {
+					return 0, 0, false, err
+				}
+			}
+			if count >= minQ {
+				return pos, cur, true, nil
+			}
+			if sticky || cur >= n {
+				return 0, 0, false, nil
+			}
+			if count > 0 {
+				pos = cur + 1
+			} else {
+				pos++
+			}
+		}
+		return 0, 0, false, nil
+
+	case opChar:
+		if atom.cp >= 128 {
+			if !sticky {
+				if pos < n {
+					if err := fm.charge(uint64(n - pos)); err != nil {
+						return 0, 0, false, err
+					}
+				}
+			} else if pos < n && uint64(n-pos) >= minQ {
+				if err := fm.charge(1); err != nil {
+					return 0, 0, false, err
+				}
+			}
+			return 0, 0, false, nil
+		}
+		want := byte(atom.cp)
+		for pos < n {
+			if !sticky {
+				idx := bytes.IndexByte(ascii[pos:], want)
+				if idx < 0 {
+					if err := fm.charge(uint64(n - pos)); err != nil {
+						return 0, 0, false, err
+					}
+					return 0, 0, false, nil
+				}
+				if idx > 0 {
+					if err := fm.charge(uint64(idx)); err != nil {
+						return 0, 0, false, err
+					}
+				}
+				pos += idx
+			}
+			if uint64(n-pos) < minQ {
+				return 0, 0, false, nil
+			}
+			limitPos := n
+			if maxQ >= 0 && uint64(limitPos-pos) > uint64(maxQ) {
+				limitPos = pos + int(maxQ)
+			}
+			cur := pos
+			for cur < limitPos && ascii[cur] == want {
+				cur++
+				if (cur-pos)&255 == 0 {
+					if err := fm.charge(256); err != nil {
+						return 0, 0, false, err
+					}
+				}
+			}
+			count := uint64(cur - pos)
+			rem := count & 255
+			if cur < limitPos {
+				rem++
+			}
+			if rem > 0 {
+				if err := fm.charge(rem); err != nil {
+					return 0, 0, false, err
+				}
+			}
+			if count >= minQ {
+				return pos, cur, true, nil
+			}
+			if sticky || cur >= n {
+				return 0, 0, false, nil
+			}
+			pos = cur + 1
+		}
+		return 0, 0, false, nil
+
+	case opDot:
+		dotAll := atom.mods.DotAll
+		for pos < n {
+			if !sticky && !dotAll {
+				scanStart := pos
+				for pos < n && (ascii[pos] == '\n' || ascii[pos] == '\r') {
+					pos++
+					if (pos-scanStart)&255 == 0 {
+						if err := fm.charge(256); err != nil {
+							return 0, 0, false, err
+						}
+					}
+				}
+				if rem := uint64((pos - scanStart) & 255); rem > 0 {
+					if err := fm.charge(rem); err != nil {
+						return 0, 0, false, err
+					}
+				}
+				if pos >= n {
+					return 0, 0, false, nil
+				}
+			}
+			if uint64(n-pos) < minQ {
+				return 0, 0, false, nil
+			}
+			limitPos := n
+			if maxQ >= 0 && uint64(limitPos-pos) > uint64(maxQ) {
+				limitPos = pos + int(maxQ)
+			}
+			cur := pos
+			if dotAll {
+				cur = limitPos
+				if count := uint64(cur - pos); count > 0 {
+					if err := fm.charge(count); err != nil {
+						return 0, 0, false, err
+					}
+				}
+			} else {
+				for cur < limitPos && ascii[cur] != '\n' && ascii[cur] != '\r' {
+					cur++
+					if (cur-pos)&255 == 0 {
+						if err := fm.charge(256); err != nil {
+							return 0, 0, false, err
+						}
+					}
+				}
+				rem := uint64((cur - pos) & 255)
+				if cur < limitPos {
+					rem++
+				}
+				if rem > 0 {
+					if err := fm.charge(rem); err != nil {
+						return 0, 0, false, err
+					}
+				}
+			}
+			count := uint64(cur - pos)
+			if count >= minQ {
+				return pos, cur, true, nil
+			}
+			if sticky || cur >= n {
+				return 0, 0, false, nil
+			}
+			pos = cur + 1
+		}
+		return 0, 0, false, nil
+	}
+	return 0, 0, false, nil
+}
+
+// ReplaceAllSimpleGreedyASCII performs a single-pass global non-sticky replacement
+// on pure-ASCII input/replacement bytes when the program is a simple greedy run
+// (e.g. /\s+/g) without /u or /i. Preserves the exact per-search and
+// per-replacement fuel ledger of the reference replace loop.
+// Returns ok=false if the program is not eligible.
+func (p *Program) ReplaceAllSimpleGreedyASCII(
+	ascii, repl, dst []byte,
+	maxOut int,
+	consumeFuel func(uint64) error,
+) (out []byte, matched bool, ok bool, err error) {
+	if !p.simpleGreedyRun || p.ParsedFlags.FullUnicode() || p.simpleGreedyAtom.mods.IgnoreCase {
+		return dst, false, false, nil
+	}
+	atom := p.simpleGreedyAtom
+	if atom.op != opClass && atom.op != opChar {
+		return dst, false, false, nil
+	}
+	minQ := p.simpleGreedyMin
+	maxQ := p.simpleGreedyMax
+	n := len(ascii)
+	pos := 0
+	nextSrc := 0
+
+	for {
+		if consumeFuel != nil {
+			if err = consumeFuel(1); err != nil {
+				return dst, false, true, err
+			}
+		}
+		fm := fuelMeter{consume: consumeFuel}
+		if pos >= n {
+			if fm.consume != nil {
+				if err = fm.consume(1); err != nil {
+					return dst, false, true, err
+				}
+			}
+			break
+		}
+
+		mStart, mEnd := 0, 0
+		found := false
+		switch atom.op {
+		case opClass:
+			cc := &p.classes[atom.arg]
+			bm0, bm1 := cc.asciiBitmap[0], cc.asciiBitmap[1]
+			for pos < n {
+				scanStart := pos
+				for pos < n {
+					c := ascii[pos]
+					var bit uint64
+					if c < 64 {
+						bit = bm0 & (1 << c)
+					} else {
+						bit = bm1 & (1 << (c - 64))
+					}
+					if bit != 0 {
+						break
+					}
+					pos++
+					if (pos-scanStart)&255 == 0 {
+						if err = fm.charge(256); err != nil {
+							return dst, false, true, err
+						}
+					}
+				}
+				if rem := uint64((pos - scanStart) & 255); rem > 0 {
+					if err = fm.charge(rem); err != nil {
+						return dst, false, true, err
+					}
+				}
+				if pos >= n || uint64(n-pos) < minQ {
+					break
+				}
+				limitPos := n
+				if maxQ >= 0 && uint64(limitPos-pos) > uint64(maxQ) {
+					limitPos = pos + int(maxQ)
+				}
+				cur := pos
+				for cur < limitPos {
+					c := ascii[cur]
+					var bit uint64
+					if c < 64 {
+						bit = bm0 & (1 << c)
+					} else {
+						bit = bm1 & (1 << (c - 64))
+					}
+					if bit == 0 {
+						break
+					}
+					cur++
+					if (cur-pos)&255 == 0 {
+						if err = fm.charge(256); err != nil {
+							return dst, false, true, err
+						}
+					}
+				}
+				count := uint64(cur - pos)
+				rem := count & 255
+				if cur < limitPos {
+					rem++
+				}
+				if rem > 0 {
+					if err = fm.charge(rem); err != nil {
+						return dst, false, true, err
+					}
+				}
+				if count >= minQ {
+					mStart, mEnd, found = pos, cur, true
+					break
+				}
+				if cur >= n {
+					break
+				}
+				if count > 0 {
+					pos = cur + 1
+				} else {
+					pos++
+				}
+			}
+
+		case opChar:
+			if atom.cp >= 128 {
+				if err = fm.charge(uint64(n - pos)); err != nil {
+					return dst, false, true, err
+				}
+			} else {
+				want := byte(atom.cp)
+				for pos < n {
+					idx := bytes.IndexByte(ascii[pos:], want)
+					if idx < 0 {
+						if err = fm.charge(uint64(n - pos)); err != nil {
+							return dst, false, true, err
+						}
+						break
+					}
+					if idx > 0 {
+						if err = fm.charge(uint64(idx)); err != nil {
+							return dst, false, true, err
+						}
+					}
+					pos += idx
+					if uint64(n-pos) < minQ {
+						break
+					}
+					limitPos := n
+					if maxQ >= 0 && uint64(limitPos-pos) > uint64(maxQ) {
+						limitPos = pos + int(maxQ)
+					}
+					cur := pos
+					for cur < limitPos && ascii[cur] == want {
+						cur++
+						if (cur-pos)&255 == 0 {
+							if err = fm.charge(256); err != nil {
+								return dst, false, true, err
+							}
+						}
+					}
+					count := uint64(cur - pos)
+					rem := count & 255
+					if cur < limitPos {
+						rem++
+					}
+					if rem > 0 {
+						if err = fm.charge(rem); err != nil {
+							return dst, false, true, err
+						}
+					}
+					if count >= minQ {
+						mStart, mEnd, found = pos, cur, true
+						break
+					}
+					if cur >= n {
+						break
+					}
+					pos = cur + 1
+				}
+			}
+		}
+
+		if fm.consume != nil && (fm.pending > 0 || !fm.charged) {
+			fm.pending = 0
+			fm.charged = true
+			if err = fm.consume(1); err != nil {
+				return dst, false, true, err
+			}
+		}
+		if !found {
+			break
+		}
+		spanLen := mStart - nextSrc
+		if spanLen > maxOut-len(dst) || len(repl) > maxOut-len(dst)-spanLen {
+			return dst, false, true, libcm.ErrOutOfMemory
+		}
+		if consumeFuel != nil {
+			if err = consumeFuel(1 + uint64(spanLen+len(repl))/32); err != nil {
+				return dst, false, true, err
+			}
+		}
+		dst = append(dst, ascii[nextSrc:mStart]...)
+		dst = append(dst, repl...)
+		matched = true
+		nextSrc = mEnd
+		pos = mEnd
+	}
+
+	if matched && nextSrc < n {
+		tailLen := n - nextSrc
+		if tailLen > maxOut-len(dst) {
+			return dst, false, true, libcm.ErrOutOfMemory
+		}
+		if consumeFuel != nil {
+			if err = consumeFuel(1 + uint64(tailLen)/32); err != nil {
+				return dst, false, true, err
+			}
+		}
+		dst = append(dst, ascii[nextSrc:]...)
+	}
+	return dst, matched, true, nil
+}
+
+func isASCIIWordByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func (p *Program) findVMASCIIInto(ascii []byte, startPos int, sticky bool, scratch *MatchScratch, fm *fuelMeter) ([]int, bool, error) {
+	numSlots := 2 * (p.NumCaptures + 1)
+	if err := fm.charge(1 + uint64(numSlots+p.numLoops)); err != nil {
+		return nil, false, err
+	}
+	if cap(scratch.Caps) < numSlots {
+		if err := growScratch(scratch, &scratch.Caps, numSlots); err != nil {
+			return nil, false, err
+		}
+	}
+	scratch.Caps = scratch.Caps[:numSlots]
+	caps := scratch.Caps
+	if p.numLoops > 0 && cap(scratch.Loops) < p.numLoops {
+		if err := growScratch(scratch, &scratch.Loops, p.numLoops); err != nil {
+			return nil, false, err
+		}
+	}
+	scratch.Loops = scratch.Loops[:p.numLoops]
+	loops := scratch.Loops
+	if p.numLoops > 0 {
+		clear(loops)
+	}
+	for i := range caps {
+		caps[i] = -1
+	}
+	if cap(scratch.BT) == 0 && scratch.bytes()+16*uint64(unsafe.Sizeof(backtrackFrame{})) <= scratch.limit {
+		_ = growScratch(scratch, &scratch.BT, 16)
+	}
+	if cap(scratch.Undo) == 0 && scratch.bytes()+16*uint64(unsafe.Sizeof(undoEntry{})) <= scratch.limit {
+		_ = growScratch(scratch, &scratch.Undo, 16)
+	}
+
+	st := runState{
+		p:       p,
+		insts:   p.Instructions,
+		ascii:   ascii,
+		caps:    caps,
+		loops:   loops,
+		scratch: scratch,
+		fuel:    fm,
+	}
+
+	n := len(ascii)
+	tryStart := startPos
+	for {
+		if p.startFilter.enabled {
+			sf0, sf1 := p.startFilter.ascii[0], p.startFilter.ascii[1]
+			if !sticky {
+				scanStart := tryStart
+				for tryStart < n {
+					c := ascii[tryStart]
+					var bit uint64
+					if c < 64 {
+						bit = sf0 & (1 << c)
+					} else {
+						bit = sf1 & (1 << (c - 64))
+					}
+					if bit != 0 {
+						break
+					}
+					tryStart++
+					if (tryStart-scanStart)&255 == 0 {
+						if err := fm.charge(256); err != nil {
+							return nil, false, err
+						}
+					}
+				}
+				if rem := uint64((tryStart - scanStart) & 255); rem > 0 {
+					if err := fm.charge(rem); err != nil {
+						return nil, false, err
+					}
+				}
+				if tryStart >= n {
+					break
+				}
+			} else {
+				if tryStart >= n {
+					break
+				}
+				c := ascii[tryStart]
+				var bit uint64
+				if c < 64 {
+					bit = sf0 & (1 << c)
+				} else {
+					bit = sf1 & (1 << (c - 64))
+				}
+				if bit == 0 {
+					if err := fm.charge(1); err != nil {
+						return nil, false, err
+					}
+					break
+				}
+			}
+		}
+
+		if err := fm.charge(1); err != nil {
+			return nil, false, err
+		}
+		scratch.BT = scratch.BT[:0]
+		scratch.Undo = scratch.Undo[:0]
+		scratch.LA = scratch.LA[:0]
+
+		matched, err := st.runAtASCIIForward(tryStart)
+		if err != nil {
+			return nil, false, err
+		}
+		if matched {
+			return caps, true, nil
+		}
+		undo := scratch.Undo
+		for i := len(undo) - 1; i >= 0; i-- {
+			e := undo[i]
+			if e.kind == undoCap {
+				caps[e.idx] = e.oldVal
+			} else {
+				loops[e.idx] = loopState{iter: e.oldIter, startPos: e.oldStart}
+			}
+		}
+		if sticky || p.mustStartZero || tryStart >= n {
+			break
+		}
+		tryStart++
+	}
+	return nil, false, nil
 }
 
 // FindIndex searches u16 starting at startPos (in UTF-16 code units).
@@ -506,19 +1277,31 @@ func (p *Program) findVMInto(u16 []uint16, startPos int, sticky bool, scratch *M
 	if err := fm.charge(1 + uint64(numSlots+p.numLoops)); err != nil {
 		return nil, false, err
 	}
-	if err := growScratch(scratch, &scratch.Caps, numSlots); err != nil {
-		return nil, false, err
+	if cap(scratch.Caps) < numSlots {
+		if err := growScratch(scratch, &scratch.Caps, numSlots); err != nil {
+			return nil, false, err
+		}
 	}
 	scratch.Caps = scratch.Caps[:numSlots]
 	caps := scratch.Caps
-	if err := growScratch(scratch, &scratch.Loops, p.numLoops); err != nil {
-		return nil, false, err
+	if p.numLoops > 0 && cap(scratch.Loops) < p.numLoops {
+		if err := growScratch(scratch, &scratch.Loops, p.numLoops); err != nil {
+			return nil, false, err
+		}
 	}
 	scratch.Loops = scratch.Loops[:p.numLoops]
 	loops := scratch.Loops
-	clear(loops)
+	if p.numLoops > 0 {
+		clear(loops)
+	}
 	for i := range caps {
 		caps[i] = -1
+	}
+	if cap(scratch.BT) == 0 && scratch.bytes()+16*uint64(unsafe.Sizeof(backtrackFrame{})) <= scratch.limit {
+		_ = growScratch(scratch, &scratch.BT, 16)
+	}
+	if cap(scratch.Undo) == 0 && scratch.bytes()+16*uint64(unsafe.Sizeof(undoEntry{})) <= scratch.limit {
+		_ = growScratch(scratch, &scratch.Undo, 16)
 	}
 
 	unicodeMode := p.ParsedFlags.FullUnicode()
@@ -588,7 +1371,13 @@ func (p *Program) findVMInto(u16 []uint16, startPos int, sticky bool, scratch *M
 		scratch.Undo = scratch.Undo[:0]
 		scratch.LA = scratch.LA[:0]
 
-		matched, err := st.runAt(tryStart)
+		var matched bool
+		var err error
+		if !p.hasReverse {
+			matched, err = st.runAtForward(tryStart)
+		} else {
+			matched, err = st.runAt(tryStart)
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -618,6 +1407,7 @@ type runState struct {
 	p           *Program
 	insts       []inst
 	u16         []uint16
+	ascii       []byte
 	caps        []int
 	loops       []loopState
 	scratch     *MatchScratch
@@ -628,13 +1418,16 @@ type runState struct {
 }
 
 func (st *runState) pushCapUndo(slot, oldVal int) error {
-	if len(st.scratch.Undo) >= maxCaptureUndoEntries {
+	sc := st.scratch
+	if len(sc.Undo) >= maxCaptureUndoEntries {
 		return ErrBacktrackLimit
 	}
-	if err := growScratch(st.scratch, &st.scratch.Undo, len(st.scratch.Undo)+1); err != nil {
-		return err
+	if len(sc.Undo) == cap(sc.Undo) {
+		if err := growScratch(sc, &sc.Undo, len(sc.Undo)+1); err != nil {
+			return err
+		}
 	}
-	st.scratch.Undo = append(st.scratch.Undo, undoEntry{
+	sc.Undo = append(sc.Undo, undoEntry{
 		kind:   undoCap,
 		idx:    slot,
 		oldVal: oldVal,
@@ -643,13 +1436,16 @@ func (st *runState) pushCapUndo(slot, oldVal int) error {
 }
 
 func (st *runState) pushLoopUndo(id int, ls loopState) error {
-	if len(st.scratch.Undo) >= maxCaptureUndoEntries {
+	sc := st.scratch
+	if len(sc.Undo) >= maxCaptureUndoEntries {
 		return ErrBacktrackLimit
 	}
-	if err := growScratch(st.scratch, &st.scratch.Undo, len(st.scratch.Undo)+1); err != nil {
-		return err
+	if len(sc.Undo) == cap(sc.Undo) {
+		if err := growScratch(sc, &sc.Undo, len(sc.Undo)+1); err != nil {
+			return err
+		}
 	}
-	st.scratch.Undo = append(st.scratch.Undo, undoEntry{
+	sc.Undo = append(sc.Undo, undoEntry{
 		kind:     undoLoop,
 		idx:      id,
 		oldIter:  ls.iter,
@@ -675,13 +1471,16 @@ func (st *runState) pushBranch(frame backtrackFrame) error {
 	if err := st.fuel.charge(1); err != nil {
 		return err
 	}
-	if len(st.scratch.BT) >= maxBacktrackFrames {
+	sc := st.scratch
+	if len(sc.BT) >= maxBacktrackFrames {
 		return ErrBacktrackLimit
 	}
-	if err := growScratch(st.scratch, &st.scratch.BT, len(st.scratch.BT)+1); err != nil {
-		return err
+	if len(sc.BT) == cap(sc.BT) {
+		if err := growScratch(sc, &sc.BT, len(sc.BT)+1); err != nil {
+			return err
+		}
 	}
-	st.scratch.BT = append(st.scratch.BT, frame)
+	sc.BT = append(sc.BT, frame)
 	return nil
 }
 
@@ -1598,6 +2397,1159 @@ func (st *runState) runAt(startPos int) (bool, error) {
 			if la.lookbehind {
 				st.fuel.lookbehindDepth--
 			}
+			sc.BT = sc.BT[:la.savedBackLen]
+			if la.negative {
+				st.rollbackUndo(la.savedUndoLen)
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			st.pos = la.savedPos
+			st.pc = la.afterPC
+
+		default:
+			return false, ErrOutOfFuel
+		}
+	}
+}
+
+func (st *runState) doBacktrackASCII() (cont bool, err error) {
+	sc := st.scratch
+	ascii := st.ascii
+	classes := st.p.classes
+	for {
+		if len(sc.BT) == 0 {
+			st.rollbackUndo(0)
+			return false, nil
+		}
+		f := sc.BT[len(sc.BT)-1]
+		sc.BT = sc.BT[:len(sc.BT)-1]
+		st.rollbackUndo(f.undoLen)
+
+		switch f.kind {
+		case btBranch:
+			st.pc = f.pc
+			st.pos = f.pos
+			return true, nil
+
+		case btRepeatGreedy:
+			if f.pos > f.minPos {
+				nextTry := f.pos - 1
+				if nextTry >= f.minPos {
+					if err := st.pushBranch(backtrackFrame{
+						kind:    btRepeatGreedy,
+						pc:      f.pc,
+						minPos:  f.minPos,
+						pos:     nextTry,
+						undoLen: f.undoLen,
+					}); err != nil {
+						return false, err
+					}
+				}
+			}
+			st.pc = f.pc
+			st.pos = f.pos
+			return true, nil
+
+		case btRepeatLazy:
+			if err := st.fuel.charge(1); err != nil {
+				return false, err
+			}
+			if uint(f.pos) >= uint(len(ascii)) {
+				continue
+			}
+			atom := st.insts[f.pc+1]
+			c := ascii[f.pos]
+			var ok bool
+			switch atom.op {
+			case opChar:
+				ok = uint32(c) == atom.cp
+			case opClass:
+				cc := &classes[atom.arg]
+				ok = (cc.asciiBitmap[c>>6] & (1 << (c & 63))) != 0
+			case opDot:
+				ok = atom.mods.DotAll || (c != '\n' && c != '\r')
+			}
+			if !ok {
+				continue
+			}
+			newPos := f.pos + 1
+			newCount := f.count + 1
+			if f.maxQ < 0 || int64(newCount) < f.maxQ {
+				if err := st.pushBranch(backtrackFrame{
+					kind:    btRepeatLazy,
+					pc:      f.pc,
+					afterPC: f.afterPC,
+					pos:     newPos,
+					count:   newCount,
+					maxQ:    f.maxQ,
+					undoLen: f.undoLen,
+				}); err != nil {
+					return false, err
+				}
+			}
+			st.pc = f.afterPC
+			st.pos = newPos
+			return true, nil
+		}
+	}
+}
+
+func (st *runState) runAtASCIIForward(startPos int) (bool, error) {
+	st.pc = 0
+	st.pos = startPos
+	insts := st.insts
+	ascii := st.ascii
+	n := len(ascii)
+	classes := st.p.classes
+	caps := st.caps
+	loops := st.loops
+	sc := st.scratch
+	fm := st.fuel
+
+	for {
+		if err := fm.charge(1); err != nil {
+			return false, err
+		}
+		in := insts[st.pc]
+		switch in.op {
+		case opMatch:
+			return true, nil
+
+		case opFail:
+			ok, err := st.doBacktrackASCII()
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return false, nil
+			}
+
+		case opJump:
+			st.pc = in.arg
+
+		case opSplit:
+			if err := st.pushBranch(backtrackFrame{
+				kind:    btBranch,
+				pc:      in.arg2,
+				pos:     st.pos,
+				undoLen: len(sc.Undo),
+			}); err != nil {
+				return false, err
+			}
+			st.pc = in.arg
+
+		case opChar:
+			if st.pos >= n || uint32(ascii[st.pos]) != in.cp {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			st.pos++
+			st.pc++
+
+		case opClass:
+			if st.pos >= n {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			c := ascii[st.pos]
+			cc := &classes[in.arg]
+			if (cc.asciiBitmap[c>>6] & (1 << (c & 63))) == 0 {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			st.pos++
+			st.pc++
+
+		case opDot:
+			if st.pos >= n || (!in.mods.DotAll && (ascii[st.pos] == '\n' || ascii[st.pos] == '\r')) {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			st.pos++
+			st.pc++
+
+		case opAnchor:
+			ok := false
+			switch AnchorKind(in.arg) {
+			case AnchorStart:
+				if st.pos == 0 {
+					ok = true
+				} else if in.mods.Multiline && (ascii[st.pos-1] == '\n' || ascii[st.pos-1] == '\r') {
+					ok = true
+				}
+			case AnchorEnd:
+				if st.pos == n {
+					ok = true
+				} else if in.mods.Multiline && (ascii[st.pos] == '\n' || ascii[st.pos] == '\r') {
+					ok = true
+				}
+			case AnchorWordBoundary, AnchorNonWordBoundary:
+				prevWord := st.pos > 0 && isASCIIWordByte(ascii[st.pos-1])
+				currWord := st.pos < n && isASCIIWordByte(ascii[st.pos])
+				if AnchorKind(in.arg) == AnchorWordBoundary {
+					ok = prevWord != currWord
+				} else {
+					ok = prevWord == currWord
+				}
+			}
+			if !ok {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			st.pc++
+
+		case opSaveStart:
+			slot := 2 * in.arg
+			if len(sc.Undo) < cap(sc.Undo) && len(sc.Undo) < maxCaptureUndoEntries {
+				sc.Undo = append(sc.Undo, undoEntry{kind: undoCap, idx: slot, oldVal: caps[slot]})
+			} else if err := st.pushCapUndo(slot, caps[slot]); err != nil {
+				return false, err
+			}
+			caps[slot] = st.pos
+			st.pc++
+
+		case opSaveEnd:
+			slot := 2*in.arg + 1
+			if len(sc.Undo) < cap(sc.Undo) && len(sc.Undo) < maxCaptureUndoEntries {
+				sc.Undo = append(sc.Undo, undoEntry{kind: undoCap, idx: slot, oldVal: caps[slot]})
+			} else if err := st.pushCapUndo(slot, caps[slot]); err != nil {
+				return false, err
+			}
+			caps[slot] = st.pos
+			st.pc++
+
+		case opRepeatAtomGreedy:
+			atom := insts[st.pc+1]
+			rem := uint64(n - st.pos)
+			if in.minQ > rem {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			limitPos := n
+			if in.maxQ >= 0 && uint64(limitPos-st.pos) > uint64(in.maxQ) {
+				limitPos = st.pos + int(in.maxQ)
+			}
+			startCur := st.pos
+			curPos := startCur
+			switch atom.op {
+			case opClass:
+				cc := &classes[atom.arg]
+				bm0, bm1 := cc.asciiBitmap[0], cc.asciiBitmap[1]
+				for curPos < limitPos {
+					c := ascii[curPos]
+					var bit uint64
+					if c < 64 {
+						bit = bm0 & (1 << c)
+					} else {
+						bit = bm1 & (1 << (c - 64))
+					}
+					if bit == 0 {
+						break
+					}
+					curPos++
+					if (curPos-startCur)&255 == 0 {
+						if err := fm.charge(256); err != nil {
+							return false, err
+						}
+					}
+				}
+			case opChar:
+				if atom.cp < 128 {
+					want := byte(atom.cp)
+					for curPos < limitPos && ascii[curPos] == want {
+						curPos++
+						if (curPos-startCur)&255 == 0 {
+							if err := fm.charge(256); err != nil {
+								return false, err
+							}
+						}
+					}
+				}
+			case opDot:
+				if atom.mods.DotAll {
+					curPos = limitPos
+					if uint64(curPos-startCur) >= 256 {
+						if err := fm.charge(uint64(curPos - startCur)); err != nil {
+							return false, err
+						}
+						startCur = curPos
+					}
+				} else {
+					for curPos < limitPos && ascii[curPos] != '\n' && ascii[curPos] != '\r' {
+						curPos++
+						if (curPos-startCur)&255 == 0 {
+							if err := fm.charge(256); err != nil {
+								return false, err
+							}
+						}
+					}
+				}
+			}
+			count := uint64(curPos - st.pos)
+			remFuel := (uint64(curPos-startCur) & 255)
+			if curPos < limitPos {
+				remFuel++
+			}
+			if remFuel > 0 {
+				if err := fm.charge(remFuel); err != nil {
+					return false, err
+				}
+			}
+			if count < in.minQ {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			minPos := st.pos + int(in.minQ)
+			if curPos > minPos {
+				nextTry := curPos - 1
+				if len(sc.BT) < cap(sc.BT) && len(sc.BT) < maxBacktrackFrames {
+					if err := fm.charge(1); err != nil {
+						return false, err
+					}
+					sc.BT = append(sc.BT, backtrackFrame{
+						kind:    btRepeatGreedy,
+						pc:      st.pc + 2,
+						minPos:  minPos,
+						pos:     nextTry,
+						undoLen: len(sc.Undo),
+					})
+				} else if err := st.pushBranch(backtrackFrame{
+					kind:    btRepeatGreedy,
+					pc:      st.pc + 2,
+					minPos:  minPos,
+					pos:     nextTry,
+					undoLen: len(sc.Undo),
+				}); err != nil {
+					return false, err
+				}
+			}
+			st.pos = curPos
+			st.pc += 2
+
+		case opRepeatAtomLazy:
+			atom := insts[st.pc+1]
+			rem := uint64(n - st.pos)
+			if in.minQ > rem {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			var count uint64
+			curPos := st.pos
+			for count < in.minQ {
+				if err := fm.charge(1); err != nil {
+					return false, err
+				}
+				c := ascii[curPos]
+				var ok bool
+				switch atom.op {
+				case opChar:
+					ok = uint32(c) == atom.cp
+				case opClass:
+					cc := &classes[atom.arg]
+					ok = (cc.asciiBitmap[c>>6] & (1 << (c & 63))) != 0
+				case opDot:
+					ok = atom.mods.DotAll || (c != '\n' && c != '\r')
+				}
+				if !ok {
+					break
+				}
+				curPos++
+				count++
+			}
+			if count < in.minQ {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if in.maxQ < 0 || int64(count) < in.maxQ {
+				if err := st.pushBranch(backtrackFrame{
+					kind:    btRepeatLazy,
+					pc:      st.pc,
+					afterPC: st.pc + 2,
+					pos:     curPos,
+					count:   count,
+					maxQ:    in.maxQ,
+					undoLen: len(sc.Undo),
+				}); err != nil {
+					return false, err
+				}
+			}
+			st.pos = curPos
+			st.pc += 2
+
+		case opLoopInit:
+			if in.minWidth > 0 && in.minQ > 0 {
+				rem := uint64(n - st.pos)
+				if in.minQ > rem || (in.minWidth > 1 && in.minQ > rem/in.minWidth) {
+					cont, err := st.doBacktrackASCII()
+					if err != nil {
+						return false, err
+					}
+					if !cont {
+						return false, nil
+					}
+					continue
+				}
+			}
+			if err := st.pushLoopUndo(in.arg, loops[in.arg]); err != nil {
+				return false, err
+			}
+			loops[in.arg] = loopState{iter: 0, startPos: 0}
+			st.pc++
+
+		case opLoopStepGreedy:
+			ls := &loops[in.arg]
+			if in.maxQ >= 0 && ls.iter >= uint64(in.maxQ) {
+				st.pc = in.arg2
+				continue
+			}
+			if ls.iter >= in.minQ {
+				if err := st.pushBranch(backtrackFrame{
+					kind:    btBranch,
+					pc:      in.arg2,
+					pos:     st.pos,
+					undoLen: len(sc.Undo),
+				}); err != nil {
+					return false, err
+				}
+			}
+			if err := st.pushLoopUndo(in.arg, *ls); err != nil {
+				return false, err
+			}
+			firstCap := int(in.cp)
+			lastCap := int(int32(in.minWidth))
+			if firstCap > 0 && lastCap >= firstCap {
+				if err := fm.charge(uint64(lastCap - firstCap + 1)); err != nil {
+					return false, err
+				}
+				for g := firstCap; g <= lastCap; g++ {
+					sIdx := 2 * g
+					if caps[sIdx] != -1 {
+						if err := st.pushCapUndo(sIdx, caps[sIdx]); err != nil {
+							return false, err
+						}
+						caps[sIdx] = -1
+					}
+					if caps[sIdx+1] != -1 {
+						if err := st.pushCapUndo(sIdx+1, caps[sIdx+1]); err != nil {
+							return false, err
+						}
+						caps[sIdx+1] = -1
+					}
+				}
+			}
+			ls.startPos = st.pos
+			st.pc++
+
+		case opLoopStepLazy:
+			ls := &loops[in.arg]
+			if in.maxQ >= 0 && ls.iter >= uint64(in.maxQ) {
+				st.pc = in.arg2
+				continue
+			}
+			if ls.iter < in.minQ {
+				st.pc++
+				continue
+			}
+			if err := st.pushBranch(backtrackFrame{
+				kind:    btBranch,
+				pc:      st.pc + 1,
+				pos:     st.pos,
+				undoLen: len(sc.Undo),
+			}); err != nil {
+				return false, err
+			}
+			st.pc = in.arg2
+
+		case opLoopEnterBody:
+			ls := &loops[in.arg]
+			if err := st.pushLoopUndo(in.arg, *ls); err != nil {
+				return false, err
+			}
+			firstCap := int(in.cp)
+			lastCap := int(int32(in.minWidth))
+			if firstCap > 0 && lastCap >= firstCap {
+				if err := fm.charge(uint64(lastCap - firstCap + 1)); err != nil {
+					return false, err
+				}
+				for g := firstCap; g <= lastCap; g++ {
+					sIdx := 2 * g
+					if caps[sIdx] != -1 {
+						if err := st.pushCapUndo(sIdx, caps[sIdx]); err != nil {
+							return false, err
+						}
+						caps[sIdx] = -1
+					}
+					if caps[sIdx+1] != -1 {
+						if err := st.pushCapUndo(sIdx+1, caps[sIdx+1]); err != nil {
+							return false, err
+						}
+						caps[sIdx+1] = -1
+					}
+				}
+			}
+			ls.startPos = st.pos
+			st.pc++
+
+		case opLoopEnd:
+			ls := &loops[in.arg]
+			if ls.iter >= in.minQ && st.pos == ls.startPos {
+				cont, err := st.doBacktrackASCII()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if err := st.pushLoopUndo(in.arg, *ls); err != nil {
+				return false, err
+			}
+			ls.iter++
+			st.pc = in.arg2
+
+		default:
+			return false, ErrOutOfFuel
+		}
+	}
+}
+
+// runAtForward is the forward-only UTF-16 execution loop used when !p.hasReverse,
+// eliminating per-instruction reverse checks on all non-lookbehind patterns.
+func (st *runState) runAtForward(startPos int) (bool, error) {
+	st.pc = 0
+	st.pos = startPos
+	insts := st.insts
+	u16 := st.u16
+	caps := st.caps
+	loops := st.loops
+	sc := st.scratch
+	unicodeMode := st.unicodeMode
+	fm := st.fuel
+
+	for {
+		if err := fm.charge(1); err != nil {
+			return false, err
+		}
+		in := insts[st.pc]
+		switch in.op {
+		case opMatch:
+			return true, nil
+
+		case opFail:
+			ok, err := st.doBacktrack()
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return false, nil
+			}
+
+		case opJump:
+			st.pc = in.arg
+
+		case opSplit:
+			if err := st.pushBranch(backtrackFrame{
+				kind:    btBranch,
+				pc:      in.arg2,
+				pos:     st.pos,
+				undoLen: len(sc.Undo),
+			}); err != nil {
+				return false, err
+			}
+			st.pc = in.arg
+
+		case opChar, opDot, opClass:
+			w, ok := st.matchAtomAt(in, st.pos)
+			if !ok {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			st.pos += w
+			st.pc++
+
+		case opStringSet:
+			cont, err := st.execStringSet(&st.p.stringSets[in.arg], false)
+			if err != nil {
+				return false, err
+			}
+			if !cont {
+				return false, nil
+			}
+
+		case opAnchor:
+			ok := false
+			switch AnchorKind(in.arg) {
+			case AnchorStart:
+				if st.pos == 0 {
+					ok = true
+				} else if in.mods.Multiline && IsLineTerminator(uint32(u16[st.pos-1])) {
+					ok = true
+				}
+			case AnchorEnd:
+				if st.pos == len(u16) {
+					ok = true
+				} else if in.mods.Multiline && IsLineTerminator(uint32(u16[st.pos])) {
+					ok = true
+				}
+			case AnchorWordBoundary, AnchorNonWordBoundary:
+				prevWord := false
+				if st.pos > 0 {
+					cp, _ := DecodeCodePointBefore(u16, st.pos, unicodeMode)
+					prevWord = IsWordChar(cp, in.mods.IgnoreCase, unicodeMode)
+				}
+				currWord := false
+				if st.pos < len(u16) {
+					cp, _ := DecodeCodePointAt(u16, st.pos, unicodeMode)
+					currWord = IsWordChar(cp, in.mods.IgnoreCase, unicodeMode)
+				}
+				if AnchorKind(in.arg) == AnchorWordBoundary {
+					ok = prevWord != currWord
+				} else {
+					ok = prevWord == currWord
+				}
+			}
+			if !ok {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			st.pc++
+
+		case opSaveStart:
+			slot := 2 * in.arg
+			if len(sc.Undo) < cap(sc.Undo) && len(sc.Undo) < maxCaptureUndoEntries {
+				sc.Undo = append(sc.Undo, undoEntry{kind: undoCap, idx: slot, oldVal: caps[slot]})
+			} else if err := st.pushCapUndo(slot, caps[slot]); err != nil {
+				return false, err
+			}
+			caps[slot] = st.pos
+			st.pc++
+
+		case opSaveEnd:
+			slot := 2*in.arg + 1
+			if len(sc.Undo) < cap(sc.Undo) && len(sc.Undo) < maxCaptureUndoEntries {
+				sc.Undo = append(sc.Undo, undoEntry{kind: undoCap, idx: slot, oldVal: caps[slot]})
+			} else if err := st.pushCapUndo(slot, caps[slot]); err != nil {
+				return false, err
+			}
+			caps[slot] = st.pos
+			st.pc++
+
+		case opBackref:
+			g := in.arg
+			if len(in.indices) > 0 {
+				for _, candidate := range in.indices {
+					if err := fm.charge(1); err != nil {
+						return false, err
+					}
+					if caps[2*candidate] >= 0 && caps[2*candidate+1] >= 0 {
+						g = candidate
+						break
+					}
+				}
+			}
+			s, e := caps[2*g], caps[2*g+1]
+			if s < 0 || e < 0 {
+				st.pc++
+				continue
+			}
+			ci := s
+			pi := st.pos
+			matched := true
+			for ci < e {
+				if err := fm.charge(1); err != nil {
+					return false, err
+				}
+				if pi >= len(u16) {
+					matched = false
+					break
+				}
+				if unicodeMode && pi > 0 && IsTrailSurrogate(u16[pi]) && IsLeadSurrogate(u16[pi-1]) {
+					matched = false
+					break
+				}
+				c1, w1 := DecodeCodePointAt(u16[:e], ci, unicodeMode)
+				c2, w2 := DecodeCodePointAt(u16, pi, unicodeMode)
+				if in.mods.IgnoreCase {
+					if Canonicalize(c1, unicodeMode) != Canonicalize(c2, unicodeMode) {
+						matched = false
+						break
+					}
+				} else if c1 != c2 {
+					matched = false
+					break
+				}
+				ci += w1
+				pi += w2
+			}
+			if !matched {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			st.pos = pi
+			st.pc++
+
+		case opLoopInit:
+			if in.minWidth > 0 && in.minQ > 0 {
+				rem := uint64(len(u16) - st.pos)
+				if in.minQ > rem || (in.minWidth > 1 && in.minQ > rem/in.minWidth) {
+					cont, err := st.doBacktrack()
+					if err != nil {
+						return false, err
+					}
+					if !cont {
+						return false, nil
+					}
+					continue
+				}
+			}
+			if err := st.pushLoopUndo(in.arg, loops[in.arg]); err != nil {
+				return false, err
+			}
+			loops[in.arg] = loopState{iter: 0, startPos: 0}
+			st.pc++
+
+		case opLoopStepGreedy:
+			ls := &loops[in.arg]
+			if in.maxQ >= 0 && ls.iter >= uint64(in.maxQ) {
+				st.pc = in.arg2
+				continue
+			}
+			if ls.iter >= in.minQ {
+				if err := st.pushBranch(backtrackFrame{
+					kind:    btBranch,
+					pc:      in.arg2,
+					pos:     st.pos,
+					undoLen: len(sc.Undo),
+				}); err != nil {
+					return false, err
+				}
+			}
+			if err := st.pushLoopUndo(in.arg, *ls); err != nil {
+				return false, err
+			}
+			firstCap := int(in.cp)
+			lastCap := int(int32(in.minWidth))
+			if firstCap > 0 && lastCap >= firstCap {
+				if err := fm.charge(uint64(lastCap - firstCap + 1)); err != nil {
+					return false, err
+				}
+				for g := firstCap; g <= lastCap; g++ {
+					sIdx := 2 * g
+					if caps[sIdx] != -1 {
+						if err := st.pushCapUndo(sIdx, caps[sIdx]); err != nil {
+							return false, err
+						}
+						caps[sIdx] = -1
+					}
+					if caps[sIdx+1] != -1 {
+						if err := st.pushCapUndo(sIdx+1, caps[sIdx+1]); err != nil {
+							return false, err
+						}
+						caps[sIdx+1] = -1
+					}
+				}
+			}
+			ls.startPos = st.pos
+			st.pc++
+
+		case opLoopStepLazy:
+			ls := &loops[in.arg]
+			if in.maxQ >= 0 && ls.iter >= uint64(in.maxQ) {
+				st.pc = in.arg2
+				continue
+			}
+			if ls.iter < in.minQ {
+				st.pc++
+				continue
+			}
+			if err := st.pushBranch(backtrackFrame{
+				kind:    btBranch,
+				pc:      st.pc + 1,
+				pos:     st.pos,
+				undoLen: len(sc.Undo),
+			}); err != nil {
+				return false, err
+			}
+			st.pc = in.arg2
+
+		case opLoopEnterBody:
+			ls := &loops[in.arg]
+			if err := st.pushLoopUndo(in.arg, *ls); err != nil {
+				return false, err
+			}
+			firstCap := int(in.cp)
+			lastCap := int(int32(in.minWidth))
+			if firstCap > 0 && lastCap >= firstCap {
+				if err := fm.charge(uint64(lastCap - firstCap + 1)); err != nil {
+					return false, err
+				}
+				for g := firstCap; g <= lastCap; g++ {
+					sIdx := 2 * g
+					if caps[sIdx] != -1 {
+						if err := st.pushCapUndo(sIdx, caps[sIdx]); err != nil {
+							return false, err
+						}
+						caps[sIdx] = -1
+					}
+					if caps[sIdx+1] != -1 {
+						if err := st.pushCapUndo(sIdx+1, caps[sIdx+1]); err != nil {
+							return false, err
+						}
+						caps[sIdx+1] = -1
+					}
+				}
+			}
+			ls.startPos = st.pos
+			st.pc++
+
+		case opLoopEnd:
+			ls := &loops[in.arg]
+			if ls.iter >= in.minQ && st.pos == ls.startPos {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if err := st.pushLoopUndo(in.arg, *ls); err != nil {
+				return false, err
+			}
+			ls.iter++
+			st.pc = in.arg2
+
+		case opRepeatAtomGreedy:
+			atom := insts[st.pc+1]
+			rem := uint64(len(u16) - st.pos)
+			if in.minQ > rem {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			var count uint64
+			curPos := st.pos
+			minPos := st.pos
+			for in.maxQ < 0 || int64(count) < in.maxQ {
+				if err := fm.charge(1); err != nil {
+					return false, err
+				}
+				w, ok := st.matchAtomAt(atom, curPos)
+				if !ok {
+					break
+				}
+				curPos += w
+				count++
+				if count == in.minQ {
+					minPos = curPos
+				}
+			}
+			if count < in.minQ {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if curPos > minPos {
+				var prevW int
+				if unicodeMode {
+					_, prevW = DecodeCodePointBefore(u16, curPos, true)
+				} else {
+					prevW = 1
+				}
+				nextTry := curPos - prevW
+				if nextTry >= minPos {
+					if err := st.pushBranch(backtrackFrame{
+						kind:    btRepeatGreedy,
+						pc:      st.pc + 2,
+						minPos:  minPos,
+						pos:     nextTry,
+						undoLen: len(sc.Undo),
+					}); err != nil {
+						return false, err
+					}
+				}
+			}
+			st.pos = curPos
+			st.pc += 2
+
+		case opRepeatAtomLazy:
+			atom := insts[st.pc+1]
+			rem := uint64(len(u16) - st.pos)
+			if in.minQ > rem {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			var count uint64
+			curPos := st.pos
+			for count < in.minQ {
+				if err := fm.charge(1); err != nil {
+					return false, err
+				}
+				w, ok := st.matchAtomAt(atom, curPos)
+				if !ok {
+					break
+				}
+				curPos += w
+				count++
+			}
+			if count < in.minQ {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if in.maxQ < 0 || int64(count) < in.maxQ {
+				if err := st.pushBranch(backtrackFrame{
+					kind:    btRepeatLazy,
+					pc:      st.pc,
+					afterPC: st.pc + 2,
+					pos:     curPos,
+					count:   count,
+					maxQ:    in.maxQ,
+					undoLen: len(sc.Undo),
+				}); err != nil {
+					return false, err
+				}
+			}
+			st.pos = curPos
+			st.pc += 2
+
+		case opRepeatSeqGreedy:
+			seqLen := in.arg
+			rem := uint64(len(u16) - st.pos)
+			if in.minQ > 0 && in.minQ > rem/uint64(seqLen) {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			var count uint64
+			curPos := st.pos
+			minPos := st.pos
+			for in.maxQ < 0 || int64(count) < in.maxQ {
+				if err := fm.charge(uint64(seqLen)); err != nil {
+					return false, err
+				}
+				w, ok := st.matchSeqAt(st.pc+1, seqLen, curPos)
+				if !ok {
+					break
+				}
+				curPos += w
+				count++
+				if count == in.minQ {
+					minPos = curPos
+				}
+			}
+			if count < in.minQ {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if curPos > minPos {
+				nextTry := st.stepBackSeq(curPos, seqLen)
+				if nextTry >= minPos {
+					if err := st.pushBranch(backtrackFrame{
+						kind:    btRepeatSeqGreedy,
+						pc:      st.pc + 1 + seqLen,
+						minPos:  minPos,
+						pos:     nextTry,
+						seqLen:  seqLen,
+						undoLen: len(sc.Undo),
+					}); err != nil {
+						return false, err
+					}
+				}
+			}
+			st.pos = curPos
+			st.pc += 1 + seqLen
+
+		case opRepeatSeqLazy:
+			seqLen := in.arg
+			rem := uint64(len(u16) - st.pos)
+			if in.minQ > 0 && in.minQ > rem/uint64(seqLen) {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			var count uint64
+			curPos := st.pos
+			for count < in.minQ {
+				if err := fm.charge(uint64(seqLen)); err != nil {
+					return false, err
+				}
+				w, ok := st.matchSeqAt(st.pc+1, seqLen, curPos)
+				if !ok {
+					break
+				}
+				curPos += w
+				count++
+			}
+			if count < in.minQ {
+				cont, err := st.doBacktrack()
+				if err != nil {
+					return false, err
+				}
+				if !cont {
+					return false, nil
+				}
+				continue
+			}
+			if in.maxQ < 0 || int64(count) < in.maxQ {
+				if err := st.pushBranch(backtrackFrame{
+					kind:    btRepeatSeqLazy,
+					pc:      st.pc,
+					afterPC: st.pc + 1 + seqLen,
+					pos:     curPos,
+					seqLen:  seqLen,
+					count:   count,
+					maxQ:    in.maxQ,
+					undoLen: len(sc.Undo),
+				}); err != nil {
+					return false, err
+				}
+			}
+			st.pos = curPos
+			st.pc += 1 + seqLen
+
+		case opLookaheadStart:
+			if err := fm.charge(1); err != nil {
+				return false, err
+			}
+			if len(sc.LA) >= maxBacktrackFrames {
+				return false, ErrBacktrackLimit
+			}
+			if len(sc.LA) == cap(sc.LA) {
+				if err := growScratch(sc, &sc.LA, len(sc.LA)+1); err != nil {
+					return false, err
+				}
+			}
+			sc.LA = append(sc.LA, lookaheadFrame{
+				lookbehind:   false,
+				negative:     in.arg&1 != 0,
+				savedPos:     st.pos,
+				savedUndoLen: len(sc.Undo),
+				savedBackLen: len(sc.BT),
+				afterPC:      in.arg2,
+			})
+			st.pc++
+
+		case opLookaheadEnd:
+			la := sc.LA[len(sc.LA)-1]
+			sc.LA = sc.LA[:len(sc.LA)-1]
 			sc.BT = sc.BT[:la.savedBackLen]
 			if la.negative {
 				st.rollbackUndo(la.savedUndoLen)

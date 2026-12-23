@@ -2142,6 +2142,12 @@ func (vm *VM) createAsyncIterator(iterable value.Value) (value.Value, error) {
 const iterKindAsyncFromSyncReturn int32 = 99
 
 func (vm *VM) promiseResolveBuiltin(val value.Value) (int32, value.Value, error) {
+	if pid, _, ok := vm.getPristinePromiseID(val); ok {
+		return pid, val, nil
+	}
+	if !val.IsObject() {
+		return vm.newFulfilledPromise(val)
+	}
 	pv := len(vm.pinVals)
 	vm.pinVals = append(vm.pinVals, val, value.Undefined())
 	defer vm.popPinVals(pv)

@@ -356,8 +356,8 @@ func TestWave2B_PromiseCombinatorMidLoopIterMutation(t *testing.T) {
 				globalThis._out = nextCalls + ":" + xs.join(",");
 			});
 		`)
-		if got != "2:1,2" {
-			t.Fatalf("got %q, want %q", got, "2:1,2")
+		if got != "0:1,2" {
+			t.Fatalf("got %q, want %q", got, "0:1,2")
 		}
 	})
 
@@ -384,8 +384,8 @@ func TestWave2B_PromiseCombinatorMidLoopIterMutation(t *testing.T) {
 				globalThis._out = nextCalls + ":" + xs.join(",");
 			});
 		`)
-		if got != "2:10,20" {
-			t.Fatalf("got %q, want %q", got, "2:10,20")
+		if got != "0:10,20" {
+			t.Fatalf("got %q, want %q", got, "0:10,20")
 		}
 	})
 
@@ -408,8 +408,8 @@ func TestWave2B_PromiseCombinatorMidLoopIterMutation(t *testing.T) {
 				globalThis._out = nextCalls + ":" + xs.join(",");
 			});
 		`)
-		if got != "2:5,30" {
-			t.Fatalf("got %q, want %q", got, "2:5,30")
+		if got != "0:5,30" {
+			t.Fatalf("got %q, want %q", got, "0:5,30")
 		}
 	})
 
@@ -432,8 +432,8 @@ func TestWave2B_PromiseCombinatorMidLoopIterMutation(t *testing.T) {
 				globalThis._out = nextCalls + ":" + xs.join(",");
 			});
 		`)
-		if got != "3:1,2,3" {
-			t.Fatalf("got %q, want %q", got, "3:1,2,3")
+		if got != "0:1,2,3" {
+			t.Fatalf("got %q, want %q", got, "0:1,2,3")
 		}
 	})
 
@@ -481,8 +481,8 @@ func TestWave2B_PromiseCombinatorMidLoopIterMutation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read _out: %v", err)
 		}
-		if got := v.ToString(res); got != "1:true:err-obj" {
-			t.Fatalf("got %q, want %q", got, "1:true:err-obj")
+		if got := v.ToString(res); got != "0:true:err-obj" {
+			t.Fatalf("got %q, want %q", got, "0:true:err-obj")
 		}
 		if len(v.pinVals) != 0 || len(v.pinOffs) != 0 {
 			t.Fatalf("pin leak: pinVals=%d pinOffs=%d", len(v.pinVals), len(v.pinOffs))

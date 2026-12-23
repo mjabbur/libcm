@@ -360,8 +360,6 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	// Maps have no cap accessor. GC does not retain large remap maps.
 	vm.gcRemapValPtrs = resetMap(vm.gcRemapValPtrs, 256)
 	vm.gcRemapOffPtrs = resetMap(vm.gcRemapOffPtrs, 256)
-	vm.gcRemapCombinators = resetMap(vm.gcRemapCombinators, 512)
-	vm.gcPinnedPIDs = resetMap(vm.gcPinnedPIDs, 512)
 
 	vm.stepCount = 0
 	if vm.prof != nil {
@@ -374,10 +372,7 @@ func (vm *VM) ResetFromBase(img *BaseImage, cfg libcm.Config) error {
 	vm.resetHotPredictors()
 	vm.resetRegExpScratch()
 	vm.trimCollSlabPool()
-	if vm.collIdxFreeLen > 0 {
-		clear(vm.collIdxFree[:vm.collIdxFreeLen])
-		vm.collIdxFreeLen = 0
-	}
+	vm.collIdxFree = resetBuffer(vm.collIdxFree, collSlabPoolMaxLen)
 	vm.codeValidated = resetBuffer(vm.codeValidated, 512)
 	vm.arrayProtoIndexDirty = false
 	vm.hasNonExtensible = false

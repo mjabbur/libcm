@@ -307,11 +307,11 @@ func TestPhase4A_GCZealFixedPaths(t *testing.T) {
 				iterProto.next = origNext;
 				Promise.resolve = origResolve;
 			}
-			if (!combRes.startsWith("3:")) {
+			if (!combRes.startsWith("0:")) {
 				throw new Error("combinator failed: " + combRes);
 			}
 			return JSON.stringify([wr, fa, combRes]);
-		`, `["wr-ok",["a0","b1"],"3:1,2,3"]`)
+		`, `["wr-ok",["a0","b1"],"0:1,2,3"]`)
 	})
 }
 

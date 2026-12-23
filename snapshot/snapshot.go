@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"unsafe"
 
 	"github.com/mjabbur/libcm"
 	"github.com/mjabbur/libcm/arena"
@@ -346,10 +347,10 @@ func Decode(data []byte) (enc *EncodedSnapshot, retErr error) {
 			}
 		}()
 	}
-	return decode(data, true)
+	return decode(data, true, nil)
 }
 
-func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
+func decode(data []byte, copyArenaBytes bool, dst *vm.SnapshotState) (*EncodedSnapshot, error) {
 	if len(data) < minSnapSize {
 		return nil, fmt.Errorf("%w: snapshot too short (%d bytes)", libcm.ErrSnapshotCorrupt, len(data))
 	}
@@ -374,7 +375,10 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 	}
 
 	r := binReader{buf: data[headerSize:bodyEnd]}
-	st := &vm.SnapshotState{}
+	st := dst
+	if st == nil {
+		st = &vm.SnapshotState{}
+	}
 
 	// 1. Metadata & scalar VM fields.
 	hashBytes, err := r.readRaw(32)
@@ -458,7 +462,13 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 			if err != nil {
 				return nil, err
 			}
-			name, err := r.readString()
+			var name string
+			if copyArenaBytes {
+				name, err = r.readString()
+			} else {
+				// HostFuncs[i].Name is only compared during RestoreIdleState and never retained on vm.
+				name, err = r.readStringView()
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -609,6 +619,9 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 					}
 				}
 			}
+			if st.Promises == nil {
+				st.Promises = make([]vm.PromiseSnapshot, 0, min(promCount-i, 4))
+			}
 			st.Promises = append(st.Promises, p)
 		}
 	}
@@ -743,6 +756,9 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 			if sf.DelegateReqMode, err = r.readU8(); err != nil {
 				return nil, err
 			}
+			if st.Suspended == nil {
+				st.Suspended = make([]vm.SuspendedFrameSnapshot, 0, min(suspCount-i, 4))
+			}
 			st.Suspended = append(st.Suspended, sf)
 		}
 	}
@@ -775,6 +791,9 @@ func decode(data []byte, copyArenaBytes bool) (*EncodedSnapshot, error) {
 		return nil, fmt.Errorf("%w: %d trailing bytes in snapshot payload", libcm.ErrSnapshotCorrupt, r.remaining())
 	}
 
+	if dst != nil {
+		return nil, nil
+	}
 	return &EncodedSnapshot{
 		Version: version,
 		State:   st,
@@ -802,10 +821,12 @@ func Restore(data []byte, scriptSource string, opts RestoreOptions) (retVM *vm.V
 	if len(data) > maxBytes {
 		return nil, fmt.Errorf("%w: snapshot exceeds MaxSnapshotBytes (%d)", libcm.ErrSnapshotCorrupt, maxBytes)
 	}
-	enc, err := decode(data, false)
+	var stateBuf vm.SnapshotState
+	_, err := decode(data, false, &stateBuf)
 	if err != nil {
 		return nil, err
 	}
+	enc := struct{ State *vm.SnapshotState }{State: &stateBuf}
 
 	def := libcm.DefaultConfig()
 	cfg := opts.Config
@@ -1062,6 +1083,21 @@ func (r *binReader) readString() (string, error) {
 		return "", err
 	}
 	return string(raw), nil
+}
+
+func (r *binReader) readStringView() (string, error) {
+	n, err := r.readCount(1)
+	if err != nil {
+		return "", err
+	}
+	raw, err := r.readRaw(n)
+	if err != nil {
+		return "", err
+	}
+	if n == 0 {
+		return "", nil
+	}
+	return unsafe.String(unsafe.SliceData(raw), n), nil
 }
 
 func (r *binReader) readValues() ([]value.Value, error) {

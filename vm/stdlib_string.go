@@ -276,6 +276,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
+	vm.collectionIDs.strSplit = int32(vm.nativeCount())
 	if err := vm.setMethodLen(sp, "split", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.split called on null or undefined")
@@ -301,8 +302,9 @@ func (vm *VM) initStringStdlib() error {
 		}
 
 		// Zero-alloc ASCII fast path when both receiver and separator are already arena strings.
+		limit := -1
+		haveLimit := false
 		if thisVal.IsString() && sepArg.IsString() {
-			limit := -1
 			if !limArg.IsUndefined() {
 				lf, err := vm.toNumberVal(limArg)
 				thisVal = vm.pinVals[pv]
@@ -316,68 +318,12 @@ func (vm *VM) initStringStdlib() error {
 					limit = int(vm.toUint32(value.Number(lf)))
 				}
 			}
-			if limit == 0 {
-				arrOff, err := vm.allocArray(0)
-				if err != nil {
-					return value.Undefined(), err
-				}
-				return value.ObjectRef(arrOff), nil
+			haveLimit = true
+			if res, ok, err := vm.stringSplitASCIIFast(thisVal, sepArg, limit); ok || err != nil {
+				return res, err
 			}
-			sLen, sASCII := vm.arena.StringASCIILen(thisVal.RefOffset())
-			sepLen, sepASCII := vm.arena.StringASCIILen(sepArg.RefOffset())
-			if sASCII && sepASCII && sepLen > 0 {
-				arrOff, err := vm.allocArray(4)
-				thisVal = vm.pinVals[pv]
-				sepArg = vm.pinVals[pv+1]
-				if err != nil {
-					return value.Undefined(), err
-				}
-				po := len(vm.pinOffs)
-				vm.pinOffs = append(vm.pinOffs, arrOff)
-				defer func() { vm.pinOffs = vm.pinOffs[:po] }()
-
-				pos := uint32(0)
-				count := 0
-				for {
-					if limit >= 0 && count >= limit {
-						break
-					}
-					sBytes := vm.arena.StringBytes(thisVal.RefOffset())
-					sepBytes := vm.arena.StringBytes(sepArg.RefOffset())
-					idx := bytes.Index(sBytes[pos:], sepBytes)
-					var partEnd uint32
-					done := false
-					if idx < 0 {
-						partEnd = sLen
-						done = true
-					} else {
-						partEnd = pos + uint32(idx)
-					}
-					if err := vm.chargeFuel(1 + uint64(partEnd-pos)/32); err != nil {
-						return value.Undefined(), err
-					}
-					partOff, err := vm.allocSubStringFromCell(thisVal.RefOffset(), pos, partEnd)
-					thisVal = vm.pinVals[pv]
-					sepArg = vm.pinVals[pv+1]
-					arrOff = vm.pinOffs[po]
-					if err != nil {
-						return value.Undefined(), err
-					}
-					_, err = vm.arrayPush(arrOff, value.StringRef(partOff))
-					thisVal = vm.pinVals[pv]
-					sepArg = vm.pinVals[pv+1]
-					arrOff = vm.pinOffs[po]
-					if err != nil {
-						return value.Undefined(), err
-					}
-					if done {
-						break
-					}
-					count++
-					pos = partEnd + sepLen
-				}
-				return value.ObjectRef(arrOff), nil
-			}
+			thisVal = vm.pinVals[pv]
+			sepArg = vm.pinVals[pv+1]
 		}
 
 		s, err := vm.toStringVal(thisVal)
@@ -387,8 +333,7 @@ func (vm *VM) initStringStdlib() error {
 		if err != nil {
 			return value.Undefined(), err
 		}
-		limit := -1
-		if !limArg.IsUndefined() {
+		if !haveLimit && !limArg.IsUndefined() {
 			lf, err := vm.toNumberVal(limArg)
 			sepArg = vm.pinVals[pv+1]
 			if err != nil {
@@ -547,29 +492,11 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
+	vm.collectionIDs.strTrim = int32(vm.nativeCount())
 	if err := vm.setMethod(sp, "trim", func(vm *VM, thisVal value.Value, _ []value.Value, _ bool) (value.Value, error) {
 		if thisVal.IsString() {
-			b := vm.arena.StringBytes(thisVal.RefOffset())
-			start := 0
-			end := len(b)
-			for start < end && isASCIIJSWhitespace(b[start]) {
-				start++
-			}
-			for end > start && isASCIIJSWhitespace(b[end-1]) {
-				end--
-			}
-			if start == end || (b[start] < 0x80 && b[end-1] < 0x80) {
-				if start == 0 && end == len(b) {
-					if err := vm.chargeFuel(1 + uint64(len(b))/32); err != nil {
-						return value.Undefined(), err
-					}
-					return thisVal, nil
-				}
-				off, err := vm.allocSubStringFromCell(thisVal.RefOffset(), uint32(start), uint32(end))
-				if err != nil {
-					return value.Undefined(), err
-				}
-				return value.StringRef(off), nil
+			if res, ok, err := vm.stringTrimASCIIFast(thisVal); ok || err != nil {
+				return res, err
 			}
 		}
 		s, err := vm.requireString(thisVal, "trim")
@@ -872,6 +799,7 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
+	vm.collectionIDs.strReplace = int32(vm.nativeCount())
 	if err := vm.setMethodLen(sp, "replace", 2, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		return vm.stringReplace(thisVal, args, false)
 	}); err != nil {
@@ -1879,6 +1807,185 @@ func (vm *VM) stringPad(thisVal value.Value, args []value.Value, start bool) (va
 		return value.Undefined(), err
 	}
 	return value.StringRef(off), nil
+}
+
+func (vm *VM) stringTrimASCIIFast(thisVal value.Value) (value.Value, bool, error) {
+	b := vm.arena.StringBytes(thisVal.RefOffset())
+	start := 0
+	end := len(b)
+	for start < end && isASCIIJSWhitespace(b[start]) {
+		start++
+	}
+	for end > start && isASCIIJSWhitespace(b[end-1]) {
+		end--
+	}
+	if start == end || (b[start] < 0x80 && b[end-1] < 0x80) {
+		if start == 0 && end == len(b) {
+			if err := vm.chargeFuel(1 + uint64(len(b))/32); err != nil {
+				return value.Undefined(), true, err
+			}
+			return thisVal, true, nil
+		}
+		off, err := vm.allocSubStringFromCell(thisVal.RefOffset(), uint32(start), uint32(end))
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		return value.StringRef(off), true, nil
+	}
+	return value.Undefined(), false, nil
+}
+
+func (vm *VM) stringSplitASCIIFast(thisVal, sepArg value.Value, limit int) (value.Value, bool, error) {
+	if limit == 0 {
+		arrOff, err := vm.allocArray(0)
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		return value.ObjectRef(arrOff), true, nil
+	}
+	sLen, sASCII := vm.arena.StringASCIILen(thisVal.RefOffset())
+	sepLen, sepASCII := vm.arena.StringASCIILen(sepArg.RefOffset())
+	if !sASCII || !sepASCII || sepLen == 0 {
+		return value.Undefined(), false, nil
+	}
+
+	// Ultra-common 1-byte separator fast path (e.g., "worker-0".split("-")).
+	if sepLen == 1 {
+		sepByte := vm.arena.StringBytes(sepArg.RefOffset())[0]
+		sBytes := vm.arena.StringBytes(thisVal.RefOffset())
+		idx1 := bytes.IndexByte(sBytes, sepByte)
+		if idx1 < 0 {
+			// Match reference fuel order: allocArray(0) [2], pushPart [1+sLen/32],
+			// allocString [1+sLen/32], arrayPush [1].
+			pv := len(vm.pinVals)
+			vm.pinVals = append(vm.pinVals, thisVal)
+			arrOff, err := vm.allocDenseArray(1)
+			thisVal = vm.pinVals[pv]
+			vm.pinVals = vm.pinVals[:pv]
+			if err != nil {
+				return value.Undefined(), true, err
+			}
+			partFuel := 1 + uint64(sLen)/32
+			if err := vm.chargeFuel(partFuel); err != nil {
+				return value.Undefined(), true, err
+			}
+			if err := vm.chargeFuel(partFuel); err != nil {
+				return value.Undefined(), true, err
+			}
+			if err := vm.chargeFuel(1); err != nil {
+				return value.Undefined(), true, err
+			}
+			vm.arena.ArraySetDense(arrOff, 0, thisVal)
+			return value.ObjectRef(arrOff), true, nil
+		}
+		if limit < 0 || limit >= 2 {
+			nextStart := uint32(idx1) + 1
+			if bytes.IndexByte(sBytes[nextStart:], sepByte) < 0 {
+				// Exactly 2 parts: match reference fuel order:
+				// allocArray(0) [2], then for each part: pushPart [1+len/32],
+				// allocString [1+len/32], arrayPush [1].
+				if err := vm.chargeFuel(2); err != nil {
+					return value.Undefined(), true, err
+				}
+				if err := vm.chargeFuel(1 + uint64(idx1)/32); err != nil {
+					return value.Undefined(), true, err
+				}
+				pv := len(vm.pinVals)
+				vm.pinVals = append(vm.pinVals, thisVal, value.Undefined())
+				p0, err := vm.allocSubStringFromCell(vm.pinVals[pv].RefOffset(), 0, uint32(idx1))
+				if err != nil {
+					vm.pinVals = vm.pinVals[:pv]
+					return value.Undefined(), true, err
+				}
+				vm.pinVals[pv+1] = value.StringRef(p0)
+				if err := vm.chargeFuel(1); err != nil {
+					vm.pinVals = vm.pinVals[:pv]
+					return value.Undefined(), true, err
+				}
+				if err := vm.chargeFuel(1 + uint64(sLen-nextStart)/32); err != nil {
+					vm.pinVals = vm.pinVals[:pv]
+					return value.Undefined(), true, err
+				}
+				p1, err := vm.allocSubStringFromCell(vm.pinVals[pv].RefOffset(), nextStart, sLen)
+				if err != nil {
+					vm.pinVals = vm.pinVals[:pv]
+					return value.Undefined(), true, err
+				}
+				if err := vm.chargeFuel(1); err != nil {
+					vm.pinVals = vm.pinVals[:pv]
+					return value.Undefined(), true, err
+				}
+				p0Val := vm.pinVals[pv+1]
+				vm.pinVals = vm.pinVals[:pv]
+				arrOff, err := vm.allocPairArrayNoFuel(p0Val, value.StringRef(p1))
+				if err != nil {
+					return value.Undefined(), true, err
+				}
+				return value.ObjectRef(arrOff), true, nil
+			}
+		}
+	}
+
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, thisVal, sepArg)
+	defer func() { vm.pinVals = vm.pinVals[:pv] }()
+
+	arrOff, err := vm.allocArrayWithCapHint(0, 4)
+	thisVal = vm.pinVals[pv]
+	sepArg = vm.pinVals[pv+1]
+	if err != nil {
+		return value.Undefined(), true, err
+	}
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, arrOff)
+	defer func() { vm.pinOffs = vm.pinOffs[:po] }()
+
+	pos := uint32(0)
+	count := 0
+	for {
+		if limit >= 0 && count >= limit {
+			break
+		}
+		sBytes := vm.arena.StringBytes(thisVal.RefOffset())
+		sepBytes := vm.arena.StringBytes(sepArg.RefOffset())
+		var idx int
+		if sepLen == 1 {
+			idx = bytes.IndexByte(sBytes[pos:], sepBytes[0])
+		} else {
+			idx = bytes.Index(sBytes[pos:], sepBytes)
+		}
+		var partEnd uint32
+		done := false
+		if idx < 0 {
+			partEnd = sLen
+			done = true
+		} else {
+			partEnd = pos + uint32(idx)
+		}
+		if err := vm.chargeFuel(1 + uint64(partEnd-pos)/32); err != nil {
+			return value.Undefined(), true, err
+		}
+		partOff, err := vm.allocSubStringFromCell(thisVal.RefOffset(), pos, partEnd)
+		thisVal = vm.pinVals[pv]
+		sepArg = vm.pinVals[pv+1]
+		arrOff = vm.pinOffs[po]
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		_, err = vm.arrayPush(arrOff, value.StringRef(partOff))
+		thisVal = vm.pinVals[pv]
+		sepArg = vm.pinVals[pv+1]
+		arrOff = vm.pinOffs[po]
+		if err != nil {
+			return value.Undefined(), true, err
+		}
+		if done {
+			break
+		}
+		count++
+		pos = partEnd + sepLen
+	}
+	return value.ObjectRef(arrOff), true, nil
 }
 
 func (vm *VM) stringReplace(thisVal value.Value, args []value.Value, all bool) (value.Value, error) {

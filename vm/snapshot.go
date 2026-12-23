@@ -24,12 +24,17 @@ type restoreProtoCacheKey struct {
 	filename   string
 }
 
+type restoreProtoCacheEntry struct {
+	protos     []*compiler.FuncProto
+	stackInfos []*snapshotStackInfo
+}
+
 var (
 	restoreProtoMu    sync.RWMutex
-	restoreProtoCache = make(map[restoreProtoCacheKey][]*compiler.FuncProto, 8)
+	restoreProtoCache = make(map[restoreProtoCacheKey]restoreProtoCacheEntry, 8)
 )
 
-func compileOrCachedProtos(scriptHash [32]byte, scriptSource string, opts compiler.CompileOptions) ([]*compiler.FuncProto, error) {
+func compileOrCachedProtos(scriptHash [32]byte, scriptSource string, opts compiler.CompileOptions) ([]*compiler.FuncProto, []*snapshotStackInfo, error) {
 	key := restoreProtoCacheKey{
 		scriptHash: scriptHash,
 		mode:       opts.Mode,
@@ -39,29 +44,39 @@ func compileOrCachedProtos(scriptHash [32]byte, scriptSource string, opts compil
 	cached, ok := restoreProtoCache[key]
 	restoreProtoMu.RUnlock()
 	if ok {
-		return cached, nil
+		return cached.protos, cached.stackInfos, nil
 	}
 	unit, err := compiler.Compile(scriptSource, opts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var protos []*compiler.FuncProto
 	if unit != nil && unit.Main != nil {
 		flattenProtos(unit.Main, &protos)
 	}
+	var stackInfos []*snapshotStackInfo
 	for i, p := range protos {
 		if err := validateProtoCode(p.Code); err != nil {
-			return nil, fmt.Errorf("%w: proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, err)
+			return nil, nil, fmt.Errorf("%w: proto %d invalid bytecode: %v", libcm.ErrSnapshotCorrupt, i, err)
 		}
 		p.ComputeFastInvoke()
+		if p.IsAsync || p.IsGenerator {
+			if info, sErr := snapshotStackDepths(p.Code); sErr == nil {
+				if stackInfos == nil {
+					stackInfos = make([]*snapshotStackInfo, len(protos))
+				}
+				stackInfos[i] = info
+			}
+		}
 	}
+	entry := restoreProtoCacheEntry{protos: protos, stackInfos: stackInfos}
 	restoreProtoMu.Lock()
 	if len(restoreProtoCache) >= 32 {
 		clear(restoreProtoCache)
 	}
-	restoreProtoCache[key] = protos
+	restoreProtoCache[key] = entry
 	restoreProtoMu.Unlock()
-	return protos, nil
+	return protos, stackInfos, nil
 }
 
 // HostFuncSnapshot records a registered host native function binding for verification on restore.
@@ -659,7 +674,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	if compileOpts != nil {
 		opts.Filename = compileOpts.Filename
 	}
-	rebuiltProtos, err := compileOrCachedProtos(gotHash, scriptSource, opts)
+	rebuiltProtos, rebuiltStackInfos, err := compileOrCachedProtos(gotHash, scriptSource, opts)
 	if err != nil {
 		if errors.Is(err, libcm.ErrSnapshotCorrupt) {
 			return err
@@ -858,11 +873,15 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		return fmt.Errorf("%w: configured memory limit %d < snapshot arena top %d",
 			libcm.ErrOutOfMemory, targetLimit, state.Arena.Top)
 	}
-	var stackValidBits [512]uint64
-	newArena, validBits, err := arena.ValidateSnapshotForRestore(state.Arena, stackValidBits[:])
+	var stackValidBits [256]uint64
+	var stackInternalPTBits [256]uint64
+	var stackVMOffs [768]uint32
+	var tmpArena arena.Arena
+	validBits, internalPTBits, vmOffs, err := arena.ValidateSnapshotInto(&tmpArena, state.Arena, stackValidBits[:], stackInternalPTBits[:], stackVMOffs[:0])
 	if err != nil {
 		return err
 	}
+	newArena := &tmpArena
 	if targetLimit < arena.MinMemoryLimit || targetLimit < newArena.UsedBytes() {
 		return fmt.Errorf("%w: configured memory limit %d < snapshot arena top %d",
 			libcm.ErrOutOfMemory, targetLimit, newArena.UsedBytes())
@@ -953,7 +972,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		}
 	}
 	genLinks := snapshotGeneratorLinks{state: state}
-	if err := vm.validateRestoredObjects(newArena, usedBytes, state.HotAtoms, bufMaxLenAtom, bufImmutableAtom, allProtos, validCell, &disposal, vm.combElemNativeID, nBase+len(newNatives), &genLinks); err != nil {
+	if err := vm.validateRestoredObjects(newArena, vmOffs, internalPTBits, state.HotAtoms, bufMaxLenAtom, bufImmutableAtom, allProtos, validCell, &disposal, vm.combElemNativeID, nBase+len(newNatives), &genLinks); err != nil {
 		return err
 	}
 	if !validValRef(state.LastResult) {
@@ -1194,8 +1213,16 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				return err
 			}
 			if sfs.State == uint8(SuspendSuspended) {
-				depths, ok := stackDepths[sfs.ProtoID]
-				if !ok {
+				var depths *snapshotStackInfo
+				if rebuiltStackInfos != nil && int(sfs.ProtoID) >= preProtos {
+					if rel := int(sfs.ProtoID) - preProtos; rel < len(rebuiltStackInfos) {
+						depths = rebuiltStackInfos[rel]
+					}
+				}
+				if depths == nil && stackDepths != nil {
+					depths = stackDepths[sfs.ProtoID]
+				}
+				if depths == nil {
 					var err error
 					depths, err = snapshotStackDepths(proto.Code)
 					if err != nil {
@@ -1250,7 +1277,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			}
 			switch SuspendKind(sfs.Kind) {
 			case SuspendAsync:
-				if sfs.State != uint8(SuspendSuspended) || !genLinks.resumes[sfs.ID] {
+				if sfs.State != uint8(SuspendSuspended) || !genLinks.hasResume(sfs.ID) {
 					return fmt.Errorf("%w: async frame %d lacks a pending resume", libcm.ErrSnapshotCorrupt, i)
 				}
 				if err := genLinks.claimPromise(sfs.PromiseID); err != nil {
@@ -1258,18 +1285,18 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				}
 			case SuspendAsyncGenerator:
 				if sfs.PromiseID != -1 {
-					if !genLinks.resumes[sfs.ID] {
+					if !genLinks.hasResume(sfs.ID) {
 						return fmt.Errorf("%w: async generator %d lacks a pending resume", libcm.ErrSnapshotCorrupt, i)
 					}
 					if err := genLinks.claimPromise(sfs.PromiseID); err != nil {
 						return err
 					}
 				}
-				if g, ok := genLinks.owners[sfs.ID]; !ok || sfs.DelegatedIter != value.ObjectRef(g) {
+				if g, ok := genLinks.ownerOf(sfs.ID); !ok || sfs.DelegatedIter != value.ObjectRef(g) {
 					return fmt.Errorf("%w: async generator frame %d has the wrong backing object", libcm.ErrSnapshotCorrupt, i)
 				}
 			case SuspendGenerator:
-				if _, ok := genLinks.owners[sfs.ID]; !ok {
+				if _, ok := genLinks.ownerOf(sfs.ID); !ok {
 					return fmt.Errorf("%w: sync generator frame %d lacks an owning object", libcm.ErrSnapshotCorrupt, i)
 				}
 				if sfs.PromiseID != -1 {
@@ -1366,11 +1393,17 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	if len(state.PendingCalls) > count {
 		return fmt.Errorf("%w: more pending host calls than live promises", libcm.ErrSnapshotCorrupt)
 	}
-	pendingCalls := make([]PendingHostCall, len(state.PendingCalls))
-	callIDs := make(map[uint32]struct{}, len(pendingCalls))
-	callPIDs := make(map[int32]struct{}, len(pendingCalls))
+	var pendingCalls []PendingHostCall
+	if len(state.PendingCalls) > 0 {
+		pendingCalls = make([]PendingHostCall, len(state.PendingCalls))
+	}
+	usePendingMaps := len(state.PendingCalls) > 8
+	var callIDs map[uint32]struct{}
+	var callPIDs map[int32]struct{}
 	var asyncNames map[string]struct{}
-	if len(state.PendingCalls) != 0 {
+	if usePendingMaps {
+		callIDs = make(map[uint32]struct{}, len(pendingCalls))
+		callPIDs = make(map[int32]struct{}, len(pendingCalls))
 		asyncNames = make(map[string]struct{})
 		for _, n := range vm.baseNatives {
 			if n.kind == NativeHostAsync && n.fn != nil {
@@ -1385,8 +1418,29 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	}
 
 	for i, pc := range state.PendingCalls {
-		if _, ok := asyncNames[pc.Name]; !ok {
-			return fmt.Errorf("%w: pending host call %d does not name a registered async function", libcm.ErrSnapshotCorrupt, i)
+		if usePendingMaps {
+			if _, ok := asyncNames[pc.Name]; !ok {
+				return fmt.Errorf("%w: pending host call %d does not name a registered async function", libcm.ErrSnapshotCorrupt, i)
+			}
+		} else {
+			foundName := false
+			for _, n := range newNatives {
+				if n.kind == NativeHostAsync && n.fn != nil && n.name == pc.Name {
+					foundName = true
+					break
+				}
+			}
+			if !foundName {
+				for _, n := range vm.baseNatives {
+					if n.kind == NativeHostAsync && n.fn != nil && n.name == pc.Name {
+						foundName = true
+						break
+					}
+				}
+			}
+			if !foundName {
+				return fmt.Errorf("%w: pending host call %d does not name a registered async function", libcm.ErrSnapshotCorrupt, i)
+			}
 		}
 
 		if pc.PromiseID < 0 || int(pc.PromiseID) >= state.PromiseSlotCount() || !state.promiseSnapshot(pc.PromiseID).Present {
@@ -1398,17 +1452,28 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 		if pc.ID >= state.NextHostCallID {
 			return fmt.Errorf("%w: pendingCall[%d] ID %d is not below next host-call ID", libcm.ErrSnapshotCorrupt, i, pc.ID)
 		}
-		if _, exists := callIDs[pc.ID]; exists {
-			return fmt.Errorf("%w: duplicate pending host-call ID %d", libcm.ErrSnapshotCorrupt, pc.ID)
-		}
-		if _, exists := callPIDs[pc.PromiseID]; exists {
-			return fmt.Errorf("%w: duplicate pending host-call promise %d", libcm.ErrSnapshotCorrupt, pc.PromiseID)
+		if usePendingMaps {
+			if _, exists := callIDs[pc.ID]; exists {
+				return fmt.Errorf("%w: duplicate pending host-call ID %d", libcm.ErrSnapshotCorrupt, pc.ID)
+			}
+			if _, exists := callPIDs[pc.PromiseID]; exists {
+				return fmt.Errorf("%w: duplicate pending host-call promise %d", libcm.ErrSnapshotCorrupt, pc.PromiseID)
+			}
+			callIDs[pc.ID] = struct{}{}
+			callPIDs[pc.PromiseID] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if state.PendingCalls[j].ID == pc.ID {
+					return fmt.Errorf("%w: duplicate pending host-call ID %d", libcm.ErrSnapshotCorrupt, pc.ID)
+				}
+				if state.PendingCalls[j].PromiseID == pc.PromiseID {
+					return fmt.Errorf("%w: duplicate pending host-call promise %d", libcm.ErrSnapshotCorrupt, pc.PromiseID)
+				}
+			}
 		}
 		if err := genLinks.claimPromise(pc.PromiseID); err != nil {
 			return err
 		}
-		callIDs[pc.ID] = struct{}{}
-		callPIDs[pc.PromiseID] = struct{}{}
 		for j, av := range pc.Args {
 			if !validValRef(av) {
 				return fmt.Errorf("%w: pendingCall[%d].args[%d] invalid reference", libcm.ErrSnapshotCorrupt, i, j)
@@ -1433,7 +1498,9 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 
 	// 11. Commit validated state atomically onto vm.
 	vm.bumpGCEpoch()
-	vm.resetHotPredictors()
+	if vm.hot != nil && vm.hot.litPredictDirty {
+		vm.resetHotPredictors()
+	}
 	if vm.arena != nil {
 		vm.arena.CommitSnapshot(state.Arena, targetLimit)
 	} else {
@@ -1561,7 +1628,8 @@ func (p restoreProtoTable) at(id uint16) *compiler.FuncProto {
 
 func (vm *VM) validateRestoredObjects(
 	newArena *arena.Arena,
-	usedBytes uint32,
+	vmOffs []uint32,
+	internalPTBits []uint64,
 	hotAtoms [40]uint32,
 	bufMaxLenAtom uint32,
 	bufImmutableAtom uint32,
@@ -1571,24 +1639,43 @@ func (vm *VM) validateRestoredObjects(
 	combElemNativeID int32, nativeCount int,
 	genLinks *snapshotGeneratorLinks,
 ) error {
-	asyncGenQueueAtom := hotAtoms[30]
 	bufDataAtom := hotAtoms[31]
-	viewBufAtom := hotAtoms[32]
-	viewOffAtom := hotAtoms[33]
-	viewLenAtom := hotAtoms[34]
-	viewKindAtom := hotAtoms[35]
-	specialKeys := newArena.NewPropKeySet3(bufDataAtom, viewBufAtom, asyncGenQueueAtom)
-	syncStackAtom, _ := newArena.FindInternedString(slotDisposableStack)
-	asyncStackAtom, _ := newArena.FindInternedString(slotAsyncDisposableStack)
-	weakDataAtom, hasWeakDataAtom := newArena.FindInternedString(slotWeakData)
-	combGateAtom, _ := newArena.FindInternedString(combElemGateSlot)
-	combStateAtom, _ := newArena.FindInternedString(slotCapabilityState)
-	combIdxAtom, _ := newArena.FindInternedString(slotCombinatorIndex)
-	combModeAtom, _ := newArena.FindInternedString(slotCombinatorMode)
 	nativeIDAtom, _ := newArena.FindInternedString(slotNativeID)
-	genIDAtom, _ := newArena.FindInternedString(slotGenID)
+	funcNameAtom, _ := newArena.FindInternedString(slotFuncName)
+	var combGateAtom, combStateAtom, combIdxAtom, combModeAtom uint32
+	combAtomsLoaded := false
+	loadCombAtoms := func() {
+		if combAtomsLoaded {
+			return
+		}
+		combAtomsLoaded = true
+		combGateAtom, _ = newArena.FindInternedString(combElemGateSlot)
+		combStateAtom, _ = newArena.FindInternedString(slotCapabilityState)
+		combIdxAtom, _ = newArena.FindInternedString(slotCombinatorIndex)
+		combModeAtom, _ = newArena.FindInternedString(slotCombinatorMode)
+	}
 
 	var registryOwners map[uint32]struct{}
+	var internalBuf [8]arena.PropEntry
+	var sum restoredInternalSlotSummary
+
+	parseBufMaxLenVal := func(mv value.Value) (maxLen uint64, ok bool) {
+		if mv.IsInt32() {
+			n := mv.AsInt32()
+			if n < 0 {
+				return 0, false
+			}
+			return uint64(n), true
+		}
+		if mv.IsNumber() {
+			f := mv.AsFloat64()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(maxSafeInteger) {
+				return 0, false
+			}
+			return uint64(f), true
+		}
+		return 0, false
+	}
 
 	readBufMaxLen := func(bufOff uint32) (maxLen uint64, resizable bool, ok bool) {
 		if bufMaxLenAtom == arena.NullOffset {
@@ -1598,25 +1685,11 @@ func (vm *VM) validateRestoredObjects(
 		if !hasMax {
 			return 0, false, true
 		}
-		if mv.IsInt32() {
-			n := mv.AsInt32()
-			if n < 0 {
-				return 0, true, false
-			}
-			return uint64(n), true, true
-		}
-		if mv.IsNumber() {
-			f := mv.AsFloat64()
-			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(maxSafeInteger) {
-				return 0, true, false
-			}
-			return uint64(f), true, true
-		}
-		return 0, true, false
+		n, valid := parseBufMaxLenVal(mv)
+		return n, true, valid
 	}
 
-	for off := uint32(0); off < usedBytes; {
-		sz := newArena.CellSizeOf(off)
+	for _, off := range vmOffs {
 		kind := newArena.CellKindOf(off)
 		if kind == arena.KindFinalizationRegistry {
 			// The arena validated the callback's reference, but JS callability
@@ -1624,30 +1697,7 @@ func (vm *VM) validateRestoredObjects(
 			if !isCallableInArena(newArena, newArena.FinRegCallback(off)) {
 				return fmt.Errorf("%w: FinalizationRegistry at %d has a non-callable callback", libcm.ErrSnapshotCorrupt, off)
 			}
-		}
-		if hasWeakDataAtom && (kind == arena.KindObject || kind == arena.KindArray || kind == arena.KindClosure) {
-			if weakData, flags, ok := newArena.ObjectGetEntry(off, weakDataAtom); ok {
-				cell := weakData.RefOffset()
-				if kind != arena.KindObject || !weakData.IsInternal() || weakData != value.InternalRef(cell) ||
-					flags&arena.PropFlagAccessor != 0 || !validCell(cell, arena.KindInvalid) {
-					return fmt.Errorf("%w: invalid weak data slot at %d", libcm.ErrSnapshotCorrupt, off)
-				}
-				switch newArena.CellKindOf(cell) {
-				case arena.KindWeakMap, arena.KindWeakSet, arena.KindWeakRef:
-				case arena.KindFinalizationRegistry:
-					if registryOwners == nil {
-						registryOwners = make(map[uint32]struct{})
-					}
-					if _, shared := registryOwners[cell]; shared {
-						return fmt.Errorf("%w: shared FinalizationRegistry data cell %d", libcm.ErrSnapshotCorrupt, cell)
-					}
-					registryOwners[cell] = struct{}{}
-				default:
-					return fmt.Errorf("%w: invalid weak data cell %d at %d", libcm.ErrSnapshotCorrupt, cell, off)
-				}
-			}
-		}
-		if kind == arena.KindFuncTemplate {
+		} else if kind == arena.KindFuncTemplate {
 			pid := newArena.CellFlagsOf(off)
 			if int(pid) >= allProtos.count() {
 				return fmt.Errorf("%w: FuncTemplate at %d protoID %d out of range (%d)",
@@ -1681,76 +1731,174 @@ func (vm *VM) validateRestoredObjects(
 					}
 				}
 			}
-		} else if kind == arena.KindClosure {
-			tmplOff, uvOff, _ := newArena.ClosureHandles(off)
-			if !validCell(tmplOff, arena.KindFuncTemplate) {
-				return fmt.Errorf("%w: Closure at %d has invalid template %d", libcm.ErrSnapshotCorrupt, off, tmplOff)
-			}
-			pid := newArena.CellFlagsOf(tmplOff)
-			if int(pid) >= allProtos.count() {
-				return fmt.Errorf("%w: Closure at %d template protoID %d out of range (%d)", libcm.ErrSnapshotCorrupt, off, pid, allProtos.count())
-			}
-			proto := allProtos.at(pid)
-			if len(proto.Upvalues) > 0 {
-				if uvOff == arena.NullOffset || !validCell(uvOff, arena.KindValueArray) ||
-					newArena.ValueArrayLen(uvOff) < uint32(len(proto.Upvalues)) {
-					return fmt.Errorf("%w: Closure at %d has invalid upvalues array for proto %d", libcm.ErrSnapshotCorrupt, off, pid)
+		} else if kind == arena.KindObject || kind == arena.KindArray || kind == arena.KindClosure {
+			if kind == arena.KindClosure {
+				tmplOff, uvOff, _ := newArena.ClosureHandles(off)
+				if !validCell(tmplOff, arena.KindFuncTemplate) {
+					return fmt.Errorf("%w: Closure at %d has invalid template %d", libcm.ErrSnapshotCorrupt, off, tmplOff)
 				}
-			}
-			for j := range proto.Upvalues {
-				if !snapshotBoxRef(newArena.ValueArrayGet(uvOff, uint32(j)), validCell) {
-					return fmt.Errorf("%w: closure %d upvalue %d is not a box", libcm.ErrSnapshotCorrupt, off, j)
+				pid := newArena.CellFlagsOf(tmplOff)
+				if int(pid) >= allProtos.count() {
+					return fmt.Errorf("%w: Closure at %d template protoID %d out of range (%d)", libcm.ErrSnapshotCorrupt, off, pid, allProtos.count())
 				}
-			}
-
-			if proto.IsArrow && uvOff != arena.NullOffset && newArena.ValueArrayLen(uvOff) >= uint32(len(proto.Upvalues))+3 {
-				thisBoxVal := newArena.ValueArrayGet(uvOff, uint32(len(proto.Upvalues)))
-				if thisBoxVal.IsInternal() && !snapshotBoxRef(thisBoxVal, validCell) {
-					return fmt.Errorf("%w: Arrow Closure at %d has non-BoxCell thisBox slot", libcm.ErrSnapshotCorrupt, off)
+				proto := allProtos.at(pid)
+				if len(proto.Upvalues) > 0 {
+					if uvOff == arena.NullOffset || !validCell(uvOff, arena.KindValueArray) ||
+						newArena.ValueArrayLen(uvOff) < uint32(len(proto.Upvalues)) {
+						return fmt.Errorf("%w: Closure at %d has invalid upvalues array for proto %d", libcm.ErrSnapshotCorrupt, off, pid)
+					}
 				}
-			}
-		} else if kind == arena.KindObject {
-			if err := disposal.stack(off, syncStackAtom, asyncStackAtom); err != nil {
-				return fmt.Errorf("Object at %d: %w", off, err)
-			}
-			flags := newArena.CellFlagsOf(off)
-			if flags&objFlagNativeFn != 0 {
-				id, desc, ok := newArena.ObjectGetEntry(off, nativeIDAtom)
-				if !ok || desc&arena.PropFlagAccessor != 0 || !id.IsInt32() || id.AsInt32() < 0 || int(id.AsInt32()) >= nativeCount {
-					return fmt.Errorf("%w: invalid native function at %d", libcm.ErrSnapshotCorrupt, off)
+				for j := range proto.Upvalues {
+					if !snapshotBoxRef(newArena.ValueArrayGet(uvOff, uint32(j)), validCell) {
+						return fmt.Errorf("%w: closure %d upvalue %d is not a box", libcm.ErrSnapshotCorrupt, off, j)
+					}
 				}
-				if id.AsInt32() == combElemNativeID {
-					if err := validCombElem(newArena, off, combGateAtom, combStateAtom, combIdxAtom, combModeAtom, validCell); err != nil {
-						return err
+				if proto.IsArrow && uvOff != arena.NullOffset && newArena.ValueArrayLen(uvOff) >= uint32(len(proto.Upvalues))+3 {
+					thisBoxVal := newArena.ValueArrayGet(uvOff, uint32(len(proto.Upvalues)))
+					if thisBoxVal.IsInternal() && !snapshotBoxRef(thisBoxVal, validCell) {
+						return fmt.Errorf("%w: Arrow Closure at %d has non-BoxCell thisBox slot", libcm.ErrSnapshotCorrupt, off)
 					}
 				}
 			}
-			if flags&(objFlagGenerator|objFlagAsyncGen) != 0 {
-				if err := genLinks.object(newArena, off, flags, genIDAtom); err != nil {
-					return err
+
+			// Pass 2 (ValidateSnapshotInto) already validated all non-internal properties
+			// and recorded in internalPTBits which KindPropTable cells have '\x00'-prefixed keys.
+			ptOff := newArena.PropTableOffOf(off, kind)
+			var internalEntries []arena.PropEntry
+			if ptOff != arena.NullOffset && (internalPTBits[ptOff>>9]&(uint64(1)<<((ptOff>>3)&63))) != 0 {
+				internalEntries = newArena.AppendInternalProperties(ptOff, internalBuf[:0])
+			}
+
+			if len(internalEntries) == 0 {
+				if kind == arena.KindObject {
+					flags := newArena.CellFlagsOf(off)
+					if flags&(objFlagNativeFn|objFlagGenerator|objFlagAsyncGen|objFlagArrayBuffer|objFlagTypedArray|objFlagDataView) != 0 {
+						if flags&objFlagNativeFn != 0 {
+							return fmt.Errorf("%w: invalid native function at %d", libcm.ErrSnapshotCorrupt, off)
+						}
+						if flags&(objFlagGenerator|objFlagAsyncGen) != 0 {
+							return fmt.Errorf("%w: invalid generator slot at %d", libcm.ErrSnapshotCorrupt, off)
+						}
+						if flags&objFlagArrayBuffer != 0 {
+							return fmt.Errorf("%w: Object at %d missing slotBufData", libcm.ErrSnapshotCorrupt, off)
+						}
+						return fmt.Errorf("%w: View object at %d has invalid slotViewBuf", libcm.ErrSnapshotCorrupt, off)
+					}
+				}
+				continue
+			}
+
+			// Fast path for standard stdlib/host native function objects (~200+ in base image)
+			// whose only internal slot(s) are slotNativeID (and optionally slotFuncName).
+			if kind == arena.KindObject && nativeIDAtom != arena.NullOffset {
+				flags := newArena.CellFlagsOf(off)
+				if flags&^objFlagFrozen == objFlagNativeFn {
+					if len(internalEntries) == 1 && internalEntries[0].KeyOff == nativeIDAtom {
+						id := internalEntries[0].Val
+						if !id.IsInt32() || id.AsInt32() < 0 || int(id.AsInt32()) >= nativeCount {
+							return fmt.Errorf("%w: invalid native function at %d", libcm.ErrSnapshotCorrupt, off)
+						}
+						if id.AsInt32() != combElemNativeID {
+							continue
+						}
+					} else if len(internalEntries) == 2 && funcNameAtom != arena.NullOffset {
+						k0, k1 := internalEntries[0].KeyOff, internalEntries[1].KeyOff
+						var id, fn value.Value
+						matched := false
+						if k0 == nativeIDAtom && k1 == funcNameAtom {
+							id, fn, matched = internalEntries[0].Val, internalEntries[1].Val, true
+						} else if k1 == nativeIDAtom && k0 == funcNameAtom {
+							id, fn, matched = internalEntries[1].Val, internalEntries[0].Val, true
+						}
+						if matched && fn == value.Bool(true) {
+							if !id.IsInt32() || id.AsInt32() < 0 || int(id.AsInt32()) >= nativeCount {
+								return fmt.Errorf("%w: invalid native function at %d", libcm.ErrSnapshotCorrupt, off)
+							}
+							if id.AsInt32() != combElemNativeID {
+								continue
+							}
+						}
+					}
 				}
 			}
 
-			bufDataVal, hasBufData, viewBufVal, hasViewBuf, agqVal, hasAGQ := newArena.PropTableFindAny3Hashed(off, specialKeys)
+			summarizeRestoredInternalSlots(newArena, internalEntries, &sum)
 
-			if hasBufData || (flags&objFlagArrayBuffer) != 0 {
-				if !hasBufData {
-					return fmt.Errorf("%w: Object at %d missing slotBufData", libcm.ErrSnapshotCorrupt, off)
+			if sum.hasWeakData {
+				cell := sum.weakData.RefOffset()
+				if kind != arena.KindObject || !sum.weakData.IsInternal() || sum.weakData != value.InternalRef(cell) || !validCell(cell, arena.KindInvalid) {
+					return fmt.Errorf("%w: invalid weak data slot at %d", libcm.ErrSnapshotCorrupt, off)
 				}
-				detached := bufDataVal.IsNull()
-				if !detached && (!bufDataVal.IsInternal() || !validCell(bufDataVal.RefOffset(), arena.KindByteArray)) {
-					return fmt.Errorf("%w: Object at %d has invalid slotBufData", libcm.ErrSnapshotCorrupt, off)
+				switch newArena.CellKindOf(cell) {
+				case arena.KindWeakMap, arena.KindWeakSet, arena.KindWeakRef:
+				case arena.KindFinalizationRegistry:
+					if registryOwners == nil {
+						registryOwners = make(map[uint32]struct{})
+					}
+					if _, shared := registryOwners[cell]; shared {
+						return fmt.Errorf("%w: shared FinalizationRegistry data cell %d", libcm.ErrSnapshotCorrupt, cell)
+					}
+					registryOwners[cell] = struct{}{}
+				default:
+					return fmt.Errorf("%w: invalid weak data cell %d at %d", libcm.ErrSnapshotCorrupt, cell, off)
 				}
-				maxLen, resizable, ok := readBufMaxLen(off)
-				if !ok {
-					return fmt.Errorf("%w: ArrayBuffer at %d has invalid slotBufMaxLen", libcm.ErrSnapshotCorrupt, off)
+			}
+
+			if kind == arena.KindObject {
+				if sum.hasSyncStack || sum.hasAsyncStack {
+					if sum.hasSyncStack && sum.hasAsyncStack {
+						return fmt.Errorf("Object at %d: %w: invalid disposable stack slots", off, libcm.ErrSnapshotCorrupt)
+					}
+					if sum.hasSyncStack {
+						if err := disposal.capability(sum.syncStack, syncStackModes); err != nil {
+							return fmt.Errorf("Object at %d: %w", off, err)
+						}
+					} else {
+						if err := disposal.capability(sum.asyncStack, asyncStackModes); err != nil {
+							return fmt.Errorf("Object at %d: %w", off, err)
+						}
+					}
 				}
-				if resizable && !detached && uint64(newArena.ByteArrayLen(bufDataVal.RefOffset())) > maxLen {
-					return fmt.Errorf("%w: ArrayBuffer at %d byteLength exceeds slotBufMaxLen", libcm.ErrSnapshotCorrupt, off)
+				flags := newArena.CellFlagsOf(off)
+				if flags&objFlagNativeFn != 0 {
+					if !sum.hasNativeID || !sum.nativeID.IsInt32() || sum.nativeID.AsInt32() < 0 || int(sum.nativeID.AsInt32()) >= nativeCount {
+						return fmt.Errorf("%w: invalid native function at %d", libcm.ErrSnapshotCorrupt, off)
+					}
+					if sum.nativeID.AsInt32() == combElemNativeID {
+						loadCombAtoms()
+						if err := validCombElem(newArena, off, combGateAtom, combStateAtom, combIdxAtom, combModeAtom, validCell); err != nil {
+							return err
+						}
+					}
 				}
-				if bufImmutableAtom != arena.NullOffset {
-					if iv, hasImm := newArena.ObjectGet(off, bufImmutableAtom); hasImm {
-						if !iv.IsBool() || !iv.AsBool() {
+				if flags&(objFlagGenerator|objFlagAsyncGen) != 0 {
+					if err := genLinks.objectVal(off, flags, sum.genID, sum.hasGenID); err != nil {
+						return err
+					}
+				}
+
+				if sum.hasBufData || (flags&objFlagArrayBuffer) != 0 {
+					if !sum.hasBufData {
+						return fmt.Errorf("%w: Object at %d missing slotBufData", libcm.ErrSnapshotCorrupt, off)
+					}
+					detached := sum.bufData.IsNull()
+					if !detached && (!sum.bufData.IsInternal() || !validCell(sum.bufData.RefOffset(), arena.KindByteArray)) {
+						return fmt.Errorf("%w: Object at %d has invalid slotBufData", libcm.ErrSnapshotCorrupt, off)
+					}
+					var maxLen uint64
+					resizable := sum.hasBufMaxLen
+					if resizable {
+						var ok bool
+						maxLen, ok = parseBufMaxLenVal(sum.bufMaxLen)
+						if !ok {
+							return fmt.Errorf("%w: ArrayBuffer at %d has invalid slotBufMaxLen", libcm.ErrSnapshotCorrupt, off)
+						}
+					}
+					if resizable && !detached && uint64(newArena.ByteArrayLen(sum.bufData.RefOffset())) > maxLen {
+						return fmt.Errorf("%w: ArrayBuffer at %d byteLength exceeds slotBufMaxLen", libcm.ErrSnapshotCorrupt, off)
+					}
+					if sum.hasBufImm {
+						if !sum.bufImmutable.IsBool() || !sum.bufImmutable.AsBool() {
 							return fmt.Errorf("%w: ArrayBuffer at %d has invalid slotBufImmutable", libcm.ErrSnapshotCorrupt, off)
 						}
 						if detached {
@@ -1761,93 +1909,88 @@ func (vm *VM) validateRestoredObjects(
 						}
 					}
 				}
+
+				if sum.hasViewBuf || (flags&(objFlagTypedArray|objFlagDataView)) != 0 {
+					if !sum.hasViewBuf || !sum.viewBuf.IsObject() || !validCell(sum.viewBuf.RefOffset(), arena.KindObject) {
+						return fmt.Errorf("%w: View object at %d has invalid slotViewBuf", libcm.ErrSnapshotCorrupt, off)
+					}
+					bufOff := sum.viewBuf.RefOffset()
+					if (newArena.CellFlagsOf(bufOff) & objFlagArrayBuffer) == 0 {
+						return fmt.Errorf("%w: View object at %d slotViewBuf %d is not an ArrayBuffer", libcm.ErrSnapshotCorrupt, off, bufOff)
+					}
+					baVal, hasBA := newArena.ObjectGet(bufOff, bufDataAtom)
+					if !hasBA {
+						return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d without slotBufData", libcm.ErrSnapshotCorrupt, off, bufOff)
+					}
+					bufDetached := baVal.IsNull()
+					var bufByteLen uint32
+					if !bufDetached {
+						if !baVal.IsInternal() || !validCell(baVal.RefOffset(), arena.KindByteArray) {
+							return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d without valid ByteArray", libcm.ErrSnapshotCorrupt, off, bufOff)
+						}
+						bufByteLen = newArena.ByteArrayLen(baVal.RefOffset())
+					}
+					bufMaxLen, bufResizable, ok := readBufMaxLen(bufOff)
+					if !ok {
+						return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d with invalid slotBufMaxLen", libcm.ErrSnapshotCorrupt, off, bufOff)
+					}
+
+					if !sum.hasViewOff || !sum.viewOff.IsInt32() || sum.viewOff.AsInt32() < 0 || !sum.hasViewLen || !sum.viewLen.IsInt32() || sum.viewLen.AsInt32() < viewLenAuto {
+						return fmt.Errorf("%w: View object at %d has invalid slotViewOff/slotViewLen", libcm.ErrSnapshotCorrupt, off)
+					}
+					viewOff := uint64(uint32(sum.viewOff.AsInt32()))
+					rawLen := sum.viewLen.AsInt32()
+
+					var elemSize uint64 = 1
+					if (flags&objFlagTypedArray) != 0 || sum.hasViewKind {
+						if !sum.hasViewKind || !sum.viewKind.IsInt32() {
+							return fmt.Errorf("%w: TypedArray at %d missing/invalid slotViewKind", libcm.ErrSnapshotCorrupt, off)
+						}
+						k := sum.viewKind.AsInt32()
+						if k < taUint8 || k > taBigUint64 {
+							return fmt.Errorf("%w: TypedArray at %d invalid kind %d", libcm.ErrSnapshotCorrupt, off, k)
+						}
+						elemSize = uint64(taSpecByKind(k).elemSize)
+					}
+					if rawLen >= 0 && !bufDetached {
+						viewByteLen := uint64(uint32(rawLen)) * elemSize
+						limit := uint64(bufByteLen)
+						if bufResizable {
+							limit = bufMaxLen
+						}
+						if viewOff+viewByteLen > limit {
+							return fmt.Errorf("%w: View object at %d range [%d+%d] exceeds ArrayBuffer limit %d",
+								libcm.ErrSnapshotCorrupt, off, viewOff, viewByteLen, limit)
+						}
+					}
+				}
+
+				if sum.hasAGQ || (flags&objFlagAsyncGen) != 0 {
+					if !sum.hasAGQ || !sum.agq.IsInternal() || !validCell(sum.agq.RefOffset(), arena.KindValueArray) {
+						return fmt.Errorf("%w: AsyncGenerator at %d has invalid slotAsyncGenQueue", libcm.ErrSnapshotCorrupt, off)
+					}
+					if newArena.ValueArrayLen(sum.agq.RefOffset())%3 != 0 {
+						return fmt.Errorf("%w: AsyncGenerator at %d queue length not divisible by 3", libcm.ErrSnapshotCorrupt, off)
+					}
+					q := sum.agq.RefOffset()
+					for j := uint32(0); j < newArena.ValueArrayLen(q); j += 3 {
+						mode := newArena.ValueArrayGet(q, j)
+						pid := newArena.ValueArrayGet(q, j+2)
+						if !mode.IsInt32() || mode.AsInt32() < 0 || mode.AsInt32() > int32(genResumeThrow) || !pid.IsInt32() {
+							return fmt.Errorf("%w: invalid async generator queue entry", libcm.ErrSnapshotCorrupt)
+						}
+						if err := genLinks.claimPromise(pid.AsInt32()); err != nil {
+							return err
+						}
+					}
+				}
 			}
-
-			if hasViewBuf || (flags&(objFlagTypedArray|objFlagDataView)) != 0 {
-				if !hasViewBuf || !viewBufVal.IsObject() || !validCell(viewBufVal.RefOffset(), arena.KindObject) {
-					return fmt.Errorf("%w: View object at %d has invalid slotViewBuf", libcm.ErrSnapshotCorrupt, off)
+			if len(internalEntries) > 0 {
+				if err := vm.checkRestoredInternalSlots(newArena, off, kind, internalEntries, &sum, validCell); err != nil {
+					return err
 				}
-				bufOff := viewBufVal.RefOffset()
-				if (newArena.CellFlagsOf(bufOff) & objFlagArrayBuffer) == 0 {
-					return fmt.Errorf("%w: View object at %d slotViewBuf %d is not an ArrayBuffer", libcm.ErrSnapshotCorrupt, off, bufOff)
-				}
-				baVal, hasBA := newArena.ObjectGet(bufOff, bufDataAtom)
-				if !hasBA {
-					return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d without slotBufData", libcm.ErrSnapshotCorrupt, off, bufOff)
-				}
-				bufDetached := baVal.IsNull()
-				var bufByteLen uint32
-				if !bufDetached {
-					if !baVal.IsInternal() || !validCell(baVal.RefOffset(), arena.KindByteArray) {
-						return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d without valid ByteArray", libcm.ErrSnapshotCorrupt, off, bufOff)
-					}
-					bufByteLen = newArena.ByteArrayLen(baVal.RefOffset())
-				}
-				bufMaxLen, bufResizable, ok := readBufMaxLen(bufOff)
-				if !ok {
-					return fmt.Errorf("%w: View object at %d points to ArrayBuffer %d with invalid slotBufMaxLen", libcm.ErrSnapshotCorrupt, off, bufOff)
-				}
-
-				offVal, hasOff := newArena.ObjectGet(off, viewOffAtom)
-				lenVal, hasLen := newArena.ObjectGet(off, viewLenAtom)
-				if !hasOff || !offVal.IsInt32() || offVal.AsInt32() < 0 || !hasLen || !lenVal.IsInt32() || lenVal.AsInt32() < viewLenAuto {
-					return fmt.Errorf("%w: View object at %d has invalid slotViewOff/slotViewLen", libcm.ErrSnapshotCorrupt, off)
-				}
-				viewOff := uint64(uint32(offVal.AsInt32()))
-				rawLen := lenVal.AsInt32()
-
-				kindVal, hasKind := newArena.ObjectGet(off, viewKindAtom)
-				var elemSize uint64 = 1
-				if (flags&objFlagTypedArray) != 0 || hasKind {
-					if !hasKind || !kindVal.IsInt32() {
-						return fmt.Errorf("%w: TypedArray at %d missing/invalid slotViewKind", libcm.ErrSnapshotCorrupt, off)
-					}
-					k := kindVal.AsInt32()
-					if k < taUint8 || k > taBigUint64 {
-						return fmt.Errorf("%w: TypedArray at %d invalid kind %d", libcm.ErrSnapshotCorrupt, off, k)
-					}
-					elemSize = uint64(taSpecByKind(k).elemSize)
-				}
-				if rawLen >= 0 && !bufDetached {
-					viewByteLen := uint64(uint32(rawLen)) * elemSize
-					limit := uint64(bufByteLen)
-					if bufResizable {
-						limit = bufMaxLen
-					}
-					if viewOff+viewByteLen > limit {
-						return fmt.Errorf("%w: View object at %d range [%d+%d] exceeds ArrayBuffer limit %d",
-							libcm.ErrSnapshotCorrupt, off, viewOff, viewByteLen, limit)
-					}
-				}
-			}
-
-			if hasAGQ || (flags&objFlagAsyncGen) != 0 {
-				if !hasAGQ || !agqVal.IsInternal() || !validCell(agqVal.RefOffset(), arena.KindValueArray) {
-					return fmt.Errorf("%w: AsyncGenerator at %d has invalid slotAsyncGenQueue", libcm.ErrSnapshotCorrupt, off)
-				}
-				if newArena.ValueArrayLen(agqVal.RefOffset())%3 != 0 {
-					return fmt.Errorf("%w: AsyncGenerator at %d queue length not divisible by 3", libcm.ErrSnapshotCorrupt, off)
-				}
-				q := agqVal.RefOffset()
-				for j := uint32(0); j < newArena.ValueArrayLen(q); j += 3 {
-					mode := newArena.ValueArrayGet(q, j)
-					pid := newArena.ValueArrayGet(q, j+2)
-					if !mode.IsInt32() || mode.AsInt32() < 0 || mode.AsInt32() > int32(genResumeThrow) || !pid.IsInt32() {
-						return fmt.Errorf("%w: invalid async generator queue entry", libcm.ErrSnapshotCorrupt)
-					}
-					if err := genLinks.claimPromise(pid.AsInt32()); err != nil {
-						return err
-					}
-				}
-
-			}
-		}
-		if kind == arena.KindObject || kind == arena.KindArray || kind == arena.KindClosure {
-			if err := vm.validateRestoredSlots(newArena, off, kind, validCell); err != nil {
-				return err
 			}
 		}
-		off += sz
 	}
 	return nil
 }

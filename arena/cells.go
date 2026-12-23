@@ -20,6 +20,31 @@ const (
 )
 
 const (
+	// Exported cell field offsets for VM inline hot paths (layout invariant).
+	StrLenOff  uint32 = strLenOff
+	StrDataOff uint32 = strDataOff
+
+	VaLenOff  uint32 = vaLenOff
+	VaCapOff  uint32 = vaCapOff
+	VaDataOff uint32 = vaDataOff
+
+	PtCountOff     uint32 = ptCountOff
+	PtCapOff       uint32 = ptCapOff
+	PtNextOrderOff uint32 = ptNextOrderOff
+	PtEntriesOff   uint32 = ptEntriesOff
+	PtEntrySize    uint32 = ptEntrySize
+
+	ObjProtoOff     uint32 = objProtoOff
+	ObjPropTableOff uint32 = objPropTableOff
+	ObjCellSize     uint32 = objCellSize
+
+	ArrProtoOff     uint32 = arrProtoOff
+	ArrElemsOff     uint32 = arrElemsOff
+	ArrLenOff       uint32 = arrLenOff
+	ArrPropTableOff uint32 = arrPropTableOff
+)
+
+const (
 	// KindString: [header 8B][byteLen u32][hash u32][bytes...]
 	strLenOff   uint32 = 8
 	strHashOff  uint32 = 12
@@ -280,6 +305,65 @@ func (a *Arena) AllocStringConcat(aOff, bOff uint32) (uint32, error) {
 	copy(dst[:aLen], buf[aOff+strDataOff:aOff+strDataOff+aLen])
 	copy(dst[aLen:], buf[bOff+strDataOff:bOff+strDataOff+bLen])
 	h := fnv1aStringContinue(aHash, dst[aLen:])
+	binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
+	binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+	return off, nil
+}
+
+// AllocStringConcatASCII allocates a KindString cell storing the concatenation
+// of an existing KindString cell and pure-ASCII extra bytes (such as decimal
+// digits and '-'), which cannot form a WTF-8 surrogate pair boundary.
+func (a *Arena) AllocStringConcatASCII(strOff uint32, extra []byte, strFirst bool) (uint32, error) {
+	if len(extra) == 0 {
+		return strOff, nil
+	}
+	sLen := a.getU32(strOff + strLenOff)
+	if sLen == 0 {
+		if uint64(len(extra)) > uint64(math.MaxUint32-strBaseSize-7) {
+			return NullOffset, libcm.ErrOutOfMemory
+		}
+		byteLen := uint32(len(extra))
+		off, err := a.allocRaw(KindString, strBaseSize+byteLen)
+		if err != nil {
+			return NullOffset, err
+		}
+		buf := a.buf
+		dst := buf[off+strDataOff : off+strDataOff+byteLen]
+		copy(dst, extra)
+		h := fnv1aStringContinue(2166136261, dst)
+		binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], byteLen)
+		binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+		return off, nil
+	}
+	totalLen64 := uint64(sLen) + uint64(len(extra))
+	if totalLen64 > uint64(math.MaxUint32-strBaseSize-7) {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+	totalLen := uint32(totalLen64)
+	if strFirst {
+		sHash := a.getU32(strOff + strHashOff)
+		off, err := a.allocRaw(KindString, strBaseSize+totalLen)
+		if err != nil {
+			return NullOffset, err
+		}
+		buf := a.buf
+		dst := buf[off+strDataOff : off+strDataOff+totalLen]
+		copy(dst[:sLen], buf[strOff+strDataOff:strOff+strDataOff+sLen])
+		copy(dst[sLen:], extra)
+		h := fnv1aStringContinue(sHash, extra)
+		binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
+		binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
+		return off, nil
+	}
+	off, err := a.allocRaw(KindString, strBaseSize+totalLen)
+	if err != nil {
+		return NullOffset, err
+	}
+	buf := a.buf
+	dst := buf[off+strDataOff : off+strDataOff+totalLen]
+	copy(dst[:len(extra)], extra)
+	copy(dst[len(extra):], buf[strOff+strDataOff:strOff+strDataOff+sLen])
+	h := fnv1aStringContinue(2166136261, dst)
 	binary.LittleEndian.PutUint32(buf[off+strLenOff:off+strLenOff+4], totalLen)
 	binary.LittleEndian.PutUint32(buf[off+strHashOff:off+strHashOff+4], h)
 	return off, nil
@@ -823,15 +907,20 @@ func (a *Arena) SetValueArrayLen(off, newLen uint32) {
 	a.putU32(off+vaLenOff, newLen)
 }
 
+// ValueArrayGetRef reads the uint32 arena offset payload from slot idx of a trusted KindValueArray.
+func (a *Arena) ValueArrayGetRef(off, idx uint32) uint32 {
+	return uint32(LEU64(a.buf[off+vaDataOff+idx*8:]))
+}
+
 // ValueArrayGet reads element idx from a KindValueArray cell.
 // Returns value.Undefined() if off is invalid or idx is out of bounds.
 func (a *Arena) ValueArrayGet(off, idx uint32) value.Value {
 	buf := a.buf
 	elemOff := uint64(off) + uint64(vaDataOff) + uint64(idx)*8
-	if off == NullOffset || elemOff+8 > uint64(len(buf)) || idx >= binary.LittleEndian.Uint32(buf[uint64(off)+uint64(vaCapOff):]) {
+	if off == NullOffset || elemOff+8 > uint64(len(buf)) || idx >= LEU32(buf[uint64(off)+uint64(vaCapOff):]) {
 		return value.Undefined()
 	}
-	return value.Value(binary.LittleEndian.Uint64(buf[elemOff:]))
+	return value.Value(LEU64(buf[elemOff:]))
 }
 
 // ValueArraySet writes element idx in a KindValueArray cell.
@@ -839,10 +928,10 @@ func (a *Arena) ValueArrayGet(off, idx uint32) value.Value {
 func (a *Arena) ValueArraySet(off, idx uint32, v value.Value) {
 	buf := a.buf
 	elemOff := uint64(off) + uint64(vaDataOff) + uint64(idx)*8
-	if off == NullOffset || elemOff+8 > uint64(len(buf)) || idx >= binary.LittleEndian.Uint32(buf[off+vaCapOff:]) {
+	if off == NullOffset || elemOff+8 > uint64(len(buf)) || idx >= LEU32(buf[off+vaCapOff:]) {
 		return
 	}
-	binary.LittleEndian.PutUint64(buf[elemOff:], uint64(v))
+	LEPutU64(buf[elemOff:], uint64(v))
 	if off < a.baseEnd {
 		if wi := elemOff >> (baseCardShift + 6); int(wi) < len(a.dirtyBase) {
 			a.dirtyBase[wi] |= 1 << ((elemOff >> baseCardShift) & 63)
@@ -946,16 +1035,21 @@ func (a *Arena) BigIntBytes(off uint32) []byte {
 // ---- Dense JS Array ----
 
 // AllocArray allocates a KindArray cell with an optional initial backing capacity.
+// When initialCap > 0, combined headroom for both the KindValueArray backing
+// store and KindArray header is verified upfront so an OOM failure never leaves
+// an orphaned backing allocation consuming arena space.
 func (a *Arena) AllocArray(initialCap uint32) (uint32, error) {
-	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
 	var elems uint32
 	if initialCap > 0 {
+		if initialCap > maxValueArrayCap || uint64(Align8(vaBaseSize+initialCap*8))+uint64(Align8(arrCellSize)) > uint64(a.RemainingBytes()) {
+			return NullOffset, libcm.ErrOutOfMemory
+		}
 		var err error
 		elems, err = a.AllocValueArrayCap(0, initialCap)
 		if err != nil {
 			return NullOffset, err
 		}
-		if zealRetry {
+		if a.gcZeal != 0 {
 			a.gcZealSkip = 1
 		}
 	}
@@ -973,8 +1067,48 @@ func (a *Arena) AllocArray(initialCap uint32) (uint32, error) {
 	return off, nil
 }
 
+// TryAllocPairArray allocates a fresh 2-element dense KindArray initialized with [a0, a1]
+// in a single bounds-checked bump without triggering GC, buffer growth, or GCZeal faults.
+func (a *Arena) TryAllocPairArray(a0, a1 value.Value) (uint32, bool) {
+	if a.gcZeal != 0 {
+		return NullOffset, false
+	}
+	const vaSize = vaBaseSize + 16     // 32B (8-byte aligned)
+	const total = vaSize + arrCellSize // 56B (8-byte aligned)
+	top := a.top
+	buf := a.buf
+	if uint64(top)+uint64(total) > uint64(len(buf)) || uint64(top)+uint64(total) > uint64(a.heapLimit()) {
+		return NullOffset, false
+	}
+	needed := top + total
+	off := top + vaSize
+	a.top = needed
+	s := buf[top:needed]
+	LEPutU64(s[0:8], uint64(KindValueArray)|(uint64(vaSize)<<32))
+	LEPutU64(s[vaLenOff:vaLenOff+8], 2|(uint64(2)<<32))
+	LEPutU64(s[vaDataOff:vaDataOff+8], uint64(a0))
+	LEPutU64(s[vaDataOff+8:vaDataOff+16], uint64(a1))
+	arr := s[vaSize:]
+	LEPutU64(arr[0:8], uint64(KindArray)|(uint64(arrCellSize)<<32))
+	if proto := a.GetRoot(RootArrayProto); proto != NullOffset {
+		LEPutU32(arr[arrProtoOff:arrProtoOff+4], proto)
+	}
+	LEPutU64(arr[arrElemsOff:arrElemsOff+8], uint64(top)|(uint64(2)<<32))
+	if needed >= a.gcThreshold {
+		a.gcPending = true
+	}
+	return off, true
+}
+
 // AllocPairArray allocates a fresh 2-element dense KindArray initialized with [a0, a1].
 func (a *Arena) AllocPairArray(a0, a1 value.Value) (uint32, error) {
+	if off, ok := a.TryAllocPairArray(a0, a1); ok {
+		return off, nil
+	}
+	const totalBytes = uint64(vaBaseSize+16) + uint64(arrCellSize)
+	if totalBytes > uint64(a.RemainingBytes()) {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
 	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
 	elems, err := a.AllocValueArrayCap(2, 2)
 	if err != nil {
@@ -997,6 +1131,112 @@ func (a *Arena) AllocPairArray(a0, a1 value.Value) (uint32, error) {
 	binary.LittleEndian.PutUint64(data[0:8], uint64(a0))
 	binary.LittleEndian.PutUint64(data[8:16], uint64(a1))
 	return off, nil
+}
+
+// AllocDenseArray allocates a fresh KindArray cell of logical length n with
+// n backing slots pre-initialized to value.Undefined() (GC-safe before filling).
+func (a *Arena) AllocDenseArray(n uint32) (uint32, error) {
+	if n == 0 {
+		return a.AllocArray(0)
+	}
+	if n > maxValueArrayCap {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+	totalBytes := uint64(Align8(vaBaseSize+n*8)) + uint64(Align8(arrCellSize))
+	if totalBytes > uint64(a.RemainingBytes()) {
+		return NullOffset, libcm.ErrOutOfMemory
+	}
+	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
+	elems, err := a.AllocValueArrayCap(n, n)
+	if err != nil {
+		return NullOffset, err
+	}
+	if zealRetry {
+		a.gcZealSkip = 1
+	}
+	off, err := a.allocRaw(KindArray, arrCellSize)
+	if err != nil {
+		return NullOffset, err
+	}
+	buf := a.buf
+	if proto := a.GetRoot(RootArrayProto); proto != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+arrProtoOff:off+arrProtoOff+4], proto)
+	}
+	binary.LittleEndian.PutUint32(buf[off+arrElemsOff:off+arrElemsOff+4], elems)
+	binary.LittleEndian.PutUint32(buf[off+arrLenOff:off+arrLenOff+4], n)
+	undef := uint64(value.Undefined())
+	data := buf[elems+vaDataOff : elems+vaDataOff+n*8]
+	for i := uint32(0); i < n; i++ {
+		binary.LittleEndian.PutUint64(data[i*8:i*8+8], undef)
+	}
+	return off, nil
+}
+
+// ArraySetDense overwrites an already-allocated dense slot idx < ArrayDenseLen(arrOff).
+// Caller must guarantee arrOff is a KindArray >= baseEnd (or call ArraySet otherwise)
+// and idx < dense backing length.
+func (a *Arena) ArraySetDense(arrOff, idx uint32, val value.Value) {
+	elems := a.getU32(arrOff + arrElemsOff)
+	a.ValueArraySet(elems, idx, val)
+}
+
+// SetArrayThreeProps attaches a fresh cap-4 KindPropTable with three PropFlagDefault
+// properties to a freshly allocated KindArray (arrOff >= baseEnd, no existing propTable)
+// in one pass. Returns (false, nil) if arrOff already has a propTable or is in base image.
+func (a *Arena) SetArrayThreeProps(
+	arrOff uint32,
+	k1 uint32, v1 value.Value,
+	k2 uint32, v2 value.Value,
+	k3 uint32, v3 value.Value,
+) (bool, error) {
+	if arrOff < a.baseEnd || a.getU32(arrOff+arrPropTableOff) != NullOffset {
+		return false, nil
+	}
+	const propCap uint32 = 4
+	ptOff, err := a.allocPropTable(propCap)
+	if err != nil {
+		return false, err
+	}
+	buf := a.buf
+	binary.LittleEndian.PutUint32(buf[arrOff+arrPropTableOff:arrOff+arrPropTableOff+4], ptOff)
+
+	const mask = propCap - 1
+	s1 := a.propKeyHash(k1) & mask
+	s2 := a.propKeyHash(k2) & mask
+	if s2 == s1 {
+		s2 = (s2 + 1) & mask
+	}
+	s3 := a.propKeyHash(k3) & mask
+	for s3 == s1 || s3 == s2 {
+		s3 = (s3 + 1) & mask
+	}
+
+	const baseFlags = (PropFlagDefault & 0xFF) | propFlagLive
+	base := ptOff + ptEntriesOff
+	entries := buf[base : base+propCap*ptEntrySize]
+
+	o1 := s1 * ptEntrySize
+	e1 := entries[o1 : o1+ptEntrySize]
+	binary.LittleEndian.PutUint32(e1[ptEntryKeyOff:ptEntryKeyOff+4], k1)
+	binary.LittleEndian.PutUint32(e1[ptEntryFlgOff:ptEntryFlgOff+4], baseFlags|(1<<propOrderShift))
+	binary.LittleEndian.PutUint64(e1[ptEntryValOff:ptEntryValOff+8], uint64(v1))
+
+	o2 := s2 * ptEntrySize
+	e2 := entries[o2 : o2+ptEntrySize]
+	binary.LittleEndian.PutUint32(e2[ptEntryKeyOff:ptEntryKeyOff+4], k2)
+	binary.LittleEndian.PutUint32(e2[ptEntryFlgOff:ptEntryFlgOff+4], baseFlags|(2<<propOrderShift))
+	binary.LittleEndian.PutUint64(e2[ptEntryValOff:ptEntryValOff+8], uint64(v2))
+
+	o3 := s3 * ptEntrySize
+	e3 := entries[o3 : o3+ptEntrySize]
+	binary.LittleEndian.PutUint32(e3[ptEntryKeyOff:ptEntryKeyOff+4], k3)
+	binary.LittleEndian.PutUint32(e3[ptEntryFlgOff:ptEntryFlgOff+4], baseFlags|(3<<propOrderShift))
+	binary.LittleEndian.PutUint64(e3[ptEntryValOff:ptEntryValOff+8], uint64(v3))
+
+	hdr := buf[ptOff : ptOff+ptEntriesOff]
+	binary.LittleEndian.PutUint32(hdr[ptCountOff:ptCountOff+4], 3)
+	binary.LittleEndian.PutUint32(hdr[ptNextOrderOff:ptNextOrderOff+4], 3)
+	return true, nil
 }
 
 // ArrayProto returns the prototype offset of a KindArray cell.
@@ -1047,18 +1287,16 @@ func (a *Arena) ArrayDenseLen(arrOff uint32) uint32 {
 
 // ArrayHasDenseElem reports whether idx holds a non-hole element in the dense backing array.
 func (a *Arena) ArrayHasDenseElem(arrOff, idx uint32) (value.Value, bool) {
-	if idx >= a.getU32(arrOff+arrLenOff) {
-		return value.Undefined(), false
+	buf := a.buf
+	el := LEU64(buf[arrOff+arrElemsOff:])
+	elems, arrLen := uint32(el), uint32(el>>32)
+	if elems != NullOffset && idx < arrLen && idx < LEU32(buf[elems+vaLenOff:]) {
+		v := value.Value(LEU64(buf[elems+vaDataOff+idx*8:]))
+		if v != value.Hole() {
+			return v, true
+		}
 	}
-	elems := a.getU32(arrOff + arrElemsOff)
-	if elems == NullOffset || idx >= a.ValueArrayLen(elems) {
-		return value.Undefined(), false
-	}
-	v := a.ValueArrayGet(elems, idx)
-	if v.IsHole() {
-		return value.Undefined(), false
-	}
-	return v, true
+	return value.Undefined(), false
 }
 
 // ArrayClearDenseElem writes value.Hole() into the dense backing slot at idx if present.
@@ -1223,6 +1461,117 @@ func (a *Arena) AllocObjectWithPropCap(proto, propCap uint32) (uint32, error) {
 	return off, nil
 }
 
+// TryAllocLiteralObject allocates a fresh KindObject with a pre-sized KindPropTable
+// in one bounds-checked fast path without triggering GC or buffer growth.
+// Returns (NullOffset, false) if GC zeal is active, headroom is insufficient, or buf would grow.
+func (a *Arena) TryAllocLiteralObject(proto, propCap uint32) (uint32, bool) {
+	off, _, ok := a.TryAllocLiteralObjectWithPT(proto, propCap)
+	return off, ok
+}
+
+// TryAllocLiteralObjectWithPT allocates a fresh KindObject and its pre-sized KindPropTable
+// in one bounds-checked fast path, returning both (objOff, ptOff, true) on hit.
+func (a *Arena) TryAllocLiteralObjectWithPT(proto, propCap uint32) (uint32, uint32, bool) {
+	if a.gcZeal != 0 || propCap == 0 || uint64(propCap) > 268435454 {
+		return NullOffset, NullOffset, false
+	}
+	ptSize := ptBaseSize + propCap*ptEntrySize // 24 + 16*cap (already 8-byte aligned)
+	total := ptSize + objCellSize              // 16 is already 8-byte aligned
+	top := a.top
+	off := top + ptSize
+	limit := a.heapLimit()
+	buf := a.buf
+	if top < a.baseEnd || off <= a.maxWatchedPrototype ||
+		uint64(top)+uint64(ptSize)+1024 > uint64(limit) || uint64(top)+uint64(total) > uint64(len(buf)) {
+		return NullOffset, NullOffset, false
+	}
+	needed := top + total
+	a.top = needed
+	// Invariant: buf[top:needed] is already zeroed.
+	s := buf[top:needed]
+	LEPutU64(s[0:8], uint64(KindPropTable)|(uint64(ptSize)<<32))
+	LEPutU32(s[ptCapOff:ptCapOff+4], propCap)
+	obj := s[ptSize : ptSize+objCellSize]
+	LEPutU64(obj[0:8], uint64(KindObject)|(uint64(objCellSize)<<32))
+	if proto != NullOffset {
+		LEPutU32(obj[objProtoOff:objProtoOff+4], proto)
+	}
+	LEPutU32(obj[objPropTableOff:objPropTableOff+4], top)
+	if needed >= a.gcThreshold {
+		a.gcPending = true
+	}
+	return off, top, true
+}
+
+// TryAllocObjectWithSingleProp allocates a fresh KindObject (with header objFlags)
+// and a pre-sized KindPropTable (power-of-two propCap >= 2) containing a single
+// initial property in one bounds-checked fast path without triggering GC or buffer growth.
+// Returns (NullOffset, false) if GC zeal is active, headroom is insufficient, or buf would grow.
+func (a *Arena) TryAllocObjectWithSingleProp(
+	proto, propCap, keyAtom uint32,
+	val value.Value,
+	propFlags uint32,
+	objFlags uint16,
+) (uint32, bool) {
+	if a.gcZeal != 0 || propCap < 2 || (propCap&(propCap-1)) != 0 {
+		return NullOffset, false
+	}
+	ptBytes := PropTableByteSize(propCap)
+	if ptBytes >= math.MaxUint32-1024 || a.RemainingBytes() < ptBytes+1024 {
+		return NullOffset, false
+	}
+	ptSize := Align8(ptBytes)
+	objSize := Align8(objCellSize)
+	needed := a.top + ptSize + objSize
+	buf := a.buf
+	if needed > uint32(len(buf)) {
+		return NullOffset, false
+	}
+	ptOff := a.top
+	off := ptOff + ptSize
+	a.top = needed
+	// Invariant: buf[ptOff:needed] is already zeroed.
+	a.writeHeader(ptOff, KindPropTable, 0, ptSize)
+	binary.LittleEndian.PutUint32(buf[ptOff+ptCapOff:ptOff+ptCapOff+4], propCap)
+	a.writeHeader(off, KindObject, objFlags, objSize)
+	if proto != NullOffset {
+		binary.LittleEndian.PutUint32(buf[off+objProtoOff:off+objProtoOff+4], proto)
+	}
+	binary.LittleEndian.PutUint32(buf[off+objPropTableOff:off+objPropTableOff+4], ptOff)
+	h := a.propKeyHash(keyAtom)
+	eOff := ptOff + ptEntriesOff + (h&(propCap-1))*ptEntrySize
+	binary.LittleEndian.PutUint32(buf[ptOff+ptNextOrderOff:ptOff+ptNextOrderOff+4], 1)
+	binary.LittleEndian.PutUint32(buf[eOff+ptEntryKeyOff:eOff+ptEntryKeyOff+4], keyAtom)
+	binary.LittleEndian.PutUint32(buf[eOff+ptEntryFlgOff:eOff+ptEntryFlgOff+4], (propFlags&0xFF)|propFlagLive|(1<<propOrderShift))
+	binary.LittleEndian.PutUint64(buf[eOff+ptEntryValOff:eOff+ptEntryValOff+8], uint64(val))
+	binary.LittleEndian.PutUint32(buf[ptOff+ptCountOff:ptOff+ptCountOff+4], 1)
+	if needed >= a.gcThreshold {
+		a.gcPending = true
+	}
+	return off, true
+}
+
+// AllocObjectWithSinglePropFlags allocates a KindObject cell (with header objFlags)
+// and a pre-sized KindPropTable (power-of-two propCap >= 2) containing its initial property.
+func (a *Arena) AllocObjectWithSinglePropFlags(
+	proto, propCap, keyAtom uint32,
+	val value.Value,
+	propFlags uint32,
+	objFlags uint16,
+) (uint32, error) {
+	if off, ok := a.TryAllocObjectWithSingleProp(proto, propCap, keyAtom, val, propFlags, objFlags); ok {
+		return off, nil
+	}
+	off, err := a.AllocObjectWithSingleProp(proto, propCap, keyAtom, val, propFlags)
+	if err != nil {
+		return NullOffset, err
+	}
+	if objFlags != 0 {
+		binary.LittleEndian.PutUint16(a.buf[off+2:off+4], objFlags)
+	}
+	return off, nil
+}
+
 // AllocObjectWithSingleProp allocates a KindObject cell with a pre-sized KindPropTable
 // (power-of-two propCap >= 2) and inserts its initial property in one pass.
 func (a *Arena) AllocObjectWithSingleProp(proto, propCap, keyAtom uint32, val value.Value, flags uint32) (uint32, error) {
@@ -1256,13 +1605,79 @@ func (a *Arena) AllocObjectWithSingleProp(proto, propCap, keyAtom uint32, val va
 // AllocIterObject allocates a KindObject cell with header flags objFlags and a
 // pre-sized KindPropTable (power-of-two propCap >= 4) initialized with the three
 // internal iterator slots (kind, target, index) in canonical probe positions.
+// TryAllocIterObject4 allocates a KindObject iterator cell and a 4-slot KindPropTable
+// initialized with (kind, target, index) in a single bump without GC, growth, or GCZeal.
+func (a *Arena) TryAllocIterObject4(
+	proto, kindAtom, targetAtom, idxAtom uint32,
+	kindVal, targetVal, idxVal value.Value,
+	objFlags uint16,
+) (uint32, bool) {
+	if a.gcZeal != 0 {
+		return NullOffset, false
+	}
+	const ptSize = ptBaseSize + 4*ptEntrySize // 88B (8-byte aligned)
+	const total = ptSize + objCellSize        // 104B (8-byte aligned)
+	top := a.top
+	buf := a.buf
+	bufLen := uint64(len(buf))
+	if uint64(top)+uint64(total) > bufLen || uint64(top)+uint64(total) > uint64(a.heapLimit()) ||
+		uint64(kindAtom)+uint64(strDataOff) > bufLen ||
+		uint64(targetAtom)+uint64(strDataOff) > bufLen ||
+		uint64(idxAtom)+uint64(strDataOff) > bufLen ||
+		buf[kindAtom] != byte(KindString) || buf[targetAtom] != byte(KindString) || buf[idxAtom] != byte(KindString) {
+		return NullOffset, false
+	}
+	needed := top + total
+	off := top + ptSize
+	a.top = needed
+	s := buf[top:needed]
+	LEPutU64(s[0:8], uint64(KindPropTable)|(uint64(ptSize)<<32))
+	LEPutU64(s[ptCountOff:ptCountOff+8], 3|(uint64(4)<<32))
+	LEPutU32(s[ptNextOrderOff:ptNextOrderOff+4], 3)
+
+	s1 := LEU32(buf[kindAtom+strHashOff:]) & 3
+	s2 := LEU32(buf[targetAtom+strHashOff:]) & 3
+	if s2 == s1 {
+		s2 = (s2 + 1) & 3
+	}
+	s3 := LEU32(buf[idxAtom+strHashOff:]) & 3
+	for s3 == s1 || s3 == s2 {
+		s3 = (s3 + 1) & 3
+	}
+	const baseFlags = uint64((PropFlagDefault & 0xFF) | propFlagLive)
+	entries := s[ptEntriesOff : ptEntriesOff+4*ptEntrySize]
+	o1 := s1 * ptEntrySize
+	LEPutU64(entries[o1:o1+8], uint64(kindAtom)|((baseFlags|(1<<propOrderShift))<<32))
+	LEPutU64(entries[o1+8:o1+16], uint64(kindVal))
+	o2 := s2 * ptEntrySize
+	LEPutU64(entries[o2:o2+8], uint64(targetAtom)|((baseFlags|(2<<propOrderShift))<<32))
+	LEPutU64(entries[o2+8:o2+16], uint64(targetVal))
+	o3 := s3 * ptEntrySize
+	LEPutU64(entries[o3:o3+8], uint64(idxAtom)|((baseFlags|(3<<propOrderShift))<<32))
+	LEPutU64(entries[o3+8:o3+16], uint64(idxVal))
+
+	obj := s[ptSize:]
+	LEPutU64(obj[0:8], uint64(KindObject)|(uint64(objFlags)<<16)|(uint64(objCellSize)<<32))
+	if proto != NullOffset {
+		LEPutU32(obj[objProtoOff:objProtoOff+4], proto)
+	}
+	LEPutU32(obj[objPropTableOff:objPropTableOff+4], top)
+	if needed >= a.gcThreshold {
+		a.gcPending = true
+	}
+	return off, true
+}
+
 func (a *Arena) AllocIterObject(
 	proto, propCap, kindAtom, targetAtom, idxAtom uint32,
 	kindVal, targetVal, idxVal value.Value,
 	objFlags uint16,
 ) (uint32, error) {
-	if propCap < 4 {
+	if propCap <= 4 {
 		propCap = 4
+		if off, ok := a.TryAllocIterObject4(proto, kindAtom, targetAtom, idxAtom, kindVal, targetVal, idxVal, objFlags); ok {
+			return off, nil
+		}
 	}
 	zealRetry := a.gcZeal != 0 && a.gcZealSkip > 0
 	ptOff, err := a.allocPropTable(propCap)
@@ -1327,9 +1742,18 @@ func (a *Arena) AllocIterObject(
 	return off, nil
 }
 
-// WatchPrototypes sets the arena-local mutation watch for the VM's method IC.
+// WatchPrototypes sets the arena-local mutation watch for up to 5 prototypes.
 // Offsets must be refreshed after moving GC. No watches are serialized.
 func (a *Arena) WatchPrototypes(offsets [5]uint32) {
+	var all [10]uint32
+	copy(all[:], offsets[:])
+	a.WatchPrototypeSet(all)
+}
+
+// WatchPrototypeSet sets the arena-local mutation watch for up to 10 prototypes
+// used by the VM's method IC and prototype-pristine caches.
+// Offsets must be refreshed after moving GC. No watches are serialized.
+func (a *Arena) WatchPrototypeSet(offsets [10]uint32) {
 	a.watchedPrototypes = offsets
 	a.maxWatchedPrototype = 0
 	for _, off := range offsets {
@@ -1345,7 +1769,8 @@ func (a *Arena) notePrototypeMutation(off uint32) {
 		return
 	}
 	w := &a.watchedPrototypes
-	if off == w[0] || off == w[1] || off == w[2] || off == w[3] || off == w[4] {
+	if off == w[0] || off == w[1] || off == w[2] || off == w[3] || off == w[4] ||
+		off == w[5] || off == w[6] || off == w[7] || off == w[8] || off == w[9] {
 		a.prototypeEpoch++
 	}
 }
@@ -1546,6 +1971,48 @@ func (a *Arena) ObjectCount(objOff uint32) uint32 {
 	return a.getU32(tableOff + ptCountOff)
 }
 
+// ObjectOnlyInternalSlot checks whether a KindObject cell has either no own
+// properties or exactly one own property whose key atom is slotKey (at its
+// primary hash slot). When true, no user-visible own property exists on objOff,
+// and val is the slot's stored value (or value.Undefined() if empty).
+func (a *Arena) ObjectOnlyInternalSlot(objOff, slotKey uint32) (value.Value, bool) {
+	buf := a.buf
+	bufLen := uint64(len(buf))
+	if uint64(objOff)+uint64(objCellSize) > bufLen || buf[objOff] != byte(KindObject) {
+		return value.Undefined(), false
+	}
+	tableOff := LEU32(buf[objOff+objPropTableOff:])
+	if tableOff == NullOffset {
+		return value.Undefined(), true
+	}
+	if uint64(tableOff)+uint64(ptEntriesOff) > bufLen || buf[tableOff] != byte(KindPropTable) {
+		return value.Undefined(), false
+	}
+	cc := LEU64(buf[tableOff+ptCountOff:])
+	count := uint32(cc)
+	if count == 0 {
+		return value.Undefined(), true
+	}
+	if count != 1 {
+		return value.Undefined(), false
+	}
+	capVal := uint32(cc >> 32)
+	if capVal == 0 || (capVal&(capVal-1)) != 0 || uint64(slotKey)+uint64(strDataOff) > bufLen {
+		return value.Undefined(), false
+	}
+	h := LEU32(buf[slotKey+strHashOff:])
+	eOff := uint64(tableOff) + uint64(ptEntriesOff) + uint64(h&(capVal-1))*uint64(ptEntrySize)
+	if eOff+uint64(ptEntrySize) > bufLen {
+		return value.Undefined(), false
+	}
+	e := buf[eOff:]
+	const mask = 0xFFFF_FFFF | (uint64(PropFlagLive|PropFlagAccessor) << 32)
+	if (LEU64(e[:8]) & mask) != (uint64(slotKey) | (uint64(PropFlagLive) << 32)) {
+		return value.Undefined(), false
+	}
+	return value.Value(LEU64(e[ptEntryValOff:])), true
+}
+
 // ObjectGet looks up own property keyAtom (KindString or KindSymbol) on objOff.
 // Returns (val, true) if present, or (value.Undefined(), false) if absent.
 func (a *Arena) ObjectGet(objOff, keyAtom uint32) (value.Value, bool) {
@@ -1642,34 +2109,70 @@ func (a *Arena) ObjectGetOwnSlot(objOff, slot, keyAtom uint32) (value.Value, boo
 		return value.Undefined(), false
 	}
 	buf := a.buf
-	if uint64(objOff)+uint64(objCellSize) > uint64(len(buf)) {
+	objEnd := uint64(objOff) + uint64(objCellSize)
+	if objEnd > uint64(len(buf)) {
 		return value.Undefined(), false
 	}
-	obj := buf[objOff:]
+	obj := buf[objOff:objEnd]
 	if CellKind(obj[0]) != KindObject {
 		return value.Undefined(), false
 	}
 	tableOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
-	if tableOff == NullOffset || uint64(tableOff)+uint64(ptEntriesOff) > uint64(len(buf)) {
+	if tableOff == NullOffset {
 		return value.Undefined(), false
 	}
-	pt := buf[tableOff:]
-	if CellKind(pt[0]) != KindPropTable {
+	entryOff := uint64(tableOff) + uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	entryEnd := entryOff + uint64(ptEntrySize)
+	if entryEnd > uint64(len(buf)) {
 		return value.Undefined(), false
 	}
-	if slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
+	pt := buf[tableOff:entryEnd]
+	if CellKind(pt[0]) != KindPropTable || slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
 		return value.Undefined(), false
 	}
-	rel := uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
-	if uint64(ptEntrySize) > uint64(len(pt)) || rel > uint64(len(pt))-uint64(ptEntrySize) {
+	e := pt[entryOff-uint64(tableOff):]
+	const mask = 0xFFFF_FFFF | (uint64(PropFlagLive|PropFlagAccessor) << 32)
+	if (binary.LittleEndian.Uint64(e[:8]) & mask) != (uint64(keyAtom) | (uint64(PropFlagLive) << 32)) {
 		return value.Undefined(), false
 	}
-	e := pt[rel : rel+uint64(ptEntrySize)]
+	return value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8])), true
+}
+
+// ObjectGetOwnSlotWritable reads an own writable, non-accessor data property on a
+// KindObject cell at a predicted PropTable slot, verifying cell kind, table bounds,
+// key atom identity, and live/writable/non-accessor flags.
+func (a *Arena) ObjectGetOwnSlotWritable(objOff, slot, keyAtom uint32) (value.Value, bool) {
+	if objOff == NullOffset {
+		return value.Undefined(), false
+	}
+	buf := a.buf
+	objEnd := uint64(objOff) + uint64(objCellSize)
+	if objEnd > uint64(len(buf)) {
+		return value.Undefined(), false
+	}
+	obj := buf[objOff:objEnd]
+	if CellKind(obj[0]) != KindObject {
+		return value.Undefined(), false
+	}
+	tableOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
+	if tableOff == NullOffset {
+		return value.Undefined(), false
+	}
+	entryOff := uint64(tableOff) + uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	entryEnd := entryOff + uint64(ptEntrySize)
+	if entryEnd > uint64(len(buf)) {
+		return value.Undefined(), false
+	}
+	pt := buf[tableOff:entryEnd]
+	if CellKind(pt[0]) != KindPropTable || slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
+		return value.Undefined(), false
+	}
+	e := pt[entryOff-uint64(tableOff):]
 	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:ptEntryKeyOff+4]) != keyAtom {
 		return value.Undefined(), false
 	}
-	fl := binary.LittleEndian.Uint32(e[ptEntryFlgOff : ptEntryFlgOff+4])
-	if (fl & (PropFlagLive | PropFlagAccessor)) != PropFlagLive {
+	const want = PropFlagLive | PropFlagWritable
+	if (binary.LittleEndian.Uint32(e[ptEntryFlgOff:ptEntryFlgOff+4]) & (want | PropFlagAccessor)) != want {
 		return value.Undefined(), false
 	}
 	return value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8])), true
@@ -1680,44 +2183,43 @@ func (a *Arena) ObjectGetOwnSlot(objOff, slot, keyAtom uint32) (value.Value, boo
 // key atom identity, and writable/live/non-accessor flags, while preserving base-image
 // card-table write barriers. Returns false without mutating on any mismatch.
 func (a *Arena) ObjectSetOwnSlotWritable(objOff, slot, keyAtom uint32, val value.Value) bool {
-	a.notePrototypeMutation(objOff)
 	if objOff == NullOffset {
 		return false
 	}
 	buf := a.buf
-	if uint64(objOff)+uint64(objCellSize) > uint64(len(buf)) {
+	objEnd := uint64(objOff) + uint64(objCellSize)
+	if objEnd > uint64(len(buf)) {
 		return false
 	}
-	obj := buf[objOff:]
+	obj := buf[objOff:objEnd]
 	if CellKind(obj[0]) != KindObject {
 		return false
 	}
 	tableOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
-	if tableOff == NullOffset || uint64(tableOff)+uint64(ptEntriesOff) > uint64(len(buf)) {
+	if tableOff == NullOffset {
 		return false
 	}
-	pt := buf[tableOff:]
-	if CellKind(pt[0]) != KindPropTable {
+	entryOff := uint64(tableOff) + uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
+	entryEnd := entryOff + uint64(ptEntrySize)
+	if entryEnd > uint64(len(buf)) {
 		return false
 	}
-	if slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
+	pt := buf[tableOff:entryEnd]
+	if CellKind(pt[0]) != KindPropTable || slot >= binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) {
 		return false
 	}
-	rel := uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
-	if uint64(ptEntrySize) > uint64(len(pt)) || rel > uint64(len(pt))-uint64(ptEntrySize) {
+	e := pt[entryOff-uint64(tableOff):]
+	const want = PropFlagLive | PropFlagWritable
+	const mask = 0xFFFF_FFFF | (uint64(want|PropFlagAccessor) << 32)
+	if (binary.LittleEndian.Uint64(e[:8]) & mask) != (uint64(keyAtom) | (uint64(want) << 32)) {
 		return false
 	}
-	e := pt[rel : rel+uint64(ptEntrySize)]
-	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:ptEntryKeyOff+4]) != keyAtom {
-		return false
-	}
-	fl := binary.LittleEndian.Uint32(e[ptEntryFlgOff : ptEntryFlgOff+4])
-	if (fl & (PropFlagLive | PropFlagWritable | PropFlagAccessor)) != (PropFlagLive | PropFlagWritable) {
-		return false
+	if objOff <= a.maxWatchedPrototype {
+		a.notePrototypeMutation(objOff)
 	}
 	binary.LittleEndian.PutUint64(e[ptEntryValOff:ptEntryValOff+8], uint64(val))
 	if tableOff < a.baseEnd && val.IsRef() && uint32(val) >= a.baseEnd {
-		a.markBaseDirty(tableOff + uint32(rel) + ptEntryValOff)
+		a.markBaseDirty(uint32(entryOff) + ptEntryValOff)
 	}
 	return true
 }
@@ -1820,80 +2322,58 @@ func (a *Arena) tryInsertProp(objOff, keyAtom uint32, val value.Value, fresh boo
 // property, idxEntryOff returns its byte offset in the arena for direct in-place updates
 // via SetPropEntryValue (valid only until the next allocation/GC); otherwise NullOffset.
 func (a *Arena) IterStateGet(objOff, kindAtom, targetAtom, idxAtom uint32) (kindVal, targetVal, idxVal value.Value, idxEntryOff uint32, ok bool) {
-	if objOff == NullOffset {
-		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
-	}
 	buf := a.buf
-	if uint64(objOff) >= uint64(len(buf)) {
+	bufLen := uint64(len(buf))
+	if objOff == NullOffset || uint64(objOff)+uint64(objCellSize) > bufLen || buf[objOff] != byte(KindObject) {
 		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
 	}
-	objHdr := buf[objOff:]
-	if len(objHdr) < int(objCellSize) || CellKind(objHdr[0]) != KindObject {
+	tableOff := LEU32(buf[objOff+objPropTableOff:])
+	if tableOff == NullOffset || uint64(tableOff)+uint64(ptEntriesOff) > bufLen || buf[tableOff] != byte(KindPropTable) {
 		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
 	}
-	tableOff := binary.LittleEndian.Uint32(objHdr[objPropTableOff : objPropTableOff+4])
-	if tableOff == NullOffset || uint64(tableOff) >= uint64(len(buf)) {
-		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
-	}
-	pt := buf[tableOff:]
-	if len(pt) < int(ptEntriesOff) || CellKind(pt[0]) != KindPropTable {
-		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
-	}
-	capVal := binary.LittleEndian.Uint32(pt[ptCapOff : ptCapOff+4])
+	capVal := LEU32(buf[tableOff+ptCapOff:])
 	if capVal == 0 || (capVal&(capVal-1)) != 0 {
 		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
 	}
-	entries := pt[ptEntriesOff:]
+	hdrEnd := uint64(tableOff) + uint64(ptEntriesOff)
 	entriesBytes := uint64(capVal) * uint64(ptEntrySize)
-	if entriesBytes > uint64(len(entries)) {
+	if hdrEnd+entriesBytes > bufLen {
 		return value.Undefined(), value.Undefined(), value.Undefined(), NullOffset, false
 	}
-	entries = entries[:entriesBytes]
-	hdrEnd := uint64(tableOff) + uint64(ptEntriesOff)
+	entries := buf[hdrEnd : hdrEnd+entriesBytes]
 	mask := capVal - 1
 
 	// Canonical direct-slot fast path (matches AllocIterObject layout).
-	if uint64(kindAtom) < uint64(len(buf)) && uint64(targetAtom) < uint64(len(buf)) && uint64(idxAtom) < uint64(len(buf)) {
-		kh1 := buf[kindAtom:]
-		kh2 := buf[targetAtom:]
-		kh3 := buf[idxAtom:]
-		if len(kh1) >= int(strDataOff) && len(kh2) >= int(strDataOff) && len(kh3) >= int(strDataOff) &&
-			CellKind(kh1[0]) == KindString && CellKind(kh2[0]) == KindString && CellKind(kh3[0]) == KindString {
-			h1 := binary.LittleEndian.Uint32(kh1[strHashOff : strHashOff+4])
-			h2 := binary.LittleEndian.Uint32(kh2[strHashOff : strHashOff+4])
-			h3 := binary.LittleEndian.Uint32(kh3[strHashOff : strHashOff+4])
-			s1 := h1 & mask
-			s2 := h2 & mask
-			if s2 == s1 {
-				s2 = (s2 + 1) & mask
+	if uint64(kindAtom)+uint64(strDataOff) <= bufLen &&
+		uint64(targetAtom)+uint64(strDataOff) <= bufLen &&
+		uint64(idxAtom)+uint64(strDataOff) <= bufLen &&
+		buf[kindAtom] == byte(KindString) && buf[targetAtom] == byte(KindString) && buf[idxAtom] == byte(KindString) {
+		s1 := LEU32(buf[kindAtom+strHashOff:]) & mask
+		s2 := LEU32(buf[targetAtom+strHashOff:]) & mask
+		if s2 == s1 {
+			s2 = (s2 + 1) & mask
+		}
+		s3 := LEU32(buf[idxAtom+strHashOff:]) & mask
+		for s3 == s1 || s3 == s2 {
+			s3 = (s3 + 1) & mask
+		}
+		o1 := uint64(s1) * uint64(ptEntrySize)
+		o2 := uint64(s2) * uint64(ptEntrySize)
+		o3 := uint64(s3) * uint64(ptEntrySize)
+		e1 := entries[o1:]
+		e2 := entries[o2:]
+		e3 := entries[o3:]
+		if LEU32(e1) == kindAtom && LEU32(e2) == targetAtom && LEU32(e3) == idxAtom {
+			kindVal = value.Value(LEU64(e1[ptEntryValOff:]))
+			targetVal = value.Value(LEU64(e2[ptEntryValOff:]))
+			idxVal = value.Value(LEU64(e3[ptEntryValOff:]))
+			fl3 := LEU32(e3[ptEntryFlgOff:])
+			if (fl3 & (PropFlagWritable | PropFlagAccessor)) == PropFlagWritable {
+				idxEntryOff = uint32(hdrEnd + o3)
+			} else {
+				idxEntryOff = NullOffset
 			}
-			s3 := h3 & mask
-			for s3 == s1 || s3 == s2 {
-				s3 = (s3 + 1) & mask
-			}
-			o1 := uint64(s1) * uint64(ptEntrySize)
-			o2 := uint64(s2) * uint64(ptEntrySize)
-			o3 := uint64(s3) * uint64(ptEntrySize)
-			if o1 < uint64(len(entries)) && o2 < uint64(len(entries)) && o3 < uint64(len(entries)) {
-				e1 := entries[o1:]
-				e2 := entries[o2:]
-				e3 := entries[o3:]
-				if len(e1) >= int(ptEntrySize) && len(e2) >= int(ptEntrySize) && len(e3) >= int(ptEntrySize) &&
-					binary.LittleEndian.Uint32(e1[ptEntryKeyOff:ptEntryKeyOff+4]) == kindAtom &&
-					binary.LittleEndian.Uint32(e2[ptEntryKeyOff:ptEntryKeyOff+4]) == targetAtom &&
-					binary.LittleEndian.Uint32(e3[ptEntryKeyOff:ptEntryKeyOff+4]) == idxAtom {
-					kindVal = value.Value(binary.LittleEndian.Uint64(e1[ptEntryValOff : ptEntryValOff+8]))
-					targetVal = value.Value(binary.LittleEndian.Uint64(e2[ptEntryValOff : ptEntryValOff+8]))
-					idxVal = value.Value(binary.LittleEndian.Uint64(e3[ptEntryValOff : ptEntryValOff+8]))
-					fl3 := binary.LittleEndian.Uint32(e3[ptEntryFlgOff : ptEntryFlgOff+4])
-					if (fl3 & (PropFlagWritable | PropFlagAccessor)) == PropFlagWritable {
-						idxEntryOff = uint32(hdrEnd + o3)
-					} else {
-						idxEntryOff = NullOffset
-					}
-					return kindVal, targetVal, idxVal, idxEntryOff, true
-				}
-			}
+			return kindVal, targetVal, idxVal, idxEntryOff, true
 		}
 	}
 
@@ -1904,29 +2384,24 @@ func (a *Arena) IterStateGet(objOff, kindAtom, targetAtom, idxAtom uint32) (kind
 	idxEntryOff = NullOffset
 	if slot, found := a.propTableFind(tableOff, kindAtom); found {
 		o := uint64(slot) * uint64(ptEntrySize)
-		if o < uint64(len(entries)) {
-			if e := entries[o:]; len(e) >= int(ptEntrySize) {
-				kindVal = value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8]))
-			}
+		if o+uint64(ptEntrySize) <= uint64(len(entries)) {
+			kindVal = value.Value(LEU64(entries[o+uint64(ptEntryValOff):]))
 		}
 	}
 	if slot, found := a.propTableFind(tableOff, targetAtom); found {
 		o := uint64(slot) * uint64(ptEntrySize)
-		if o < uint64(len(entries)) {
-			if e := entries[o:]; len(e) >= int(ptEntrySize) {
-				targetVal = value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8]))
-			}
+		if o+uint64(ptEntrySize) <= uint64(len(entries)) {
+			targetVal = value.Value(LEU64(entries[o+uint64(ptEntryValOff):]))
 		}
 	}
 	if slot, found := a.propTableFind(tableOff, idxAtom); found {
 		o := uint64(slot) * uint64(ptEntrySize)
-		if o < uint64(len(entries)) {
-			if e := entries[o:]; len(e) >= int(ptEntrySize) {
-				idxVal = value.Value(binary.LittleEndian.Uint64(e[ptEntryValOff : ptEntryValOff+8]))
-				fl := binary.LittleEndian.Uint32(e[ptEntryFlgOff : ptEntryFlgOff+4])
-				if (fl & (PropFlagWritable | PropFlagAccessor)) == PropFlagWritable {
-					idxEntryOff = uint32(hdrEnd + o)
-				}
+		if o+uint64(ptEntrySize) <= uint64(len(entries)) {
+			e := entries[o:]
+			idxVal = value.Value(LEU64(e[ptEntryValOff:]))
+			fl := LEU32(e[ptEntryFlgOff:])
+			if (fl & (PropFlagWritable | PropFlagAccessor)) == PropFlagWritable {
+				idxEntryOff = uint32(hdrEnd + o)
 			}
 		}
 	}
@@ -2422,24 +2897,57 @@ func (a *Arena) AllocBoxCell(val value.Value) (uint32, error) {
 	return off, nil
 }
 
+// TryAllocBoxCell bump-allocates a KindBoxCell without triggering GC or buffer growth.
+// Returns (NullOffset, false) when headroom is insufficient or GCZeal is active.
+func (a *Arena) TryAllocBoxCell(val value.Value) (uint32, bool) {
+	if a.gcZeal != 0 {
+		return NullOffset, false
+	}
+	top := a.top
+	needed := top + boxCellSize
+	if needed < top || needed > uint32(len(a.buf)) || needed > a.heapLimit() {
+		return NullOffset, false
+	}
+	a.top = needed
+	buf := a.buf
+	binary.LittleEndian.PutUint64(buf[top:top+8], uint64(KindBoxCell)|(uint64(boxCellSize)<<32))
+	binary.LittleEndian.PutUint64(buf[top+boxValOff:top+boxValOff+8], uint64(val))
+	if needed >= a.gcThreshold {
+		a.gcPending = true
+	}
+	return top, true
+}
+
 // IsBoxCell is the constant-time runtime guard for a trusted cell handle.
 // Snapshot validation additionally checks the exact cell-start bitmap.
 func (a *Arena) IsBoxCell(off uint32) bool {
-	return off != NullOffset && off&7 == 0 && off < a.top && a.top-off >= boxCellSize &&
-		CellKind(a.buf[off]) == KindBoxCell && a.CellSizeOf(off) == boxCellSize
+	return off != NullOffset && off&7 == 0 && uint64(off)+uint64(boxCellSize) <= uint64(a.top) &&
+		binary.LittleEndian.Uint64(a.buf[off:off+8])&^0xFF00 == uint64(KindBoxCell)|(uint64(boxCellSize)<<32)
 }
 
 // BoxGet reads the Value stored in a KindBoxCell.
 func (a *Arena) BoxGet(off uint32) value.Value {
-	if !a.IsBoxCell(off) {
-		return value.Undefined()
+	if off != NullOffset && off&7 == 0 && a.top >= boxCellSize && off <= a.top-boxCellSize && a.buf[off] == byte(KindBoxCell) {
+		return value.Value(binary.LittleEndian.Uint64(a.buf[off+boxValOff:]))
 	}
-	return a.getVal(off + boxValOff)
+	return value.Undefined()
+}
+
+// UpvalueBoxGet reads the Value inside the KindBoxCell referenced by slot idx of
+// upvalue KindValueArray uvOff in a single fused arena lookup.
+func (a *Arena) UpvalueBoxGet(uvOff, idx uint32) value.Value {
+	buf := a.buf
+	boxOff := uint32(binary.LittleEndian.Uint64(buf[uvOff+vaDataOff+idx*8:]))
+	if boxOff != NullOffset && boxOff&7 == 0 && a.top >= boxCellSize && boxOff <= a.top-boxCellSize && buf[boxOff] == byte(KindBoxCell) {
+		return value.Value(binary.LittleEndian.Uint64(buf[boxOff+boxValOff:]))
+	}
+	return value.Undefined()
 }
 
 // BoxSet updates the Value stored in a KindBoxCell.
 func (a *Arena) BoxSet(off uint32, val value.Value) {
-	if a.IsBoxCell(off) {
+	if off != NullOffset && off&7 == 0 && uint64(off)+uint64(boxCellSize) <= uint64(a.top) &&
+		binary.LittleEndian.Uint64(a.buf[off:off+8])&^0xFF00 == uint64(KindBoxCell)|(uint64(boxCellSize)<<32) {
 		a.putVal(off+boxValOff, val)
 	}
 }
@@ -2490,6 +2998,42 @@ func (a *Arena) AllocClosure(template, upvalues, proto uint32) (uint32, error) {
 		binary.LittleEndian.PutUint32(buf[off+clProtoOff:off+clProtoOff+4], proto)
 	}
 	return off, nil
+}
+
+// TryAllocClosure1 bump-allocates a 1-slot upvalue KindValueArray and its owning
+// KindClosure in one contiguous 48-byte arena advance without GC or buffer growth.
+// Returns (NullOffset, false) when headroom is insufficient or GCZeal is active.
+func (a *Arena) TryAllocClosure1(template, proto uint32, uv0 value.Value) (uint32, bool) {
+	if a.gcZeal != 0 {
+		return NullOffset, false
+	}
+	const va1Size = vaBaseSize + 8 // 24 bytes
+	const totalSize = va1Size + clCellSize // 48 bytes
+	top := a.top
+	needed := top + totalSize
+	if needed < top || needed > uint32(len(a.buf)) || needed > a.heapLimit() {
+		return NullOffset, false
+	}
+	a.top = needed
+	s := a.buf[top:needed]
+	// KindValueArray(len=1, cap=1, slot[0]=uv0) at [0:24].
+	binary.LittleEndian.PutUint64(s[0:8], uint64(KindValueArray)|(uint64(va1Size)<<32))
+	binary.LittleEndian.PutUint64(s[8:16], uint64(1)|(uint64(1)<<32))
+	binary.LittleEndian.PutUint64(s[16:24], uint64(uv0))
+	// KindClosure(template, uvOff=top, proto, propTable=0) at [24:48].
+	binary.LittleEndian.PutUint64(s[24:32], uint64(KindClosure)|(uint64(clCellSize)<<32))
+	binary.LittleEndian.PutUint64(s[32:40], uint64(template)|(uint64(top)<<32))
+	binary.LittleEndian.PutUint64(s[40:48], uint64(proto))
+	if needed >= a.gcThreshold {
+		a.gcPending = true
+	}
+	return top + va1Size, true
+}
+
+// ClosureTemplateAndUpvals returns (template, upvalues) for a KindClosure in one load.
+func (a *Arena) ClosureTemplateAndUpvals(off uint32) (template, upvalues uint32) {
+	u := binary.LittleEndian.Uint64(a.buf[off+clTemplateOff : off+clTemplateOff+8])
+	return uint32(u), uint32(u >> 32)
 }
 
 // ClosureHandles returns (template, upvalues, proto) for a KindClosure.
@@ -2633,50 +3177,181 @@ func (a *Arena) SetAccessorSetter(off, setter uint32) {
 // probe layout. The caller must have matched the entire prefix of interned
 // keys, in order and in the same GC epoch. No unexecuted property is installed.
 func (a *Arena) TryInsertLiteralSlot(objOff, keyAtom, slot, step, capacity uint32, val value.Value) bool {
+	return a.TryInsertLiteralSlotChecked(objOff, keyAtom, slot, step, capacity, 0, val)
+}
+
+// TryInsertLiteralSlotChecked is like TryInsertLiteralSlot, additionally rejecting
+// objects that have any bit in disallowFlags set in their cell header flags.
+func (a *Arena) TryInsertLiteralSlotChecked(objOff, keyAtom, slot, step, capacity uint32, disallowFlags uint16, val value.Value) bool {
 	buf := a.buf
-	if objOff <= a.maxWatchedPrototype || objOff < a.baseEnd || uint64(objOff)+uint64(objCellSize) > uint64(len(buf)) ||
-		CellKind(buf[objOff]) != KindObject || slot >= capacity {
+	objEnd := uint64(objOff) + uint64(objCellSize)
+	if objOff <= a.maxWatchedPrototype || objOff < a.baseEnd || objEnd > uint64(len(buf)) || slot >= capacity {
 		return false
 	}
-	ptOff := binary.LittleEndian.Uint32(buf[objOff+objPropTableOff:][:4])
+	obj := buf[objOff:objEnd]
+	if CellKind(obj[0]) != KindObject || binary.LittleEndian.Uint16(obj[2:4])&disallowFlags != 0 {
+		return false
+	}
+	ptOff := binary.LittleEndian.Uint32(obj[objPropTableOff : objPropTableOff+4])
 	end := uint64(ptOff) + uint64(ptEntriesOff) + uint64(capacity)*uint64(ptEntrySize)
-	if ptOff == NullOffset || ptOff < a.baseEnd || end > uint64(len(buf)) {
+	if ptOff < a.baseEnd || end > uint64(len(buf)) {
 		return false
 	}
 	pt := buf[ptOff:end]
-	if CellKind(pt[0]) != KindPropTable || binary.LittleEndian.Uint32(pt[ptCapOff:][:4]) != capacity ||
-		binary.LittleEndian.Uint32(pt[ptCountOff:][:4]) != step || binary.LittleEndian.Uint32(pt[ptNextOrderOff:][:4]) != step {
+	if CellKind(pt[0]) != KindPropTable || binary.LittleEndian.Uint32(pt[ptCapOff:ptCapOff+4]) != capacity ||
+		binary.LittleEndian.Uint32(pt[ptCountOff:ptCountOff+4]) != step || binary.LittleEndian.Uint32(pt[ptNextOrderOff:ptNextOrderOff+4]) != step {
 		return false
 	}
 	start := uint64(ptEntriesOff) + uint64(slot)*uint64(ptEntrySize)
 	e := pt[start : start+uint64(ptEntrySize)]
-	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:][:4]) != NullOffset {
+	if binary.LittleEndian.Uint32(e[ptEntryKeyOff:ptEntryKeyOff+4]) != NullOffset {
 		return false
 	}
 	order := step + 1
-	binary.LittleEndian.PutUint32(e[ptEntryKeyOff:][:4], keyAtom)
-	binary.LittleEndian.PutUint32(e[ptEntryFlgOff:][:4], PropFlagDefault|(order<<propOrderShift))
-	binary.LittleEndian.PutUint64(e[ptEntryValOff:][:8], uint64(val))
-	binary.LittleEndian.PutUint32(pt[ptCountOff:][:4], order)
-	binary.LittleEndian.PutUint32(pt[ptNextOrderOff:][:4], order)
+	binary.LittleEndian.PutUint32(e[ptEntryKeyOff:ptEntryKeyOff+4], keyAtom)
+	binary.LittleEndian.PutUint32(e[ptEntryFlgOff:ptEntryFlgOff+4], PropFlagDefault|(order<<propOrderShift))
+	binary.LittleEndian.PutUint64(e[ptEntryValOff:ptEntryValOff+8], uint64(val))
+	binary.LittleEndian.PutUint32(pt[ptCountOff:ptCountOff+4], order)
+	binary.LittleEndian.PutUint32(pt[ptNextOrderOff:ptNextOrderOff+4], order)
 	return true
+}
+
+// ObjectHasOwnAtom reports whether KindObject objOff has an own string property matching
+// keyAtom (whose precomputed FNV-1a hash is keyHash).
+func (a *Arena) ObjectHasOwnAtom(objOff, keyAtom, keyHash uint32) bool {
+	buf := a.buf
+	tableOff := binary.LittleEndian.Uint32(buf[objOff+objPropTableOff:])
+	if tableOff == NullOffset {
+		return false
+	}
+	capVal := binary.LittleEndian.Uint32(buf[tableOff+ptCapOff:])
+	mask := capVal - 1
+	entriesBase := tableOff + ptEntriesOff
+	for i := uint32(0); i < capVal; i++ {
+		idx := (keyHash + i) & mask
+		k := binary.LittleEndian.Uint32(buf[entriesBase+idx*ptEntrySize:])
+		if k == NullOffset {
+			return false
+		}
+		if k == keyAtom {
+			return true
+		}
+		if CellKind(buf[k]) == KindString && binary.LittleEndian.Uint32(buf[k+strHashOff:]) == keyHash && a.StringsEqual(k, keyAtom) {
+			return true
+		}
+	}
+	return false
+}
+
+// ObjectTrySetFresh inserts or overwrites a default-flag own property on a private
+// newly-allocated KindObject whose KindPropTable is already allocated in the dynamic
+// region and has load-factor headroom. Returns false on any slow path (rehash, base
+// object, watched prototype, accessor, hash collision with distinct string cell).
+func (a *Arena) ObjectTrySetFresh(objOff, keyAtom uint32, val value.Value) bool {
+	if objOff <= a.maxWatchedPrototype || objOff < a.baseEnd {
+		return false
+	}
+	buf := a.buf
+	tableOff := binary.LittleEndian.Uint32(buf[objOff+objPropTableOff:])
+	if tableOff == NullOffset || tableOff < a.baseEnd {
+		return false
+	}
+	countCap := binary.LittleEndian.Uint64(buf[tableOff+ptCountOff:])
+	count, capVal := uint32(countCap), uint32(countCap>>32)
+	h := binary.LittleEndian.Uint32(buf[keyAtom+strHashOff:])
+	mask := capVal - 1
+	entriesBase := tableOff + ptEntriesOff
+	for i := uint32(0); i < capVal; i++ {
+		idx := (h + i) & mask
+		eOff := entriesBase + idx*ptEntrySize
+		k := binary.LittleEndian.Uint32(buf[eOff+ptEntryKeyOff:])
+		if k == NullOffset {
+			if (count+1)*4 > capVal*3 {
+				return false
+			}
+			order := binary.LittleEndian.Uint32(buf[tableOff+ptNextOrderOff:]) + 1
+			if order > maxPropOrder {
+				return false
+			}
+			binary.LittleEndian.PutUint32(buf[tableOff+ptNextOrderOff:], order)
+			binary.LittleEndian.PutUint32(buf[eOff+ptEntryKeyOff:], keyAtom)
+			binary.LittleEndian.PutUint32(buf[eOff+ptEntryFlgOff:], PropFlagDefault|(order<<propOrderShift))
+			binary.LittleEndian.PutUint64(buf[eOff+ptEntryValOff:], uint64(val))
+			binary.LittleEndian.PutUint32(buf[tableOff+ptCountOff:], count+1)
+			return true
+		}
+		if k == keyAtom {
+			if (binary.LittleEndian.Uint32(buf[eOff+ptEntryFlgOff:]) & PropFlagAccessor) != 0 {
+				return false
+			}
+			binary.LittleEndian.PutUint64(buf[eOff+ptEntryValOff:], uint64(val))
+			return true
+		}
+		if CellKind(buf[k]) != KindString || binary.LittleEndian.Uint32(buf[k+strHashOff:]) == h {
+			return false
+		}
+	}
+	return false
+}
+
+// TryPushDenseArray validates arrOff as a private, extensible, dense KindArray with
+// prototype expectedProto and capacity headroom, appends val in place, and returns
+// (newLen, true). It never allocates or dirties a base image.
+func (a *Arena) TryPushDenseArray(arrOff, expectedProto uint32, forbiddenFlags uint16, maxNewLen uint32, val value.Value) (uint32, bool) {
+	if arrOff <= a.maxWatchedPrototype || arrOff < a.baseEnd {
+		return 0, false
+	}
+	buf := a.buf
+	hdr := LEU64(buf[arrOff : arrOff+8])
+	if CellKind(hdr) != KindArray || uint16(hdr>>16)&forbiddenFlags != 0 {
+		return 0, false
+	}
+	pe := LEU64(buf[arrOff+arrProtoOff:])
+	proto, elems := uint32(pe), uint32(pe>>32)
+	if proto != expectedProto || elems == NullOffset || elems < a.baseEnd {
+		return 0, false
+	}
+	lp := LEU64(buf[arrOff+arrLenOff:])
+	arrLen, pt := uint32(lp), uint32(lp>>32)
+	if pt != NullOffset || arrLen >= maxNewLen {
+		return 0, false
+	}
+	lc := LEU64(buf[elems+vaLenOff:])
+	vaLen, vaCap := uint32(lc), uint32(lc>>32)
+	if vaLen != arrLen || vaLen >= vaCap {
+		return 0, false
+	}
+	nextLen := vaLen + 1
+	LEPutU64(buf[elems+vaDataOff+vaLen*8:], uint64(val))
+	LEPutU32(buf[elems+vaLenOff:], nextLen)
+	LEPutU32(buf[arrOff+arrLenOff:], nextLen)
+	return nextLen, true
 }
 
 // TryAppendDense adds one consecutive element to a private, pre-sized array.
 // It leaves length (including any existing trailing holes) unchanged unless the
 // new dense element extends it. It does not allocate or dirty a base image.
 func (a *Arena) TryAppendDense(arrOff, idx uint32, val value.Value) bool {
-	if arrOff <= a.maxWatchedPrototype || arrOff < a.baseEnd || a.ArrayPropTable(arrOff) != NullOffset {
+	if arrOff <= a.maxWatchedPrototype || arrOff < a.baseEnd {
 		return false
 	}
-	elems := a.getU32(arrOff + arrElemsOff)
-	if elems == NullOffset || elems < a.baseEnd || idx != a.ValueArrayLen(elems) || idx >= a.ValueArrayCap(elems) {
+	buf := a.buf
+	if LEU32(buf[arrOff+arrPropTableOff:]) != NullOffset {
 		return false
 	}
-	a.ValueArraySet(elems, idx, val)
-	a.putU32(elems+vaLenOff, idx+1)
-	if idx >= a.ArrayLen(arrOff) {
-		a.putU32(arrOff+arrLenOff, idx+1)
+	elems := LEU32(buf[arrOff+arrElemsOff:])
+	if elems == NullOffset || elems < a.baseEnd {
+		return false
+	}
+	lc := LEU64(buf[elems+vaLenOff:])
+	vaLen, vaCap := uint32(lc), uint32(lc>>32)
+	if idx != vaLen || idx >= vaCap {
+		return false
+	}
+	LEPutU64(buf[elems+vaDataOff+idx*8:], uint64(val))
+	LEPutU32(buf[elems+vaLenOff:], idx+1)
+	if idx >= LEU32(buf[arrOff+arrLenOff:]) {
+		LEPutU32(buf[arrOff+arrLenOff:], idx+1)
 	}
 	return true
 }

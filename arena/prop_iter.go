@@ -1,6 +1,10 @@
 package arena
 
-import "github.com/mjabbur/libcm/value"
+import (
+	"encoding/binary"
+
+	"github.com/mjabbur/libcm/value"
+)
 
 // PropKV describes an own string-keyed (keyOff, val) property table entry.
 type PropKV struct {
@@ -292,26 +296,30 @@ func (a *Arena) AppendObjectStringEntriesJSON(objOff uint32, dst []PropEntry) (e
 	if tableOff == NullOffset {
 		return dst, false, false
 	}
-	count := a.getU32(tableOff + ptCountOff)
+	buf := a.buf
+	count := uint32(buf[tableOff+ptCountOff]) | uint32(buf[tableOff+ptCountOff+1])<<8 |
+		uint32(buf[tableOff+ptCountOff+2])<<16 | uint32(buf[tableOff+ptCountOff+3])<<24
 	if count == 0 {
 		return dst, false, false
 	}
-	capVal := a.getU32(tableOff + ptCapOff)
+	capVal := uint32(buf[tableOff+ptCapOff]) | uint32(buf[tableOff+ptCapOff+1])<<8 |
+		uint32(buf[tableOff+ptCapOff+2])<<16 | uint32(buf[tableOff+ptCapOff+3])<<24
+	base := tableOff + ptEntriesOff
 	seen := uint32(0)
 	for i := uint32(0); i < capVal && seen < count; i++ {
-		eOff := tableOff + ptEntriesOff + i*ptEntrySize
+		eOff := base + i*ptEntrySize
 		k := a.getU32(eOff + ptEntryKeyOff)
 		if k == NullOffset {
 			continue
 		}
 		seen++
-		if a.CellKindOf(k) != KindString {
+		if CellKind(buf[k]) != KindString {
 			continue
 		}
 		kLen := a.getU32(k + strLenOff)
 		var firstByte byte
 		if kLen > 0 {
-			firstByte = a.buf[k+strDataOff]
+			firstByte = buf[k+strDataOff]
 			if firstByte == 0 {
 				continue
 			}
@@ -338,6 +346,57 @@ func (a *Arena) AppendObjectStringEntriesJSON(objOff uint32, dst []PropEntry) (e
 		})
 	}
 	return dst, hasIdx, hasComplex
+}
+
+// PropTableOffOf returns the KindPropTable cell offset for an Object, Array, or Closure
+// when the caller already knows kind.
+func (a *Arena) PropTableOffOf(objOff uint32, kind CellKind) uint32 {
+	switch kind {
+	case KindObject:
+		return a.getU32(objOff + objPropTableOff)
+	case KindArray:
+		return a.getU32(objOff + arrPropTableOff)
+	case KindClosure:
+		return a.getU32(objOff + clPropTableOff)
+	default:
+		return NullOffset
+	}
+}
+
+// AppendInternalProperties appends every '\x00'-prefixed internal string entry from a
+// previously validated KindPropTable at tableOff into dst.
+func (a *Arena) AppendInternalProperties(tableOff uint32, dst []PropEntry) []PropEntry {
+	buf := a.buf
+	cc := binary.LittleEndian.Uint64(buf[tableOff+ptCountOff : tableOff+ptCountOff+8])
+	count := uint32(cc)
+	if count == 0 {
+		return dst
+	}
+	capVal := uint32(cc >> 32)
+	base := tableOff + ptEntriesOff
+	rem := buf[base : base+capVal*ptEntrySize]
+	seen := uint32(0)
+	for len(rem) >= int(ptEntrySize) && seen < count {
+		e := rem[:ptEntrySize]
+		rem = rem[ptEntrySize:]
+		kf := binary.LittleEndian.Uint64(e[0:8])
+		if kf == 0 {
+			continue
+		}
+		k := uint32(kf)
+		if k == NullOffset {
+			continue
+		}
+		seen++
+		if CellKind(buf[k]) == KindString && binary.LittleEndian.Uint32(buf[k+strLenOff:k+strLenOff+4]) > 0 && buf[k+strDataOff] == 0 {
+			dst = append(dst, PropEntry{
+				KeyOff: k,
+				Val:    value.Value(binary.LittleEndian.Uint64(e[8:16])),
+				Flags:  uint32(kf>>32) & 0xFF,
+			})
+		}
+	}
+	return dst
 }
 
 // StringBytes returns a read-only view of the UTF-8 bytes of a KindString cell at off.

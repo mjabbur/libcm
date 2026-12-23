@@ -4,7 +4,6 @@
 package arena
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -161,7 +160,7 @@ type Arena struct {
 
 	// Offset watches are ephemeral, not part of the arena image. The VM
 	// re-registers them after compaction or restore before using its method IC.
-	watchedPrototypes   [5]uint32
+	watchedPrototypes   [10]uint32
 	maxWatchedPrototype uint32
 	prototypeEpoch      uint64
 
@@ -176,8 +175,12 @@ type Arena struct {
 	gcFinRegs  []uint32
 	// Keep the backing slice anchored at index zero so capacity accounts for
 	// its entire allocation, including entries already popped from the head.
-	gcFinalizers    []pendingFinalizer
-	gcFinalizerHead int
+	gcFinalizers        []pendingFinalizer
+	gcFinalizerHead     int
+	gcRemapFn           func(uint32) uint32
+	gcRemapCompactStart uint32
+	gcRemapTop          uint32
+	gcRemapUseMap       bool
 }
 
 // New creates a new Arena with the given hard memoryLimit (must be >= MinMemoryLimit).
@@ -537,6 +540,13 @@ func (a *Arena) GCCount() uint64 { return a.gcCount }
 // BaseEnd returns the end offset of the sealed base-image prefix.
 func (a *Arena) BaseEnd() uint32 { return a.baseEnd }
 
+// Bytes returns the underlying arena byte slice for inline hot-path reads/writes.
+// Callers must never retain the slice across operations that may grow or compact the arena.
+func (a *Arena) Bytes() []byte { return a.buf }
+
+// MaxWatchedPrototype returns the highest arena offset among watched builtin prototypes.
+func (a *Arena) MaxWatchedPrototype() uint32 { return a.maxWatchedPrototype }
+
 // GCPending reports whether the arena has reached its GC trigger threshold
 // and should collect at the next VM safepoint.
 func (a *Arena) GCPending() bool { return a.gcPending }
@@ -564,25 +574,22 @@ func (a *Arena) CellKindOf(off uint32) CellKind {
 
 // CellSizeOf returns the 8-byte-aligned total size of the cell at off.
 func (a *Arena) CellSizeOf(off uint32) uint32 {
-	return binary.LittleEndian.Uint32(a.buf[off+4 : off+8])
+	return LEU32(a.buf[off+4 : off+8])
 }
 
 // CellFlagsOf returns the 16-bit header flags of the cell at off.
 func (a *Arena) CellFlagsOf(off uint32) uint16 {
-	return binary.LittleEndian.Uint16(a.buf[off+2 : off+4])
+	return LEU16(a.buf[off+2 : off+4])
 }
 
 // SetCellFlags updates the 16-bit header flags of the cell at off.
 func (a *Arena) SetCellFlags(off uint32, flags uint16) {
 	a.notePrototypeMutation(off)
-	binary.LittleEndian.PutUint16(a.buf[off+2:off+4], flags)
+	LEPutU16(a.buf[off+2:off+4], flags)
 }
 
 func (a *Arena) writeHeader(off uint32, kind CellKind, flags uint16, size uint32) {
-	a.buf[off] = byte(kind)
-	a.buf[off+1] = 0
-	binary.LittleEndian.PutUint16(a.buf[off+2:off+4], flags)
-	binary.LittleEndian.PutUint32(a.buf[off+4:off+8], size)
+	LEPutU64(a.buf[off:off+8], uint64(kind)|(uint64(flags)<<16)|(uint64(size)<<32))
 }
 
 func (a *Arena) isMarked(off uint32) bool {
@@ -598,30 +605,30 @@ func (a *Arena) clearMarked(off uint32) {
 }
 
 func (a *Arena) getU16(off uint32) uint16 {
-	return binary.LittleEndian.Uint16(a.buf[off : off+2])
+	return LEU16(a.buf[off : off+2])
 }
 
 func (a *Arena) putU16(off uint32, v uint16) {
-	binary.LittleEndian.PutUint16(a.buf[off:off+2], v)
+	LEPutU16(a.buf[off:off+2], v)
 }
 
 func (a *Arena) getU32(off uint32) uint32 {
-	return binary.LittleEndian.Uint32(a.buf[off : off+4])
+	return LEU32(a.buf[off : off+4])
 }
 
 func (a *Arena) putU32(off uint32, v uint32) {
-	binary.LittleEndian.PutUint32(a.buf[off:], v)
+	LEPutU32(a.buf[off:], v)
 	if off < a.baseEnd && v >= a.baseEnd {
 		a.markBaseDirty(off)
 	}
 }
 
 func (a *Arena) getU64(off uint32) uint64 {
-	return binary.LittleEndian.Uint64(a.buf[off : off+8])
+	return LEU64(a.buf[off : off+8])
 }
 
 func (a *Arena) putU64(off uint32, v uint64) {
-	binary.LittleEndian.PutUint64(a.buf[off:off+8], v)
+	LEPutU64(a.buf[off:off+8], v)
 }
 
 func (a *Arena) getVal(off uint32) value.Value {
@@ -629,7 +636,7 @@ func (a *Arena) getVal(off uint32) value.Value {
 }
 
 func (a *Arena) putVal(off uint32, v value.Value) {
-	binary.LittleEndian.PutUint64(a.buf[off:], uint64(v))
+	LEPutU64(a.buf[off:], uint64(v))
 	if off < a.baseEnd && v.IsRef() && uint32(v) >= a.baseEnd {
 		a.markBaseDirty(off)
 	}

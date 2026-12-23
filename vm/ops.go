@@ -15,6 +15,38 @@ import (
 	"github.com/mjabbur/libcm/value"
 )
 
+func leU16(b []byte) uint16         { return arena.LEU16(b) }
+func leU32(b []byte) uint32         { return arena.LEU32(b) }
+func leU64(b []byte) uint64         { return arena.LEU64(b) }
+func lePutU32(b []byte, v uint32)   { arena.LEPutU32(b, v) }
+func lePutU64(b []byte, v uint64)   { arena.LEPutU64(b, v) }
+
+func (vm *VM) tryGetOwnPropIC(protoKey, opPC, constsOff, off uint32) (value.Value, bool) {
+	ic := &vm.hot.propIC[((protoKey*2654435761)^opPC)&255]
+	siteKey := (uint64(protoKey) << 32) | uint64(opPC)
+	envKey := (uint64(vm.gcEpoch) << 32) | uint64(constsOff)
+	if ((ic.siteKey^siteKey) | (ic.envKey^envKey)) != 0 {
+		return 0, false
+	}
+	buf := vm.arena.Bytes()
+	if off == 0 || uint64(off)+uint64(arena.ObjCellSize) > uint64(len(buf)) || arena.CellKind(buf[off]) != arena.KindObject {
+		return 0, false
+	}
+	tableOff := leU32(buf[off+arena.ObjPropTableOff:])
+	entryOff := uint64(tableOff) + uint64(arena.PtEntriesOff) + uint64(ic.slot)*uint64(arena.PtEntrySize)
+	if tableOff == 0 || entryOff+uint64(arena.PtEntrySize) > uint64(len(buf)) ||
+		arena.CellKind(buf[tableOff]) != arena.KindPropTable ||
+		ic.slot >= leU32(buf[uint64(tableOff)+uint64(arena.PtCapOff):]) {
+		return 0, false
+	}
+	e := buf[entryOff : entryOff+uint64(arena.PtEntrySize)]
+	const getMask = 0xFFFF_FFFF | (uint64(arena.PropFlagLive|arena.PropFlagAccessor) << 32)
+	if (leU64(e[:8]) & getMask) != (uint64(ic.atom) | (uint64(arena.PropFlagLive) << 32)) {
+		return 0, false
+	}
+	return value.Value(leU64(e[8:16])), true
+}
+
 func readU16(code []byte, off int) uint16 {
 	_ = code[off+1]
 	return uint16(code[off]) | uint16(code[off+1])<<8
@@ -449,11 +481,27 @@ frames:
 				vm.stack = append(vm.stack, value.Int32(n))
 				continue
 			case compiler.OpPushConst:
-				idx := uint16(code[pc+1])<<8 | uint16(code[pc])
+				idx := uint32(code[pc]) | uint32(code[pc+1])<<8
 				pc += 2
-				vm.stack = append(vm.stack, vm.arena.ValueArrayGet(f.constsOff, uint32(idx)))
+				buf := vm.arena.Bytes()
+				cOff := f.constsOff
+				elemOff := uint64(cOff) + uint64(arena.VaDataOff) + uint64(idx)*8
+				var cv value.Value
+				if cOff != 0 && elemOff+8 <= uint64(len(buf)) && idx < leU32(buf[uint64(cOff)+uint64(arena.VaCapOff):]) {
+					cv = value.Value(leU64(buf[elemOff:]))
+				} else {
+					cv = value.Undefined()
+				}
+				vm.stack = append(vm.stack, cv)
 				continue
 			case compiler.OpNewObject:
+				if off, endPC, steps, cost := vm.allocLiteralObjectFast(protoKey, uint32(pc-1), fuelRem); off != 0 {
+					fuelRem -= cost
+					stepCount += steps
+					pc = endPC
+					vm.stack = append(vm.stack, value.ObjectRef(off))
+					continue
+				}
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
@@ -479,6 +527,13 @@ frames:
 			case compiler.OpNewClosure:
 				childIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
+				if fuelRem >= 3 {
+					if clVal, ok := vm.tryMakeClosure1(f, childIdx); ok {
+						fuelRem -= 3
+						vm.stack = append(vm.stack, clVal)
+						continue
+					}
+				}
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
@@ -517,6 +572,16 @@ frames:
 				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
 				v := locals[slot]
+				if !f.proto.HasCapturedLocal && pc+3 <= len(code) && compiler.Opcode(code[pc]) == compiler.OpGetProp &&
+					v.IsObject() && (stepCount&0x3F) != 63 && fuelRem > 0 && (vm.prof == nil || vm.prof.mode == ProfileOff) {
+					if pv, ok := vm.tryGetOwnPropIC(protoKey, uint32(pc), f.constsOff, uint32(v)); ok {
+						fuelRem--
+						stepCount++
+						pc += 3
+						vm.stack = append(vm.stack, pv)
+						continue
+					}
+				}
 				if v.IsInternal() && f.proto.HasCapturedLocal && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
 					v = vm.arena.BoxGet(v.RefOffset())
 				}
@@ -896,10 +961,26 @@ frames:
 				slot := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
 				if cur := locals[slot]; cur.IsInternal() && f.proto.HasCapturedLocal && slot < uint16(len(f.proto.CapturedLocals)) && f.proto.CapturedLocals[slot] {
+					if fuelRem >= 9 && (stepCount&0x3F) <= 55 && pc+16 <= len(code) &&
+						compiler.Opcode(code[pc]) == compiler.OpGetLocal && compiler.Opcode(code[pc+11]) == compiler.OpJump {
+						if nextPC, ok := vm.tryReboxIncJump(code, pc, slot, locals, cur.RefOffset()); ok {
+							fuelRem -= 9
+							stepCount += 8
+							pc = nextPC
+							continue
+						}
+					}
+					curVal := vm.arena.BoxGet(cur.RefOffset())
+					if fuelRem > 0 {
+						if newBox, ok := vm.arena.TryAllocBoxCell(curVal); ok {
+							fuelRem--
+							locals[slot] = value.InternalRef(newBox)
+							continue
+						}
+					}
 					f.pc = pc
 					vm.fuelUsed = fuelLimit - fuelRem
 					vm.stepCount = stepCount
-					curVal := vm.arena.BoxGet(cur.RefOffset())
 					newBox, err := vm.allocBoxCell(curVal)
 					if err != nil {
 						execErr = err
@@ -930,8 +1011,7 @@ frames:
 			case compiler.OpGetUpvalue:
 				idx := uint16(code[pc+1])<<8 | uint16(code[pc])
 				pc += 2
-				boxRef := vm.arena.ValueArrayGet(f.uvOff, uint32(idx))
-				v := vm.arena.BoxGet(boxRef.RefOffset())
+				v := vm.arena.UpvalueBoxGet(f.uvOff, uint32(idx))
 				if v.IsTDZ() {
 					f.pc = pc
 					vm.fuelUsed = fuelLimit - fuelRem
@@ -985,7 +1065,7 @@ frames:
 					break
 				}
 				globalOff := vm.arena.GetRoot(arena.RootGlobalObject)
-				if v, fl, ok := vm.arena.ObjectGetEntry(globalOff, nameOff); ok {
+				if v, fl, ok := vm.getGlobalFast(globalOff, nameOff); ok {
 					if (fl & arena.PropFlagAccessor) == 0 {
 						vm.stack = append(vm.stack, v)
 						continue
@@ -1079,44 +1159,97 @@ frames:
 				}
 				var nameOff uint32
 				if obj.IsObject() {
-					off := obj.RefOffset()
+					off := uint32(obj)
+					buf := vm.arena.Bytes()
 					icIdx := ((protoKey * 2654435761) ^ opPC) & 255
 					ic := &vm.hot.propIC[icIdx]
-					if ic.epoch == vm.gcEpoch && ic.protoKey == protoKey && ic.pc == opPC && ic.constsOff == f.constsOff {
-						if v, ok := vm.arena.ObjectGetOwnSlot(off, ic.slot, ic.atom); ok {
-							vm.stack[n-1] = v
-							continue
+					siteKey := (uint64(protoKey) << 32) | uint64(opPC)
+					envKey := (uint64(vm.gcEpoch) << 32) | uint64(f.constsOff)
+					if ((ic.siteKey^siteKey)|(ic.envKey^envKey)) == 0 &&
+						off != 0 && uint64(off)+uint64(arena.ObjCellSize) <= uint64(len(buf)) && arena.CellKind(buf[off]) == arena.KindObject {
+						tableOff := leU32(buf[off+arena.ObjPropTableOff:])
+						slot := ic.slot
+						entryOff := uint64(tableOff) + uint64(arena.PtEntriesOff) + uint64(slot)*uint64(arena.PtEntrySize)
+						if tableOff != 0 && entryOff+uint64(arena.PtEntrySize) <= uint64(len(buf)) &&
+							arena.CellKind(buf[tableOff]) == arena.KindPropTable &&
+							slot < leU32(buf[uint64(tableOff)+uint64(arena.PtCapOff):]) {
+							e := buf[entryOff : entryOff+uint64(arena.PtEntrySize)]
+							const getMask = 0xFFFF_FFFF | (uint64(arena.PropFlagLive|arena.PropFlagAccessor) << 32)
+							if (leU64(e[:8]) & getMask) == (uint64(ic.atom) | (uint64(arena.PropFlagLive) << 32)) {
+								vm.stack[n-1] = value.Value(leU64(e[8:16]))
+								continue
+							}
 						}
 					}
-					nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
-					ck := vm.arena.CellKindOf(off)
-					if ck == arena.KindArray && nameOff == vm.atoms.length && vm.arena.ArrayPropTable(off) == arena.NullOffset {
-						if arrLen := vm.arena.ArrayLen(off); arrLen <= math.MaxInt32 {
-							vm.stack[n-1] = value.Int32(int32(arrLen))
-							continue
-						}
-					} else if ck == arena.KindObject {
-						if v, fl, slot, ok := vm.arena.ObjectGetEntryWithSlot(off, nameOff); ok && (fl&arena.PropFlagAccessor) == 0 {
-							if nameOff != arena.NullOffset && vm.arena.CellKindOf(nameOff) == arena.KindString {
-								if b, hasB := vm.arena.StringFirstByte(nameOff); !hasB || b != 0 {
-									*ic = propICEntry{
-										epoch:     vm.gcEpoch,
-										protoKey:  protoKey,
-										pc:        opPC,
-										constsOff: f.constsOff,
-										atom:      nameOff,
-										slot:      slot,
-									}
+					cOff := f.constsOff
+					cElemOff := uint64(cOff) + uint64(arena.VaDataOff) + uint64(nameIdx)*8
+					if cOff != 0 && cElemOff+8 <= uint64(len(buf)) && uint32(nameIdx) < leU32(buf[uint64(cOff)+uint64(arena.VaCapOff):]) {
+						nameOff = value.Value(leU64(buf[cElemOff:])).RefOffset()
+					}
+					ck := arena.CellKind(buf[off])
+					if ck == arena.KindArray && leU32(buf[off+arena.ArrPropTableOff:]) == arena.NullOffset {
+						if nameOff == vm.atoms.length {
+							if arrLen := leU32(buf[off+arena.ArrLenOff:]); arrLen <= math.MaxInt32 {
+								vm.stack[n-1] = value.Int32(int32(arrLen))
+								continue
+							}
+						} else {
+							arrProto := leU32(buf[off+arena.ArrProtoOff:])
+							if arrProto != arena.NullOffset {
+								mic := &vm.hot.methodIC[((nameOff>>4)^(arrProto>>3))&63]
+								if mic.gcEpoch == vm.gcEpoch && mic.mutationEpoch == vm.arena.PrototypeEpoch() &&
+									mic.proto == arrProto && mic.atom == nameOff {
+									vm.stack[n-1] = mic.callee
+									continue
+								}
+								if mic = vm.builtinMethodEntry(arrProto, nameOff); mic != nil {
+									vm.stack[n-1] = mic.callee
+									continue
 								}
 							}
+						}
+					} else if ck == arena.KindObject {
+						if v, fl, slot, ok := vm.arena.ObjectGetEntryWithSlot(off, nameOff); ok {
+							if (fl & arena.PropFlagAccessor) == 0 {
+								if nameOff != arena.NullOffset && arena.CellKind(buf[nameOff]) == arena.KindString {
+									if b, hasB := vm.arena.StringFirstByte(nameOff); !hasB || b != 0 {
+										*ic = propICEntry{
+											siteKey: siteKey,
+											envKey:  envKey,
+											atom:    nameOff,
+											slot:    slot,
+										}
+									}
+								}
+								vm.stack[n-1] = v
+								continue
+							}
+						} else if v, ok := vm.tryGetObjectBuiltinMethod(off, nameOff); ok {
 							vm.stack[n-1] = v
 							continue
 						}
 					}
 				} else {
-					nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+					buf := vm.arena.Bytes()
+					cOff := f.constsOff
+					cElemOff := uint64(cOff) + uint64(arena.VaDataOff) + uint64(nameIdx)*8
+					if cOff != 0 && cElemOff+8 <= uint64(len(buf)) && uint32(nameIdx) < leU32(buf[uint64(cOff)+uint64(arena.VaCapOff):]) {
+						nameOff = value.Value(leU64(buf[cElemOff:])).RefOffset()
+					}
 					if obj.IsString() && nameOff == vm.atoms.length {
-						if asciiLen, ok := vm.arena.StringASCIILen(obj.RefOffset()); ok && asciiLen <= math.MaxInt32 {
+						sOff := uint32(obj)
+						sLen := leU32(buf[sOff+arena.StrLenOff:])
+						if sLen == 0 {
+							vm.stack[n-1] = value.Int32(0)
+							continue
+						}
+						if sLen <= 8 {
+							mask := uint64(0x8080808080808080) >> ((8 - sLen) * 8)
+							if (leU64(buf[sOff+arena.StrDataOff:sOff+arena.StrDataOff+8]) & mask) == 0 {
+								vm.stack[n-1] = value.Int32(int32(sLen))
+								continue
+							}
+						} else if asciiLen, ok := vm.arena.StringASCIILen(sOff); ok && asciiLen <= math.MaxInt32 {
 							vm.stack[n-1] = value.Int32(int32(asciiLen))
 							continue
 						}
@@ -1136,30 +1269,54 @@ frames:
 				val := vm.stack[n-1]
 				obj := vm.stack[n-2]
 				var nameOff uint32
+				buf := vm.arena.Bytes()
 				if fuelRem > 0 && obj.IsObject() && len(vm.modList) == 0 {
-					off := obj.RefOffset()
-					if vm.arena.CellKindOf(off) == arena.KindObject &&
-						(vm.arena.CellFlagsOf(off)&(objFlagFrozen|objFlagNativeFn|objFlagTypedArray)) == 0 {
+					off := uint32(obj)
+					if off != 0 && uint64(off)+uint64(arena.ObjCellSize) <= uint64(len(buf)) &&
+						arena.CellKind(buf[off]) == arena.KindObject &&
+						(leU16(buf[off+2:])&(objFlagFrozen|objFlagNativeFn|objFlagTypedArray)) == 0 {
 						icIdx := ((protoKey * 2654435761) ^ opPC) & 255
 						ic := &vm.hot.propIC[icIdx]
-						if ic.epoch == vm.gcEpoch && ic.protoKey == protoKey && ic.pc == opPC && ic.constsOff == f.constsOff {
-							if vm.arena.ObjectSetOwnSlotWritable(off, ic.slot, ic.atom, val) {
+						siteKey := (uint64(protoKey) << 32) | uint64(opPC)
+						envKey := (uint64(vm.gcEpoch) << 32) | uint64(f.constsOff)
+						if ((ic.siteKey^siteKey)|(ic.envKey^envKey)) == 0 {
+							tableOff := leU32(buf[off+arena.ObjPropTableOff:])
+							if off > vm.arena.MaxWatchedPrototype() && tableOff >= vm.arena.BaseEnd() {
+								slot := ic.slot
+								entryOff := uint64(tableOff) + uint64(arena.PtEntriesOff) + uint64(slot)*uint64(arena.PtEntrySize)
+								if entryOff+uint64(arena.PtEntrySize) <= uint64(len(buf)) &&
+									arena.CellKind(buf[tableOff]) == arena.KindPropTable &&
+									slot < leU32(buf[uint64(tableOff)+uint64(arena.PtCapOff):]) {
+									e := buf[entryOff : entryOff+uint64(arena.PtEntrySize)]
+									const setWant = arena.PropFlagLive | arena.PropFlagWritable
+									const setMask = 0xFFFF_FFFF | (uint64(setWant|arena.PropFlagAccessor) << 32)
+									if (leU64(e[:8]) & setMask) == (uint64(ic.atom) | (uint64(setWant) << 32)) {
+										lePutU64(e[8:16], uint64(val))
+										fuelRem--
+										vm.stack[n-2] = val
+										vm.stack = vm.stack[:n-1]
+										continue
+									}
+								}
+							} else if vm.arena.ObjectSetOwnSlotWritable(off, ic.slot, ic.atom, val) {
 								fuelRem--
 								vm.stack[n-2] = val
 								vm.stack = vm.stack[:n-1]
 								continue
 							}
 						}
-						nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+						cOff := f.constsOff
+						cElemOff := uint64(cOff) + uint64(arena.VaDataOff) + uint64(nameIdx)*8
+						if cOff != 0 && cElemOff+8 <= uint64(len(buf)) && uint32(nameIdx) < leU32(buf[uint64(cOff)+uint64(arena.VaCapOff):]) {
+							nameOff = value.Value(leU64(buf[cElemOff:])).RefOffset()
+						}
 						if b, hasB := vm.arena.StringFirstByte(nameOff); !hasB || b != 0 {
 							if slot, ok := vm.arena.ObjectUpdateWritableWithSlot(off, nameOff, val); ok {
 								*ic = propICEntry{
-									epoch:     vm.gcEpoch,
-									protoKey:  protoKey,
-									pc:        opPC,
-									constsOff: f.constsOff,
-									atom:      nameOff,
-									slot:      slot,
+									siteKey: siteKey,
+									envKey:  envKey,
+									atom:    nameOff,
+									slot:    slot,
 								}
 								fuelRem--
 								vm.stack[n-2] = val
@@ -1168,10 +1325,18 @@ frames:
 							}
 						}
 					} else {
-						nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+						cOff := f.constsOff
+						cElemOff := uint64(cOff) + uint64(arena.VaDataOff) + uint64(nameIdx)*8
+						if cOff != 0 && cElemOff+8 <= uint64(len(buf)) && uint32(nameIdx) < leU32(buf[uint64(cOff)+uint64(arena.VaCapOff):]) {
+							nameOff = value.Value(leU64(buf[cElemOff:])).RefOffset()
+						}
 					}
 				} else {
-					nameOff = vm.arena.ValueArrayGet(f.constsOff, uint32(nameIdx)).RefOffset()
+					cOff := f.constsOff
+					cElemOff := uint64(cOff) + uint64(arena.VaDataOff) + uint64(nameIdx)*8
+					if cOff != 0 && cElemOff+8 <= uint64(len(buf)) && uint32(nameIdx) < leU32(buf[uint64(cOff)+uint64(arena.VaCapOff):]) {
+						nameOff = value.Value(leU64(buf[cElemOff:])).RefOffset()
+					}
 				}
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
@@ -1186,6 +1351,46 @@ frames:
 				val := vm.stack[n-1]
 				key := vm.stack[n-2]
 				obj := vm.stack[n-3]
+				if flBits == 7 && !vm.hasNonExtensible && len(vm.modList) == 0 {
+					if hot := vm.hot; hot.openLitTop > 0 {
+						i := hot.openLitTop - 1
+						e := &hot.openLit[i]
+						if e.matched && obj == value.ObjectRef(e.objOff) && e.epoch == vm.gcEpoch {
+							t := &hot.litTemplates[e.tplIdx]
+							step := e.count
+							if step < e.want && t.seq == e.tplSeq {
+								keyOff := t.keys[step]
+								cost := uint64(t.costs[step])
+								if key == value.StringRef(keyOff) && fuelRem >= cost {
+									buf := vm.arena.Bytes()
+									off, ptOff, capVal := e.objOff, e.ptOff, e.capVal
+									if leU16(buf[off+2:])&objFlagFrozen == 0 && leU32(buf[off+arena.ObjPropTableOff:]) == ptOff {
+										pt := buf[ptOff : ptOff+arena.PtEntriesOff+capVal*arena.PtEntrySize]
+										if leU64(pt[arena.PtCountOff:]) == (uint64(step)|(uint64(capVal)<<32)) &&
+											leU32(pt[arena.PtNextOrderOff:]) == uint32(step) {
+											eOff := uint32(arena.PtEntriesOff) + uint32(t.slots[step])*uint32(arena.PtEntrySize)
+											ent := pt[eOff : eOff+arena.PtEntrySize]
+											if leU32(ent[0:4]) == arena.NullOffset {
+												order := uint32(step) + 1
+												lePutU64(ent[0:8], uint64(keyOff)|(uint64(arena.PropFlagDefault|(order<<8))<<32))
+												lePutU64(ent[8:16], uint64(val))
+												lePutU32(pt[arena.PtCountOff:], order)
+												lePutU32(pt[arena.PtNextOrderOff:], order)
+												e.count = step + 1
+												if e.count == e.want {
+													hot.openLitTop = i
+												}
+												fuelRem -= cost
+												vm.stack = vm.stack[:n-2] // leave obj on stack
+												continue
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 				if cost, ok := vm.tryDefineLiteralProp(obj, key, val, flBits, fuelRem); ok {
 					fuelRem -= cost
 					vm.stack = vm.stack[:n-2] // leave obj on stack
@@ -1209,7 +1414,7 @@ frames:
 					idx := key.AsInt32()
 					if idx >= 0 && obj.IsObject() {
 						off := obj.RefOffset()
-						if vm.arena.CellKindOf(off) == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset {
+						if vm.arena.CellKindOf(off) == arena.KindArray {
 							if v, has := vm.arena.ArrayHasDenseElem(off, uint32(idx)); has {
 								vm.stack[n-2] = v
 								vm.stack = vm.stack[:n-1]
@@ -1236,7 +1441,7 @@ frames:
 					idx := key.AsInt32()
 					if idx >= 0 && obj.IsObject() {
 						off := obj.RefOffset()
-						if vm.arena.CellKindOf(off) == arena.KindArray && vm.arena.ArrayPropTable(off) == arena.NullOffset {
+						if vm.arena.CellKindOf(off) == arena.KindArray {
 							if v, has := vm.arena.ArrayHasDenseElem(off, uint32(idx)); has {
 								vm.stack[n-2] = v
 								vm.stack[n-1] = obj
@@ -1281,6 +1486,17 @@ frames:
 				if a.IsInt32() && b.IsInt32() {
 					s := int64(a.AsInt32()) + int64(b.AsInt32())
 					if s >= math.MinInt32 && s <= math.MaxInt32 {
+						if pc+3 <= len(code) && compiler.Opcode(code[pc]) == compiler.OpSetLocalPop && (stepCount+1)&0x3F != 0 && fuelRem >= 2 {
+							slot := uint16(code[pc+2])<<8 | uint16(code[pc+1])
+							if !locals[slot].IsTDZ() {
+								locals[slot] = value.Int32(int32(s))
+								vm.stack = vm.stack[:n-2]
+								fuelRem -= 2
+								stepCount++
+								pc += 3
+								continue
+							}
+						}
 						vm.stack[n-2] = value.Int32(int32(s))
 					} else {
 						vm.stack[n-2] = value.Number(float64(s))
@@ -1293,6 +1509,20 @@ frames:
 					vm.stack = vm.stack[:n-1]
 					continue
 				}
+				if a.IsString() && b.IsInt32() {
+					bi := uint32(b.AsInt32())
+					if hot := vm.hot; bi <= 255 && hot.strIntEpoch == vm.gcEpoch {
+						strOff := uint32(a)
+						e := &hot.strIntCache[((strOff>>3)+bi)&255]
+						if e.strOff == strOff && uint32(e.n) == bi &&
+							fuelRem >= uint64(e.cost) && !vm.interrupted.Load() && !vm.promiseOOM {
+							fuelRem -= uint64(e.cost)
+							vm.stack[n-2] = value.StringRef(e.resOff)
+							vm.stack = vm.stack[:n-1]
+							continue
+						}
+					}
+				}
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
@@ -1302,6 +1532,10 @@ frames:
 					execErr = err
 				} else {
 					vm.stack = append(vm.stack, res)
+					if !a.IsObject() && !b.IsObject() && !vm.promiseOOM {
+						fuelLimit, fuelRem = vm.syncFuelRem()
+						continue
+					}
 				}
 			case compiler.OpSub:
 				n := len(vm.stack)
@@ -1386,7 +1620,13 @@ frames:
 				a, b := vm.stack[n-2], vm.stack[n-1]
 				if a.IsInt32() && b.IsInt32() {
 					ai, bi := a.AsInt32(), b.AsInt32()
-					if bi != 0 && !(ai == math.MinInt32 && bi == -1) {
+					if ai >= 0 && bi > 0 {
+						if (bi & (bi - 1)) == 0 {
+							vm.stack[n-2] = value.Int32(ai & (bi - 1))
+						} else {
+							vm.stack[n-2] = value.Int32(int32(uint32(ai) % uint32(bi)))
+						}
+					} else if bi != 0 && !(ai == math.MinInt32 && bi == -1) {
 						r := ai % bi
 						if r == 0 && ai < 0 {
 							vm.stack[n-2] = value.Number(math.Copysign(0, -1))
@@ -1672,6 +1912,17 @@ frames:
 				n := len(vm.stack)
 				a, b := vm.stack[n-2], vm.stack[n-1]
 				if a.IsInt32() && b.IsInt32() {
+					if pc+5 <= len(code) && compiler.Opcode(code[pc]) == compiler.OpJumpIfFalse && (stepCount+1)&0x3F != 0 && fuelRem >= 1 {
+						rel := int32(uint32(code[pc+1]) | uint32(code[pc+2])<<8 | uint32(code[pc+3])<<16 | uint32(code[pc+4])<<24)
+						vm.stack = vm.stack[:n-2]
+						fuelRem--
+						stepCount++
+						pc += 5
+						if !(a.AsInt32() < b.AsInt32()) {
+							pc += int(rel)
+						}
+						continue
+					}
 					vm.stack[n-2] = value.Bool(a.AsInt32() < b.AsInt32())
 					vm.stack = vm.stack[:n-1]
 					continue
@@ -1815,26 +2066,34 @@ frames:
 				if !f.isNew && f.suspendID < 0 &&
 					(len(vm.tryStack) == 0 || vm.tryStack[len(vm.tryStack)-1].frameIdx != frameIdx) &&
 					(len(vm.pending) == 0 || vm.pending[len(vm.pending)-1].frameIdx != frameIdx) {
-					if f.baseLP >= 0 {
-						vm.localsBuf = vm.localsBuf[:f.baseLP]
-					}
 					baseSP := f.baseSP
-					vm.frames = vm.frames[:frameIdx]
 					vm.stack = vm.stack[:baseSP]
 					if frameIdx == stopDepth {
 						if vm.arrayBatch.kind != 0 && vm.arrayBatch.depth == stopDepth {
-							var again bool
+							var mode uint8
 							var batchErr error
-							fuelRem, again, batchErr = vm.advanceArrayBatch(retVal, fuelLimit, fuelRem, stepCount)
-							if again {
+							fuelRem, mode, batchErr = vm.advanceArrayBatch(f, locals, retVal, fuelLimit, fuelRem, stepCount)
+							if mode == 2 {
+								pc = 0
+								continue
+							}
+							if mode == 1 {
 								continue frames
 							}
 							return value.Undefined(), batchErr
 						}
+						if f.baseLP >= 0 {
+							vm.localsBuf = vm.localsBuf[:f.baseLP]
+						}
+						vm.frames = vm.frames[:frameIdx]
 						vm.fuelUsed = fuelLimit - fuelRem
 						vm.stepCount = stepCount
 						return retVal, nil
 					}
+					if f.baseLP >= 0 {
+						vm.localsBuf = vm.localsBuf[:f.baseLP]
+					}
+					vm.frames = vm.frames[:frameIdx]
 					vm.stack = append(vm.stack, retVal)
 					continue frames
 				}
@@ -1852,26 +2111,34 @@ frames:
 				if !f.isNew && f.suspendID < 0 &&
 					(len(vm.tryStack) == 0 || vm.tryStack[len(vm.tryStack)-1].frameIdx != frameIdx) &&
 					(len(vm.pending) == 0 || vm.pending[len(vm.pending)-1].frameIdx != frameIdx) {
-					if f.baseLP >= 0 {
-						vm.localsBuf = vm.localsBuf[:f.baseLP]
-					}
 					baseSP := f.baseSP
-					vm.frames = vm.frames[:frameIdx]
 					vm.stack = vm.stack[:baseSP]
 					if frameIdx == stopDepth {
 						if vm.arrayBatch.kind != 0 && vm.arrayBatch.depth == stopDepth {
-							var again bool
+							var mode uint8
 							var batchErr error
-							fuelRem, again, batchErr = vm.advanceArrayBatch(value.Undefined(), fuelLimit, fuelRem, stepCount)
-							if again {
+							fuelRem, mode, batchErr = vm.advanceArrayBatch(f, locals, value.Undefined(), fuelLimit, fuelRem, stepCount)
+							if mode == 2 {
+								pc = 0
+								continue
+							}
+							if mode == 1 {
 								continue frames
 							}
 							return value.Undefined(), batchErr
 						}
+						if f.baseLP >= 0 {
+							vm.localsBuf = vm.localsBuf[:f.baseLP]
+						}
+						vm.frames = vm.frames[:frameIdx]
 						vm.fuelUsed = fuelLimit - fuelRem
 						vm.stepCount = stepCount
 						return value.Undefined(), nil
 					}
+					if f.baseLP >= 0 {
+						vm.localsBuf = vm.localsBuf[:f.baseLP]
+					}
+					vm.frames = vm.frames[:frameIdx]
 					vm.stack = append(vm.stack, value.Undefined())
 					continue frames
 				}
@@ -1890,6 +2157,12 @@ frames:
 				argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
 				pc += 2
 				f.pc = pc
+				if argc == 0 {
+					base := len(vm.stack) - 1
+					if vm.tryFastCallJS0(base, vm.stack[base], value.Undefined()) {
+						continue frames
+					}
+				}
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
 				base := len(vm.stack) - argc - 1
@@ -1933,56 +2206,50 @@ frames:
 			case compiler.OpCallWithThis:
 				argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
 				pc += 2
-				f.pc = pc
-				vm.fuelUsed = fuelLimit - fuelRem
-				vm.stepCount = stepCount
 				base := len(vm.stack) - argc - 2
 				callee := vm.stack[base]
 				thisVal := vm.stack[base+1]
-				var args []value.Value
-				natBase := -1
-				if argc > 0 {
-					if vm.nativeArgTop+argc <= len(vm.nativeArgBuf) {
-						natBase = vm.nativeArgTop
-						copy(vm.nativeArgBuf[natBase:natBase+argc], vm.stack[base+2:])
-						vm.nativeArgTop = natBase + argc
-						args = vm.nativeArgBuf[natBase : natBase+argc]
-					} else {
-						args = make([]value.Value, argc)
-						copy(args, vm.stack[base+2:])
+				if argc == 0 {
+					f.pc = pc
+					if vm.tryFastCallJS0(base, callee, thisVal) {
+						continue frames
+					}
+				} else if argc <= 2 {
+					if rem, ok := vm.tryFastCallWithThis(base, argc, fuelRem); ok {
+						fuelRem = rem
+						continue
 					}
 				}
-				vm.stack = vm.stack[:base]
-				if callee.IsObject() {
-					cOff := callee.RefOffset()
-					ck := vm.arena.CellKindOf(cOff)
-					if ck == arena.KindClosure {
-						execErr = vm.invokeJSClosure(cOff, thisVal, args)
-						if natBase >= 0 {
-							vm.nativeArgTop = natBase
-						}
-						break
-					}
-					if ck == arena.KindObject && (vm.arena.CellFlagsOf(cOff)&objFlagNativeFn) != 0 && (natBase >= 0 || argc == 0) {
-						execErr = vm.invokeNativePinned(cOff, callee, thisVal, args)
-						if natBase >= 0 {
-							vm.nativeArgTop = natBase
-						}
-						break
-					}
-				}
-				execErr = vm.invokeCallable(callee, thisVal, args, false)
-				if natBase >= 0 {
-					vm.nativeArgTop = natBase
+				f.pc = pc
+				vm.fuelUsed = fuelLimit - fuelRem
+				vm.stepCount = stepCount
+				execErr = vm.execCallWithThis(base, argc)
+				if execErr == nil && len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f &&
+					(len(locals) == 0 || &f.locals[0] == &locals[0]) {
+					fuelLimit, fuelRem = vm.syncFuelRem()
+					stepCount = vm.stepCount
+					continue
 				}
 			case compiler.OpCallMethod:
 				nameIdx := uint16(code[pc+1])<<8 | uint16(code[pc])
 				argc := int(uint16(code[pc+3])<<8 | uint16(code[pc+2]))
 				pc += 4
+				if argc == 1 {
+					if rem, ok := vm.tryFastCallMethod1(f.constsOff, nameIdx, fuelRem); ok {
+						fuelRem = rem
+						continue
+					}
+				}
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
 				execErr = vm.execCallMethod(f.constsOff, nameIdx, argc)
+				if execErr == nil && len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f &&
+					(len(locals) == 0 || &f.locals[0] == &locals[0]) {
+					fuelLimit, fuelRem = vm.syncFuelRem()
+					stepCount = vm.stepCount
+					continue
+				}
 			case compiler.OpNew:
 				argc := int(uint16(code[pc+1])<<8 | uint16(code[pc]))
 				pc += 2
@@ -1992,6 +2259,10 @@ frames:
 				execErr = vm.execNew(argc)
 
 			case compiler.OpGetIter, compiler.OpIterNext, compiler.OpIterResult, compiler.OpIterClose:
+				if rem, ok := vm.tryFastIterOp(op, fuelRem); ok {
+					fuelRem = rem
+					continue
+				}
 				f.pc = pc
 				vm.fuelUsed = fuelLimit - fuelRem
 				vm.stepCount = stepCount
@@ -1999,7 +2270,8 @@ frames:
 				if execErr == nil {
 					fuelLimit, fuelRem = vm.syncFuelRem()
 					stepCount = vm.stepCount
-					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f {
+					if len(vm.frames) == frameIdx+1 && &vm.frames[frameIdx] == f &&
+						(len(locals) == 0 || &f.locals[0] == &locals[0]) {
 						continue
 					}
 				}
@@ -2593,9 +2865,9 @@ func (vm *VM) execColdOp(op compiler.Opcode, stopDepth, frameIdx int, f *callFra
 		patIdx := readU16(code, f.pc)
 		flagIdx := readU16(code, f.pc+2)
 		f.pc += 4
-		pat := vm.arena.ReadString(vm.arena.ValueArrayGet(f.constsOff, uint32(patIdx)).RefOffset())
-		flags := vm.arena.ReadString(vm.arena.ValueArrayGet(f.constsOff, uint32(flagIdx)).RefOffset())
-		reVal, err := vm.newRegExpObject(pat, flags)
+		patOff := vm.arena.ValueArrayGet(f.constsOff, uint32(patIdx)).RefOffset()
+		flagOff := vm.arena.ValueArrayGet(f.constsOff, uint32(flagIdx)).RefOffset()
+		reVal, err := vm.newRegExpObjectFromArena(patOff, flagOff)
 		if err != nil {
 			execErr = err
 		} else {
@@ -3708,6 +3980,168 @@ func (vm *VM) handleThrowEx(stopDepth int, thrown value.Value) (bool, bool, valu
 		}
 	}
 	return false, false, value.Undefined()
+}
+
+// tryReboxIncJump fuses the standard captured for-let update sequence
+// (OpReboxLocal(s) + OpGetLocal(s) + OpToNumeric + OpDup + OpUnitInc + OpSetLocal(s) + OpPop + OpPop + OpJump(rel))
+// into a single int32 BoxCell allocation and jump with exact fuel & safepoint checks.
+func (vm *VM) tryReboxIncJump(code []byte, pc int, slot uint16, locals []value.Value, oldBoxOff uint32) (int, bool) {
+	b := code[pc : pc+16]
+	if (uint16(b[2])<<8|uint16(b[1])) != slot ||
+		compiler.Opcode(b[3]) != compiler.OpToNumeric ||
+		compiler.Opcode(b[4]) != compiler.OpDup ||
+		compiler.Opcode(b[5]) != compiler.OpUnitInc ||
+		compiler.Opcode(b[6]) != compiler.OpSetLocal ||
+		(uint16(b[8])<<8|uint16(b[7])) != slot ||
+		compiler.Opcode(b[9]) != compiler.OpPop ||
+		compiler.Opcode(b[10]) != compiler.OpPop {
+		return 0, false
+	}
+	curVal := vm.arena.BoxGet(oldBoxOff)
+	if !curVal.IsInt32() {
+		return 0, false
+	}
+	n := curVal.AsInt32()
+	if n >= math.MaxInt32 {
+		return 0, false
+	}
+	newBox, ok := vm.arena.TryAllocBoxCell(value.Int32(n + 1))
+	if !ok {
+		return 0, false
+	}
+	locals[slot] = value.InternalRef(newBox)
+	rel := int32(uint32(b[12]) | uint32(b[13])<<8 | uint32(b[14])<<16 | uint32(b[15])<<24)
+	return pc + 16 + int(rel), true
+}
+
+// tryMakeClosure1 fast-allocates a 1-upvalue local-capture closure without spilling VM loop state.
+func (vm *VM) tryMakeClosure1(f *callFrame, childIdx uint16) (value.Value, bool) {
+	childProto := f.proto.ChildFuncs[childIdx]
+	if len(childProto.Upvalues) != 1 || !childProto.Upvalues[0].IsLocal ||
+		(childProto.IsArrow && childProto.NeedsArrowEnv) {
+		return value.Undefined(), false
+	}
+	childProtoID := uint16(f.protoBaseID + childProto.ProtoID)
+	te := &vm.hot.tmplCache[childProtoID&63]
+	if te.epoch != vm.gcEpoch || te.id != childProtoID || te.tmplOff == arena.NullOffset || te.fnProto == arena.NullOffset {
+		return value.Undefined(), false
+	}
+	clOff, ok := vm.arena.TryAllocClosure1(te.tmplOff, te.fnProto, f.locals[childProto.Upvalues[0].Index])
+	if !ok {
+		return value.Undefined(), false
+	}
+	return value.ObjectRef(clOff), true
+}
+
+// tryFastCallJS0 pushes a FastInvoke 0-arg JS closure frame without spilling fuel/stepCount.
+func (vm *VM) tryFastCallJS0(base int, callee, thisVal value.Value) bool {
+	if !callee.IsObject() {
+		return false
+	}
+	cOff := callee.RefOffset()
+	if vm.arena.CellKindOf(cOff) != arena.KindClosure {
+		return false
+	}
+	tmplOff, uvOff := vm.arena.ClosureTemplateAndUpvals(cOff)
+	protoID := vm.arena.CellFlagsOf(tmplOff)
+	proto := vm.protoByID(uint32(protoID))
+	if !proto.FastInvoke || (proto.IsArrow && proto.NeedsArrowEnv) ||
+		len(vm.frames) >= int(vm.cfg.MaxCallDepth) {
+		return false
+	}
+	constsOff := uint32(arena.NullOffset)
+	if len(proto.Consts) > 0 {
+		hot := vm.hot
+		epoch := vm.gcEpoch
+		te := &hot.tmplCache[protoID&63]
+		if te.epoch == epoch && te.id == protoID && te.constsOff != arena.NullOffset {
+			constsOff = te.constsOff
+		} else {
+			_, _, constsOff, _ = vm.arena.FuncTemplateHandles(tmplOff)
+			if te.epoch != epoch || te.id != protoID {
+				te.fnProto = arena.NullOffset
+				te.extraSlots = 0xFF
+			}
+			te.id = protoID
+			te.epoch = epoch
+			te.tmplOff = tmplOff
+			te.constsOff = constsOff
+		}
+	}
+	vm.stack = vm.stack[:base]
+	n := len(vm.frames)
+	if n < cap(vm.frames) {
+		vm.frames = vm.frames[:n+1]
+		cf := &vm.frames[n]
+		cf.proto = proto
+		cf.protoBaseID = uint32(protoID) - proto.ProtoID
+		cf.closureOff = cOff
+		cf.uvOff = uvOff
+		cf.constsOff = constsOff
+		cf.pc = 0
+		cf.baseSP = base
+		cf.baseLP = -1
+		cf.locals = nil
+		cf.thisVal = thisVal
+		cf.isNew = false
+		cf.newObj = value.Undefined()
+		cf.tailNewObj = value.Undefined()
+		cf.newTarget = value.Undefined()
+		cf.suspendID = -1
+		return true
+	}
+	vm.frames = append(vm.frames, callFrame{
+		proto:       proto,
+		protoBaseID: uint32(protoID) - proto.ProtoID,
+		closureOff:  cOff,
+		uvOff:       uvOff,
+		constsOff:   constsOff,
+		pc:          0,
+		baseSP:      base,
+		baseLP:      -1,
+		thisVal:     thisVal,
+		newObj:      value.Undefined(),
+		tailNewObj:  value.Undefined(),
+		newTarget:   value.Undefined(),
+		suspendID:   -1,
+	})
+	return true
+}
+
+// tryFastArrayPushMethod executes arr.push(arg0) without spilling VM loop state.
+func (vm *VM) tryFastArrayPushMethod(constsOff uint32, nameIdx uint16) bool {
+	if vm.arrayProtoIndexDirty || vm.restoredFromSnapshot || (vm.prof != nil && vm.prof.mode != ProfileOff) {
+		return false
+	}
+	hot := vm.hot
+	if hot.arrPushEpoch != vm.gcEpoch || hot.arrPushProtoEpoch != vm.arena.PrototypeEpoch() ||
+		vm.arena.ValueArrayGetRef(constsOff, uint32(nameIdx)) != hot.arrPushAtom {
+		return false
+	}
+	arrProto := hot.arrPushProto
+	objProto := hot.methodProtos[0]
+	buf := vm.arena.Bytes()
+	if leU32(buf[arrProto+arena.ArrProtoOff:]) != objProto || leU32(buf[objProto+arena.ObjProtoOff:]) != arena.NullOffset {
+		return false
+	}
+	base := len(vm.stack) - 2
+	recv := vm.stack[base]
+	if !recv.IsObject() {
+		return false
+	}
+	newLen, ok := vm.arena.TryPushDenseArray(
+		recv.RefOffset(),
+		hot.arrPushProto,
+		objFlagFrozen|arrFlagNonExtensible|arrFlagLengthNonWritable,
+		uint32(sparseDenseIndexLimit-1),
+		vm.stack[base+1],
+	)
+	if !ok {
+		return false
+	}
+	vm.stack[base] = value.Int32(int32(newLen))
+	vm.stack = vm.stack[:base+1]
+	return true
 }
 
 // makeClosure allocates a KindClosure for childIdx of the current frame's FuncProto.
@@ -5520,21 +5954,65 @@ func (vm *VM) opAdd(a, b value.Value) (value.Value, error) {
 // concatStringInt32 formats directly into a stack buffer, without allocating an
 // intermediate string. Decimal digits and '-' cannot form a surrogate pair.
 func (vm *VM) concatStringInt32(strOff uint32, n int32, strFirst bool) (value.Value, error) {
-	var numBuf [20]byte
-	digits := strconv.AppendInt(numBuf[:0], int64(n), 10)
+	if strFirst && uint32(n) <= 255 && vm.hot != nil && vm.hot.strIntEpoch == vm.gcEpoch {
+		e := &vm.hot.strIntCache[((strOff>>3)+uint32(n))&255]
+		if e.strOff == strOff && e.n == uint8(n) {
+			if err := vm.chargeFuel(uint64(e.cost)); err != nil {
+				return value.Undefined(), err
+			}
+			return value.StringRef(e.resOff), nil
+		}
+	}
+	var numBuf [12]byte
+	var digits []byte
+	if uint32(n) < 10 {
+		numBuf[0] = byte('0' + n)
+		digits = numBuf[:1]
+	} else if uint32(n) < 100 {
+		numBuf[0] = byte('0' + n/10)
+		numBuf[1] = byte('0' + n%10)
+		digits = numBuf[:2]
+	} else if uint32(n) < 1000 {
+		numBuf[0] = byte('0' + n/100)
+		numBuf[1] = byte('0' + (n/10)%10)
+		numBuf[2] = byte('0' + n%10)
+		digits = numBuf[:3]
+	} else if uint32(n) < 10000 {
+		numBuf[0] = byte('0' + n/1000)
+		numBuf[1] = byte('0' + (n/100)%10)
+		numBuf[2] = byte('0' + (n/10)%10)
+		numBuf[3] = byte('0' + n%10)
+		digits = numBuf[:4]
+	} else {
+		digits = strconv.AppendInt(numBuf[:0], int64(n), 10)
+	}
 	totalLen := uint64(vm.arena.StringLen(strOff)) + uint64(len(digits))
-	if err := vm.chargeFuel(1 + totalLen/32); err != nil {
+	cost := 1 + totalLen/32
+	if err := vm.chargeFuel(cost); err != nil {
 		return value.Undefined(), err
 	}
-	off, err := vm.arena.AllocStringConcatBytes(strOff, digits, strFirst)
+	off, err := vm.arena.AllocStringConcatASCII(strOff, digits, strFirst)
 	if err != nil {
-		return vm.retryConcatStringBytes(strOff, digits, strFirst, err)
+		return vm.retryConcatStringASCII(strOff, digits, strFirst, err)
+	}
+	if strFirst && uint32(n) <= 255 && cost <= 255 && vm.hot != nil {
+		hot := vm.hot
+		if hot.strIntEpoch != vm.gcEpoch {
+			clear(hot.strIntCache[:])
+			hot.strIntEpoch = vm.gcEpoch
+		}
+		hot.strIntCache[((strOff>>3)+uint32(n))&255] = strIntCacheEntry{
+			strOff: strOff,
+			resOff: off,
+			n:      uint8(n),
+			cost:   uint8(cost),
+		}
 	}
 	return value.StringRef(off), nil
 }
 
 //go:noinline
-func (vm *VM) retryConcatStringBytes(strOff uint32, extra []byte, strFirst bool, err error) (value.Value, error) {
+func (vm *VM) retryConcatStringASCII(strOff uint32, extra []byte, strFirst bool, err error) (value.Value, error) {
 	if !errors.Is(err, libcm.ErrOutOfMemory) {
 		return value.Undefined(), err
 	}
@@ -5548,7 +6026,7 @@ func (vm *VM) retryConcatStringBytes(strOff uint32, extra []byte, strFirst bool,
 	if err != nil {
 		return value.Undefined(), err
 	}
-	off, err := vm.arena.AllocStringConcatBytes(strOff, extra, strFirst)
+	off, err := vm.arena.AllocStringConcatASCII(strOff, extra, strFirst)
 	if err != nil {
 		return value.Undefined(), err
 	}
@@ -6350,27 +6828,42 @@ func (vm *VM) builtinMethodEntry(proto, atom uint32) *methodICEntry {
 	return vm.fillBuiltinMethod(ic, proto, atom, gcEpoch)
 }
 
+func (vm *VM) ensureMethodProtosWatched(gcEpoch uint32) bool {
+	hot := vm.hot
+	if hot == nil {
+		return false
+	}
+	if hot.methodProtoGC == gcEpoch {
+		return true
+	}
+	hot.methodProtos = [10]uint32{
+		vm.arena.GetRoot(arena.RootObjectProto), vm.arena.GetRoot(arena.RootArrayProto),
+		vm.arena.GetRoot(arena.RootStringProto), vm.getWellKnown(wkMapProto), vm.getWellKnown(wkSetProto),
+		vm.getWellKnown(wkArrayIteratorProto), vm.getWellKnown(wkIteratorProto),
+		vm.getWellKnown(wkRegExpProto), vm.getWellKnown(wkPromiseProto), vm.getWellKnown(wkPromiseCtor),
+	}
+	for _, off := range hot.methodProtos {
+		if off == arena.NullOffset {
+			return false // bootstrap not yet complete
+		}
+	}
+	vm.arena.WatchPrototypeSet(hot.methodProtos)
+	hot.methodProtoGC = gcEpoch
+	return true
+}
+
 //go:noinline
 func (vm *VM) fillBuiltinMethod(ic *methodICEntry, proto, atom, gcEpoch uint32) *methodICEntry {
 	hot := vm.hot
-	if hot.methodProtoGC != gcEpoch {
-		hot.methodProtos = [5]uint32{
-			vm.arena.GetRoot(arena.RootObjectProto), vm.arena.GetRoot(arena.RootArrayProto),
-			vm.arena.GetRoot(arena.RootStringProto), vm.getWellKnown(wkMapProto), vm.getWellKnown(wkSetProto),
-		}
-		for _, off := range hot.methodProtos {
-			if off == arena.NullOffset {
-				return nil // bootstrap not yet complete
-			}
-		}
-		vm.arena.WatchPrototypes(hot.methodProtos)
-		hot.methodProtoGC = gcEpoch
+	if !vm.ensureMethodProtosWatched(gcEpoch) {
+		return nil
 	}
 	// Object.prototype is watched for invalidation but not cached as a method
 	// holder. Also leave namespace objects and synthetic string/index keys to
 	// the original lookup path.
 	w := &hot.methodProtos
-	if (proto != w[1] && proto != w[2] && proto != w[3] && proto != w[4]) || len(vm.modList) != 0 ||
+	if (proto != w[1] && proto != w[2] && proto != w[3] && proto != w[4] &&
+		proto != w[7] && proto != w[8] && proto != w[9]) || len(vm.modList) != 0 ||
 		vm.arena.CellKindOf(atom) != arena.KindString || vm.isInternalKeyAtom(atom) || atom == vm.atoms.length {
 		return nil
 	}
@@ -6813,10 +7306,8 @@ func (vm *VM) getElem(obj, key value.Value) (value.Value, error) {
 				off := obj.RefOffset()
 				switch vm.arena.CellKindOf(off) {
 				case arena.KindArray:
-					if vm.arena.ArrayPropTable(off) == arena.NullOffset {
-						if v, has := vm.arena.ArrayHasDenseElem(off, uint32(n)); has {
-							return v, nil
-						}
+					if v, has := vm.arena.ArrayHasDenseElem(off, uint32(n)); has {
+						return v, nil
 					}
 				case arena.KindObject:
 					if (vm.arena.CellFlagsOf(off) & objFlagTypedArray) != 0 {
@@ -7961,6 +8452,242 @@ func (vm *VM) deleteElem(obj, key value.Value) (bool, error) {
 
 // ---- Spread & Iterators ----
 
+func (vm *VM) ensureBuiltinIterPristine() bool {
+	hot := vm.hot
+	if hot == nil {
+		return false
+	}
+	ep := vm.gcEpoch
+	if !vm.ensureMethodProtosWatched(ep) {
+		return false
+	}
+	mutEpoch := vm.arena.PrototypeEpoch()
+	if hot.iterPristineGC == ep && hot.iterPristineEpoch == mutEpoch {
+		return true
+	}
+	symIter := vm.getWellKnown(wkSymIterator)
+	arrOK, mapOK, setOK := false, false, false
+	if symIter != arena.NullOffset {
+		if vm.arrayIterNativeID >= 0 {
+			arrProto := hot.methodProtos[1]
+			if imVal, imFlags, imOk := vm.arena.ObjectGetEntry(arrProto, symIter); imOk &&
+				(imFlags&arena.PropFlagAccessor) == 0 && imVal.IsObject() &&
+				(imVal.RefOffset() == vm.getWellKnown(wkArrayValuesFn) || vm.isNativeWithID(imVal.RefOffset(), vm.arrayIterNativeID)) {
+				arrOK = true
+			}
+		}
+		if vm.mapIterNativeID >= 0 {
+			mapProto := hot.methodProtos[3]
+			if imVal, imFlags, imOk := vm.arena.ObjectGetEntry(mapProto, symIter); imOk &&
+				(imFlags&arena.PropFlagAccessor) == 0 && imVal.IsObject() &&
+				vm.isNativeWithID(imVal.RefOffset(), vm.mapIterNativeID) {
+				mapOK = true
+			}
+		}
+		if vm.setIterNativeID >= 0 {
+			setProto := hot.methodProtos[4]
+			if imVal, imFlags, imOk := vm.arena.ObjectGetEntry(setProto, symIter); imOk &&
+				(imFlags&arena.PropFlagAccessor) == 0 && imVal.IsObject() &&
+				vm.isNativeWithID(imVal.RefOffset(), vm.setIterNativeID) {
+				setOK = true
+			}
+		}
+	}
+	hot.arrIterPristine = arrOK
+	hot.mapIterPristine = mapOK
+	hot.setIterPristine = setOK
+	hot.mapIterProto = vm.getWellKnown(wkMapIteratorProto)
+	hot.setIterProto = vm.getWellKnown(wkSetIteratorProto)
+	hot.iterPristineGC = ep
+	hot.iterPristineEpoch = mutEpoch
+	return true
+}
+
+func (vm *VM) tryFastIterOp(op compiler.Opcode, fuelRem uint64) (uint64, bool) {
+	switch op {
+	case compiler.OpIterNext:
+		return vm.tryFastIterNext(fuelRem)
+	case compiler.OpGetIter:
+		return vm.tryFastGetIter(fuelRem)
+	case compiler.OpIterClose:
+		return fuelRem, vm.tryFastIterClose()
+	default:
+		return fuelRem, false
+	}
+}
+
+//go:noinline
+func (vm *VM) tryFastGetIter(fuelRem uint64) (uint64, bool) {
+	if fuelRem < 2 || vm.interrupted.Load() {
+		return fuelRem, false
+	}
+	hot := vm.hot
+	ep := vm.gcEpoch
+	if hot.iterPristineGC != ep || hot.iterPristineEpoch != vm.arena.PrototypeEpoch() || !hot.arrIterPristine {
+		return fuelRem, false
+	}
+	n := len(vm.stack) - 1
+	iterable := vm.stack[n]
+	if !iterable.IsObject() {
+		return fuelRem, false
+	}
+	off := uint32(iterable)
+	buf := vm.arena.Bytes()
+	if uint64(off)+24 > uint64(len(buf)) || buf[off] != byte(arena.KindArray) ||
+		leU32(buf[off+arena.ArrPropTableOff:]) != arena.NullOffset ||
+		leU32(buf[off+arena.ArrProtoOff:]) != hot.methodProtos[1] {
+		return fuelRem, false
+	}
+	itOff, ok := vm.arena.TryAllocIterObject4(
+		hot.methodProtos[5],
+		vm.atoms.slotIterKind, vm.atoms.slotIterTarget, vm.atoms.slotIterIndex,
+		value.Int32(iterKindArray), iterable, value.Int32(0),
+		objFlagIter,
+	)
+	if !ok {
+		return fuelRem, false
+	}
+	vm.stack[n] = value.ObjectRef(itOff)
+	return fuelRem - 2, true
+}
+
+//go:noinline
+func (vm *VM) tryFastIterNext(fuelRem uint64) (uint64, bool) {
+	n := len(vm.stack) - 1
+	itVal := vm.stack[n]
+	if !itVal.IsObject() {
+		return fuelRem, false
+	}
+	off := uint32(itVal)
+	buf := vm.arena.Bytes()
+	if uint64(off)+uint64(arena.ObjCellSize) > uint64(len(buf)) || buf[off] != byte(arena.KindObject) ||
+		(leU16(buf[off+2:])&objFlagIter) == 0 {
+		return fuelRem, false
+	}
+	kindVal, target, idxVal, idxEntryOff, ok := vm.arena.IterStateGet(
+		off, vm.atoms.slotIterKind, vm.atoms.slotIterTarget, vm.atoms.slotIterIndex,
+	)
+	if !ok || idxEntryOff == arena.NullOffset || !idxVal.IsInt32() || !kindVal.IsInt32() || !target.IsObject() {
+		return fuelRem, false
+	}
+	idx := idxVal.AsInt32()
+	if idx < 0 || idx == math.MaxInt32 {
+		return fuelRem, false
+	}
+	tOff := uint32(target)
+	switch kindVal.AsInt32() {
+	case iterKindArray:
+		if uint64(tOff)+24 > uint64(len(buf)) || buf[tOff] != byte(arena.KindArray) ||
+			leU32(buf[tOff+arena.ArrPropTableOff:]) != arena.NullOffset {
+			return fuelRem, false
+		}
+		el64 := leU64(buf[tOff+arena.ArrElemsOff:])
+		elems, arrLen := uint32(el64), uint32(el64>>32)
+		uIdx := uint32(idx)
+		if uIdx >= arrLen || elems == arena.NullOffset || uIdx >= leU32(buf[elems+arena.VaLenOff:]) {
+			return fuelRem, false
+		}
+		v := value.Value(leU64(buf[uint64(elems)+uint64(arena.VaDataOff)+uint64(uIdx)*8:]))
+		if v.IsHole() {
+			return fuelRem, false
+		}
+		vm.arena.SetPropEntryValue(idxEntryOff, value.Int32(idx+1))
+		vm.stack[n] = v
+		vm.stack = append(vm.stack, value.Bool(false))
+		return fuelRem, true
+
+	case iterKindSetValues:
+		slotVal, onlySlot := vm.arena.ObjectOnlyInternalSlot(tOff, vm.atoms.slotSetEntries)
+		if !onlySlot || !slotVal.IsInternal() {
+			return fuelRem, false
+		}
+		vaOff := slotVal.RefOffset()
+		if uint64(vaOff)+uint64(arena.VaDataOff) > uint64(len(buf)) || buf[vaOff] != byte(arena.KindValueArray) {
+			return fuelRem, false
+		}
+		vaLen := int32(min(leU32(buf[vaOff+arena.VaLenOff:]), leU32(buf[vaOff+arena.VaCapOff:])))
+		vaData := uint64(vaOff) + uint64(arena.VaDataOff)
+		for idx < vaLen {
+			v := value.Value(leU64(buf[vaData+uint64(uint32(idx))*8:]))
+			idx++
+			if v.IsHole() {
+				continue
+			}
+			vm.arena.SetPropEntryValue(idxEntryOff, value.Int32(idx))
+			vm.stack[n] = v
+			vm.stack = append(vm.stack, value.Bool(false))
+			return fuelRem, true
+		}
+		return fuelRem, false
+
+	case iterKindMapEntries:
+		if fuelRem < 2 || vm.interrupted.Load() {
+			return fuelRem, false
+		}
+		slotVal, onlySlot := vm.arena.ObjectOnlyInternalSlot(tOff, vm.atoms.slotMapEntries)
+		if !onlySlot || !slotVal.IsInternal() {
+			return fuelRem, false
+		}
+		vaOff := slotVal.RefOffset()
+		if uint64(vaOff)+uint64(arena.VaDataOff) > uint64(len(buf)) || buf[vaOff] != byte(arena.KindValueArray) {
+			return fuelRem, false
+		}
+		vaLen := int32(min(leU32(buf[vaOff+arena.VaLenOff:]), leU32(buf[vaOff+arena.VaCapOff:])))
+		vaData := uint64(vaOff) + uint64(arena.VaDataOff)
+		for idx+1 < vaLen {
+			offK := vaData + uint64(uint32(idx))*8
+			k := value.Value(leU64(buf[offK:]))
+			v := value.Value(leU64(buf[offK+8:]))
+			idx += 2
+			if k.IsHole() {
+				continue
+			}
+			pairOff, allocOK := vm.arena.TryAllocPairArray(k, v)
+			if !allocOK {
+				return fuelRem, false
+			}
+			vm.arena.SetPropEntryValue(idxEntryOff, value.Int32(idx))
+			vm.stack[n] = value.ObjectRef(pairOff)
+			vm.stack = append(vm.stack, value.Bool(false))
+			return fuelRem - 2, true
+		}
+		return fuelRem, false
+	}
+	return fuelRem, false
+}
+
+//go:noinline
+func (vm *VM) tryFastIterClose() bool {
+	n := len(vm.stack) - 1
+	itVal := vm.stack[n]
+	if !itVal.IsObject() {
+		vm.stack = vm.stack[:n]
+		return true
+	}
+	hot := vm.hot
+	ep := vm.gcEpoch
+	if hot.methodProtoGC != ep || hot.arrIterNoReturnGC != ep || hot.arrIterNoReturnEpoch != vm.arena.PrototypeEpoch() {
+		return false
+	}
+	off := uint32(itVal)
+	buf := vm.arena.Bytes()
+	if uint64(off)+uint64(arena.ObjCellSize) > uint64(len(buf)) || buf[off] != byte(arena.KindObject) ||
+		(leU16(buf[off+2:])&objFlagIter) == 0 || leU32(buf[off+arena.ObjProtoOff:]) != hot.methodProtos[5] {
+		return false
+	}
+	ptOff := leU32(buf[off+arena.ObjPropTableOff:])
+	if ptOff == arena.NullOffset || uint64(ptOff)+uint64(arena.PtEntriesOff) > uint64(len(buf)) ||
+		leU32(buf[ptOff+arena.PtCountOff:]) != 3 {
+		return false
+	}
+	kv, _, _, _, ok := vm.arena.IterStateGet(off, vm.atoms.slotIterKind, vm.atoms.slotIterTarget, vm.atoms.slotIterIndex)
+	if !ok || !kv.IsInt32() || kv.AsInt32() == iterKindCustom {
+		return false
+	}
+	vm.stack = vm.stack[:n]
+	return true
+}
+
 func (vm *VM) createIterator(iterable value.Value) (value.Value, error) {
 	if iterable.IsString() {
 		return vm.newIteratorObject(iterKindString, iterable, 0, value.Undefined())
@@ -7968,6 +8695,43 @@ func (vm *VM) createIterator(iterable value.Value) (value.Value, error) {
 	if iterable.IsObject() {
 		off := iterable.RefOffset()
 		ck := vm.arena.CellKindOf(off)
+		if vm.ensureBuiltinIterPristine() {
+			hot := vm.hot
+			if ck == arena.KindArray {
+				if hot.arrIterPristine && vm.arena.ArrayProto(off) == hot.methodProtos[1] &&
+					(vm.arena.ArrayPropTable(off) == arena.NullOffset || !vm.arena.ObjectHas(off, vm.getWellKnown(wkSymIterator))) {
+					itOff, err := vm.allocIterObject(hot.methodProtos[5], 4, iterKindArray, iterable, 0)
+					if err != nil {
+						return value.Undefined(), err
+					}
+					return value.ObjectRef(itOff), nil
+				}
+			} else if ck == arena.KindObject {
+				fl := vm.arena.CellFlagsOf(off)
+				if fl&(objFlagIter|objFlagGenerator) != 0 {
+					return iterable, nil
+				}
+				if fl&objFlagMap != 0 && hot.mapIterPristine && hot.mapIterProto != arena.NullOffset &&
+					vm.arena.ObjectProto(off) == hot.methodProtos[3] {
+					if _, onlySlot := vm.arena.ObjectOnlyInternalSlot(off, vm.atoms.slotMapEntries); onlySlot || !vm.arena.ObjectHas(off, vm.getWellKnown(wkSymIterator)) {
+						itOff, err := vm.allocIterObject(hot.mapIterProto, 4, iterKindMapEntries, iterable, 0)
+						if err != nil {
+							return value.Undefined(), err
+						}
+						return value.ObjectRef(itOff), nil
+					}
+				} else if fl&objFlagSet != 0 && hot.setIterPristine && hot.setIterProto != arena.NullOffset &&
+					vm.arena.ObjectProto(off) == hot.methodProtos[4] {
+					if _, onlySlot := vm.arena.ObjectOnlyInternalSlot(off, vm.atoms.slotSetEntries); onlySlot || !vm.arena.ObjectHas(off, vm.getWellKnown(wkSymIterator)) {
+						itOff, err := vm.allocIterObject(hot.setIterProto, 4, iterKindSetValues, iterable, 0)
+						if err != nil {
+							return value.Undefined(), err
+						}
+						return value.ObjectRef(itOff), nil
+					}
+				}
+			}
+		}
 		symIter := vm.getWellKnown(wkSymIterator)
 		if ck == arena.KindArray {
 			if symIter != arena.NullOffset && vm.arrayIterNativeID >= 0 {
@@ -8578,12 +9342,11 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		return v, false, nil
 
 	case iterKindMapEntries, iterKindMapKeys, iterKindMapValues:
-		entriesVal, ok := vm.arena.ObjectGet(target.RefOffset(), vm.atoms.slotMapEntries)
-		if !ok || !vm.isValueArrayRef(entriesVal) {
+		vaOff, ok := vm.getCollSlotVA(target.RefOffset(), vm.atoms.slotMapEntries)
+		if !ok {
 			vm.markIterDone(off)
 			return value.Undefined(), true, nil
 		}
-		vaOff := entriesVal.RefOffset()
 		vaLen := int32(vm.arena.ValueArrayLen(vaOff))
 		for idx+1 < vaLen {
 			k := vm.arena.ValueArrayGet(vaOff, uint32(idx))
@@ -8623,12 +9386,11 @@ func (vm *VM) iterNext(itVal value.Value) (value.Value, bool, error) {
 		return value.Undefined(), true, nil
 
 	case iterKindSetValues, iterKindSetEntries:
-		entriesVal, ok := vm.arena.ObjectGet(target.RefOffset(), vm.atoms.slotSetEntries)
-		if !ok || !vm.isValueArrayRef(entriesVal) {
+		vaOff, ok := vm.getCollSlotVA(target.RefOffset(), vm.atoms.slotSetEntries)
+		if !ok {
 			vm.markIterDone(off)
 			return value.Undefined(), true, nil
 		}
-		vaOff := entriesVal.RefOffset()
 		vaLen := int32(vm.arena.ValueArrayLen(vaOff))
 		for idx < vaLen {
 			v := vm.arena.ValueArrayGet(vaOff, uint32(idx))
@@ -9992,12 +10754,66 @@ func (vm *VM) spreadIntoObject(dstStackIdx int, src value.Value) error {
 	return nil
 }
 
+func (vm *VM) checkArrIterNoReturn() bool {
+	gcEpoch := vm.gcEpoch
+	if !vm.ensureMethodProtosWatched(gcEpoch) {
+		return false
+	}
+	hot := vm.hot
+	arrIterProto := hot.methodProtos[5]
+	iterProto := hot.methodProtos[6]
+	objProto := hot.methodProtos[0]
+	if vm.arena.ObjectProto(arrIterProto) != iterProto ||
+		vm.arena.ObjectProto(iterProto) != objProto ||
+		vm.arena.ObjectProto(objProto) != arena.NullOffset {
+		return false
+	}
+	var retAtom uint32
+	var hasRetAtom bool
+	if hot.returnEpoch == gcEpoch && (hot.returnAtom != arena.NullOffset || hot.returnAtomCount == vm.arena.AtomCount()) {
+		retAtom = hot.returnAtom
+		hasRetAtom = retAtom != arena.NullOffset
+	} else {
+		retAtom, hasRetAtom = vm.arena.FindInternedString("return")
+		hot.returnAtom = retAtom
+		hot.returnEpoch = gcEpoch
+		hot.returnAtomCount = vm.arena.AtomCount()
+	}
+	if hasRetAtom {
+		if vm.arena.ObjectHas(arrIterProto, retAtom) ||
+			vm.arena.ObjectHas(iterProto, retAtom) ||
+			vm.arena.ObjectHas(objProto, retAtom) {
+			return false
+		}
+	}
+	hot.arrIterNoReturnGC = gcEpoch
+	hot.arrIterNoReturnEpoch = vm.arena.PrototypeEpoch()
+	return true
+}
+
 func (vm *VM) iterClose(iterVal value.Value, abrupt bool) error {
 	if !iterVal.IsObject() {
 		return nil
 	}
 	target := iterVal
 	if off := iterVal.RefOffset(); vm.arena.CellKindOf(off) == arena.KindObject && (vm.arena.CellFlagsOf(off)&objFlagIter) != 0 {
+		hot := vm.hot
+		if hot != nil && vm.arena.ObjectCount(off) == 3 {
+			if kv, _, _, _, ok := vm.arena.IterStateGet(off, vm.atoms.slotIterKind, vm.atoms.slotIterTarget, vm.atoms.slotIterIndex); ok && kv.AsInt32() != iterKindCustom {
+				if hot.methodProtoGC == vm.gcEpoch && vm.arena.ObjectProto(off) == hot.methodProtos[5] {
+					if hot.arrIterNoReturnGC == vm.gcEpoch && hot.arrIterNoReturnEpoch == vm.arena.PrototypeEpoch() {
+						return nil
+					}
+					if vm.checkArrIterNoReturn() {
+						return nil
+					}
+				} else if vm.ensureMethodProtosWatched(vm.gcEpoch) && vm.arena.ObjectProto(off) == hot.methodProtos[5] {
+					if vm.checkArrIterNoReturn() {
+						return nil
+					}
+				}
+			}
+		}
 		if kv, ok := vm.arena.ObjectGet(off, vm.atoms.slotIterKind); ok && kv.AsInt32() == iterKindCustom {
 			if inner, ok := vm.arena.ObjectGet(off, vm.atoms.slotIterTarget); ok && inner.IsObject() {
 				target = inner

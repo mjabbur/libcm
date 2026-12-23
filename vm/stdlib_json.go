@@ -69,56 +69,66 @@ func (vm *VM) initJSONStdlib() error {
 			return value.Undefined(), nil
 		}
 		val := args[0]
-		var replacer value.Value = value.Undefined()
-		if len(args) > 1 {
-			replacer = args[1]
-		}
-		var spaceArg value.Value = value.Undefined()
-		if len(args) > 2 {
-			spaceArg = args[2]
-		}
 
 		pvBase := len(vm.pinVals)
 		poBase := len(vm.pinOffs)
-		defer vm.popPins(pvBase, poBase)
 
-		valPin := len(vm.pinVals)
-		vm.pinVals = append(vm.pinVals, val)
-		replArgPin := len(vm.pinVals)
-		vm.pinVals = append(vm.pinVals, replacer)
-		spacePin := len(vm.pinVals)
-		vm.pinVals = append(vm.pinVals, spaceArg)
-
-		// Process replacer (callable or array property list) BEFORE space coercion per ECMAScript §25.5.2.
 		var allowKeys []string
 		var hasAllowList bool
 		hasReplFn := false
-		if vm.isCallable(replacer) {
-			hasReplFn = true
-		} else if replacer.IsObject() {
-			isArr, err := vm.isArrayValue(replacer)
-			if err != nil {
-				return value.Undefined(), err
+		replPin := -1
+		var indent string
+
+		valPin := len(vm.pinVals)
+		vm.pinVals = append(vm.pinVals, val)
+
+		if len(args) > 1 {
+			replacer := args[1]
+			var spaceArg value.Value = value.Undefined()
+			if len(args) > 2 {
+				spaceArg = args[2]
 			}
-			replacer = vm.pinVals[replArgPin]
-			if isArr {
-				hasAllowList = true
-				allowKeys, err = vm.collectReplacerAllowList(replacer)
+			replArgPin := len(vm.pinVals)
+			vm.pinVals = append(vm.pinVals, replacer)
+			spacePin := len(vm.pinVals)
+			vm.pinVals = append(vm.pinVals, spaceArg)
+
+			// Process replacer (callable or array property list) BEFORE space coercion per ECMAScript §25.5.2.
+			if vm.isCallable(replacer) {
+				hasReplFn = true
+				replPin = replArgPin
+			} else if replacer.IsObject() {
+				isArr, err := vm.isArrayValue(replacer)
 				if err != nil {
+					vm.popPins(pvBase, poBase)
 					return value.Undefined(), err
 				}
+				replacer = vm.pinVals[replArgPin]
+				if isArr {
+					hasAllowList = true
+					allowKeys, err = vm.collectReplacerAllowList(replacer)
+					if err != nil {
+						vm.popPins(pvBase, poBase)
+						return value.Undefined(), err
+					}
+				}
 			}
-		}
 
-		spaceArg = vm.pinVals[spacePin]
-		indent, err := vm.parseJSONSpace(spaceArg)
-		if err != nil {
-			return value.Undefined(), err
+			spaceArg = vm.pinVals[spacePin]
+			var err error
+			indent, err = vm.parseJSONSpace(spaceArg)
+			if err != nil {
+				vm.popPins(pvBase, poBase)
+				return value.Undefined(), err
+			}
+			val = vm.pinVals[valPin]
 		}
-		val = vm.pinVals[valPin]
 
 		toJSONPin := -1
 		primValPin := -1
+		primValChecked := false
+		var objProto, arrProto uint32
+		var objProtoNoToJSON, arrProtoNoToJSON bool
 		if val.IsObject() || val.IsBigInt() || hasReplFn {
 			hot := vm.hot
 			var toJSONAtom uint32
@@ -128,6 +138,7 @@ func (vm *VM) initJSONStdlib() error {
 				var err error
 				toJSONAtom, err = vm.internString("toJSON")
 				if err != nil {
+					vm.popPins(pvBase, poBase)
 					return value.Undefined(), err
 				}
 				hot.toJSONAtom = toJSONAtom
@@ -145,15 +156,12 @@ func (vm *VM) initJSONStdlib() error {
 				hot.primValEpoch = vm.gcEpoch
 				hot.primValAtomCount = vm.arena.AtomCount()
 			}
+			primValChecked = true
 			if pAtom != arena.NullOffset {
 				primValPin = len(vm.pinOffs)
 				vm.pinOffs = append(vm.pinOffs, pAtom)
 			}
-		}
-
-		replPin := -1
-		if hasReplFn {
-			replPin = replArgPin
+			objProto, arrProto, objProtoNoToJSON, arrProtoNoToJSON = vm.ensureJSONProtoNoToJSON(vm.pinOffs[toJSONPin])
 		}
 
 		allowBase := len(vm.pinOffs)
@@ -161,6 +169,7 @@ func (vm *VM) initJSONStdlib() error {
 			for _, ks := range allowKeys {
 				ka, err := vm.internString(ks)
 				if err != nil {
+					vm.popPins(pvBase, poBase)
 					return value.Undefined(), err
 				}
 				vm.pinOffs = append(vm.pinOffs, ka)
@@ -172,6 +181,7 @@ func (vm *VM) initJSONStdlib() error {
 		if hasReplFn {
 			wrapOff, err := vm.allocObject(vm.arena.GetRoot(arena.RootObjectProto))
 			if err != nil {
+				vm.popPins(pvBase, poBase)
 				return value.Undefined(), err
 			}
 			holder = value.ObjectRef(wrapOff)
@@ -179,6 +189,7 @@ func (vm *VM) initJSONStdlib() error {
 			vm.pinVals = append(vm.pinVals, holder)
 			val = vm.pinVals[valPin]
 			if _, err := vm.createDataProperty(holder, vm.atoms.empty, val, false); err != nil {
+				vm.popPins(pvBase, poBase)
 				return value.Undefined(), err
 			}
 			holder = vm.pinVals[hPin]
@@ -194,20 +205,39 @@ func (vm *VM) initJSONStdlib() error {
 		st.hasReplFn = hasReplFn
 		st.indent = indent
 		st.toJSONPin = toJSONPin
+		if toJSONPin >= 0 {
+			st.toJSONHash = vm.arena.StringHash(vm.pinOffs[toJSONPin])
+		}
 		st.primValPin = primValPin
+		st.primValChecked = primValChecked
+		st.objProto = objProto
+		st.arrProto = arrProto
+		st.objProtoNoToJSON = objProtoNoToJSON
+		st.arrProtoNoToJSON = arrProtoNoToJSON
+		if toJSONPin >= 0 {
+			st.protoGCEpoch = vm.gcEpoch
+			st.protoEpoch = vm.arena.PrototypeEpoch()
+		} else {
+			st.protoGCEpoch = 0
+			st.protoEpoch = 0
+		}
+		st.jsMutGen = 0
 		st.maxOut = vm.cfg.MaxOutputBytes
 
 		ok, err := st.stringifyNode(val, -1, vm.atoms.empty, holder, 0)
 		if err != nil {
 			putStringifyState(st)
+			vm.popPins(pvBase, poBase)
 			return value.Undefined(), err
 		}
 		if !ok {
 			putStringifyState(st)
+			vm.popPins(pvBase, poBase)
 			return value.Undefined(), nil
 		}
 		off, err := vm.AllocStringBytes(st.buf)
 		putStringifyState(st)
+		vm.popPins(pvBase, poBase)
 		if err != nil {
 			return value.Undefined(), err
 		}
@@ -407,19 +437,56 @@ func (vm *VM) collectReplacerAllowList(replacer value.Value) ([]string, error) {
 	return allowKeys, nil
 }
 
+func (vm *VM) ensureJSONProtoNoToJSON(toJSONAtom uint32) (objProto, arrProto uint32, objNoToJSON, arrNoToJSON bool) {
+	hot := vm.hot
+	if hot == nil || toJSONAtom == arena.NullOffset || !vm.ensureMethodProtosWatched(vm.gcEpoch) {
+		return arena.NullOffset, arena.NullOffset, false, false
+	}
+	pe := vm.arena.PrototypeEpoch()
+	if hot.jsonProtoGC == vm.gcEpoch && hot.jsonProtoEpoch == pe {
+		return hot.jsonObjProto, hot.jsonArrProto, hot.jsonObjProtoNoToJSON, hot.jsonArrProtoNoToJSON
+	}
+	objProto = hot.methodProtos[0]
+	arrProto = hot.methodProtos[1]
+	if _, _, has := vm.arena.ObjectGetEntry(objProto, toJSONAtom); !has && vm.arena.ObjectProto(objProto) == arena.NullOffset {
+		objNoToJSON = true
+	}
+	if objNoToJSON {
+		if _, _, has := vm.arena.ObjectGetEntry(arrProto, toJSONAtom); !has && vm.arena.ObjectProto(arrProto) == objProto {
+			arrNoToJSON = true
+		}
+	}
+	hot.jsonObjProto = objProto
+	hot.jsonArrProto = arrProto
+	hot.jsonObjProtoNoToJSON = objNoToJSON
+	hot.jsonArrProtoNoToJSON = arrNoToJSON
+	hot.jsonProtoGC = vm.gcEpoch
+	hot.jsonProtoEpoch = pe
+	return objProto, arrProto, objNoToJSON, arrNoToJSON
+}
+
 type stringifyState struct {
-	vm         *VM
-	buf        []byte
-	allowCount int
-	allowBase  int
-	hasAllow   bool
-	replPin    int
-	hasReplFn  bool
-	indent     string
-	toJSONPin  int
-	primValPin int
-	maxOut     int
-	activePins []int
+	vm               *VM
+	buf              []byte
+	allowCount       int
+	allowBase        int
+	hasAllow         bool
+	replPin          int
+	hasReplFn        bool
+	indent           string
+	toJSONPin        int
+	toJSONHash       uint32
+	primValPin       int
+	primValChecked   bool
+	objProto         uint32
+	arrProto         uint32
+	objProtoNoToJSON bool
+	arrProtoNoToJSON bool
+	protoGCEpoch     uint32
+	protoEpoch       uint64
+	jsMutGen         uint64
+	maxOut           int
+	activePins       []int
 }
 
 var stringifyStatePool = sync.Pool{
@@ -454,9 +521,14 @@ func putStringifyState(st *stringifyState) {
 	stringifyStatePool.Put(st)
 }
 
+//go:noinline
+func (st *stringifyState) maxOutErr() error {
+	return st.vm.throwNewError("RangeError", fmt.Sprintf("JSON.stringify output exceeds MaxOutputBytes (%d)", st.maxOut))
+}
+
 func (st *stringifyState) checkMaxOut() error {
 	if st.maxOut > 0 && len(st.buf) > st.maxOut {
-		return st.vm.throwNewError("RangeError", fmt.Sprintf("JSON.stringify output exceeds MaxOutputBytes (%d)", st.maxOut))
+		return st.maxOutErr()
 	}
 	return nil
 }
@@ -504,8 +576,50 @@ func (st *stringifyState) ensureKeyVal(keyPin *int, keyIdx int64) (value.Value, 
 	return value.StringRef(kOff), nil
 }
 
+func (st *stringifyState) refreshProtoNoToJSON() {
+	vm := st.vm
+	if st.toJSONPin < 0 {
+		return
+	}
+	pe := vm.arena.PrototypeEpoch()
+	if st.protoGCEpoch == vm.gcEpoch && st.protoEpoch == pe {
+		return
+	}
+	st.objProto, st.arrProto, st.objProtoNoToJSON, st.arrProtoNoToJSON = vm.ensureJSONProtoNoToJSON(vm.pinOffs[st.toJSONPin])
+	st.protoGCEpoch = vm.gcEpoch
+	st.protoEpoch = vm.arena.PrototypeEpoch()
+}
+
 func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom uint32, holder value.Value) (value.Value, bool, error) {
 	vm := st.vm
+	if st.toJSONPin >= 0 {
+		st.refreshProtoNoToJSON()
+	}
+	// Zero-pin fast path for plain arrays and plain objects when no replacer function
+	// is installed and Object.prototype / Array.prototype are known to have no toJSON.
+	if !st.hasReplFn && val.IsObject() && st.toJSONPin >= 0 {
+		off := val.RefOffset()
+		ck := vm.arena.CellKindOf(off)
+		if ck == arena.KindArray {
+			if st.arrProtoNoToJSON && vm.arena.ArrayProto(off) == st.arrProto && vm.arena.ArrayPropTable(off) == arena.NullOffset {
+				return val, true, nil
+			}
+		} else if ck == arena.KindObject && st.objProtoNoToJSON && vm.arena.ObjectProto(off) == st.objProto &&
+			(vm.arena.CellFlagsOf(off)&objFlagNativeFn) == 0 {
+			toJSONAtom := vm.pinOffs[st.toJSONPin]
+			if !vm.arena.ObjectHasOwnAtom(off, toJSONAtom, st.toJSONHash) {
+				if st.primValChecked && st.primValPin < 0 {
+					return val, true, nil
+				}
+				if st.primValPin >= 0 {
+					if _, hasPrim := vm.arena.ObjectGet(off, vm.pinOffs[st.primValPin]); !hasPrim {
+						return val, true, nil
+					}
+				}
+			}
+		}
+	}
+
 	pv := len(vm.pinVals)
 	vm.pinVals = append(vm.pinVals, val, holder)
 	valPin := pv
@@ -532,7 +646,27 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 			vm.pinOffs = append(vm.pinOffs, toJSONAtom)
 			val = vm.pinVals[valPin]
 		}
-		toJSONFn, err := vm.getPropertyAtom(val, toJSONAtom)
+		var toJSONFn value.Value
+		var err error
+		if val.IsObject() && st.objProtoNoToJSON && vm.arena.CellKindOf(val.RefOffset()) == arena.KindObject &&
+			vm.arena.ObjectProto(val.RefOffset()) == st.objProto {
+			if ownV, ownFl, ok := vm.arena.ObjectGetEntry(val.RefOffset(), toJSONAtom); !ok {
+				toJSONFn = value.Undefined()
+			} else if ownFl&arena.PropFlagAccessor == 0 {
+				toJSONFn = ownV
+			} else {
+				st.jsMutGen++
+				st.primValChecked = false
+				toJSONFn, err = vm.getPropertyAtom(val, toJSONAtom)
+			}
+		} else if val.IsObject() && st.arrProtoNoToJSON && vm.arena.CellKindOf(val.RefOffset()) == arena.KindArray &&
+			vm.arena.ArrayProto(val.RefOffset()) == st.arrProto && vm.arena.ArrayPropTable(val.RefOffset()) == arena.NullOffset {
+			toJSONFn = value.Undefined()
+		} else {
+			st.jsMutGen++
+			st.primValChecked = false
+			toJSONFn, err = vm.getPropertyAtom(val, toJSONAtom)
+		}
 		if err != nil {
 			vm.pinVals = vm.pinVals[:pv]
 			vm.pinOffs = vm.pinOffs[:po]
@@ -540,6 +674,8 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 		}
 		val = vm.pinVals[valPin]
 		if vm.isCallable(toJSONFn) {
+			st.jsMutGen++
+			st.primValChecked = false
 			fnPin := len(vm.pinVals)
 			vm.pinVals = append(vm.pinVals, toJSONFn)
 			keyVal, err := st.ensureKeyVal(&keyPin, keyIdx)
@@ -557,10 +693,14 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 				return value.Undefined(), false, err
 			}
 			vm.pinVals[valPin] = val
+			// Refresh prototype toJSON flags in case toJSON mutated prototypes or triggered GC.
+			st.refreshProtoNoToJSON()
 		}
 	}
 
 	if st.hasReplFn {
+		st.jsMutGen++
+		st.primValChecked = false
 		keyVal, err := st.ensureKeyVal(&keyPin, keyIdx)
 		if err != nil {
 			vm.pinVals = vm.pinVals[:pv]
@@ -577,19 +717,22 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 			return value.Undefined(), false, err
 		}
 		vm.pinVals[valPin] = val
+		st.refreshProtoNoToJSON()
 	}
 
 	if val.IsObject() && vm.arena.CellKindOf(val.RefOffset()) == arena.KindObject {
 		primAtom := arena.NullOffset
 		if st.primValPin >= 0 {
 			primAtom = vm.pinOffs[st.primValPin]
-		} else {
+		} else if !st.primValChecked {
 			primAtom, _ = vm.arena.FindInternedString(slotPrimitiveVal)
 		}
 		if primAtom != arena.NullOffset {
 			if prim, ok := vm.arena.ObjectGet(val.RefOffset(), primAtom); ok {
 				switch {
 				case prim.IsNumber():
+					st.jsMutGen++
+					st.primValChecked = false
 					nf, err := vm.toNumberVal(val)
 					if err != nil {
 						vm.pinVals = vm.pinVals[:pv]
@@ -598,6 +741,8 @@ func (st *stringifyState) prepareValue(val value.Value, keyIdx int64, keyAtom ui
 					}
 					val = value.Number(nf)
 				case prim.IsString():
+					st.jsMutGen++
+					st.primValChecked = false
 					s, err := vm.toStringVal(val)
 					if err != nil {
 						vm.pinVals = vm.pinVals[:pv]
@@ -668,6 +813,8 @@ func (st *stringifyState) writePrepared(val value.Value, depth int) error {
 	if k == arena.KindArray {
 		err = st.writeArray(objPin, depth)
 	} else if k == arena.KindProxy {
+		st.jsMutGen++
+		st.primValChecked = false
 		var isArr bool
 		isArr, err = vm.isArrayValue(value.ObjectRef(off))
 		if err == nil {
@@ -693,6 +840,60 @@ func (st *stringifyState) writeArray(arrPin int, depth int) error {
 		st.buf = append(st.buf, '[', ']')
 		return st.checkMaxOut()
 	}
+	if !st.hasReplFn && st.indent == "" && depth+1 <= vm.cfg.MaxJSONDepth {
+		st.buf = append(st.buf, '[')
+		for i := uint32(0); i < n; i++ {
+			if i > 0 {
+				st.buf = append(st.buf, ',')
+			}
+			off = vm.pinOffs[arrPin]
+			var el value.Value
+			if v, hasDense := vm.arena.ArrayHasDenseElem(off, i); hasDense {
+				el = v
+			} else if vm.arena.ArrayPropTable(off) != arena.NullOffset || vm.arrayProtoChainHasIndexProp(off) {
+				st.jsMutGen++
+				st.primValChecked = false
+				var err error
+				el, err = vm.getElem(value.ObjectRef(off), value.Int32(int32(i)))
+				if err != nil {
+					return err
+				}
+				off = vm.pinOffs[arrPin]
+			} else {
+				el = value.Undefined()
+			}
+			if err := vm.chargeFuel(1); err != nil {
+				return err
+			}
+			if !el.IsObject() && !el.IsBigInt() {
+				if el.IsUndefined() || el.IsHole() || el.IsTDZ() || el.IsSymbol() {
+					st.buf = append(st.buf, "null"...)
+				} else {
+					st.writePrimitive(el)
+				}
+				if err := st.checkMaxOut(); err != nil {
+					return err
+				}
+				continue
+			}
+			prepared, keep, err := st.prepareValue(el, int64(i), arena.NullOffset, value.ObjectRef(off))
+			if err != nil {
+				return err
+			}
+			if !keep {
+				st.buf = append(st.buf, "null"...)
+				if err := st.checkMaxOut(); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := st.writePrepared(prepared, depth+1); err != nil {
+				return err
+			}
+		}
+		st.buf = append(st.buf, ']')
+		return st.checkMaxOut()
+	}
 	st.buf = append(st.buf, '[')
 	for i := uint32(0); i < n; i++ {
 		if i > 0 {
@@ -707,6 +908,8 @@ func (st *stringifyState) writeArray(arrPin int, depth int) error {
 		if v, hasDense := vm.arena.ArrayHasDenseElem(off, i); hasDense {
 			el = v
 		} else if vm.arena.ArrayPropTable(off) != arena.NullOffset || vm.arrayProtoChainHasIndexProp(off) {
+			st.jsMutGen++
+			st.primValChecked = false
 			var err error
 			el, err = vm.getElem(value.ObjectRef(off), value.Int32(int32(i)))
 			if err != nil {
@@ -922,6 +1125,7 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 		}
 
 		gcStart := vm.arena.GCCount()
+		mutStart := st.jsMutGen
 		mutated := hasIdx || st.hasReplFn
 
 		if depth+1 > vm.cfg.MaxJSONDepth {
@@ -939,11 +1143,13 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 			off = vm.pinOffs[objPin]
 			var v value.Value
 			var err error
-			if !mutated && vm.arena.GCCount() == gcStart {
+			if !mutated && st.jsMutGen == mutStart && vm.arena.GCCount() == gcStart {
 				e := entries[i]
 				v = e.Val
 				if (e.Flags & arena.PropFlagAccessor) != 0 {
 					mutated = true
+					st.jsMutGen++
+					st.primValChecked = false
 					v, err = vm.resolvePropEntry(value.ObjectRef(off), v, e.Flags)
 					if err != nil {
 						vm.pinOffs = vm.pinOffs[:keysBase]
@@ -955,6 +1161,8 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 				var ok bool
 				v, pFl, ok = vm.arena.ObjectGetEntry(off, ka)
 				if !ok {
+					st.jsMutGen++
+					st.primValChecked = false
 					v, err = vm.getPropertyAtom(value.ObjectRef(off), ka)
 					if err != nil {
 						vm.pinOffs = vm.pinOffs[:keysBase]
@@ -962,6 +1170,8 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 					}
 				} else if (pFl & arena.PropFlagAccessor) != 0 {
 					mutated = true
+					st.jsMutGen++
+					st.primValChecked = false
 					v, err = vm.resolvePropEntry(value.ObjectRef(off), v, pFl)
 					if err != nil {
 						vm.pinOffs = vm.pinOffs[:keysBase]
@@ -998,8 +1208,8 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 				continue
 			}
 
-			// Nested object/array or replacer: prepareValue/writePrepared may run JS (toJSON, Proxy traps, etc.).
-			mutated = true
+			// Nested object/array or replacer: prepareValue/writePrepared bumps st.jsMutGen
+			// if any JS callback (toJSON, getter, Proxy trap, replacer) actually executes.
 			prepared, keep, err := st.prepareValue(v, -1, ka, value.ObjectRef(off))
 			if err != nil {
 				vm.pinOffs = vm.pinOffs[:keysBase]
@@ -1264,9 +1474,23 @@ func appendJSONNumber(buf []byte, v value.Value) []byte {
 }
 
 func writeJSONStringBytes(buf []byte, s []byte) []byte {
+	// Fast scan for the common clean-ASCII case (no quotes, backslashes, control chars, or high bytes).
+	i := 0
+	for i < len(s) {
+		b := s[i]
+		if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+			break
+		}
+		i++
+	}
+	if i == len(s) {
+		buf = append(buf, '"')
+		buf = append(buf, s...)
+		return append(buf, '"')
+	}
 	buf = append(buf, '"')
 	start := 0
-	for i := 0; i < len(s); {
+	for i < len(s) {
 		b := s[i]
 		if b >= 0x20 && b < 0x80 {
 			if b == '"' || b == '\\' {
@@ -1440,7 +1664,7 @@ func (p *jsonParser) internKeyCached(key string) (uint32, error) {
 			vm.jsonKeys = cache
 		}
 		h := uint32(key[0]) ^ uint32(n)*31 ^ uint32(key[n-1])*131 ^ uint32(key[n>>1])*17
-		slot := &cache.slots[h&31]
+		slot := &cache.slots[((h * 2654435761) >> 25) & 127]
 		ep := vm.gcEpoch
 		if slot.epoch == ep && int(slot.keyLen) == n && slot.atomOff != arena.NullOffset &&
 			string(slot.key[:n]) == key {
@@ -1607,6 +1831,9 @@ func (p *jsonParser) syntaxError(msg string) error {
 func (p *jsonParser) skipWS() {
 	s := p.s
 	i := p.pos
+	if i < len(s) && s[i] > ' ' {
+		return
+	}
 	for i < len(s) {
 		switch s[i] {
 		case ' ', '\t', '\n', '\r':
@@ -1737,6 +1964,7 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 	}
 	po := len(p.vm.pinOffs)
 	p.vm.pinOffs = append(p.vm.pinOffs, arrOff)
+	var arrIdx uint32
 	for {
 		ev, err := p.parseValue(depth + 1)
 		arrOff = p.vm.pinOffs[po]
@@ -1747,11 +1975,19 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 		if p.trackSrc {
 			node.elems = append(node.elems, p.lastNode)
 		}
-		if _, err := p.vm.arrayPush(arrOff, ev); err != nil {
+		if err := p.vm.chargeFuel(1); err != nil {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), err
 		}
-		arrOff = p.vm.pinOffs[po]
+		if !p.vm.arena.TryAppendDense(arrOff, arrIdx, ev) {
+			p.vm.fuelUsed--
+			if _, err := p.vm.arrayPush(arrOff, ev); err != nil {
+				p.vm.pinOffs = p.vm.pinOffs[:po]
+				return value.Undefined(), err
+			}
+			arrOff = p.vm.pinOffs[po]
+		}
+		arrIdx++
 		p.skipWS()
 		if p.pos >= len(p.s) {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
@@ -1792,23 +2028,20 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 		return value.ObjectRef(objOff), nil
 	}
 	protoOff := p.vm.arena.GetRoot(arena.RootObjectProto)
-	var propCap uint32
-	if len(p.s)-p.pos > 256 {
-		propCap = arena.PropTableCapForCount(p.countContainerEntries('}'))
-	} else if depth == 0 && len(p.s)-p.pos > 64 {
+	var propCap uint32 = 4
+	if rem := len(p.s) - p.pos; rem > 256 {
+		if c := p.countContainerEntries('}'); c > 0 {
+			propCap = arena.PropTableCapForCount(c)
+			if propCap < 4 {
+				propCap = 4
+			}
+		}
+	} else if rem > 32 {
 		propCap = 8
 	}
-	var (
-		objOff uint32
-		err    error
-	)
-	if propCap > 0 {
-		objOff, err = p.vm.allocObjectWithPropCap(protoOff, propCap)
-		if err != nil && propCap > 4 && (err == libcm.ErrOutOfMemory || errors.Is(err, libcm.ErrOutOfMemory)) {
-			objOff, err = p.vm.allocObject(p.vm.arena.GetRoot(arena.RootObjectProto))
-		}
-	} else {
-		objOff, err = p.vm.allocObject(protoOff)
+	objOff, err := p.vm.allocObjectWithPropCap(protoOff, propCap)
+	if err != nil && propCap > 4 && (err == libcm.ErrOutOfMemory || errors.Is(err, libcm.ErrOutOfMemory)) {
+		objOff, err = p.vm.allocObject(p.vm.arena.GetRoot(arena.RootObjectProto))
 	}
 	if err != nil {
 		return value.Undefined(), err
@@ -1861,11 +2094,17 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 			p.sourceBytes += bytes
 			node.children[key] = p.lastNode
 		}
-		if err := p.vm.objectSet(objOff, keyAtom, ev); err != nil {
+		if err := p.vm.chargeFuel(1); err != nil {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), err
 		}
-		objOff = p.vm.pinOffs[po]
+		if !p.vm.arena.ObjectTrySetFresh(objOff, keyAtom, ev) {
+			if err := p.vm.objectSetNoFuel(objOff, keyAtom, ev); err != nil {
+				p.vm.pinOffs = p.vm.pinOffs[:po]
+				return value.Undefined(), err
+			}
+			objOff = p.vm.pinOffs[po]
+		}
 		p.skipWS()
 		if p.pos >= len(p.s) {
 			p.vm.pinOffs = p.vm.pinOffs[:po]

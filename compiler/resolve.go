@@ -647,6 +647,10 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 	resetIdx := 0
 	hoistedIdx := 0
 	reboxIdx := 0
+	var remappedLit map[uint32]uint8
+	if len(fn.LiteralDataCounts) > 0 {
+		remappedLit = make(map[uint32]uint8, len(fn.LiteralDataCounts))
+	}
 
 	for oldPC := 0; oldPC < len(oldCode); {
 		oldToNew[oldPC] = int32(len(newCode))
@@ -707,6 +711,11 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 			reboxIdx++
 		}
 		op := Opcode(oldCode[oldPC])
+		if op == OpNewObject && remappedLit != nil {
+			if count, ok := fn.LiteralDataCounts[uint32(oldPC)]; ok {
+				remappedLit[uint32(len(newCode))] = count
+			}
+		}
 		size := op.InstSize()
 		if oldPC+size > len(oldCode) {
 			return fmt.Errorf("%w: truncated bytecode in %q at pc=%d", libcm.ErrSyntax, fn.Name, oldPC)
@@ -874,7 +883,9 @@ func rewriteFuncBytecode(fn *FuncProto, s *resolveScratch) error {
 		binary.LittleEndian.PutUint32(newCode[f.newPatchPos+4:f.newPatchPos+8], uint32(finRel))
 	}
 
-	fn.remapLiteralDataCounts(oldToNew)
+	if remappedLit != nil {
+		fn.LiteralDataCounts = remappedLit
+	}
 	for i, pc := range fn.DisposalAwaitPCs {
 		fn.DisposalAwaitPCs[i] = int(oldToNew[pc])
 	}
