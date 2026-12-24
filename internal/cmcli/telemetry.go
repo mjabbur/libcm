@@ -53,6 +53,9 @@ func detectCaller() string {
 	if os.Getenv("ANTIGRAVITY_CONVERSATION_ID") != "" {
 		return "antigravity"
 	}
+	if os.Getenv("VIBE_SESSION_ID") != "" || os.Getenv("VIBE_HOME") != "" || os.Getenv("VIBE_CWD") != "" || os.Getenv("MISTRAL_VIBE") != "" {
+		return "vibe"
+	}
 	if os.Getenv("PI_SESSION_ID") != "" || os.Getenv("PI_CODING_AGENT") != "" {
 		return "pi"
 	}

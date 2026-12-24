@@ -540,3 +540,40 @@ func TestHelperAndAwaitExtractionParity(t *testing.T) {
 		t.Fatalf("missing structure outline in truncated output:\n%s", res.Output)
 	}
 }
+
+func TestDetectCaller(t *testing.T) {
+	clear := func(t *testing.T) {
+		for _, k := range []string{"CM_CALLER", "ANTIGRAVITY_CONVERSATION_ID", "VIBE_SESSION_ID", "VIBE_HOME", "VIBE_CWD", "MISTRAL_VIBE", "PI_SESSION_ID", "PI_CODING_AGENT"} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("default_cli", func(t *testing.T) {
+		clear(t)
+		if got := detectCaller(); got != "cli" {
+			t.Fatalf("detectCaller() = %q, want cli", got)
+		}
+	})
+	t.Run("vibe_env", func(t *testing.T) {
+		clear(t)
+		t.Setenv("VIBE_SESSION_ID", "sess-123")
+		if got := detectCaller(); got != "vibe" {
+			t.Fatalf("detectCaller() = %q, want vibe", got)
+		}
+	})
+	t.Run("antigravity_env", func(t *testing.T) {
+		clear(t)
+		t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-1")
+		if got := detectCaller(); got != "antigravity" {
+			t.Fatalf("detectCaller() = %q, want antigravity", got)
+		}
+	})
+	t.Run("explicit_override", func(t *testing.T) {
+		clear(t)
+		t.Setenv("VIBE_HOME", "/tmp/vibe")
+		t.Setenv("CM_CALLER", "custom")
+		if got := detectCaller(); got != "custom" {
+			t.Fatalf("detectCaller() = %q, want custom", got)
+		}
+	})
+}
