@@ -64,6 +64,7 @@ type fuelMeter struct {
 	consume         func(uint64) error
 	pending         uint64
 	charged         bool
+	total           uint64
 }
 
 func (m *fuelMeter) charge(n uint64) error {
@@ -71,6 +72,15 @@ func (m *fuelMeter) charge(n uint64) error {
 		return m.chargeLookbehind(n)
 	}
 	m.pending += n
+	if m.consume == nil {
+		// Without a caller fuel callback, bound cumulative match work so
+		// adversarial patterns cannot backtrack exponentially; the stack and
+		// undo caps only bound current depth, not total work performed.
+		m.total += n
+		if m.total > maxTotalMatchSteps {
+			return ErrBacktrackLimit
+		}
+	}
 	if m.pending >= 16 {
 		return m.flush()
 	}
@@ -231,7 +241,12 @@ func (p *Program) FindIndexInto(
 		scratch.limit = uint64(max(0, maxScratchBytes[0]))
 	}
 	scratch.externalBytes = scratchBytes(u16)
-	if len(u16) != 0 && len(scratch.U16) != 0 && &u16[0] == &scratch.U16[0] {
+	// When the input aliases the scratch UTF-16 buffer its backing array is
+	// already accounted in scratch.bytes(); only then avoid double-counting.
+	// Require the scratch slice to cover the input's entire capacity, not just
+	// share a first element, so partial aliases stay conservatively charged.
+	if unsafe.SliceData(u16) != nil && unsafe.SliceData(u16) == unsafe.SliceData(scratch.U16) &&
+		cap(scratch.U16) >= cap(u16) {
 		scratch.externalBytes = 0
 	}
 	if scratch.bytes() > scratch.limit {
@@ -1022,8 +1037,10 @@ func (p *Program) findVMASCIIInto(ascii []byte, startPos int, sticky bool, scrat
 	n := len(ascii)
 	tryStart := startPos
 	// Fast pre-scan before allocating/clearing caps & loops so trailing /g
-	// calls and non-matching lines exit immediately on SIMD prefix/byte miss.
-	hasFastPreScan := len(p.asciiPrefix) >= 2 || p.hasStartByte
+	// calls and non-matching lines exit immediately on SIMD prefix/byte/bitmap
+	// miss. scanASCIIStart handles prefix, start-byte, and start-filter
+	// programs, so filter-only programs benefit from the early exit too.
+	hasFastPreScan := len(p.asciiPrefix) >= 2 || p.hasStartByte || p.startFilter.enabled
 	if hasFastPreScan {
 		var found bool
 		var err error
@@ -1906,7 +1923,7 @@ func (st *runState) runAt(startPos int) (bool, error) {
 		if err := st.fuel.charge(1); err != nil {
 			return false, err
 		}
-		in := insts[st.pc]
+		in := &insts[st.pc]
 		switch in.op {
 		case opMatch:
 			return true, nil
@@ -1954,7 +1971,7 @@ func (st *runState) runAt(startPos int) (bool, error) {
 					}
 				}
 			} else {
-				w, ok = st.matchAtomAt(&in, st.pos)
+				w, ok = st.matchAtomAt(in, st.pos)
 			}
 			if !ok {
 				cont, err := st.doBacktrack()

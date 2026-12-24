@@ -57,13 +57,18 @@ func (cs *compileScratch) reset() {
 		clear(cs.cfSlab[:n])
 		cs.cfSlabPos = 0
 	}
+	// Release popped control-flow entries retained in the pooled stack's
+	// backing array (heap entries allocated once the slab is exhausted).
+	if cap(cs.cfStack) > 0 {
+		clear(cs.cfStack[:cap(cs.cfStack)])
+	}
 }
 
 var tempNames = [16]string{
-	"$tmp0", "$tmp1", "$tmp2", "$tmp3",
-	"$tmp4", "$tmp5", "$tmp6", "$tmp7",
-	"$tmp8", "$tmp9", "$tmp10", "$tmp11",
-	"$tmp12", "$tmp13", "$tmp14", "$tmp15",
+	"\x00tmp0", "\x00tmp1", "\x00tmp2", "\x00tmp3",
+	"\x00tmp4", "\x00tmp5", "\x00tmp6", "\x00tmp7",
+	"\x00tmp8", "\x00tmp9", "\x00tmp10", "\x00tmp11",
+	"\x00tmp12", "\x00tmp13", "\x00tmp14", "\x00tmp15",
 }
 
 const maxNestingDepth = 512
@@ -123,12 +128,12 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 	// In ModeScript, track the completion value of top-level expression statements
 	// in an internal local so scripts like `(() => { ... })()` return their result.
 	if opts.Mode == ModeScript {
-		decl, err := p.declareVar("$result", varLet, 0)
+		decl, err := p.declareVar("\x00result", varLet, 0)
 		if err != nil {
 			return nil, err
 		}
 		p.fn.emitOp(OpPushUndef, 1)
-		if err := p.emitInitName("$result", 0, decl, 1); err != nil {
+		if err := p.emitInitName("\x00result", 0, decl, 1); err != nil {
 			return nil, err
 		}
 	}
@@ -147,7 +152,7 @@ func Compile(src string, opts CompileOptions) (*CompiledUnit, error) {
 		return nil, err
 	}
 	if opts.Mode == ModeScript {
-		if err := p.emitGetName("$result", 0, p.cur.Line); err != nil {
+		if err := p.emitGetName("\x00result", 0, p.cur.Line); err != nil {
 			return nil, err
 		}
 		p.fn.emitOp(OpReturn, p.cur.Line)
@@ -513,7 +518,7 @@ func (p *parser) newTempName() string {
 	if p.tempSeq < len(tempNames) {
 		return tempNames[p.tempSeq]
 	}
-	return "$tmp" + strconv.Itoa(p.tempSeq)
+	return "\x00tmp" + strconv.Itoa(p.tempSeq)
 }
 
 func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, error) {
@@ -577,7 +582,7 @@ func (p *parser) declareVar(name string, kind varKind, scopeID int) (*varDecl, e
 	if p.opts.Mode == ModeScript && p.fn.parent == nil && targetScopeID == 0 {
 		if kind == varVar || kind == varFunc {
 			d.isGlobalVar = true
-		} else if (kind == varLet || kind == varConst) && !strings.HasPrefix(name, "$") && !strings.HasPrefix(name, "\x00") {
+		} else if (kind == varLet || kind == varConst) && !strings.HasPrefix(name, "\x00") {
 			d.isGlobalLex = true
 		}
 	}
@@ -631,7 +636,8 @@ func (p *parser) emitInitName(name string, scopeID int, decl *varDecl, line uint
 
 // parseStmt parses a single statement or declaration (StatementListItem).
 // When captureResult is true (top-level ModeScript), expression statements
-// store their result into `$result`.
+// store their result into the internal "\x00result" local, whose name is
+// unrepresentable in user source so user bindings cannot collide with it.
 func (p *parser) parseStmt(captureResult bool) error {
 	return p.parseStmtEx(captureResult, true)
 }
@@ -832,7 +838,7 @@ func (p *parser) parseStmtEx(captureResult bool, allowDecl bool) error {
 		return err
 	}
 	if captureResult {
-		if err := p.emitSetName("$result", 0, line); err != nil {
+		if err := p.emitSetName("\x00result", 0, line); err != nil {
 			return err
 		}
 		p.fn.emitOp(OpPop, line)

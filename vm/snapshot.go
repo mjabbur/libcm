@@ -923,44 +923,76 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	if !okImm {
 		bufImmutableAtom = arena.NullOffset
 	}
+	// validValRef reports whether v is a well-formed value for slots that may
+	// legitimately hold internal handles (suspended-frame locals and operand
+	// stacks, disposal state): canonical immediates and sentinels, kind-checked
+	// references, and internal references to the permitted cell kinds. Unknown
+	// tags, host references, and non-canonical immediate payloads are rejected.
 	validValRef := func(v value.Value) bool {
-		if !v.IsRef() {
+		switch v.Tag() {
+		case value.TagNone:
+			// Untagged float64; a 0xFFF8 prefix with tag 0 is not a float.
+			return v.IsFloat()
+		case value.TagUndefined:
+			return v == value.Undefined()
+		case value.TagNull:
+			return v == value.Null()
+		case value.TagBool:
+			return v == value.Bool(v.AsBool())
+		case value.TagInt32:
 			return true
-		}
-		if v.Tag() > value.TagBigInt {
+		case value.TagHole:
+			return v == value.Hole()
+		case value.TagTDZ:
+			return v == value.TDZ()
+		case value.TagString:
+			return v.IsString() && validCell(v.RefOffset(), arena.KindString)
+		case value.TagSymbol:
+			return v.IsSymbol() && validCell(v.RefOffset(), arena.KindSymbol)
+		case value.TagBigInt:
+			return v.IsBigInt() && validCell(v.RefOffset(), arena.KindBigInt)
+		case value.TagObject:
+			if !v.IsObject() {
+				return false
+			}
+			off := v.RefOffset()
+			if !validCell(off, arena.KindInvalid) {
+				return false
+			}
+			switch newArena.CellKindOf(off) {
+			case arena.KindObject, arena.KindArray, arena.KindClosure, arena.KindProxy:
+				return true
+			}
 			return false
-		}
-		off := v.RefOffset()
-		if !validCell(off, arena.KindInvalid) {
-			return false
-		}
-		k := newArena.CellKindOf(off)
-		if k == arena.KindRoots || k == arena.KindFree {
-			return false
-		}
-		if v.IsString() {
-			return k == arena.KindString
-		}
-		if v.IsSymbol() {
-			return k == arena.KindSymbol
-		}
-		if v.IsBigInt() {
-			return k == arena.KindBigInt
-		}
-		if v.IsObject() {
-			return k == arena.KindObject || k == arena.KindArray || k == arena.KindClosure || k == arena.KindProxy
-		}
-		if v.IsInternal() {
-			switch k {
+		case value.TagInternal:
+			if !v.IsInternal() {
+				return false
+			}
+			off := v.RefOffset()
+			if !validCell(off, arena.KindInvalid) {
+				return false
+			}
+			switch newArena.CellKindOf(off) {
 			case arena.KindValueArray, arena.KindByteArray, arena.KindPropTable, arena.KindBoxCell,
 				arena.KindFuncTemplate, arena.KindFrameSlice, arena.KindHostCall, arena.KindAccessor,
 				arena.KindWeakMap, arena.KindWeakSet, arena.KindWeakRef, arena.KindFinalizationRegistry:
 				return true
-			default:
-				return false
 			}
+			return false
+		default:
+			// HostRef and unknown tags never appear in restored state.
+			return false
 		}
-		return false
+	}
+	// validJSValue is validValRef restricted to canonical guest-visible
+	// JavaScript values: internal sentinels (Hole/TDZ) and internal handles
+	// never appear in slots whose contents flow directly into guest or host code.
+	validJSValue := func(v value.Value) bool {
+		switch v.Tag() {
+		case value.TagHole, value.TagTDZ, value.TagInternal:
+			return false
+		}
+		return validValRef(v)
 	}
 
 	disposal := restoredDisposal{arena: newArena, validCell: validCell, validRef: validValRef}
@@ -975,7 +1007,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 	if err := vm.validateRestoredObjects(newArena, vmOffs, internalPTBits, state.HotAtoms, bufMaxLenAtom, bufImmutableAtom, allProtos, validCell, &disposal, vm.combElemNativeID, nBase+len(newNatives), &genLinks); err != nil {
 		return err
 	}
-	if !validValRef(state.LastResult) {
+	if !validJSValue(state.LastResult) {
 		return fmt.Errorf("%w: invalid lastResult value reference", libcm.ErrSnapshotCorrupt)
 	}
 
@@ -1039,7 +1071,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 				return fmt.Errorf("%w: promise[%d] object PID does not match", libcm.ErrSnapshotCorrupt, i)
 			}
 		}
-		if !validValRef(ps.Result) {
+		if !validJSValue(ps.Result) {
 			return fmt.Errorf("%w: promise[%d] invalid result value reference", libcm.ErrSnapshotCorrupt, i)
 		}
 		pr := &records[len(promises)]
@@ -1475,7 +1507,7 @@ func (vm *VM) RestoreIdleState(state *SnapshotState, scriptSource string, compil
 			return err
 		}
 		for j, av := range pc.Args {
-			if !validValRef(av) {
+			if !validJSValue(av) {
 				return fmt.Errorf("%w: pendingCall[%d].args[%d] invalid reference", libcm.ErrSnapshotCorrupt, i, j)
 			}
 		}
@@ -1975,8 +2007,10 @@ func (vm *VM) validateRestoredObjects(
 					q := sum.agq.RefOffset()
 					for j := uint32(0); j < newArena.ValueArrayLen(q); j += 3 {
 						mode := newArena.ValueArrayGet(q, j)
+						arg := newArena.ValueArrayGet(q, j+1)
 						pid := newArena.ValueArrayGet(q, j+2)
-						if !mode.IsInt32() || mode.AsInt32() < 0 || mode.AsInt32() > int32(genResumeThrow) || !pid.IsInt32() {
+						if !mode.IsInt32() || mode.AsInt32() < 0 || mode.AsInt32() > int32(genResumeThrow) || !pid.IsInt32() ||
+							!disposal.jsValue(arg) {
 							return fmt.Errorf("%w: invalid async generator queue entry", libcm.ErrSnapshotCorrupt)
 						}
 						if err := genLinks.claimPromise(pid.AsInt32()); err != nil {

@@ -1519,7 +1519,7 @@ func (a *Arena) TryAllocLiteralObject(proto, propCap uint32) (uint32, bool) {
 // TryAllocLiteralObjectWithPT allocates a fresh KindObject and its pre-sized KindPropTable
 // in one bounds-checked fast path, returning both (objOff, ptOff, true) on hit.
 func (a *Arena) TryAllocLiteralObjectWithPT(proto, propCap uint32) (uint32, uint32, bool) {
-	if a.gcZeal != 0 || propCap == 0 || uint64(propCap) > 268435454 {
+	if a.gcZeal != 0 || propCap == 0 || (propCap&(propCap-1)) != 0 || uint64(propCap) > 268435454 {
 		return NullOffset, NullOffset, false
 	}
 	ptSize := ptBaseSize + propCap*ptEntrySize // 24 + 16*cap (already 8-byte aligned)
@@ -1834,7 +1834,10 @@ func (a *Arena) SetObjectProto(objOff, proto uint32) {
 }
 
 func (a *Arena) allocPropTable(capacity uint32) (uint32, error) {
-	if uint64(capacity) > uint64(math.MaxUint32-ptBaseSize-7)/uint64(ptEntrySize) {
+	// Lookups probe with a power-of-two mask and snapshot validation enforces
+	// the same invariant, so reject broken capacities before publishing a table.
+	if capacity == 0 || (capacity&(capacity-1)) != 0 ||
+		uint64(capacity) > uint64(math.MaxUint32-ptBaseSize-7)/uint64(ptEntrySize) {
 		return NullOffset, libcm.ErrOutOfMemory
 	}
 	off, err := a.allocRaw(KindPropTable, ptBaseSize+capacity*ptEntrySize)
@@ -3092,6 +3095,7 @@ func (a *Arena) ClosureHandles(off uint32) (template, upvalues, proto uint32) {
 
 // SetClosureProto updates the prototype offset of a KindClosure cell.
 func (a *Arena) SetClosureProto(clOff, protoOff uint32) {
+	a.notePrototypeMutation(clOff)
 	a.putU32(clOff+clProtoOff, protoOff)
 }
 

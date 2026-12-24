@@ -1543,10 +1543,10 @@ func (p *parser) synthesizeDefaultCtor(className string, hasSuper, hasInstInit b
 
 	if hasSuper {
 		child.HasRestParam = true
-		if _, err := p.declareVar("$args", varParam, 0); err != nil {
+		if _, err := p.declareVar("\x00args", varParam, 0); err != nil {
 			return 0, err
 		}
-		if err := p.emitGetName("$args", 0, line); err != nil {
+		if err := p.emitGetName("\x00args", 0, line); err != nil {
 			return 0, err
 		}
 		child.emitOp(OpSuperCallSpread, line)

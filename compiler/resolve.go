@@ -438,7 +438,9 @@ type tryFixup struct {
 
 func clearPhase1State(fn *FuncProto) {
 	fn.scopes = nil
-	fn.inlineScopes[0] = nil
+	// Slots 1..7 can hold slab/heap lexScope pointers when fn.scopes grew
+	// inside the inline array; release all of them, not just the root slot.
+	clear(fn.inlineScopes[:])
 	fn.rootScope = lexScope{}
 	fn.nameRefs = nil
 	fn.varCrossedMax = nil

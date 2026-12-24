@@ -180,9 +180,11 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 				if cur < lastEnd {
 					cur = lastEnd
 				}
-				cardEnd := (card + 1) << baseCardShift
-				if cardEnd > compactStart {
-					cardEnd = compactStart
+				// uint64 arithmetic: (card+1)<<baseCardShift wraps uint32 for the
+				// last card of a near-4GiB base image, which would skip the card.
+				cardEnd := compactStart
+				if end64 := (uint64(card) + 1) << baseCardShift; end64 < uint64(compactStart) {
+					cardEnd = uint32(end64)
 				}
 				for cur < cardEnd {
 					sz := a.CellSizeOf(cur)
@@ -270,7 +272,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 	fwd := a.gcFwd[:cap(a.gcFwd)]
 	var n int
 	dst := compactStart
-	for cur := compactStart; cur+8 <= top; {
+	for cur := compactStart; uint64(cur)+8 <= uint64(top); {
 		hdr := LEU64(buf[cur:])
 		sz := uint32(hdr >> 32)
 		if sz < CellHeaderSize {
@@ -449,7 +451,7 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 		}
 	} else {
 		// Build a 128B-page-indexed forwarding directory over [compactStart, top).
-		numPages := (span + (1 << gcPageShift) - 1) >> gcPageShift
+		numPages := uint32((uint64(span) + (1 << gcPageShift) - 1) >> gcPageShift)
 		neededIdx := int(numPages) + 1
 		if cap(a.gcPageIdx) < neededIdx {
 			a.gcPageIdx = make([]uint32, neededIdx)
@@ -499,9 +501,11 @@ func (a *Arena) Collect(extraRoots []uint32, updateExtra func(remap func(uint32)
 				if cur < lastEnd {
 					cur = lastEnd
 				}
-				cardEnd := (card + 1) << baseCardShift
-				if cardEnd > compactStart {
-					cardEnd = compactStart
+				// uint64 arithmetic: (card+1)<<baseCardShift wraps uint32 for the
+				// last card of a near-4GiB base image, which would skip the card.
+				cardEnd := compactStart
+				if end64 := (uint64(card) + 1) << baseCardShift; end64 < uint64(compactStart) {
+					cardEnd = uint32(end64)
 				}
 				for cur < cardEnd {
 					sz := a.CellSizeOf(cur)

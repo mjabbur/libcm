@@ -794,7 +794,7 @@ func (p *parser) parseExportDecl(decs classDecorators) error {
 	}
 
 	for _, d := range p.fn.scopes[0].declOrder[prevLen:] {
-		if strings.HasPrefix(d.name, "$tmp") || strings.HasPrefix(d.name, "\x00") {
+		if strings.HasPrefix(d.name, "\x00") {
 			continue
 		}
 		m.Exports = append(m.Exports, ExportEntry{

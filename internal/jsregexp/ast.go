@@ -16,6 +16,11 @@ const (
 	// Bound total work inside lookbehind, including nested lookaheads, even
 	// when no caller fuel callback is supplied.
 	maxLookbehindSteps = 1 << 20
+	// Bound cumulative match work even when no caller fuel callback is
+	// supplied: the backtrack/undo caps only bound current stack depth, not
+	// total work, so adversarial patterns could otherwise backtrack
+	// exponentially on convenience callers that pass no fuel meter.
+	maxTotalMatchSteps = 1 << 22
 )
 
 // Flags represents validated ECMAScript RegExp flags.

@@ -165,7 +165,7 @@ const (
 const maxWalkScratchDepth = 16
 
 type walkScratch struct {
-	bufs  [maxWalkScratchDepth][]walkDirEntry
+	bufs [maxWalkScratchDepth][]walkDirEntry
 }
 
 var (
@@ -282,7 +282,7 @@ func appendLinuxDirents(entries *[]walkDirEntry, buf []byte, dirFD int) (int, er
 	// A visitor may retain either the basename or the complete path. Publish
 	// immutable strings, never views into the next walk's scratch storage.
 	var names strings.Builder
-	names.Grow(len(buf)/2)
+	names.Grow(len(buf) / 2)
 	count := 0
 	for pos := 0; pos < len(buf); {
 		if pos+linuxDirentNameOff > len(buf) {

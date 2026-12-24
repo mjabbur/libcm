@@ -55,8 +55,14 @@ func (vm *VM) tryLiteralSlot(off, key uint32, val value.Value, flags uint16, fue
 		}
 		t := &hot.litTemplates[e.tplIdx]
 		step := e.count
-		if flags == 7 && step < e.want && t.count == e.want && t.epoch == epoch && t.protoKey == e.protoKey && t.pc == e.pc &&
+		// Require the template generation and the object's current property
+		// table to match the open state: a reentrant literal can replace
+		// hot.litTemplates[e.tplIdx] or grow the table while this state is open,
+		// and the main dispatch path checks both (ops.go OpDefineProp).
+		if flags == 7 && step < e.want && t.count == e.want && t.epoch == epoch && t.seq == e.tplSeq &&
+			t.protoKey == e.protoKey && t.pc == e.pc &&
 			t.keys[step] == key && fuel >= uint64(t.costs[step]) &&
+			vm.arena.PropTableOffOf(off, arena.KindObject) == e.ptOff &&
 			vm.arena.TryInsertLiteralSlotChecked(off, key, uint32(t.slots[step]), uint32(step), t.capVal, objFlagFrozen, val) {
 			e.count = step + 1
 			if e.count == e.want {

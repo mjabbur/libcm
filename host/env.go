@@ -211,13 +211,16 @@ func (e *AgentEnv) ResetOutputs() {
 func (e *AgentEnv) Store() Store { return e.store }
 
 // DecodeCallArgs converts a PendingHostCall's arena arguments into Go values.
-// If the call is still pending on the VM, its live GC-remapped Args slice is read.
+// The call must still be pending on the VM so its live GC-remapped Args slice
+// is read; a copied call that is no longer pending holds unrooted arena offsets
+// that collection may have remapped or reclaimed, so it is rejected.
 func (e *AgentEnv) DecodeCallArgs(call vm.PendingHostCall) ([]any, error) {
-	if live, ok := e.vm.PendingHostCallByID(call.ID); ok {
-		call = live
+	live, ok := e.vm.PendingHostCallByID(call.ID)
+	if !ok {
+		return nil, fmt.Errorf("libcm/host: unknown or already-resolved host call ID %d", call.ID)
 	}
-	out := make([]any, len(call.Args))
-	for i, av := range call.Args {
+	out := make([]any, len(live.Args))
+	for i, av := range live.Args {
 		gv, err := ValueToGo(e.vm, av, e.limits)
 		if err != nil {
 			return nil, err

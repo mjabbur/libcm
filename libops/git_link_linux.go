@@ -42,12 +42,20 @@ func linkGitMetadataPinned(pinnedDir, baseName, dst string) (linked bool, disabl
 // Only auto-select private runtime directories or root-owned sticky /dev/shm.
 // A writable non-sticky parent permits replacement of the private view itself.
 func trustedGitTmpfsParent(dir string) bool {
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir { return false }
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return false
+	}
 	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() { return false }
+	if err != nil || !info.IsDir() {
+		return false
+	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok { return false }
-	if dir == "/dev/shm" { return st.Uid == 0 && info.Mode()&os.ModeSticky != 0 }
+	if !ok {
+		return false
+	}
+	if dir == "/dev/shm" {
+		return st.Uid == 0 && info.Mode()&os.ModeSticky != 0
+	}
 	return st.Uid == uint32(os.Geteuid()) && info.Mode().Perm() == 0700
 }
 

@@ -1215,8 +1215,12 @@ func readDirEntriesFallback(f *os.File, charge func(uint64) error) ([]walkDirEnt
 		for _, de := range batch {
 			out = append(out, walkDirEntry{name: de.Name(), mode: de.Type(), known: true})
 		}
-		if err == io.EOF { return out, nil }
-		if err != nil { return nil, err }
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 }
 

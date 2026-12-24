@@ -197,7 +197,13 @@ func NewWithInitialCap(memoryLimit, initialCap uint32) (*Arena, error) {
 		return nil, fmt.Errorf("arena: memoryLimit %d is below minimum %d", memoryLimit, MinMemoryLimit)
 	}
 	limit := memoryLimit &^ 7
-	initLen := Align8(initialCap)
+	// Clamp before aligning: Align8(initialCap) wraps uint32 for initialCap
+	// within 7 bytes of the maximum, silently dropping the requested capacity.
+	initLen := initialCap
+	if initLen > limit {
+		initLen = limit
+	}
+	initLen = Align8(initLen)
 	if initLen < initialBufSize {
 		initLen = initialBufSize
 	}
@@ -228,8 +234,13 @@ func cloneBufferLen(top, limit uint32) uint32 {
 		cloneLen = initialBufSize
 	}
 	if limit-top >= cloneHeadroom {
-		if wanted := (top + cloneHeadroom + 4095) &^ 4095; wanted > cloneLen {
-			cloneLen = wanted
+		// uint64 arithmetic: top+cloneHeadroom+4095 can wrap uint32 near 4GiB.
+		wanted := (uint64(top) + uint64(cloneHeadroom) + 4095) &^ 4095
+		if wanted > uint64(limit) {
+			wanted = uint64(limit)
+		}
+		if wanted > uint64(cloneLen) {
+			cloneLen = uint32(wanted)
 		}
 	} else {
 		cloneLen = limit

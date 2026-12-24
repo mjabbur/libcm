@@ -841,7 +841,9 @@ func validatePropTableRefs(live []byte, starts, internalPTBits []uint64, top, of
 			}
 			continue
 		}
-		if k+16 > top || (k&7) != 0 || (starts[k>>9]&(uint64(1)<<((k>>3)&63))) == 0 {
+		// uint64 arithmetic: k is entry content, so k+16 can wrap uint32 and
+		// hasCellStart bounds the starts index before it is taken.
+		if uint64(k)+16 > uint64(top) || !hasCellStart(starts, top, k) {
 			return fmt.Errorf("%w: invalid key atom %d in KindPropTable at %d[%d]", libcm.ErrSnapshotCorrupt, k, off, slotIdx)
 		}
 		kh := live[k : k+16]

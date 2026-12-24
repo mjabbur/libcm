@@ -981,7 +981,33 @@ func valueToGoRec(v *vm.VM, val value.Value, depth int, st *convState, ordered b
 				out[i] = ev
 			}
 		}
+		// Sparse indexed elements live in the array's property table rather
+		// than the dense elements array; convert them so ValueToGo neither
+		// drops data nor misses reference cycles through sparse slots.
+		if a.HasArrayIndexStringKey(off) {
+			var sparse []arena.PropEntry
+			sparse = a.AppendObjectStringEntries(off, sparse, false, true)
+			for _, e := range sparse {
+				idx, ok := a.StringParseArrayIndex(e.KeyOff)
+				if !ok || idx < denseLen || idx >= n {
+					continue
+				}
+				if err := st.chargeNode(4); err != nil {
+					st.popOff(off)
+					return nil, err
+				}
+				ev, err := valueToGoRec(v, e.Val, depth+1, st, ordered)
+				if err != nil {
+					st.popOff(off)
+					return nil, err
+				}
+				out[idx] = ev
+			}
+		}
 		for i := denseLen; i < n; i++ {
+			if out[i] != nil {
+				continue
+			}
 			if err := st.chargeNode(4); err != nil {
 				st.popOff(off)
 				return nil, err

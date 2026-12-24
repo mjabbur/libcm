@@ -10738,13 +10738,16 @@ func (vm *VM) spreadIntoObject(dstStackIdx int, src value.Value) error {
 		}
 		vm.pinnedVals = vm.pinnedVals[:savedPins]
 	case arena.KindArray:
-		n := vm.arena.ArrayLen(srcOff)
+		n := vm.arena.ArrayLen(src.RefOffset())
 		for i := uint32(0); i < n; i++ {
-			val := vm.arena.ArrayGet(src.RefOffset(), i)
 			keyAtom, err := vm.internString(strconv.FormatUint(uint64(i), 10))
 			if err != nil {
 				return err
 			}
+			// Fetch the element only after interning: internString can collect
+			// and compact the arena, which remaps pinned references like src but
+			// not independent local copies fetched beforehand.
+			val := vm.arena.ArrayGet(src.RefOffset(), i)
 			dstOff := vm.stack[dstStackIdx].RefOffset()
 			if err := vm.objectSet(dstOff, keyAtom, val); err != nil {
 				return err
@@ -10929,10 +10932,16 @@ func (vm *VM) objectRestCopy(src, exclArr value.Value) (value.Value, error) {
 	defer func() { vm.pinnedVals = vm.pinnedVals[:savedExclPins] }()
 	if exclArr.IsObject() && vm.arena.CellKindOf(exclArr.RefOffset()) == arena.KindArray {
 		n := vm.arena.ArrayLen(exclArr.RefOffset())
+		// Preallocate so the pinned element addresses below stay valid across
+		// appends, and pin each symbol immediately: toStringVal on a later key
+		// can execute JS and collect, which remaps pinned values in place but
+		// leaves unpinned copies stale.
+		exclSyms = make([]value.Value, 0, n)
 		for i := uint32(0); i < n; i++ {
 			k := vm.arena.ArrayGet(exclArr.RefOffset(), i)
 			if k.IsSymbol() {
 				exclSyms = append(exclSyms, k)
+				vm.pinnedVals = append(vm.pinnedVals, &exclSyms[len(exclSyms)-1])
 			} else {
 				ks, err := vm.toStringVal(k)
 				if err != nil {
@@ -10940,9 +10949,6 @@ func (vm *VM) objectRestCopy(src, exclArr value.Value) (value.Value, error) {
 				}
 				exclStrs[ks] = struct{}{}
 			}
-		}
-		for i := range exclSyms {
-			vm.pinnedVals = append(vm.pinnedVals, &exclSyms[i])
 		}
 	}
 	isExcludedSym := func(symOff uint32) bool {
@@ -11092,12 +11098,15 @@ func (vm *VM) objectRestCopy(src, exclArr value.Value) (value.Value, error) {
 			if _, skip := exclStrs[ks]; skip {
 				continue
 			}
-			val := vm.arena.ArrayGet(src.RefOffset(), i)
 			keyAtom, err := vm.internString(ks)
 			if err != nil {
 				return value.Undefined(), err
 			}
 			uK := vm.pinOff(&keyAtom)
+			// Fetch the element only after interning: internString can collect
+			// and compact the arena, remapping pinned references like src but
+			// not independent local copies fetched beforehand.
+			val := vm.arena.ArrayGet(src.RefOffset(), i)
 			err = vm.objectSet(dstOff, keyAtom, val)
 			uK()
 			if err != nil {
