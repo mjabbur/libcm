@@ -137,7 +137,7 @@ func TestGitViewConfinesWorktrees(t *testing.T) {
 	if got := evalAudit(t, v, `(() => {
 		const entries = lib.git.worktrees("linked").worktrees;
 		return entries.length === 2 && entries[0].branch === "main" &&
-			entries[1].branch === "linked" && entries[1].path.endsWith("/linked") &&
+			entries[1].branch === "linked" && entries[1].path === "linked" &&
 			entries[1].locked && !entries[1].prunable && lib.git.status("linked").clean;
 	})()`); got != true {
 		t.Fatalf("confined linked worktree not preserved: %v", got)

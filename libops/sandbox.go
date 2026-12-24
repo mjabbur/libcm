@@ -69,42 +69,107 @@ func (r *Runtime) resolvePath(relOrAbs string) (string, error) {
 	if err := r.checkWorkspaceRoot(); err != nil {
 		return "", err
 	}
-	root, rel, err := r.openWorkspacePath(candidate)
+	resolved, err := r.resolveLongestAncestor(candidate, relOrAbs)
 	if err != nil {
 		return "", err
 	}
-	// Check existing symlinks through Root for consistent escape errors. This
+	root, rel, err := r.openWorkspacePath(resolved)
+	if err != nil {
+		return "", err
+	}
+	// Check resolved path through Root for consistent escape errors. This
 	// check is not authorization: every caller must also perform I/O via Root.
 	if _, err := root.Stat(rel); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return "", fmt.Errorf("%w: %q: %v", ErrSandboxEscape, relOrAbs, err)
-	} else if err == nil {
-		if resolved, rerr := filepath.EvalSymlinks(candidate); rerr == nil {
-			if !isWithinRoot(r.resolvedRoot, resolved) {
+	}
+	return resolved, nil
+}
+
+// resolveLongestAncestor walks from candidate up to r.resolvedRoot, resolving
+// symlinks on the longest existing ancestor (including dangling symlinks) and
+// validating workspace confinement and secret-path blocking on the resolved
+// ancestor combined with any non-existent trailing segments.
+func (r *Runtime) resolveLongestAncestor(candidate, relOrAbs string) (string, error) {
+	const maxSymlinkHops = 40
+	cur := candidate
+	var tail []string
+	hops := 0
+
+	joinTail := func(base string) string {
+		if len(tail) == 0 {
+			return filepath.Clean(base)
+		}
+		parts := make([]string, 0, len(tail)+1)
+		parts = append(parts, base)
+		for i := len(tail) - 1; i >= 0; i-- {
+			parts = append(parts, tail[i])
+		}
+		return filepath.Clean(filepath.Join(parts...))
+	}
+
+	for cur != r.resolvedRoot {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			full := joinTail(resolved)
+			if !isWithinRoot(r.resolvedRoot, full) {
 				return "", fmt.Errorf("%w: symlink %q resolves outside workspace", ErrSandboxEscape, relOrAbs)
 			}
-			if isBlockedSecretRelPath(r.relSlash(resolved)) {
+			if isBlockedSecretRelPath(r.relSlash(full)) {
 				return "", fmt.Errorf("%w: %q", ErrBlockedPath, relOrAbs)
 			}
+			return full, nil
+		} else {
+			if linfo, lerr := os.Lstat(cur); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+				hops++
+				if hops > maxSymlinkHops {
+					return "", fmt.Errorf("%w: too many symlink hops for %q", ErrSandboxEscape, relOrAbs)
+				}
+				target, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", fmt.Errorf("%w: %q: %v", ErrSandboxEscape, relOrAbs, rerr)
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				target = filepath.Clean(target)
+				full := joinTail(target)
+				if !isWithinRoot(r.resolvedRoot, full) {
+					return "", fmt.Errorf("%w: symlink %q resolves outside workspace", ErrSandboxEscape, relOrAbs)
+				}
+				if isBlockedSecretRelPath(r.relSlash(full)) {
+					return "", fmt.Errorf("%w: %q", ErrBlockedPath, relOrAbs)
+				}
+				cur = target
+				continue
+			}
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				tail = append(tail, filepath.Base(cur))
+				cur = parent
+				continue
+			}
+			return "", fmt.Errorf("%w: %q: %v", ErrSandboxEscape, relOrAbs, err)
 		}
 	}
-	return candidate, nil
+	return joinTail(r.resolvedRoot), nil
 }
 
 func isWithinRoot(root, target string) bool {
-	if target == root {
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	if cleanTarget == cleanRoot {
 		return true
 	}
-	if len(target) > len(root) && root != "/" && target[len(root)] == os.PathSeparator && strings.HasPrefix(target, root) {
-		return true
-	}
-	rel, err := filepath.Rel(root, target)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
 	if err != nil {
 		return false
 	}
 	if rel == "." {
 		return true
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return false
 	}
 	return !filepath.IsAbs(rel)
@@ -220,16 +285,45 @@ func isBlockedSecretRelPath(rel string) bool {
 	}
 	segs := strings.Split(rel, "/")
 	for _, seg := range segs {
-		lower := strings.ToLower(seg)
-		if lower == ".ssh" || lower == ".aws" || lower == ".git" {
+		if isBlockedSecretDir(seg) || isBlockedSecretName(seg) {
 			return true
 		}
 	}
-	return isBlockedSecretName(strings.ToLower(segs[len(segs)-1]))
+	return false
 }
 
-func isBlockedSecretName(lowerBase string) bool {
-	lowerBase = strings.ToLower(lowerBase)
+func isBlockedSecretDir(seg string) bool {
+	lower := strings.ToLower(seg)
+	norm := strings.TrimRight(lower, ". ")
+	if norm == ".ssh" || norm == ".aws" || norm == ".git" {
+		return true
+	}
+	if idx := strings.IndexByte(lower, ':'); idx >= 0 {
+		prefix := strings.TrimRight(lower[:idx], ". ")
+		if prefix == ".ssh" || prefix == ".aws" || prefix == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockedSecretName(name string) bool {
+	lower := strings.ToLower(name)
+	if matchBlockedSecretName(strings.TrimRight(lower, ". ")) {
+		return true
+	}
+	if idx := strings.IndexByte(lower, ':'); idx >= 0 {
+		if matchBlockedSecretName(strings.TrimRight(lower[:idx], ". ")) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchBlockedSecretName(lowerBase string) bool {
+	if lowerBase == "" {
+		return false
+	}
 	if lowerBase == ".env" {
 		return true
 	}
@@ -258,6 +352,8 @@ func isBlockedSecretName(lowerBase string) bool {
 	return false
 }
 
+const maxGlobDoubleStars = 32
+
 type globMatcher struct {
 	matchAll  bool
 	extSuffix string // e.g. ".go" for "**/*.go"
@@ -275,19 +371,42 @@ func compileGlobMatcher(pattern string) globMatcher {
 			return globMatcher{extSuffix: rest}
 		}
 	}
-	return globMatcher{pSegs: strings.Split(pattern, "/")}
+	raw := strings.Split(pattern, "/")
+	pSegs := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "**" && len(pSegs) > 0 && pSegs[len(pSegs)-1] == "**" {
+			continue
+		}
+		pSegs = append(pSegs, seg)
+	}
+	return globMatcher{pSegs: pSegs}
 }
 
 func (m globMatcher) match(relPath string) bool {
+	matched, _ := m.matchWithSteps(relPath)
+	return matched
+}
+
+func (m globMatcher) matchMetered(relPath string, charge func(uint64) error) (bool, error) {
+	matched, steps := m.matchWithSteps(relPath)
+	if charge != nil {
+		if err := charge(1 + uint64(steps)/4); err != nil {
+			return false, err
+		}
+	}
+	return matched, nil
+}
+
+func (m globMatcher) matchWithSteps(relPath string) (bool, int) {
 	if m.matchAll {
-		return true
+		return true, 1
 	}
 	relPath = filepath.ToSlash(filepath.Clean(relPath))
 	if m.extSuffix != "" {
-		return strings.HasSuffix(relPath, m.extSuffix)
+		return strings.HasSuffix(relPath, m.extSuffix), 1
 	}
 	sSegs := strings.Split(relPath, "/")
-	return matchSegments(m.pSegs, sSegs)
+	return matchSegmentsDP(m.pSegs, sSegs)
 }
 
 // matchGlob matches a slash-separated relative path against a glob pattern supporting
@@ -297,35 +416,61 @@ func matchGlob(pattern, relPath string) bool {
 }
 
 func matchSegments(pSegs, sSegs []string) bool {
-	for len(pSegs) > 0 {
-		p := pSegs[0]
+	matched, _ := matchSegmentsDP(pSegs, sSegs)
+	return matched
+}
+
+// matchSegmentsDP matches pattern segments against path segments in O(P*S) time
+// using iterative dynamic programming to avoid exponential backtracking on
+// patterns with multiple '**' segments.
+func matchSegmentsDP(pSegs, sSegs []string) (bool, int) {
+	sLen := len(sSegs)
+	prev := make([]bool, sLen+1)
+	curr := make([]bool, sLen+1)
+	prev[0] = true
+	steps := 0
+
+	for i := 0; i < len(pSegs); i++ {
+		p := pSegs[i]
 		if p == "**" {
-			// Skip consecutive ** segments.
-			for len(pSegs) > 1 && pSegs[1] == "**" {
-				pSegs = pSegs[1:]
+			// Skip consecutive ** segments if called directly without compileGlobMatcher.
+			for i+1 < len(pSegs) && pSegs[i+1] == "**" {
+				i++
 			}
-			if len(pSegs) == 1 {
-				return true
-			}
-			rest := pSegs[1:]
-			for i := 0; i <= len(sSegs); i++ {
-				if matchSegments(rest, sSegs[i:]) {
-					return true
+			curr[0] = prev[0]
+			anyTrue := curr[0]
+			for j := 1; j <= sLen; j++ {
+				curr[j] = prev[j] || curr[j-1]
+				if curr[j] {
+					anyTrue = true
 				}
 			}
-			return false
+			steps += sLen + 1
+			if !anyTrue {
+				return false, steps
+			}
+		} else {
+			curr[0] = false
+			anyTrue := false
+			for j := 1; j <= sLen; j++ {
+				if prev[j-1] {
+					steps++
+					ok, err := filepath.Match(p, sSegs[j-1])
+					curr[j] = err == nil && ok
+					if curr[j] {
+						anyTrue = true
+					}
+				} else {
+					curr[j] = false
+				}
+			}
+			if !anyTrue {
+				return false, steps
+			}
 		}
-		if len(sSegs) == 0 {
-			return false
-		}
-		ok, err := filepath.Match(p, sSegs[0])
-		if err != nil || !ok {
-			return false
-		}
-		pSegs = pSegs[1:]
-		sSegs = sSegs[1:]
+		prev, curr = curr, prev
 	}
-	return len(sSegs) == 0
+	return prev[sLen], steps
 }
 
 // validateGlobPattern validates the non-glob prefix of a pattern and returns
@@ -351,9 +496,22 @@ func checkGlobLexicalSafety(pattern string) error {
 	if strings.ContainsRune(pattern, 0) {
 		return fmt.Errorf("%w: NUL byte in glob pattern", ErrSandboxEscape)
 	}
+	doubleStars := 0
+	prevDoubleStar := false
 	for _, seg := range strings.Split(filepath.ToSlash(pattern), "/") {
 		if seg == ".." {
 			return fmt.Errorf("%w: glob pattern %q contains '..'", ErrSandboxEscape, pattern)
+		}
+		if seg == "**" {
+			if !prevDoubleStar {
+				doubleStars++
+				if doubleStars > maxGlobDoubleStars {
+					return fmt.Errorf("%w: glob pattern exceeds maximum '**' segments (%d)", ErrLimitExceeded, maxGlobDoubleStars)
+				}
+			}
+			prevDoubleStar = true
+		} else {
+			prevDoubleStar = false
 		}
 	}
 	return nil
@@ -467,27 +625,151 @@ func (r *Runtime) checkWorkspaceRoot() error {
 	return nil
 }
 
+// rejectSymlinkComponents verifies via root.Lstat that no existing path
+// component along rel (parent directories or leaf) is a symlink.
+func rejectSymlinkComponents(root *os.Root, rel string) error {
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	if clean == "" || clean == "." {
+		return nil
+	}
+	segs := strings.Split(clean, "/")
+	prefix := ""
+	for _, seg := range segs {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if prefix == "" {
+			prefix = seg
+		} else {
+			prefix = prefix + "/" + seg
+		}
+		info, err := root.Lstat(filepath.FromSlash(prefix))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink component %q is not allowed", ErrSandboxEscape, prefix)
+		}
+	}
+	return nil
+}
+
 func openWorkspaceEntry(root *os.Root, name string) (*os.File, fs.FileInfo, error) {
-	before, err := root.Lstat(name)
+	clean := filepath.ToSlash(filepath.Clean(name))
+	if clean == "" || clean == "." {
+		return openLeafInRoot(root, ".", name, false)
+	}
+	segs := strings.Split(clean, "/")
+	curRoot, closeRoots, err := walkWorkspaceDirs(root, segs[:len(segs)-1], name)
+	defer closeRoots()
 	if err != nil {
 		return nil, nil, err
+	}
+	return openLeafInRoot(curRoot, segs[len(segs)-1], name, true)
+}
+
+func statWorkspaceEntry(root *os.Root, name string) (fs.FileInfo, error) {
+	clean := filepath.ToSlash(filepath.Clean(name))
+	if clean == "" || clean == "." {
+		return root.Lstat(".")
+	}
+	segs := strings.Split(clean, "/")
+	curRoot, closeRoots, err := walkWorkspaceDirs(root, segs[:len(segs)-1], name)
+	defer closeRoots()
+	if err != nil {
+		return nil, err
+	}
+	info, err := curRoot.Lstat(segs[len(segs)-1])
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: symlink %q is not allowed", ErrSandboxEscape, name)
+	}
+	return info, nil
+}
+
+func walkWorkspaceDirs(root *os.Root, dirs []string, origName string) (*os.Root, func(), error) {
+	curRoot := root
+	var openedRoots []*os.Root
+	cleanup := func() {
+		for i := len(openedRoots) - 1; i >= 0; i-- {
+			_ = openedRoots[i].Close()
+		}
+	}
+	for _, seg := range dirs {
+		nextRoot, err := openWorkspaceDir(curRoot, seg, origName)
+		if err != nil {
+			cleanup()
+			return nil, func() {}, err
+		}
+		openedRoots = append(openedRoots, nextRoot)
+		curRoot = nextRoot
+	}
+	return curRoot, cleanup, nil
+}
+
+func openWorkspaceDir(curRoot *os.Root, seg, origName string) (*os.Root, error) {
+	info, err := curRoot.Lstat(seg)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: symlink component %q in %q", ErrSandboxEscape, seg, origName)
+	}
+	if !info.IsDir() {
+		return nil, &os.PathError{Op: "open", Path: origName, Err: syscall.ENOTDIR}
+	}
+	nextRoot, err := curRoot.OpenRoot(seg)
+	if err != nil {
+		return nil, err
+	}
+	nextInfo, err := nextRoot.Stat(".")
+	if err != nil || !os.SameFile(info, nextInfo) || !nextInfo.IsDir() {
+		_ = nextRoot.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: workspace directory %q changed identity", ErrSandboxEscape, seg)
+	}
+	return nextRoot, nil
+}
+
+func openLeafInRoot(curRoot *os.Root, leaf, origName string, rejectSymlink bool) (*os.File, fs.FileInfo, error) {
+	before, err := curRoot.Lstat(leaf)
+	if err != nil {
+		return nil, nil, err
+	}
+	if rejectSymlink && before.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("%w: symlink %q is not allowed", ErrSandboxEscape, origName)
 	}
 	if !before.Mode().IsRegular() && !before.IsDir() {
-		return nil, nil, fmt.Errorf("unsupported workspace file type: %q", name)
+		return nil, nil, fmt.Errorf("unsupported workspace file type: %q", origName)
 	}
-	f, err := root.OpenFile(name, os.O_RDONLY|workspaceNonblock, 0)
+	f, err := curRoot.OpenFile(leaf, os.O_RDONLY|workspaceNonblock, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	after, err := f.Stat()
-	if err == nil && (!os.SameFile(before, after) || (!after.Mode().IsRegular() && !after.IsDir())) {
-		err = fmt.Errorf("workspace entry changed type or identity: %q", name)
-	}
+	after, err := verifySameFileIdentity(before, f, origName)
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, nil, err
 	}
 	return f, after, nil
+}
+
+func verifySameFileIdentity(before fs.FileInfo, f *os.File, origName string) (fs.FileInfo, error) {
+	after, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(before, after) || (!after.Mode().IsRegular() && !after.IsDir()) {
+		return nil, fmt.Errorf("workspace entry changed type or identity: %q", origName)
+	}
+	return after, nil
 }
 
 func (r *Runtime) workspaceStat(abs string) (fs.FileInfo, error) {
@@ -529,12 +811,10 @@ func (w workspaceFS) Open(name string) (fs.File, error) {
 // Charge while enumerating, before sorting, even for entries a caller filters
 // out or never visits because it reaches its result limit.
 func (w workspaceFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if w.charge == nil {
-		// Hide ReadDir from the generic helper to use the normal fs fallback.
-		return fs.ReadDir(struct{ fs.FS }{w}, name)
-	}
-	if err := w.charge(1); err != nil {
-		return nil, err
+	if w.charge != nil {
+		if err := w.charge(1); err != nil {
+			return nil, err
+		}
 	}
 	file, err := w.Open(name)
 	if err != nil {
@@ -544,8 +824,10 @@ func (w workspaceFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	var entries []fs.DirEntry
 	for {
 		batch, err := file.(*os.File).ReadDir(64)
-		if fuelErr := w.charge(uint64(len(batch))); fuelErr != nil {
-			return nil, fuelErr
+		if w.charge != nil {
+			if fuelErr := w.charge(uint64(len(batch))); fuelErr != nil {
+				return nil, fuelErr
+			}
 		}
 		entries = append(entries, batch...)
 		if errors.Is(err, io.EOF) {

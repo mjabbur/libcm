@@ -729,7 +729,6 @@ func setupGitWorkspace(t *testing.T) string {
 func TestGitParityHelpers(t *testing.T) {
 	haveGit(t)
 	ws := setupGitWorkspace(t)
-	realWS, _ := filepath.EvalSymlinks(ws)
 
 	// Modify a tracked file in the working tree.
 	writeTestFile(t, filepath.Join(ws, "src", "util.go"), "package p\nfunc A() { /* changed */ }\n")
@@ -797,8 +796,8 @@ func TestGitParityHelpers(t *testing.T) {
 		t.Fatalf("expected at least one worktree, got %#v", wtRes)
 	}
 	wt := asMap(t, wts[0])
-	if wt["path"].(string) != realWS {
-		t.Fatalf("worktree path mismatch: %#v (want %s)", wt, realWS)
+	if wt["path"].(string) != "." {
+		t.Fatalf("worktree path mismatch: %#v (want .)", wt)
 	}
 	if wt["branch"].(string) != "main" || wt["head"].(string) == "" {
 		t.Fatalf("worktree branch/head mismatch: %#v", wt)

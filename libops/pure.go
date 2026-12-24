@@ -47,6 +47,9 @@ func (r *Runtime) opTruncate(v *vm.VM, args []value.Value) (value.Value, error) 
 		return v.NewString("")
 	}
 	text := v.ToString(args[0])
+	if err := v.ChargeFuel(1 + uint64(len(text))/32); err != nil {
+		return value.Undefined(), err
+	}
 	maxChars := 4000
 	maxBytes := r.cfg.MaxOutputBytes
 	suffix := "..."
@@ -84,29 +87,40 @@ func (r *Runtime) opTruncate(v *vm.VM, args []value.Value) (value.Value, error) 
 }
 
 func truncateText(text string, maxChars, maxBytes int, suffix string) string {
-	runeCount := utf8.RuneCountInString(text)
-	if runeCount <= maxChars && len(text) <= maxBytes {
+	if len(text) <= maxChars && len(text) <= maxBytes {
 		return text
 	}
 	if maxChars <= 0 || maxBytes <= 0 {
 		return ""
 	}
-	suffixRunes := utf8.RuneCountInString(suffix)
+	if len(text) <= maxBytes && withinRuneLimit(text, maxChars) {
+		return text
+	}
 	limitRunes := maxChars
-	if suffixRunes < maxChars {
+	if suffixRunes := utf8.RuneCountInString(suffix); suffixRunes < maxChars {
 		limitRunes = maxChars - suffixRunes
 	} else {
 		suffix = ""
 	}
+	return sliceRunesBounded(text, limitRunes, maxBytes, suffix)
+}
 
+func withinRuneLimit(text string, maxChars int) bool {
+	count := 0
+	for range text {
+		count++
+		if count > maxChars {
+			return false
+		}
+	}
+	return true
+}
+
+func sliceRunesBounded(text string, limitRunes, maxBytes int, suffix string) string {
 	var sb strings.Builder
 	usedRunes := 0
 	for _, ru := range text {
-		rl := utf8.RuneLen(ru)
-		if usedRunes >= limitRunes {
-			break
-		}
-		if sb.Len()+rl+len(suffix) > maxBytes {
+		if usedRunes >= limitRunes || sb.Len()+utf8.RuneLen(ru)+len(suffix) > maxBytes {
 			break
 		}
 		sb.WriteRune(ru)
@@ -742,6 +756,9 @@ func (r *Runtime) opCompact(v *vm.VM, args []value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), v.ThrowTypeError(err.Error())
 	}
+	if err := v.ChargeFuel(estimateGoValueFuel(raw)); err != nil {
+		return value.Undefined(), err
+	}
 	compacted, ok := compactValue(raw)
 	if !ok {
 		switch raw.(type) {
@@ -1157,7 +1174,7 @@ func (r *Runtime) opText(v *vm.VM, args []value.Value) (value.Value, error) {
 	}
 	arg := args[0]
 	if arg.IsString() {
-		return r.toValue(v, r.clampOutput(v.Arena().ReadString(arg.RefOffset())))
+		return r.chargeAndReturnText(v, v.Arena().ReadString(arg.RefOffset()), true)
 	}
 	if arg.IsUndefined() || arg.IsNull() {
 		return r.toValue(v, "")
@@ -1166,30 +1183,44 @@ func (r *Runtime) opText(v *vm.VM, args []value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), err
 	}
+	s, chargeFuel := formatTextGoValue(v, arg, gv)
+	return r.chargeAndReturnText(v, s, chargeFuel)
+}
+
+func (r *Runtime) chargeAndReturnText(v *vm.VM, s string, chargeFuel bool) (value.Value, error) {
+	if chargeFuel {
+		if err := v.ChargeFuel(1 + uint64(len(s))/32); err != nil {
+			return value.Undefined(), err
+		}
+	}
+	return r.toValue(v, r.clampOutput(s))
+}
+
+func formatTextGoValue(v *vm.VM, arg value.Value, gv any) (string, bool) {
 	switch x := gv.(type) {
 	case string:
-		return r.toValue(v, r.clampOutput(x))
+		return x, false
 	case []any:
 		if blocks, ok := sliceTextBlocks(x, ""); ok {
-			return r.toValue(v, r.clampOutput(formatSliceTextBlocks(blocks)))
+			return formatSliceTextBlocks(blocks), true
 		}
-		s, jerr := marshalIndentNoEscape(x)
-		if jerr != nil {
-			return r.toValue(v, r.clampOutput(v.ToString(arg)))
-		}
-		return r.toValue(v, r.clampOutput(s))
+		return marshalTextFallback(v, arg, x)
 	case map[string]any:
 		if formatted, ok := formatObjectTextBlocks(x); ok {
-			return r.toValue(v, r.clampOutput(formatted))
+			return formatted, true
 		}
-		s, jerr := marshalIndentNoEscape(x)
-		if jerr != nil {
-			return r.toValue(v, r.clampOutput(v.ToString(arg)))
-		}
-		return r.toValue(v, r.clampOutput(s))
+		return marshalTextFallback(v, arg, x)
 	default:
-		return r.toValue(v, r.clampOutput(v.ToString(arg)))
+		return v.ToString(arg), false
 	}
+}
+
+func marshalTextFallback(v *vm.VM, arg value.Value, x any) (string, bool) {
+	s, err := marshalIndentNoEscape(x)
+	if err != nil {
+		return v.ToString(arg), false
+	}
+	return s, true
 }
 
 type textSliceBlock struct {

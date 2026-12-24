@@ -13,7 +13,7 @@ import (
 
 const (
 	maxGitMetadataEntries = 250_000
-	maxGitMetadataCopy    = 512 << 20 // fallback when hard links are unavailable
+	maxGitMetadataCopy    = 64 << 20 // fallback when hard links are unavailable
 	maxGitConfigBytes     = 256 << 10
 	maxGitPointerBytes    = 4096
 )
@@ -198,15 +198,17 @@ type gitView struct {
 }
 
 type gitViewBuilder struct {
-	root        *os.Root
-	ctx         context.Context
-	entries     int
-	copiedBytes int64
+	root            *os.Root
+	ctx             context.Context
+	charge          func(uint64) error
+	disableHardLink bool
+	entries         int
+	copiedBytes     int64
 }
 
 // Create a private Git directory containing only allowlisted metadata. In
 // particular, there are no alternates, config includes, hooks, or info files.
-func gitReadOnlyView(ctx context.Context, root *os.Root, repo gitRepository, listWorktrees bool) (_ gitView, err error) {
+func gitReadOnlyView(ctx context.Context, root *os.Root, repo gitRepository, listWorktrees bool, charge func(uint64) error) (_ gitView, err error) {
 	var view gitView
 	view.dir, err = os.MkdirTemp("", "libcm-git-*")
 	if err != nil {
@@ -226,7 +228,7 @@ func gitReadOnlyView(ctx context.Context, root *os.Root, repo gitRepository, lis
 	if err := os.Mkdir(dst, 0700); err != nil {
 		return gitView{}, err
 	}
-	b := gitViewBuilder{root: root, ctx: ctx}
+	b := gitViewBuilder{root: root, ctx: ctx, charge: charge}
 	config, err := readGitMetadata(root, filepath.Join(repo.commonDir, "config"), maxGitConfigBytes)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return gitView{}, err
@@ -328,7 +330,7 @@ func (b *gitViewBuilder) includeFile(src, dst string, optional bool) error {
 		return err
 	}
 	defer f.Close()
-	if linkGitMetadata(b.root, src, dst) {
+	if !b.disableHardLink && linkGitMetadata(b.root, src, dst) {
 		linked, err := os.Lstat(dst)
 		if err != nil {
 			return err
@@ -356,17 +358,61 @@ func (b *gitViewBuilder) includeFile(src, dst string, optional bool) error {
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(out, io.LimitReader(f, maxGitMetadataCopy-b.copiedBytes+1))
+	n, copyErr := b.copyFileChunked(out, f)
 	closeErr := out.Close()
 	b.copiedBytes += n
-	if b.copiedBytes > maxGitMetadataCopy {
-		return errors.New("git metadata exceeds copy limit")
+	if copyErr != nil {
+		return copyErr
 	}
-	if err := errors.Join(err, closeErr); err != nil {
-		return err
+	if closeErr != nil {
+		return closeErr
 	}
 	// In particular, Git uses the index mtime to detect racily clean files.
 	return os.Chtimes(dst, info.ModTime(), info.ModTime())
+}
+
+func (b *gitViewBuilder) copyFileChunked(dst io.Writer, src io.Reader) (int64, error) {
+	const chunkSize = 32 * 1024
+	buf := make([]byte, chunkSize)
+	var total int64
+	for {
+		if err := b.ctx.Err(); err != nil {
+			return total, err
+		}
+		remain := maxGitMetadataCopy - b.copiedBytes - total
+		if remain < 0 {
+			return total, errors.New("git metadata exceeds copy limit")
+		}
+		toRead := int64(len(buf))
+		if toRead > remain+1 {
+			toRead = remain + 1
+		}
+		n, rerr := src.Read(buf[:toRead])
+		if n > 0 {
+			if total+int64(n) > maxGitMetadataCopy-b.copiedBytes {
+				return total, errors.New("git metadata exceeds copy limit")
+			}
+			if b.charge != nil {
+				if ferr := b.charge(1 + uint64(n)/32); ferr != nil {
+					return total, ferr
+				}
+			}
+			nw, werr := dst.Write(buf[:n])
+			total += int64(nw)
+			if werr != nil {
+				return total, werr
+			}
+			if nw != n {
+				return total, io.ErrShortWrite
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
+	}
 }
 
 func (b *gitViewBuilder) includeRefs(src, dst string, depth int) error {
@@ -436,7 +482,7 @@ func (b *gitViewBuilder) includeWorktrees(repo gitRepository, view *gitView, dst
 		}
 		main = filepath.Dir(repo.commonDir)
 	}
-	view.worktreePaths = map[string]string{filepath.ToSlash(view.dir): filepath.ToSlash(filepath.Join(b.root.Name(), main))}
+	view.worktreePaths = map[string]string{filepath.ToSlash(view.dir): filepath.ToSlash(filepath.Clean(main))}
 	return b.eachEntry(filepath.Join(repo.commonDir, "worktrees"), true, func(id string) error {
 		src := filepath.Join(repo.commonDir, "worktrees", id)
 		if err := checkGitDirs(b.root, src); err != nil {
@@ -479,7 +525,7 @@ func (b *gitViewBuilder) includeWorktrees(repo gitRepository, view *gitView, dst
 		if err := b.copyText(filepath.Join(src, "locked"), filepath.Join(meta, "locked"), true); err != nil {
 			return err
 		}
-		view.worktreePaths[filepath.ToSlash(stub)] = filepath.ToSlash(filepath.Join(b.root.Name(), filepath.Dir(gitfile)))
+		view.worktreePaths[filepath.ToSlash(stub)] = filepath.ToSlash(filepath.Clean(filepath.Dir(gitfile)))
 		return nil
 	})
 }
@@ -487,17 +533,35 @@ func (b *gitViewBuilder) includeWorktrees(repo gitRepository, view *gitView, dst
 func (view gitView) restoreWorktreePaths(stdout string) string {
 	var out strings.Builder
 	for line := range strings.SplitAfterSeq(stdout, "\n") {
-		if path, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "worktree "); ok {
-			if real, ok := view.worktreePaths[path]; ok {
-				line = "worktree " + real + strings.TrimPrefix(line, "worktree "+path)
-			}
-		} else if pos := strings.Index(line, "  "); pos >= 0 {
-			// Unadorned `worktree list` output uses a padded path column.
-			if real, ok := view.worktreePaths[line[:pos]]; ok {
-				line = real + line[pos:]
-			}
-		}
-		out.WriteString(line)
+		out.WriteString(view.restoreWorktreeLine(line))
 	}
 	return out.String()
+}
+
+func (view gitView) restoreWorktreeLine(line string) string {
+	trimmed := strings.TrimRight(line, "\r\n")
+	suffix := line[len(trimmed):]
+	if path, ok := strings.CutPrefix(trimmed, "worktree "); ok {
+		if repl, ok := view.resolveWorktreePath(path); ok {
+			return "worktree " + repl + suffix
+		}
+		return line
+	}
+	if pos := strings.Index(trimmed, "  "); pos >= 0 {
+		// Unadorned `worktree list` output uses a padded path column.
+		if repl, ok := view.resolveWorktreePath(trimmed[:pos]); ok {
+			return repl + trimmed[pos:] + suffix
+		}
+	}
+	return line
+}
+
+func (view gitView) resolveWorktreePath(path string) (string, bool) {
+	if real, ok := view.worktreePaths[path]; ok {
+		return real, true
+	}
+	if filepath.IsAbs(filepath.FromSlash(path)) || (view.dir != "" && strings.HasPrefix(path, filepath.ToSlash(view.dir))) {
+		return "<outside-workspace>", true
+	}
+	return "", false
 }

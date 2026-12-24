@@ -275,6 +275,20 @@ func (r *Runtime) planCommitItem(root *os.Root, relPath string, e *stagedEntry) 
 	if err != nil {
 		return pendingCommit{}, err
 	}
+	// Reject writes through any symlinked parent or target along both the
+	// original staged path and the resolved destination.
+	origCandidate := filepath.Clean(relPath)
+	if filepath.IsAbs(origCandidate) {
+		if origRel, rerr := filepath.Rel(r.resolvedRoot, origCandidate); rerr == nil {
+			origCandidate = origRel
+		}
+	}
+	if err := rejectSymlinkComponents(root, origCandidate); err != nil {
+		return pendingCommit{}, err
+	}
+	if err := rejectSymlinkComponents(root, dst); err != nil {
+		return pendingCommit{}, err
+	}
 	info, err := root.Lstat(dst)
 	dstExisted := err == nil
 	if err != nil && !os.IsNotExist(err) {
@@ -307,6 +321,9 @@ func (r *Runtime) prepareCommitTemps(root *os.Root, plan []pendingCommit) error 
 }
 
 func (r *Runtime) prepareCommitItemTemp(root *os.Root, p *pendingCommit) error {
+	if err := rejectSymlinkComponents(root, p.dst); err != nil {
+		return err
+	}
 	var err error
 	if p.dstExisted {
 		old, tr, err := r.readRootFile(root, p.dst, p.relPath, r.cfg.MaxBytes, nil)
@@ -331,6 +348,12 @@ func (r *Runtime) prepareCommitItemTemp(root *os.Root, p *pendingCommit) error {
 func (r *Runtime) executeCommitRenames(root *os.Root, plan []pendingCommit) error {
 	for i := range plan {
 		p := &plan[i]
+		if err := rejectSymlinkComponents(root, p.dst); err != nil {
+			if rbErr := r.rollbackCommitPlan(root, plan, i); rbErr != nil {
+				return fmt.Errorf("commit failed: %w (rollback failed: %w)", err, rbErr)
+			}
+			return err
+		}
 		if err := r.renameStaged(root, p.temp, p.dst); err != nil {
 			if rbErr := r.rollbackCommitPlan(root, plan, i); rbErr != nil {
 				return fmt.Errorf("commit failed: %w (rollback failed: %w)", err, rbErr)
@@ -540,9 +563,16 @@ func buildUnifiedDiff(relPath, oldContent, newContent string) string {
 
 type hunkRange struct{ start, end int }
 
+const maxMyersDiffLines = 16384
+
 func buildUnifiedDiffBounded(relPath, oldContent, newContent string, outputLimit int) (string, bool) {
 	if oldContent == newContent {
 		return "", false
+	}
+	oldLineCount := countLines(oldContent)
+	newLineCount := countLines(newContent)
+	if outputLimit > 0 && oldLineCount+newLineCount > maxMyersDiffLines {
+		return buildStreamingCoarseDiff(relPath, oldContent, newContent, oldLineCount, newLineCount, outputLimit)
 	}
 	workLimit := max(1<<18, outputLimit*8)
 	ops := diffLinesBounded(splitDiffLines(oldContent), splitDiffLines(newContent), workLimit)
@@ -560,6 +590,53 @@ func buildUnifiedDiffBounded(relPath, oldContent, newContent string, outputLimit
 		if !formatDiffHunk(&bld, ops, h, oldNum, newNum, outputLimit) {
 			return bld.String(), true
 		}
+	}
+	return bld.String(), false
+}
+
+func buildStreamingCoarseDiff(relPath, oldContent, newContent string, oldCount, newCount, outputLimit int) (string, bool) {
+	var bld strings.Builder
+	if !appendBounded(&bld, "--- a/"+relPath+"\n+++ b/"+relPath+"\n", outputLimit) {
+		return bld.String(), true
+	}
+	oldStart, newStart := 1, 1
+	if oldCount == 0 {
+		oldStart = 0
+	}
+	if newCount == 0 {
+		newStart = 0
+	}
+	header := fmt.Sprintf("@@ -%d,%d +%d,%d @@\n", oldStart, oldCount, newStart, newCount)
+	if !appendBounded(&bld, header, outputLimit) {
+		return bld.String(), true
+	}
+	emitLines := func(prefix, content string) bool {
+		if content == "" {
+			return true
+		}
+		for pos := 0; pos < len(content); {
+			nl := strings.IndexByte(content[pos:], '\n')
+			var line string
+			terminated := false
+			if nl < 0 {
+				line = content[pos:]
+				pos = len(content)
+			} else {
+				line = content[pos : pos+nl]
+				pos += nl + 1
+				terminated = true
+			}
+			if !appendBounded(&bld, prefix+line+"\n", outputLimit) {
+				return false
+			}
+			if !terminated && !appendBounded(&bld, "\\ No newline at end of file\n", outputLimit) {
+				return false
+			}
+		}
+		return true
+	}
+	if !emitLines("-", oldContent) || !emitLines("+", newContent) {
+		return bld.String(), true
 	}
 	return bld.String(), false
 }

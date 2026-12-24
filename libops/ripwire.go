@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -74,6 +75,15 @@ func (r *Runtime) bindRipwireHelpers(v *vm.VM, libObj value.Value) error {
 	return v.ObjectSet(libVal, "rw", rwVal)
 }
 
+func (r *Runtime) runRipwireMetered(v *vm.VM, ctx context.Context, runner RipwireRunner, dir string, args []string) (string, string, error) {
+	if v != nil {
+		if err := v.ChargeFuel(subprocessFuelCost); err != nil {
+			return "", "", err
+		}
+	}
+	return runner.RunRipwire(ctx, dir, args)
+}
+
 func (r *Runtime) requireRipwire() (RipwireRunner, error) {
 	if r.ripwireRunner == nil {
 		return nil, fmt.Errorf("%w: lib.rw is disabled (set Config.AllowRipwire or Config.RipwireRunner)", ErrDisabled)
@@ -82,10 +92,314 @@ func (r *Runtime) requireRipwire() (RipwireRunner, error) {
 }
 
 var (
-	reXMLLegendBlock = regexp.MustCompile(`(?is)<(legend|help|key)\b[^>]*>.*?</(?:legend|help|key)>`)
-	reXMLComment     = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reMultiBlank     = regexp.MustCompile(`\n{3,}`)
+	reXMLLegendBlock    = regexp.MustCompile(`(?is)<(legend|help|key)\b[^>]*>.*?</(?:legend|help|key)>`)
+	reXMLComment        = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reMultiBlank        = regexp.MustCompile(`\n{3,}`)
+	reRipwireLineSuffix = regexp.MustCompile(`:\d+(?:[:\-]\d+)*(?::.*)?$`)
 )
+
+func stripRipwireLineSuffix(p string) string {
+	return reRipwireLineSuffix.ReplaceAllString(p, "")
+}
+
+func isWebURL(p string) bool {
+	lower := strings.ToLower(p)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func normalizeFileURL(p string) (string, bool) {
+	if !strings.HasPrefix(strings.ToLower(p), "file://") {
+		return "", false
+	}
+	rest := p[len("file://"):]
+	if q := strings.IndexAny(rest, "?#"); q >= 0 {
+		rest = rest[:q]
+	}
+	if strings.ContainsRune(rest, '%') {
+		if unescaped, err := url.PathUnescape(rest); err == nil {
+			rest = unescaped
+		}
+	}
+	rest = strings.ReplaceAll(rest, "\\", "/")
+	if strings.HasPrefix(rest, "/") {
+		return rest, true
+	}
+	if idx := strings.IndexByte(rest, '/'); idx > 0 {
+		host := rest[:idx]
+		if isBlockedSecretDir(host) || isBlockedSecretName(host) {
+			return rest, true
+		}
+		return rest[idx:], true
+	}
+	return rest, true
+}
+
+func isBlockedRipwirePath(raw, baseRelDir string) bool {
+	p := strings.TrimSpace(raw)
+	p = strings.Trim(p, `"'`)
+	if p == "" || isWebURL(p) {
+		return false
+	}
+	if filePath, ok := normalizeFileURL(p); ok {
+		if filePath == "" {
+			return false
+		}
+		p = filePath
+	}
+	p = stripRipwireLineSuffix(p)
+	p = strings.ReplaceAll(p, "\\", "/")
+	if isBlockedSecretRelPath(p) {
+		return true
+	}
+	if baseRelDir != "" && baseRelDir != "." && !strings.HasPrefix(p, "/") {
+		if isBlockedSecretRelPath(baseRelDir + "/" + p) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBlockedRipwirePathAttr(attrs []xml.Attr, baseRelDir string) bool {
+	for _, a := range attrs {
+		if isBlockedRipwirePath(a.Value, baseRelDir) {
+			return true
+		}
+		for _, line := range strings.Split(a.Value, "\n") {
+			if lineShouldBeFiltered(line, baseRelDir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// filterRipwireOutput omits XML elements and plain-text lines referencing blocked secret paths.
+func filterRipwireOutput(cleaned, baseRelDir string) string {
+	if strings.TrimSpace(cleaned) == "" {
+		return cleaned
+	}
+	if xmlFiltered, ok := filterRipwireXML(cleaned, baseRelDir); ok {
+		res := reMultiBlank.ReplaceAllString(xmlFiltered, "\n\n")
+		return strings.TrimSpace(res)
+	}
+	res := filterRipwireTextLines(cleaned, baseRelDir)
+	res = reMultiBlank.ReplaceAllString(res, "\n\n")
+	return strings.TrimSpace(res)
+}
+
+func filterRipwireXML(cleaned, baseRelDir string) (string, bool) {
+	dec := xml.NewDecoder(strings.NewReader(cleaned))
+	dec.Strict = true
+
+	var buf strings.Builder
+	enc := xml.NewEncoder(&buf)
+
+	skipDepth := 0
+	sawElement := false
+	filteredAny := false
+	var pendingText strings.Builder
+	hasPendingText := false
+
+	flushText := func() error {
+		if !hasPendingText {
+			return nil
+		}
+		rawText := pendingText.String()
+		pendingText.Reset()
+		hasPendingText = false
+		filtText := filterRipwireTextLines(rawText, baseRelDir)
+		if filtText != rawText {
+			filteredAny = true
+		}
+		return enc.EncodeToken(xml.CharData(filtText))
+	}
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", false
+		}
+		if cd, ok := tok.(xml.CharData); ok {
+			if skipDepth == 0 {
+				pendingText.Write(cd)
+				hasPendingText = true
+			}
+			continue
+		}
+		if err := flushText(); err != nil {
+			return "", false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			sawElement = true
+			if skipDepth > 0 {
+				skipDepth++
+				continue
+			}
+			if hasBlockedRipwirePathAttr(t.Attr, baseRelDir) {
+				skipDepth = 1
+				filteredAny = true
+				continue
+			}
+			if err := enc.EncodeToken(t); err != nil {
+				return "", false
+			}
+		case xml.EndElement:
+			if skipDepth > 0 {
+				skipDepth--
+				continue
+			}
+			if err := enc.EncodeToken(t); err != nil {
+				return "", false
+			}
+		default:
+			if skipDepth > 0 {
+				continue
+			}
+			if err := enc.EncodeToken(t); err != nil {
+				return "", false
+			}
+		}
+	}
+	if err := flushText(); err != nil {
+		return "", false
+	}
+
+	if !sawElement {
+		return "", false
+	}
+	if !filteredAny {
+		return cleaned, true
+	}
+	if err := enc.Flush(); err != nil {
+		return "", false
+	}
+	return buf.String(), true
+}
+
+func filterRipwireTextLines(s, baseRelDir string) string {
+	lines := strings.Split(s, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if lineShouldBeFiltered(line, baseRelDir) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
+func lineShouldBeFiltered(line, baseRelDir string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+
+	lead := trimmed
+	for _, prefix := range []string{"### ", "## ", "# ", "- ", "* "} {
+		if strings.HasPrefix(lead, prefix) {
+			lead = strings.TrimSpace(strings.TrimPrefix(lead, prefix))
+			break
+		}
+	}
+	if lead != "" {
+		if idx := strings.IndexByte(lead, ':'); idx > 0 {
+			cand := strings.TrimSpace(lead[:idx])
+			if !strings.ContainsAny(cand, " \t") && isBlockedRipwirePath(cand, baseRelDir) {
+				return true
+			}
+		}
+		if idx := strings.Index(lead, " ("); idx > 0 {
+			cand := strings.TrimSpace(lead[:idx])
+			if !strings.ContainsAny(cand, " \t") && isBlockedRipwirePath(cand, baseRelDir) {
+				return true
+			}
+		}
+		if !strings.ContainsAny(lead, " \t") && isBlockedRipwirePath(lead, baseRelDir) {
+			return true
+		}
+	}
+
+	tokens := strings.FieldsFunc(trimmed, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '=':
+			return true
+		default:
+			return false
+		}
+	})
+	prevKey := ""
+	for _, rawTok := range tokens {
+		tok := strings.Trim(rawTok, ":")
+		if tok == "" {
+			prevKey = ""
+			continue
+		}
+		cands := ripwireTokenCandidates(tok)
+		for _, cand := range cands {
+			if isBlockedRipwirePath(cand, baseRelDir) && looksLikePathOrSecretFilename(cand, prevKey) {
+				return true
+			}
+		}
+		prevKey = strings.ToLower(tok)
+	}
+	return false
+}
+
+func ripwireTokenCandidates(tok string) []string {
+	lower := strings.ToLower(tok)
+	if schemeIdx := strings.Index(lower, "://"); schemeIdx >= 0 {
+		scheme := lower[:schemeIdx]
+		prefix := ""
+		if colon := strings.LastIndexByte(scheme, ':'); colon >= 0 {
+			prefix = tok[:colon]
+			scheme = scheme[colon+1:]
+		}
+		if scheme == "file" {
+			cands := []string{tok}
+			if prefix != "" {
+				cands = append(cands, tok[len(prefix)+1:])
+			}
+			return cands
+		}
+		if prefix != "" && strings.ContainsAny(prefix, `/\.`) {
+			return []string{prefix}
+		}
+		return nil
+	}
+	cands := []string{tok}
+	if idx := strings.IndexByte(tok, ':'); idx > 0 {
+		cands = append(cands, tok[:idx])
+	}
+	return cands
+}
+
+func looksLikePathOrSecretFilename(cand, prevKey string) bool {
+	if strings.ContainsAny(cand, `/\`) || strings.Contains(cand, ".") {
+		return true
+	}
+	lower := strings.ToLower(cand)
+	for _, prefix := range []string{"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	switch prevKey {
+	case "file", "filepath", "filename", "path", "p", "rel", "relpath",
+		"src", "dst", "from", "to", "target", "source", "dir", "href", "uri", "url":
+		return true
+	}
+	return false
+}
+
+func (r *Runtime) cleanRipwireOutput(raw, resolvedDir string) string {
+	stripped := stripRipwireLegend(raw)
+	filtered := filterRipwireOutput(stripped, r.relSlash(resolvedDir))
+	return r.clampOutput(filtered)
+}
 
 // stripRipwireLegend removes verbose XML legend/help/key blocks and comments
 // emitted by ripwire so agent scripts get compact, token-efficient output.
@@ -104,56 +418,86 @@ type rwSymbol struct {
 	EndLine int
 }
 
+func xmlAttrMap(raw []xml.Attr) map[string]string {
+	attrs := make(map[string]string, len(raw))
+	for _, a := range raw {
+		attrs[strings.ToLower(a.Name.Local)] = a.Value
+	}
+	return attrs
+}
+
+func attrOrDefault(m map[string]string, key, def string) string {
+	if v := m[key]; v != "" {
+		return v
+	}
+	return def
+}
+
 // parseRipwireSymbols extracts file/symbol line ranges from ripwire XML output.
 // Supports both terse (<f p="..."><s n="..." l="10" e="25"/></f>) and verbose
 // (<file path="..."><sym name="..." line="10" endLine="25"/></file>) attributes.
-func parseRipwireSymbols(raw string) []rwSymbol {
+func parseRipwireSymbols(raw, baseRelDir string) []rwSymbol {
 	dec := xml.NewDecoder(strings.NewReader(raw))
 	dec.Strict = false
 	var syms []rwSymbol
 	var curFile string
+	curFileBlocked := false
 
 	for {
 		tok, err := dec.Token()
-		if err == io.EOF || err != nil {
+		if err != nil {
 			break
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			tag := strings.ToLower(t.Name.Local)
-			attrs := make(map[string]string, len(t.Attr))
-			for _, a := range t.Attr {
-				attrs[strings.ToLower(a.Name.Local)] = a.Value
-			}
-			switch tag {
+			switch strings.ToLower(t.Name.Local) {
 			case "f", "file":
-				if p := firstAttr(attrs, "p", "path", "file"); p != "" {
-					curFile = p
+				if p := firstAttr(xmlAttrMap(t.Attr), "p", "path", "file"); p != "" {
+					curFileBlocked = isBlockedRipwirePath(p, baseRelDir)
+					if curFileBlocked {
+						curFile = ""
+					} else {
+						curFile = p
+					}
 				}
 			case "s", "sym", "symbol", "hit", "match":
-				file := firstAttr(attrs, "file", "path", "p")
-				if file == "" {
-					file = curFile
-				}
-				name := firstAttr(attrs, "n", "name", "sym", "symbol")
-				line, endLine := parseLineAttrs(attrs)
-				if file != "" && (line > 0 || name != "") {
-					syms = append(syms, rwSymbol{
-						File:    file,
-						Name:    name,
-						Line:    line,
-						EndLine: endLine,
-					})
+				if sym, ok := parseRipwireSymbolElem(xmlAttrMap(t.Attr), baseRelDir, curFile, curFileBlocked); ok {
+					syms = append(syms, sym)
 				}
 			}
 		case xml.EndElement:
 			tag := strings.ToLower(t.Name.Local)
 			if tag == "f" || tag == "file" {
 				curFile = ""
+				curFileBlocked = false
 			}
 		}
 	}
 	return syms
+}
+
+func parseRipwireSymbolElem(attrs map[string]string, baseRelDir, curFile string, curFileBlocked bool) (rwSymbol, bool) {
+	file := firstAttr(attrs, "file", "path", "p")
+	if file == "" {
+		if curFileBlocked {
+			return rwSymbol{}, false
+		}
+		file = curFile
+	}
+	if file == "" || isBlockedRipwirePath(file, baseRelDir) {
+		return rwSymbol{}, false
+	}
+	name := firstAttr(attrs, "n", "name", "sym", "symbol")
+	line, endLine := parseLineAttrs(attrs)
+	if line <= 0 && name == "" {
+		return rwSymbol{}, false
+	}
+	return rwSymbol{
+		File:    file,
+		Name:    name,
+		Line:    line,
+		EndLine: endLine,
+	}, true
 }
 
 func firstAttr(m map[string]string, keys ...string) string {
@@ -226,8 +570,11 @@ func (r *Runtime) opRWOrient(v *vm.VM, args []value.Value) (value.Value, error) 
 	if topK > 0 {
 		rwArgs = append(rwArgs, fmt.Sprintf("--top-k=%d", topK))
 	}
-	stdout, stderr, err := runner.RunRipwire(context.Background(), resolved, rwArgs)
+	stdout, stderr, err := r.runRipwireMetered(v, context.Background(), runner, resolved, rwArgs)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		msg := strings.TrimSpace(stderr)
 		if msg == "" {
 			msg = err.Error()
@@ -235,7 +582,7 @@ func (r *Runtime) opRWOrient(v *vm.VM, args []value.Value) (value.Value, error) 
 		return value.Undefined(), v.ThrowError(fmt.Sprintf("ripwire orient failed: %s", msg))
 	}
 
-	cleaned := r.clampOutput(stripRipwireLegend(stdout))
+	cleaned := r.cleanRipwireOutput(stdout, resolved)
 	return r.toValue(v, host.OrderedObject{
 		{Key: "dir", Value: r.relSlash(resolved)},
 		{Key: "output", Value: cleaned},
@@ -252,14 +599,17 @@ func (r *Runtime) opRWLocate(v *vm.VM, args []value.Value) (value.Value, error) 
 	if len(args) >= 2 && args[1].IsString() {
 		dir = v.Arena().ReadString(args[1].RefOffset())
 	}
-	res, _, err := r.rwLocateDir(task, dir)
+	res, _, err := r.rwLocateDir(v, task, dir)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 	return r.toValue(v, res)
 }
 
-func (r *Runtime) rwLocateDir(task, dir string) (host.OrderedObject, []rwSymbol, error) {
+func (r *Runtime) rwLocateDir(v *vm.VM, task, dir string) (host.OrderedObject, []rwSymbol, error) {
 	runner, err := r.requireRipwire()
 	if err != nil {
 		return nil, nil, err
@@ -268,16 +618,19 @@ func (r *Runtime) rwLocateDir(task, dir string) (host.OrderedObject, []rwSymbol,
 	if err != nil {
 		return nil, nil, err
 	}
-	stdout, stderr, err := runner.RunRipwire(context.Background(), resolved, []string{"--for=" + task, "--signatures-only"})
+	stdout, stderr, err := r.runRipwireMetered(v, context.Background(), runner, resolved, []string{"--for=" + task, "--signatures-only"})
 	if err != nil {
+		if isFuelError(err) {
+			return nil, nil, err
+		}
 		msg := strings.TrimSpace(stderr)
 		if msg == "" {
 			msg = err.Error()
 		}
 		return nil, nil, fmt.Errorf("ripwire locate failed: %s", msg)
 	}
-	cleaned := r.clampOutput(stripRipwireLegend(stdout))
-	syms := parseRipwireSymbols(cleaned)
+	cleaned := r.cleanRipwireOutput(stdout, resolved)
+	syms := parseRipwireSymbols(cleaned, r.relSlash(resolved))
 	symsAny := make([]any, len(syms))
 	for i, s := range syms {
 		symsAny[i] = host.OrderedObject{
@@ -309,8 +662,11 @@ func (r *Runtime) opRWGrep(v *vm.VM, args []value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
-	stdout, stderr, err := runner.RunRipwire(context.Background(), resolved, []string{"--grep=" + query})
+	stdout, stderr, err := r.runRipwireMetered(v, context.Background(), runner, resolved, []string{"--grep=" + query})
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		msg := strings.TrimSpace(stderr)
 		if msg == "" {
 			msg = err.Error()
@@ -320,7 +676,7 @@ func (r *Runtime) opRWGrep(v *vm.VM, args []value.Value) (value.Value, error) {
 	return r.toValue(v, host.OrderedObject{
 		{Key: "dir", Value: r.relSlash(resolved)},
 		{Key: "query", Value: query},
-		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
+		{Key: "output", Value: r.cleanRipwireOutput(stdout, resolved)},
 	})
 }
 
@@ -375,8 +731,11 @@ func (r *Runtime) opRWBlast(v *vm.VM, args []value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
-	stdout, stderr, err := runner.RunRipwire(context.Background(), resolved, []string{"--impact=" + sym})
+	stdout, stderr, err := r.runRipwireMetered(v, context.Background(), runner, resolved, []string{"--impact=" + sym})
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		msg := strings.TrimSpace(stderr)
 		if msg == "" {
 			msg = err.Error()
@@ -386,7 +745,7 @@ func (r *Runtime) opRWBlast(v *vm.VM, args []value.Value) (value.Value, error) {
 	return r.toValue(v, host.OrderedObject{
 		{Key: "dir", Value: r.relSlash(resolved)},
 		{Key: "symbol", Value: sym},
-		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
+		{Key: "output", Value: r.cleanRipwireOutput(stdout, resolved)},
 	})
 }
 
@@ -428,68 +787,128 @@ func ripwireExitCode(err error) int {
 	return 1
 }
 
-func parseQualityDelta(cleaned string, exitCode int) (gating int, regressions []rwRegression) {
+type qualityDeltaState struct {
+	sawTopLevel   bool
+	sawDeltaRoot  bool
+	inDelta       bool
+	deltaDepth    int
+	sawRootGating bool
+	gating        int
+	gatingRows    int
+	stack         []string
+	regressions   []rwRegression
+}
+
+func parseDeltaRootGating(attrs map[string]string) (int, bool) {
+	gStr, ok := attrs["gating"]
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(gStr))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseDeltaRegression(attrs map[string]string, baseRelDir string) (rwRegression, bool) {
+	file := firstAttr(attrs, "p", "file", "path")
+	if isBlockedRipwirePath(file, baseRelDir) {
+		return rwRegression{}, false
+	}
+	return rwRegression{
+		Kind:   attrs["kind"],
+		Sym:    firstAttr(attrs, "sym", "members"),
+		File:   file,
+		Was:    attrs["was"],
+		Now:    attrs["now"],
+		Sev:    attrOrDefault(attrs, "sev", "major"),
+		Origin: attrOrDefault(attrs, "origin", "preexisting-worse"),
+		Gating: attrs["gating"] == "1" || strings.EqualFold(attrs["gating"], "true"),
+	}, true
+}
+
+func (s *qualityDeltaState) enterStart(t xml.StartElement, baseRelDir string) bool {
+	tag := strings.ToLower(t.Name.Local)
+	if len(s.stack) == 0 {
+		if s.sawTopLevel {
+			// Reject multiple top-level elements (e.g. trailing forged <r/>).
+			return false
+		}
+		s.sawTopLevel = true
+	}
+	attrs := xmlAttrMap(t.Attr)
+	switch tag {
+	case "quality-delta", "quality_delta", "delta":
+		if !s.sawDeltaRoot && (len(s.stack) == 0 || (len(s.stack) == 1 && s.stack[0] == "rw")) {
+			s.sawDeltaRoot = true
+			s.inDelta = true
+			s.deltaDepth = len(s.stack) + 1
+			s.gating, s.sawRootGating = parseDeltaRootGating(attrs)
+		}
+	case "r":
+		if s.inDelta && len(s.stack) == s.deltaDepth {
+			if reg, ok := parseDeltaRegression(attrs, baseRelDir); ok {
+				if reg.Gating {
+					s.gatingRows++
+				}
+				s.regressions = append(s.regressions, reg)
+			}
+		}
+	}
+	s.stack = append(s.stack, tag)
+	return true
+}
+
+func (s *qualityDeltaState) exitEnd() {
+	if len(s.stack) > 0 {
+		s.stack = s.stack[:len(s.stack)-1]
+	}
+	if len(s.stack) < s.deltaDepth {
+		s.inDelta = false
+	}
+}
+
+func (s *qualityDeltaState) resolvedGating(exitCode int) int {
+	if s.sawRootGating {
+		return s.gating
+	}
+	if s.gatingRows > 0 {
+		return s.gatingRows
+	}
+	if exitCode == 2 {
+		return len(s.regressions)
+	}
+	return 0
+}
+
+func parseQualityDelta(cleaned, baseRelDir string, exitCode int) (gating int, regressions []rwRegression) {
 	dec := xml.NewDecoder(strings.NewReader(cleaned))
-	dec.Strict = false
-	sawRootGating := false
-	gatingRows := 0
+	dec.Strict = true
+	var st qualityDeltaState
 
 	for {
 		tok, err := dec.Token()
-		if err == io.EOF || err != nil {
+		if err == io.EOF {
 			break
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok {
-			continue
+		if err != nil {
+			// Strict XML requirement: reject malformed/unclosed XML rather than accepting partial tags.
+			return 0, nil
 		}
-		tag := strings.ToLower(se.Name.Local)
-		attrs := make(map[string]string, len(se.Attr))
-		for _, a := range se.Attr {
-			attrs[strings.ToLower(a.Name.Local)] = a.Value
-		}
-		switch tag {
-		case "quality-delta", "quality_delta", "delta":
-			if gStr, ok := attrs["gating"]; ok {
-				if n, nerr := strconv.Atoi(strings.TrimSpace(gStr)); nerr == nil && n >= 0 {
-					gating = n
-					sawRootGating = true
-				}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if !st.enterStart(t, baseRelDir) {
+				return 0, nil
 			}
-		case "r":
-			sev := attrs["sev"]
-			if sev == "" {
-				sev = "major"
-			}
-			origin := attrs["origin"]
-			if origin == "" {
-				origin = "preexisting-worse"
-			}
-			isGating := attrs["gating"] == "1" || strings.EqualFold(attrs["gating"], "true")
-			if isGating {
-				gatingRows++
-			}
-			regressions = append(regressions, rwRegression{
-				Kind:   attrs["kind"],
-				Sym:    firstAttr(attrs, "sym", "members"),
-				File:   firstAttr(attrs, "p", "file", "path"),
-				Was:    attrs["was"],
-				Now:    attrs["now"],
-				Sev:    sev,
-				Origin: origin,
-				Gating: isGating,
-			})
+		case xml.EndElement:
+			st.exitEnd()
 		}
 	}
-
-	if !sawRootGating {
-		if gatingRows > 0 {
-			gating = gatingRows
-		} else if exitCode == 2 {
-			gating = len(regressions)
-		}
+	if !st.sawDeltaRoot {
+		return 0, nil
 	}
-	return gating, regressions
+	return st.resolvedGating(exitCode), st.regressions
 }
 
 func capRegressions(regs []rwRegression, limit int) ([]any, bool) {
@@ -536,6 +955,69 @@ func classifyQualityDelta(exitCode, gating int) (status string, partial bool) {
 	}
 }
 
+func (r *Runtime) cleanRipwireWithStderr(resolved, baseRelDir, stdout, stderr string) string {
+	cleaned := r.cleanRipwireOutput(stdout, resolved)
+	if cleaned == "" && stderr != "" {
+		cleaned = r.clampOutput(filterRipwireOutput(strings.TrimSpace(stderr), baseRelDir))
+	}
+	return cleaned
+}
+
+func (r *Runtime) parseCheckSymbols(v *vm.VM, args []value.Value) ([]string, bool, error) {
+	if len(args) < 2 || args[1].IsUndefined() || args[1].IsNull() {
+		return nil, false, nil
+	}
+	if args[1].IsString() {
+		s := strings.TrimSpace(v.Arena().ReadString(args[1].RefOffset()))
+		if s == "" {
+			return nil, false, nil
+		}
+		if err := v.ChargeFuel(1); err != nil {
+			return nil, false, err
+		}
+		return []string{s}, false, nil
+	}
+	elems, capped, isArr, err := jsArrayElemsCapped(v, args[1], r.cfg.MaxFiles)
+	if err != nil {
+		if isFuelError(err) {
+			return nil, false, err
+		}
+		return nil, false, v.ThrowError(err.Error())
+	}
+	if !isArr {
+		return nil, false, nil
+	}
+	symbols := make([]string, 0, len(elems))
+	for _, elem := range elems {
+		symbols = append(symbols, v.ToString(elem))
+	}
+	return symbols, capped, nil
+}
+
+func (r *Runtime) runEditChecks(v *vm.VM, ctx context.Context, runner RipwireRunner, resolved, baseRelDir string, symbols []string) ([]any, bool, error) {
+	allOK := true
+	checks := make([]any, 0, len(symbols))
+	for _, sym := range symbols {
+		if ctx.Err() != nil {
+			return nil, false, v.ThrowError(ctx.Err().Error())
+		}
+		ecOut, ecErrOut, ecErr := r.runRipwireMetered(v, ctx, runner, resolved, []string{"--edit-check=" + sym})
+		if isFuelError(ecErr) {
+			return nil, false, ecErr
+		}
+		ecOK := ecErr == nil
+		if !ecOK {
+			allOK = false
+		}
+		checks = append(checks, host.OrderedObject{
+			{Key: "symbol", Value: sym},
+			{Key: "ok", Value: ecOK},
+			{Key: "output", Value: r.cleanRipwireWithStderr(resolved, baseRelDir, ecOut, ecErrOut)},
+		})
+	}
+	return checks, allOK, nil
+}
+
 // lib.rw.check(dir = ".", symbols?)
 func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 	runner, err := r.requireRipwire()
@@ -546,30 +1028,10 @@ func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 	if len(args) >= 1 && args[0].IsString() {
 		dir = v.Arena().ReadString(args[0].RefOffset())
 	}
-	var symbols []string
-	truncated := false
-	if len(args) >= 2 && !args[1].IsUndefined() && !args[1].IsNull() {
-		if args[1].IsString() {
-			if s := strings.TrimSpace(v.Arena().ReadString(args[1].RefOffset())); s != "" {
-				symbols = []string{s}
-			}
-		} else {
-			raw, err := r.toGo(v, args[1])
-			if err != nil {
-				return value.Undefined(), err
-			}
-			if arr, ok := raw.([]any); ok {
-				if len(arr) > r.cfg.MaxFiles {
-					arr = arr[:r.cfg.MaxFiles]
-					truncated = true
-				}
-				for _, elem := range arr {
-					symbols = append(symbols, fmt.Sprint(elem))
-				}
-			}
-		}
+	symbols, truncated, err := r.parseCheckSymbols(v, args)
+	if err != nil {
+		return value.Undefined(), err
 	}
-
 	resolved, err := r.resolvePath(dir)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
@@ -577,46 +1039,28 @@ func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.CommandTimeout)
 	defer cancel()
-	stdout, stderr, runErr := runner.RunRipwire(ctx, resolved, []string{"--quality-delta", "--legend=compact"})
-	exitCode := ripwireExitCode(runErr)
-	cleaned := r.clampOutput(stripRipwireLegend(stdout))
-	if cleaned == "" && stderr != "" {
-		cleaned = r.clampOutput(strings.TrimSpace(stderr))
+	stdout, stderr, runErr := r.runRipwireMetered(v, ctx, runner, resolved, []string{"--quality-delta", "--legend=compact"})
+	if isFuelError(runErr) {
+		return value.Undefined(), runErr
 	}
-	gating, allRegs := parseQualityDelta(cleaned, exitCode)
+	exitCode := ripwireExitCode(runErr)
+	baseRelDir := r.relSlash(resolved)
+	cleaned := r.cleanRipwireWithStderr(resolved, baseRelDir, stdout, stderr)
+	gating, allRegs := parseQualityDelta(cleaned, baseRelDir, exitCode)
 	status, partial := classifyQualityDelta(exitCode, gating)
 	regressions, regsTrunc := capRegressions(allRegs, 20)
 	if regsTrunc {
 		truncated = true
 	}
 
-	allChecksOK := true
-	checks := make([]any, 0, len(symbols))
-	for _, sym := range symbols {
-		if ctx.Err() != nil {
-			return value.Undefined(), v.ThrowError(ctx.Err().Error())
-		}
-		ecOut, ecErrOut, ecErr := runner.RunRipwire(ctx, resolved, []string{"--edit-check=" + sym})
-		ecOK := ecErr == nil
-		if !ecOK {
-			allChecksOK = false
-		}
-		outStr := r.clampOutput(stripRipwireLegend(ecOut))
-		if outStr == "" && ecErrOut != "" {
-			outStr = r.clampOutput(strings.TrimSpace(ecErrOut))
-		}
-		checks = append(checks, host.OrderedObject{
-			{Key: "symbol", Value: sym},
-			{Key: "ok", Value: ecOK},
-			{Key: "output", Value: outStr},
-		})
+	checks, allChecksOK, err := r.runEditChecks(v, ctx, runner, resolved, baseRelDir, symbols)
+	if err != nil {
+		return value.Undefined(), err
 	}
 
-	okFlag := exitCode == 0 && gating == 0 && allChecksOK
-
 	return r.toValue(v, host.OrderedObject{
-		{Key: "dir", Value: r.relSlash(resolved)},
-		{Key: "ok", Value: okFlag},
+		{Key: "dir", Value: baseRelDir},
+		{Key: "ok", Value: exitCode == 0 && gating == 0 && allChecksOK},
 		{Key: "status", Value: status},
 		{Key: "partial", Value: partial},
 		{Key: "exitCode", Value: exitCode},
@@ -660,8 +1104,11 @@ func (r *Runtime) opRWOpen(v *vm.VM, args []value.Value) (value.Value, error) {
 		top = r.cfg.MaxFiles
 	}
 
-	located, syms, err := r.rwLocateDir(task, dir)
+	located, syms, err := r.rwLocateDir(v, task, dir)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
@@ -670,6 +1117,7 @@ func (r *Runtime) opRWOpen(v *vm.VM, args []value.Value) (value.Value, error) {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
+	baseRelDir := r.relSlash(resolvedDir)
 	slices := make([]any, 0, min(top, len(syms)))
 	totalBytes := 0
 	for _, sym := range syms {
@@ -683,6 +1131,9 @@ func (r *Runtime) opRWOpen(v *vm.VM, args []value.Value) (value.Value, error) {
 			if rel, rerr := filepath.Rel(r.resolvedRoot, candidate); rerr == nil {
 				targetPath = rel
 			}
+		}
+		if isBlockedRipwirePath(sym.File, baseRelDir) || isBlockedRipwirePath(targetPath, ".") {
+			continue
 		}
 		start := sym.Line
 		if start < 1 {
@@ -762,8 +1213,11 @@ func (r *Runtime) opRWInspect(v *vm.VM, args []value.Value) (value.Value, error)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
-	stdout, stderr, runErr := runner.RunRipwire(context.Background(), resolved, []string{"--expand=" + symbol})
+	stdout, stderr, runErr := r.runRipwireMetered(v, context.Background(), runner, resolved, []string{"--expand=" + symbol})
 	if runErr != nil {
+		if isFuelError(runErr) {
+			return value.Undefined(), runErr
+		}
 		msg := strings.TrimSpace(stderr)
 		if msg == "" {
 			msg = runErr.Error()
@@ -773,7 +1227,7 @@ func (r *Runtime) opRWInspect(v *vm.VM, args []value.Value) (value.Value, error)
 	return r.toValue(v, host.OrderedObject{
 		{Key: "dir", Value: r.relSlash(resolved)},
 		{Key: "symbol", Value: symbol},
-		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
+		{Key: "output", Value: r.cleanRipwireOutput(stdout, resolved)},
 	})
 }
 
@@ -794,8 +1248,11 @@ func (r *Runtime) opRWConnect(v *vm.VM, args []value.Value) (value.Value, error)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
-	stdout, stderr, runErr := runner.RunRipwire(context.Background(), resolved, []string{"--connect=" + strings.Join(symbols, ",")})
+	stdout, stderr, runErr := r.runRipwireMetered(v, context.Background(), runner, resolved, []string{"--connect=" + strings.Join(symbols, ",")})
 	if runErr != nil {
+		if isFuelError(runErr) {
+			return value.Undefined(), runErr
+		}
 		return value.Undefined(), v.ThrowError(fmt.Sprintf("ripwire connect failed: %s", ripwireErrMsg(stderr, runErr)))
 	}
 	symsAny := make([]any, len(symbols))
@@ -805,7 +1262,7 @@ func (r *Runtime) opRWConnect(v *vm.VM, args []value.Value) (value.Value, error)
 	return r.toValue(v, host.OrderedObject{
 		{Key: "symbols", Value: symsAny},
 		{Key: "path", Value: r.relSlash(resolved)},
-		{Key: "output", Value: r.clampOutput(stripRipwireLegend(stdout))},
+		{Key: "output", Value: r.cleanRipwireOutput(stdout, resolved)},
 	})
 }
 
@@ -912,7 +1369,11 @@ func (r *Runtime) opRWMultiCheck(v *vm.VM, args []value.Value) (value.Value, err
 		if ctx.Err() != nil {
 			return value.Undefined(), v.ThrowError(ctx.Err().Error())
 		}
-		results = append(results, r.runMultiCheckItem(ctx, runner, resolved, verbose))
+		item, itemErr := r.runMultiCheckItem(v, ctx, runner, resolved, verbose)
+		if itemErr != nil {
+			return value.Undefined(), itemErr
+		}
+		results = append(results, item)
 	}
 	return r.toValue(v, results)
 }
@@ -924,6 +1385,9 @@ func (r *Runtime) resolveMultiCheckDirs(v *vm.VM, elems []value.Value) ([]string
 	for _, el := range elems {
 		if !el.IsString() {
 			return nil, v.ThrowTypeError("lib.rw.multiCheck directories must be strings")
+		}
+		if err := v.ChargeFuel(1); err != nil {
+			return nil, err
 		}
 		dir := v.Arena().ReadString(el.RefOffset())
 		resolved, err := r.resolvePath(dir)
@@ -938,14 +1402,15 @@ func (r *Runtime) resolveMultiCheckDirs(v *vm.VM, elems []value.Value) ([]string
 	return resolvedDirs, nil
 }
 
-func (r *Runtime) runMultiCheckItem(ctx context.Context, runner RipwireRunner, resolved string, verbose bool) host.OrderedObject {
-	stdout, stderr, runErr := runner.RunRipwire(ctx, resolved, []string{"--quality-delta", "--legend=compact"})
-	exitCode := ripwireExitCode(runErr)
-	cleaned := r.clampOutput(stripRipwireLegend(stdout))
-	if cleaned == "" && stderr != "" {
-		cleaned = r.clampOutput(strings.TrimSpace(stderr))
+func (r *Runtime) runMultiCheckItem(v *vm.VM, ctx context.Context, runner RipwireRunner, resolved string, verbose bool) (host.OrderedObject, error) {
+	stdout, stderr, runErr := r.runRipwireMetered(v, ctx, runner, resolved, []string{"--quality-delta", "--legend=compact"})
+	if isFuelError(runErr) {
+		return nil, runErr
 	}
-	gating, allRegs := parseQualityDelta(cleaned, exitCode)
+	exitCode := ripwireExitCode(runErr)
+	baseRelDir := r.relSlash(resolved)
+	cleaned := r.cleanRipwireWithStderr(resolved, baseRelDir, stdout, stderr)
+	gating, allRegs := parseQualityDelta(cleaned, baseRelDir, exitCode)
 	status, partial := classifyQualityDelta(exitCode, gating)
 	okFlag := exitCode == 0 && gating == 0
 
@@ -970,5 +1435,5 @@ func (r *Runtime) runMultiCheckItem(ctx context.Context, runner RipwireRunner, r
 	if status == "error" && runErr != nil {
 		item = append(item, host.KV{Key: "error", Value: ripwireErrMsg(stderr, runErr)})
 	}
-	return item
+	return item, nil
 }

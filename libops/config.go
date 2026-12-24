@@ -329,7 +329,39 @@ func (r *Runtime) toGo(v *vm.VM, val value.Value) (any, error) {
 	if err != nil {
 		return nil, v.ThrowTypeError(err.Error())
 	}
+	if err := v.ChargeFuel(estimateGoValueFuel(gv)); err != nil {
+		return nil, err
+	}
 	return gv, nil
+}
+
+func estimateGoValueFuel(gv any) uint64 {
+	switch x := gv.(type) {
+	case nil, bool, int, float64:
+		return 1
+	case string:
+		return 1 + uint64(len(x))/32
+	case []any:
+		cost := uint64(1)
+		for _, el := range x {
+			cost += estimateGoValueFuel(el)
+		}
+		return cost
+	case map[string]any:
+		cost := uint64(1)
+		for k, val := range x {
+			cost += 1 + uint64(len(k))/32 + estimateGoValueFuel(val)
+		}
+		return cost
+	case host.OrderedObject:
+		cost := uint64(1)
+		for _, kv := range x {
+			cost += 1 + uint64(len(kv.Key))/32 + estimateGoValueFuel(kv.Value)
+		}
+		return cost
+	default:
+		return 1
+	}
 }
 
 func (r *Runtime) clampOutput(s string) string {

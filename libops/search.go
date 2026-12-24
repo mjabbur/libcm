@@ -241,8 +241,11 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 	if err != nil {
 		return value.Undefined(), matcherTypeError(v, err)
 	}
-	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
+	files, filesTrunc, err := r.scanGlob(v, ga.searchPath, ".", r.cfg.MaxFiles)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
@@ -399,7 +402,7 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 }
 
 func (r *Runtime) grepSummaryCore(v *vm.VM, ga grepArgs, matcher *textMatcher) (host.OrderedObject, error) {
-	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
+	files, filesTrunc, err := r.scanGlob(v, ga.searchPath, ".", r.cfg.MaxFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +491,14 @@ func (r *Runtime) scanFileMatchesBuf(relPath string, matcher *textMatcher, liter
 	if rerr == nil && cap(data) >= cap(*bp) {
 		*bp = data[:0]
 	}
-	if rerr != nil || bytes.IndexByte(data, 0) >= 0 {
+	if rerr != nil {
+		return 0, 0, "", false, false
+	}
+	if ferr := matcher.v.ChargeFuel(1 + uint64(len(data))/32); ferr != nil {
+		matcher.err = ferr
+		return 0, 0, "", false, false
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
 		return 0, 0, "", false, false
 	}
 	if len(data) == 0 {
@@ -575,8 +585,11 @@ func (r *Runtime) opGrepCount(v *vm.VM, args []value.Value) (value.Value, error)
 	if err != nil {
 		return value.Undefined(), matcherTypeError(v, err)
 	}
-	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
+	files, filesTrunc, err := r.scanGlob(v, ga.searchPath, ".", r.cfg.MaxFiles)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
@@ -752,6 +765,9 @@ func (r *Runtime) runMultiGrepQuery(v *vm.VM, el value.Value, opts multiGrepOpts
 		if matcher.err != nil {
 			return nil, matcher.err
 		}
+		if isFuelError(err) {
+			return nil, err
+		}
 		return nil, v.ThrowError(err.Error())
 	}
 	return res, nil
@@ -776,8 +792,11 @@ func (r *Runtime) opGrepContext(v *vm.VM, args []value.Value) (value.Value, erro
 		return value.Undefined(), matcherTypeError(v, err)
 	}
 
-	files, filesTrunc, err := r.scanGlob(ga.searchPath, ".", r.cfg.MaxFiles)
+	files, filesTrunc, err := r.scanGlob(v, ga.searchPath, ".", r.cfg.MaxFiles)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
@@ -803,7 +822,14 @@ func (r *Runtime) opGrepContext(v *vm.VM, args []value.Value) (value.Value, erro
 
 func (r *Runtime) scanContextFile(relPath string, matcher *textMatcher, ga grepArgs, st *contextScanState) {
 	data, fileTrunc, _, rerr := r.readFileBounded(relPath, min(r.cfg.MaxBytes, maxTextBytes))
-	if rerr != nil || bytes.IndexByte(data, 0) >= 0 {
+	if rerr != nil {
+		return
+	}
+	if ferr := matcher.v.ChargeFuel(1 + uint64(len(data))/32); ferr != nil {
+		matcher.err = ferr
+		return
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
 		return
 	}
 	if fileTrunc {

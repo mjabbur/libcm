@@ -121,7 +121,7 @@ func (r *Runtime) opRead(v *vm.VM, args []value.Value) (value.Value, error) {
 			return value.Undefined(), err
 		}
 		s, e := clampLineRange(startLine, endLine, len(lines))
-		if s <= e {
+		if len(lines) > 0 && s >= 1 && s <= e && e <= len(lines) {
 			content = strings.Join(lines[s-1:e], "\n")
 		} else {
 			content = ""
@@ -137,6 +137,9 @@ func (r *Runtime) opExists(v *vm.VM, args []value.Value) (value.Value, error) {
 		return value.Undefined(), v.ThrowTypeError("lib.exists(path) requires a string path")
 	}
 	path := v.Arena().ReadString(args[0].RefOffset())
+	if err := v.ChargeFuel(2 + uint64(len(path))/64); err != nil {
+		return value.Undefined(), err
+	}
 	resolved, err := r.resolvePath(path)
 	if err != nil {
 		msg := err.Error()
@@ -149,14 +152,18 @@ func (r *Runtime) opExists(v *vm.VM, args []value.Value) (value.Value, error) {
 	if err != nil {
 		return value.Undefined(), v.ThrowError("SecurityError: " + err.Error())
 	}
-	_, statErr := root.Stat(rel)
+	_, statErr := statWorkspaceEntry(root, rel)
 	if statErr == nil {
 		return value.Bool(true), nil
 	}
 	if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENOTDIR) {
 		return value.Bool(false), nil
 	}
-	return value.Undefined(), v.ThrowError(statErr.Error())
+	msg := statErr.Error()
+	if !strings.Contains(msg, "SecurityError") {
+		msg = "SecurityError: " + msg
+	}
+	return value.Undefined(), v.ThrowError(msg)
 }
 
 // lib.range(path, start, end)
@@ -603,7 +610,7 @@ func bytesCountNewlines(b []byte) int {
 
 func clampLineRange(start, end, totalLines int) (int, int) {
 	if totalLines == 0 {
-		return 0, 0
+		return 1, 0
 	}
 	if start < 1 {
 		start = 1
@@ -770,10 +777,17 @@ func (r *Runtime) globFiles(v *vm.VM, patternOrDir, cwd string, maxDepth, limit 
 
 		if d.IsDir() {
 			if isDefaultSkippedDir(d.Name()) {
-				return filepath.SkipDir
+				return fs.SkipDir
+			}
+			outPath := relSlash
+			if searchRoot != r.resolvedRoot {
+				outPath = r.relSlash(path)
+			}
+			if isBlockedSecretRelPath(outPath) {
+				return fs.SkipDir
 			}
 			if maxDepth > 0 && depth > maxDepth {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
@@ -787,7 +801,11 @@ func (r *Runtime) globFiles(v *vm.VM, patternOrDir, cwd string, maxDepth, limit 
 		if isBlockedSecretRelPath(outPath) {
 			return nil
 		}
-		if gm.match(relSlash) {
+		matched, merr := gm.matchMetered(relSlash, v.ChargeFuel)
+		if merr != nil {
+			return merr
+		}
+		if matched {
 			results = append(results, outPath)
 			if len(results) >= limit {
 				return errLimit

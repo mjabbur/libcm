@@ -22,35 +22,53 @@ import (
 // not an array, or ErrLimitExceeded / ErrOutOfFuel if the array is sparse or
 // exceeds maxElems.
 func jsArrayElems(v *vm.VM, val value.Value, maxElems int) ([]value.Value, bool, error) {
+	elems, _, ok, err := extractJSArrayElems(v, val, maxElems, false)
+	return elems, ok, err
+}
+
+// jsArrayElemsCapped extracts at most capElems elements from a JS array without
+// converting the full array via toGo, charging fuel proportional to extracted
+// elements. Returns (elems, truncated, isArray, err).
+func jsArrayElemsCapped(v *vm.VM, val value.Value, capElems int) ([]value.Value, bool, bool, error) {
+	return extractJSArrayElems(v, val, capElems, true)
+}
+
+func extractJSArrayElems(v *vm.VM, val value.Value, maxElems int, truncate bool) ([]value.Value, bool, bool, error) {
 	if !val.IsObject() {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	a := v.Arena()
 	off := val.RefOffset()
 	if a.CellKindOf(off) != arena.KindArray {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if maxElems <= 0 {
 		maxElems = 1024
 	}
 	n := a.ArrayLen(off)
-	if uint64(n) > uint64(maxElems) {
-		return nil, true, fmt.Errorf("%w: array length %d exceeds limit %d", ErrLimitExceeded, n, maxElems)
+	if !truncate && uint64(n) > uint64(maxElems) {
+		return nil, false, true, fmt.Errorf("%w: array length %d exceeds limit %d", ErrLimitExceeded, n, maxElems)
 	}
 	denseLen := a.ArrayDenseLen(off)
 	if n > denseLen {
-		return nil, true, fmt.Errorf("%w: sparse array length %d exceeds dense backing %d", ErrLimitExceeded, n, denseLen)
+		return nil, false, true, fmt.Errorf("%w: sparse array length %d exceeds dense backing %d", ErrLimitExceeded, n, denseLen)
 	}
-	if n > 0 {
-		if err := v.ChargeFuel(uint64(n)); err != nil {
-			return nil, true, err
+	take := n
+	truncated := false
+	if truncate && uint64(take) > uint64(maxElems) {
+		take = uint32(maxElems)
+		truncated = true
+	}
+	if take > 0 {
+		if err := v.ChargeFuel(uint64(take)); err != nil {
+			return nil, false, true, err
 		}
 	}
-	out := make([]value.Value, 0, n)
-	for i := uint32(0); i < n; i++ {
+	out := make([]value.Value, 0, take)
+	for i := uint32(0); i < take; i++ {
 		out = append(out, a.ArrayGet(off, i))
 	}
-	return out, true, nil
+	return out, truncated, true, nil
 }
 
 // optsMap converts an optional opts object argument into a Go map.
@@ -70,7 +88,7 @@ func (r *Runtime) optsMap(v *vm.VM, val value.Value) (map[string]any, error) {
 
 // scanGlob walks patternOrDir (relative to cwd) and returns up to limit matched
 // file paths, reporting whether additional matches existed.
-func (r *Runtime) scanGlob(patternOrDir, cwd string, limit int) ([]string, bool, error) {
+func (r *Runtime) scanGlob(v *vm.VM, patternOrDir, cwd string, limit int) ([]string, bool, error) {
 	if limit <= 0 {
 		limit = r.cfg.MaxFiles
 	}
@@ -79,9 +97,18 @@ func (r *Runtime) scanGlob(patternOrDir, cwd string, limit int) ([]string, bool,
 		return nil, false, err
 	}
 	if singleFile != "" {
+		if v != nil {
+			if ferr := v.ChargeFuel(1); ferr != nil {
+				return nil, false, ferr
+			}
+		}
 		return []string{singleFile}, false, nil
 	}
-	return r.walkGlobMatches(searchRoot, globPat, limit)
+	var charge func(uint64) error
+	if v != nil {
+		charge = v.ChargeFuel
+	}
+	return r.walkGlobMatches(searchRoot, globPat, limit, charge)
 }
 
 func (r *Runtime) resolveScanRoot(patternOrDir, cwd string) (searchRoot, globPat, singleFile string, err error) {
@@ -118,13 +145,13 @@ func joinScanCWD(p, cwd string) string {
 	return p
 }
 
-func (r *Runtime) walkGlobMatches(searchRoot, globPat string, limit int) ([]string, bool, error) {
+func (r *Runtime) walkGlobMatches(searchRoot, globPat string, limit int, charge func(uint64) error) ([]string, bool, error) {
 	gm := compileGlobMatcher(globPat)
 	results := make([]string, 0, min(limit, 64))
 	truncated := false
 	errLimit := errors.New("limit reached")
-	walkErr := r.workspaceWalkDir(searchRoot, nil, func(path string, d fs.DirEntry, err error) error {
-		return r.visitGlobEntry(searchRoot, gm, path, d, err, limit, &results, &truncated, errLimit)
+	walkErr := r.workspaceWalkDir(searchRoot, charge, func(path string, d fs.DirEntry, err error) error {
+		return r.visitGlobEntry(searchRoot, gm, charge, path, d, err, limit, &results, &truncated, errLimit)
 	})
 	if walkErr != nil && !errors.Is(walkErr, errLimit) {
 		return nil, false, walkErr
@@ -133,31 +160,16 @@ func (r *Runtime) walkGlobMatches(searchRoot, globPat string, limit int) ([]stri
 	return results, truncated, nil
 }
 
-func (r *Runtime) visitGlobEntry(searchRoot string, gm globMatcher, path string, d fs.DirEntry, err error, limit int, results *[]string, truncated *bool, errLimit error) error {
-	if err != nil || path == searchRoot {
-		return nil
+func (r *Runtime) visitGlobEntry(searchRoot string, gm globMatcher, charge func(uint64) error, path string, d fs.DirEntry, err error, limit int, results *[]string, truncated *bool, errLimit error) error {
+	relFromBase, ok, walkErr := r.prepareGlobEntry(searchRoot, path, d, err)
+	if !ok {
+		return walkErr
 	}
-	var relFromBase string
-	if len(path) > len(searchRoot) && searchRoot != "/" && path[len(searchRoot)] == os.PathSeparator && strings.HasPrefix(path, searchRoot) {
-		relFromBase = path[len(searchRoot)+1:]
-	} else {
-		var relErr error
-		relFromBase, relErr = filepath.Rel(searchRoot, path)
-		if relErr != nil {
-			return nil
-		}
+	matched, merr := gm.matchMetered(filepath.ToSlash(relFromBase), charge)
+	if merr != nil {
+		return merr
 	}
-	if !d.IsDir() && !d.Type().IsRegular() {
-		return nil
-	}
-
-	if d.IsDir() {
-		if isDefaultSkippedDir(d.Name()) {
-			return filepath.SkipDir
-		}
-		return nil
-	}
-	if !gm.match(filepath.ToSlash(relFromBase)) {
+	if !matched {
 		return nil
 	}
 	relRoot := r.relSlash(path)
@@ -170,6 +182,43 @@ func (r *Runtime) visitGlobEntry(searchRoot string, gm globMatcher, path string,
 	}
 	*results = append(*results, relRoot)
 	return nil
+}
+
+func (r *Runtime) prepareGlobEntry(searchRoot, path string, d fs.DirEntry, err error) (string, bool, error) {
+	if err != nil {
+		if isFuelError(err) {
+			return "", false, err
+		}
+		return "", false, nil
+	}
+	if path == searchRoot {
+		return "", false, nil
+	}
+	if d.IsDir() {
+		if isDefaultSkippedDir(d.Name()) || isBlockedSecretRelPath(r.relSlash(path)) {
+			return "", false, fs.SkipDir
+		}
+		return "", false, nil
+	}
+	if !d.Type().IsRegular() {
+		return "", false, nil
+	}
+	relFromBase, ok := relPathFromBase(searchRoot, path)
+	if !ok {
+		return "", false, nil
+	}
+	return relFromBase, true, nil
+}
+
+func relPathFromBase(searchRoot, path string) (string, bool) {
+	if len(path) > len(searchRoot) && searchRoot != "/" && path[len(searchRoot)] == os.PathSeparator && strings.HasPrefix(path, searchRoot) {
+		return path[len(searchRoot)+1:], true
+	}
+	rel, err := filepath.Rel(searchRoot, path)
+	if err != nil {
+		return "", false
+	}
+	return rel, true
 }
 
 func vWrapSandbox(format string, args ...any) error {
@@ -208,7 +257,7 @@ func (r *Runtime) collectPathInputs(v *vm.VM, elems []value.Value, cwd string, l
 		if err != nil {
 			return nil, false, err
 		}
-		if err := r.collectResolvedInput(col, resolved, isDir); err != nil {
+		if err := r.collectResolvedInput(v, col, resolved, isDir); err != nil {
 			return nil, false, err
 		}
 	}
@@ -232,7 +281,7 @@ func (r *Runtime) resolveInputPath(v *vm.VM, el value.Value, cwd string) (string
 	return resolved, info.IsDir(), nil
 }
 
-func (r *Runtime) collectResolvedInput(col *pathCollector, resolved string, isDir bool) error {
+func (r *Runtime) collectResolvedInput(v *vm.VM, col *pathCollector, resolved string, isDir bool) error {
 	if !isDir {
 		col.add(r.relSlash(resolved))
 		return nil
@@ -241,7 +290,7 @@ func (r *Runtime) collectResolvedInput(col *pathCollector, resolved string, isDi
 	// entries can overlap; col.limit+1 bounds traversal while guaranteeing
 	// enough unseen files to fill col.limit and detect overflow.
 	walkCap := max(1, col.limit+1)
-	sub, tr, err := r.scanGlob(r.relSlash(resolved), ".", walkCap)
+	sub, tr, err := r.scanGlob(v, r.relSlash(resolved), ".", walkCap)
 	if err != nil {
 		return err
 	}
@@ -254,11 +303,11 @@ func (r *Runtime) collectResolvedInput(col *pathCollector, resolved string, isDi
 	return nil
 }
 
-func (r *Runtime) scanFileEntries(relPaths []string, maxFiles, maxBytes, previewLines int) ([]any, int, bool, error) {
+func (r *Runtime) scanFileEntries(v *vm.VM, relPaths []string, maxFiles, maxBytes, previewLines int) ([]any, int, bool, error) {
 	entries := make([]any, 0, len(relPaths))
 	truncated := false
 	for _, rel := range relPaths {
-		entry, ok, err := r.buildScanEntry(rel, maxBytes, previewLines)
+		entry, ok, err := r.buildScanEntry(v, rel, maxBytes, previewLines)
 		if err != nil {
 			return nil, 0, false, err
 		}
@@ -274,7 +323,7 @@ func (r *Runtime) scanFileEntries(relPaths []string, maxFiles, maxBytes, preview
 	return entries, len(entries), truncated, nil
 }
 
-func (r *Runtime) buildScanEntry(rel string, maxBytes, previewLines int) (host.OrderedObject, bool, error) {
+func (r *Runtime) buildScanEntry(v *vm.VM, rel string, maxBytes, previewLines int) (host.OrderedObject, bool, error) {
 	resolved, err := r.resolvePath(rel)
 	if err != nil {
 		return nil, false, err
@@ -284,13 +333,21 @@ func (r *Runtime) buildScanEntry(rel string, maxBytes, previewLines int) (host.O
 		return nil, false, nil
 	}
 	data, tr, _, rerr := r.readFileBounded(rel, maxBytes)
-	if rerr != nil || tr || bytes.IndexByte(data, 0) >= 0 {
+	if rerr != nil {
+		return nil, false, nil
+	}
+	if v != nil {
+		if ferr := v.ChargeFuel(1 + uint64(len(data))/32); ferr != nil {
+			return nil, false, ferr
+		}
+	}
+	if tr || bytes.IndexByte(data, 0) >= 0 {
 		return nil, false, nil
 	}
 	entry := host.OrderedObject{
 		{Key: "path", Value: rel},
 		{Key: "bytes", Value: int(info.Size())},
-		{Key: "lines", Value: countDataLines(data)},
+		{Key: "lines", Value: countLines(data)},
 	}
 	if previewLines > 0 && len(data) > 0 {
 		lines := strings.Split(string(data), "\n")
@@ -302,12 +359,17 @@ func (r *Runtime) buildScanEntry(rel string, maxBytes, previewLines int) (host.O
 	return entry, true, nil
 }
 
-func countDataLines(data []byte) int {
-	if len(data) == 0 {
+func countLines[T ~[]byte | ~string](s T) int {
+	if len(s) == 0 {
 		return 0
 	}
-	n := bytes.Count(data, []byte{'\n'})
-	if data[len(data)-1] != '\n' {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			n++
+		}
+	}
+	if s[len(s)-1] != '\n' {
 		n++
 	}
 	return n
@@ -362,6 +424,9 @@ func (r *Runtime) resolveScanTargets(v *vm.VM, targetVal value.Value, cwd string
 	if ok {
 		relPaths, truncated, err := r.collectPathInputs(v, elems, cwd, maxFiles)
 		if err != nil {
+			if isFuelError(err) {
+				return nil, false, err
+			}
 			return nil, false, v.ThrowError(err.Error())
 		}
 		return relPaths, truncated, nil
@@ -370,8 +435,11 @@ func (r *Runtime) resolveScanTargets(v *vm.VM, targetVal value.Value, cwd string
 		return nil, false, v.ThrowTypeError(fnName + " expects a glob string or array of paths")
 	}
 	pat := v.Arena().ReadString(targetVal.RefOffset())
-	files, tr, err := r.scanGlob(pat, cwd, maxFiles+1)
+	files, tr, err := r.scanGlob(v, pat, cwd, maxFiles+1)
 	if err != nil {
+		if isFuelError(err) {
+			return nil, false, err
+		}
 		return nil, false, v.ThrowError(err.Error())
 	}
 	truncated := tr
@@ -404,8 +472,11 @@ func (r *Runtime) opScanFiles(v *vm.VM, args []value.Value) (value.Value, error)
 	if err != nil {
 		return value.Undefined(), err
 	}
-	entries, total, flag, serr := r.scanFileEntries(relPaths, so.maxFiles, so.maxBytes, so.previewLines)
+	entries, total, flag, serr := r.scanFileEntries(v, relPaths, so.maxFiles, so.maxBytes, so.previewLines)
 	if serr != nil {
+		if isFuelError(serr) {
+			return value.Undefined(), serr
+		}
 		return value.Undefined(), v.ThrowError(serr.Error())
 	}
 	return r.toValue(v, host.OrderedObject{
@@ -517,28 +588,21 @@ func (r *Runtime) opScanFilesDeclarative(v *vm.VM, targetVal, optsVal, patVal va
 	scanned := 0
 	totalMatches := 0
 	for _, rel := range relPaths {
-		if totalMatches >= d.maxMatches {
-			truncated = true
+		if totalMatches >= d.maxMatches && truncated {
 			break
 		}
-		data, tr, _, rerr := r.readFileBounded(rel, d.maxBytes)
-		if rerr != nil {
-			if errors.Is(rerr, ErrSandboxEscape) || errors.Is(rerr, ErrDisabled) {
-				return value.Undefined(), v.ThrowError(rerr.Error())
-			}
-			continue
+		fileMatches, didScan, fileTrunc, err := r.scanDeclarativeFile(v, rel, d.maxBytes, matchLine, d.maxMatches-totalMatches)
+		if err != nil {
+			return value.Undefined(), err
 		}
-		if tr || bytes.IndexByte(data, 0) >= 0 {
-			continue
+		if didScan {
+			scanned++
 		}
-		if !matchLine.allow(len(data)) {
-			return value.Undefined(), matchLine.err
-		}
-		scanned++
-
-		fileMatches, fileTrunc := r.scanFileMatchingLines(data, matchLine, d.maxMatches-totalMatches)
 		if fileTrunc {
 			truncated = true
+			if totalMatches >= d.maxMatches {
+				break
+			}
 		}
 		if len(fileMatches) > 0 {
 			totalMatches += len(fileMatches)
@@ -557,6 +621,30 @@ func (r *Runtime) opScanFilesDeclarative(v *vm.VM, targetVal, optsVal, patVal va
 		{Key: "truncated", Value: truncated},
 		{Key: "results", Value: results},
 	})
+}
+
+func (r *Runtime) scanDeclarativeFile(v *vm.VM, rel string, maxBytes int, matchLine *textMatcher, remaining int) ([]any, bool, bool, error) {
+	data, tr, _, rerr := r.readFileBounded(rel, maxBytes)
+	if rerr != nil {
+		if errors.Is(rerr, ErrSandboxEscape) || errors.Is(rerr, ErrDisabled) {
+			return nil, false, false, v.ThrowError(rerr.Error())
+		}
+		return nil, false, false, nil
+	}
+	if err := v.ChargeFuel(1 + uint64(len(data))/32); err != nil {
+		return nil, false, false, err
+	}
+	if tr {
+		return nil, false, true, nil
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return nil, false, false, nil
+	}
+	if !matchLine.allow(len(data)) {
+		return nil, false, false, matchLine.err
+	}
+	fileMatches, fileTrunc := r.scanFileMatchingLines(data, matchLine, remaining)
+	return fileMatches, true, fileTrunc, nil
 }
 
 // lib.__scanFilesList(patternOrPaths, opts?) resolves matching files for callback-mode scanFiles.
@@ -601,6 +689,9 @@ func (r *Runtime) opScanFileText(v *vm.VM, args []value.Value) (value.Value, err
 			return value.Undefined(), v.ThrowError(err.Error())
 		}
 		return value.Null(), nil
+	}
+	if ferr := v.ChargeFuel(1 + uint64(len(data))/32); ferr != nil {
+		return value.Undefined(), ferr
 	}
 	if tr || bytes.IndexByte(data, 0) >= 0 {
 		return value.Null(), nil
@@ -703,8 +794,11 @@ func (r *Runtime) opBatchReplace(v *vm.VM, args []value.Value) (value.Value, err
 		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
-	filesOut, totalReplacements, diffStr, diffTrunc, err := r.applyBatchPlanLocked(plan, apply)
+	filesOut, totalReplacements, diffStr, diffTrunc, err := r.applyBatchPlanLocked(v, plan, apply)
 	if err != nil {
+		if isFuelError(err) {
+			return value.Undefined(), err
+		}
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
@@ -751,8 +845,58 @@ func parseReplaceMatcher(v *vm.VM, searchVal value.Value) (*boundedRE2, string, 
 	return nil, "", false, v.ThrowTypeError("lib.batchReplace search must be a string or RegExp")
 }
 
+type stagedProjection struct {
+	staged         map[string]*stagedEntry
+	maxFiles       int
+	maxBytes       int
+	projectedFiles int
+	projectedBytes int
+	seen           map[string]int
+}
+
+func (r *Runtime) newStagedProjectionLocked(capHint int) stagedProjection {
+	return stagedProjection{
+		staged:         r.staged,
+		maxFiles:       r.cfg.MaxStagedFiles,
+		maxBytes:       r.cfg.MaxStagedBytes,
+		projectedFiles: len(r.staged),
+		projectedBytes: r.stagedBytes,
+		seen:           make(map[string]int, capHint),
+	}
+}
+
+func (sp *stagedProjection) add(p plannedWrite) error {
+	rel := filepath.ToSlash(p.rel)
+	prev := sp.staged[rel]
+	origLen := len(p.original)
+	if prev != nil {
+		origLen = len(prev.original)
+	}
+	entryBytes := origLen + len(p.content)
+	if prevBytes, ok := sp.seen[rel]; ok {
+		sp.projectedBytes += entryBytes - prevBytes
+	} else {
+		if prev == nil {
+			sp.projectedFiles++
+		} else {
+			sp.projectedBytes -= stagedEntryBytes(prev)
+		}
+		sp.projectedBytes += entryBytes
+	}
+	sp.seen[rel] = entryBytes
+	if sp.maxFiles > 0 && sp.projectedFiles > sp.maxFiles {
+		return fmt.Errorf("%w: staged files %d exceeds MaxStagedFiles (%d)", ErrLimitExceeded, sp.projectedFiles, sp.maxFiles)
+	}
+	if sp.maxBytes > 0 && sp.projectedBytes > sp.maxBytes {
+		return fmt.Errorf("%w: staged bytes %d exceeds MaxStagedBytes (%d)", ErrLimitExceeded, sp.projectedBytes, sp.maxBytes)
+	}
+	return nil
+}
+
 func (r *Runtime) buildBatchPlanLocked(v *vm.VM, relPaths []string, regex *boundedRE2, literal, replaceStr string, isRegex bool) ([]plannedWrite, bool, error) {
-	plan := make([]plannedWrite, 0, len(relPaths))
+	capHint := min(len(relPaths), 64)
+	plan := make([]plannedWrite, 0, capHint)
+	proj := r.newStagedProjectionLocked(capHint)
 	remainingMatches := r.cfg.MaxMatches
 	truncated := false
 	for _, rel := range relPaths {
@@ -764,12 +908,16 @@ func (r *Runtime) buildBatchPlanLocked(v *vm.VM, relPaths []string, regex *bound
 		if err != nil {
 			return nil, false, err
 		}
-		if fileTrunc {
-			truncated = true
-		}
 		if changed {
+			// Enforce staged caps incrementally before retaining file buffers in plan.
+			if err := proj.add(pw); err != nil {
+				return nil, false, err
+			}
 			plan = append(plan, pw)
 			remainingMatches -= pw.count
+		}
+		if fileTrunc {
+			truncated = true
 		}
 	}
 	return plan, truncated, nil
@@ -786,6 +934,9 @@ func (r *Runtime) planBatchFileLocked(v *vm.VM, rel string, regex *boundedRE2, l
 	}
 	original, data, tr, err := r.readBatchTargetLocked(rel)
 	if err != nil {
+		return plannedWrite{}, false, false, err
+	}
+	if err := v.ChargeFuel(1 + uint64(len(data))/32); err != nil {
 		return plannedWrite{}, false, false, err
 	}
 	if tr || bytes.IndexByte(data, 0) >= 0 {
@@ -816,8 +967,11 @@ func (r *Runtime) readBatchTargetLocked(rel string) (original, data []byte, trun
 		return cloneBytes(prev.original), cloneBytes(prev.content), false, nil
 	}
 	data, tr, _, err := r.readFileBounded(rel, r.cfg.MaxBytes)
-	if err != nil || tr {
+	if err != nil {
 		return nil, nil, tr, err
+	}
+	if tr {
+		return nil, data, true, nil
 	}
 	return cloneBytes(data), data, false, nil
 }
@@ -832,41 +986,25 @@ func applyReplaceText(regex *boundedRE2, literal, content, replaceStr string, is
 	return content, 0, false, nil
 }
 
-func (r *Runtime) applyBatchPlanLocked(plan []plannedWrite, apply bool) ([]any, int, string, bool, error) {
+func (r *Runtime) applyBatchPlanLocked(v *vm.VM, plan []plannedWrite, apply bool) ([]any, int, string, bool, error) {
 	filesOut := make([]any, 0, len(plan))
 	batchPaths := make([]string, 0, len(plan))
 	totalReplacements := 0
 	var diffBuilder strings.Builder
 	diffTruncated := false
-	// Pre-check staged file/byte limits atomically before mutating r.staged.
+	// Pre-check staged file/byte limits and charge diff fuel atomically before mutating r.staged.
 	if len(plan) > 0 {
-		projectedFiles := len(r.staged)
-		projectedBytes := r.stagedBytes
-		seenNew := make(map[string]int, len(plan))
+		proj := r.newStagedProjectionLocked(len(plan))
 		for _, p := range plan {
-			rel := filepath.ToSlash(p.rel)
-			prev := r.staged[rel]
-			origLen := len(p.original)
-			if prev != nil {
-				origLen = len(prev.original)
-			}
-			entryBytes := origLen + len(p.content)
-			if prevBytes, ok := seenNew[rel]; ok {
-				projectedBytes += entryBytes - prevBytes
-			} else {
-				if prev == nil {
-					projectedFiles++
-				} else {
-					projectedBytes -= stagedEntryBytes(prev)
+			if v != nil {
+				diffBytes := uint64(len(p.base)) + uint64(len(p.content))
+				diffLines := uint64(bytes.Count(p.base, []byte{'\n'}) + bytes.Count(p.content, []byte{'\n'}) + 2)
+				if err := v.ChargeFuel(1 + diffBytes/32 + diffLines); err != nil {
+					return nil, 0, "", false, err
 				}
-				projectedBytes += entryBytes
 			}
-			seenNew[rel] = entryBytes
-			if r.cfg.MaxStagedFiles > 0 && projectedFiles > r.cfg.MaxStagedFiles {
-				return nil, 0, "", false, fmt.Errorf("%w: staged files %d exceeds MaxStagedFiles (%d)", ErrLimitExceeded, projectedFiles, r.cfg.MaxStagedFiles)
-			}
-			if r.cfg.MaxStagedBytes > 0 && projectedBytes > r.cfg.MaxStagedBytes {
-				return nil, 0, "", false, fmt.Errorf("%w: staged bytes %d exceeds MaxStagedBytes (%d)", ErrLimitExceeded, projectedBytes, r.cfg.MaxStagedBytes)
+			if err := proj.add(p); err != nil {
+				return nil, 0, "", false, err
 			}
 		}
 	}
