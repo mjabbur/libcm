@@ -144,6 +144,10 @@ func validateReadOnlyGitArgs(args []string) error {
 	sub := args[0]
 	switch sub {
 	case "status", "log", "diff", "show":
+	case "cat-file":
+		if len(args) != 3 || args[1] != "-t" || strings.HasPrefix(args[2], "-") {
+			return fmt.Errorf("libcm/libops: git cat-file only allows %q with a single non-flag object spec", "-t")
+		}
 	case "worktree":
 		if len(args) < 2 || args[1] != "list" {
 			return fmt.Errorf("libcm/libops: git worktree only allows the read-only %q subcommand", "list")
@@ -916,6 +920,15 @@ func (r *Runtime) opGitShow(v *vm.VM, args []value.Value) (value.Value, error) {
 		return value.Undefined(), err
 	}
 
+	if !isGitBlobSpec(rev) && !strings.Contains(rev, "..") {
+		if err := r.validateGitShowObjectType(v, runner, resolved, rev); err != nil {
+			if isFuelError(err) {
+				return value.Undefined(), err
+			}
+			return value.Undefined(), v.ThrowError(err.Error())
+		}
+	}
+
 	gitArgs := []string{"show", "--no-ext-diff"}
 	stat, _ := optBool(opts, "stat")
 	patch, hasPatch := optBool(opts, "patch")
@@ -953,6 +966,31 @@ func (r *Runtime) opGitShow(v *vm.VM, args []value.Value) (value.Value, error) {
 		{Key: "output", Value: out},
 		{Key: "truncated", Value: len(out) < len(stdout)},
 	})
+}
+
+func (r *Runtime) validateGitShowObjectType(v *vm.VM, runner GitRunner, dir, rev string) error {
+	stdout, stderr, err := r.runGitMetered(v, context.Background(), runner, dir, []string{"cat-file", "-t", rev})
+	if err != nil {
+		if isFuelError(err) {
+			return err
+		}
+		return fmt.Errorf("git show failed: %s", r.gitErrMsg(stderr, err))
+	}
+	objType := strings.TrimSpace(stdout)
+	if objType == "tag" {
+		stdout, stderr, err = r.runGitMetered(v, context.Background(), runner, dir, []string{"cat-file", "-t", rev + "^{}"})
+		if err != nil {
+			if isFuelError(err) {
+				return err
+			}
+			return fmt.Errorf("git show failed: %s", r.gitErrMsg(stderr, err))
+		}
+		objType = strings.TrimSpace(stdout)
+	}
+	if objType != "commit" {
+		return fmt.Errorf("%w: git show object %q has type %q (only commits are allowed)", ErrBlockedPath, rev, objType)
+	}
+	return nil
 }
 
 func (r *Runtime) isLikelyGitDirArg(s string) bool {

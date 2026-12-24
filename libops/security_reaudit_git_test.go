@@ -213,3 +213,41 @@ func TestSecurityReauditGit_DelimiterEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestSecurityReauditGit_ShowBlobOrTreeOIDBlocked(t *testing.T) {
+	ws := t.TempDir()
+	viewTestRepo(t, ws, "README.md", "hello\n")
+	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("SECRET=blob_leak_val\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	viewTestGit(t, ws, "add", ".env")
+	viewTestGit(t, ws, "-c", "user.name=Libops Test", "-c", "user.email=libops@example.test", "commit", "-m", "add env")
+
+	blobOID := viewTestGit(t, ws, "rev-parse", "HEAD:.env")
+	commitOID := viewTestGit(t, ws, "rev-parse", "HEAD")
+	treeOID := viewTestGit(t, ws, "rev-parse", "HEAD^{tree}")
+	viewTestGit(t, ws, "tag", "blob-tag", blobOID)
+	viewTestGit(t, ws, "tag", "tree-tag", treeOID)
+	viewTestGit(t, ws, "-c", "user.name=Libops Test", "-c", "user.email=libops@example.test", "tag", "-a", "blob-atag", "-m", "blob tag", blobOID)
+	viewTestGit(t, ws, "-c", "user.name=Libops Test", "-c", "user.email=libops@example.test", "tag", "-a", "commit-atag", "-m", "commit tag", commitOID)
+
+	v, _ := bindAuditRuntime(t, Config{WorkspaceRoot: ws, AllowGit: true})
+
+	for _, rev := range []string{blobOID, "blob-tag", "blob-atag", treeOID, "tree-tag"} {
+		_, err := v.Eval(`lib.git.show(".", `+"`"+rev+"`"+`)`, compiler.CompileOptions{})
+		if err == nil {
+			t.Fatalf("expected lib.git.show(%q) to fail with SecurityError, but it succeeded", rev)
+		}
+		if !strings.Contains(err.Error(), "SecurityError") || strings.Contains(err.Error(), "blob_leak_val") {
+			t.Fatalf("expected SecurityError without secret leak for lib.git.show(%q), got: %v", rev, err)
+		}
+	}
+
+	for _, rev := range []string{"HEAD", commitOID, "commit-atag"} {
+		res := evalAudit(t, v, `lib.git.show(".", `+"`"+rev+"`"+`)`).(map[string]any)
+		out := res["output"].(string)
+		if strings.Contains(out, "blob_leak_val") || strings.Contains(out, ".env") {
+			t.Fatalf("lib.git.show(%q) leaked .env diff: %q", rev, out)
+		}
+	}
+}

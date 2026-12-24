@@ -107,11 +107,16 @@ func isWebURL(p string) bool {
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
-func normalizeFileURL(p string) (string, bool) {
-	if !strings.HasPrefix(strings.ToLower(p), "file://") {
+func normalizeNonWebURL(p string) (string, bool) {
+	schemeIdx := strings.Index(p, "://")
+	if schemeIdx <= 0 || isWebURL(p) {
 		return "", false
 	}
-	rest := p[len("file://"):]
+	scheme := p[:schemeIdx]
+	if strings.ContainsAny(scheme, "/\\?# \t:") {
+		return "", false
+	}
+	rest := p[schemeIdx+len("://"):]
 	if q := strings.IndexAny(rest, "?#"); q >= 0 {
 		rest = rest[:q]
 	}
@@ -121,16 +126,15 @@ func normalizeFileURL(p string) (string, bool) {
 		}
 	}
 	rest = strings.ReplaceAll(rest, "\\", "/")
-	if strings.HasPrefix(rest, "/") {
-		return rest, true
-	}
-	if idx := strings.IndexByte(rest, '/'); idx > 0 {
-		host := rest[:idx]
-		if isBlockedSecretDir(host) || isBlockedSecretName(host) {
-			return rest, true
+	if !strings.HasPrefix(rest, "/") {
+		if idx := strings.IndexByte(rest, '/'); idx > 0 {
+			host := rest[:idx]
+			if !isBlockedSecretDir(host) && !isBlockedSecretName(host) {
+				rest = rest[idx:]
+			}
 		}
-		return rest[idx:], true
 	}
+	rest = stripRipwireLineSuffix(rest)
 	return rest, true
 }
 
@@ -140,11 +144,11 @@ func isBlockedRipwirePath(raw, baseRelDir string) bool {
 	if p == "" || isWebURL(p) {
 		return false
 	}
-	if filePath, ok := normalizeFileURL(p); ok {
-		if filePath == "" {
+	if urlPath, ok := normalizeNonWebURL(p); ok {
+		if urlPath == "" {
 			return false
 		}
-		p = filePath
+		p = urlPath
 	}
 	p = stripRipwireLineSuffix(p)
 	p = strings.ReplaceAll(p, "\\", "/")
@@ -255,6 +259,17 @@ func filterRipwireXML(cleaned, baseRelDir string) (string, bool) {
 			if err := enc.EncodeToken(t); err != nil {
 				return "", false
 			}
+		case xml.ProcInst, xml.Directive, xml.Comment:
+			if skipDepth > 0 {
+				continue
+			}
+			if shouldDropXMLMetaToken(t, baseRelDir) {
+				filteredAny = true
+				continue
+			}
+			if err := enc.EncodeToken(t); err != nil {
+				return "", false
+			}
 		default:
 			if skipDepth > 0 {
 				continue
@@ -278,6 +293,21 @@ func filterRipwireXML(cleaned, baseRelDir string) (string, bool) {
 		return "", false
 	}
 	return buf.String(), true
+}
+
+func shouldDropXMLMetaToken(tok xml.Token, baseRelDir string) bool {
+	var text string
+	switch t := tok.(type) {
+	case xml.ProcInst:
+		text = strings.TrimSpace(t.Target + " " + string(t.Inst))
+	case xml.Directive:
+		text = string(t)
+	case xml.Comment:
+		text = string(t)
+	default:
+		return false
+	}
+	return text != "" && filterRipwireTextLines(text, baseRelDir) != text
 }
 
 func filterRipwireTextLines(s, baseRelDir string) string {
@@ -358,17 +388,22 @@ func ripwireTokenCandidates(tok string) []string {
 			prefix = tok[:colon]
 			scheme = scheme[colon+1:]
 		}
-		if scheme == "file" {
-			cands := []string{tok}
-			if prefix != "" {
-				cands = append(cands, tok[len(prefix)+1:])
-			}
+		urlPart := tok
+		if prefix != "" {
+			urlPart = tok[len(prefix)+1:]
+		}
+		var cands []string
+		if prefix != "" && strings.ContainsAny(prefix, `/\.`) {
+			cands = append(cands, prefix)
+		}
+		if scheme == "" || isWebURL(urlPart) {
 			return cands
 		}
-		if prefix != "" && strings.ContainsAny(prefix, `/\.`) {
-			return []string{prefix}
+		cands = append(cands, urlPart)
+		if norm, ok := normalizeNonWebURL(urlPart); ok && norm != "" {
+			cands = append(cands, norm)
 		}
-		return nil
+		return cands
 	}
 	cands := []string{tok}
 	if idx := strings.IndexByte(tok, ':'); idx > 0 {
