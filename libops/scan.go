@@ -160,11 +160,15 @@ func (r *Runtime) visitGlobEntry(searchRoot string, gm globMatcher, path string,
 	if !gm.match(filepath.ToSlash(relFromBase)) {
 		return nil
 	}
+	relRoot := r.relSlash(path)
+	if isBlockedSecretRelPath(relRoot) {
+		return nil
+	}
 	if len(*results) >= limit {
 		*truncated = true
 		return errLimit
 	}
-	*results = append(*results, r.relSlash(path))
+	*results = append(*results, relRoot)
 	return nil
 }
 

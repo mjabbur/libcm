@@ -18,6 +18,8 @@ func TestValidateReadOnlyGitArgsSecurityMatrix(t *testing.T) {
 		{"diff", "--staged"},
 		{"status", "--porcelain"},
 		{"log", "-n", "5"},
+		{"show", "--no-ext-diff", "--stat", "HEAD"},
+		{"show", "--no-ext-diff", "--no-patch", "HEAD"},
 	}
 	for _, args := range accept {
 		if err := validateReadOnlyGitArgs(args); err != nil {

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mjabbur/libcm/host"
@@ -141,7 +142,7 @@ func validateReadOnlyGitArgs(args []string) error {
 
 func (r *Runtime) bindGitHelpers(v *vm.VM, libObj value.Value) error {
 	poLib := v.PushPinOff(libObj.RefOffset())
-	gitObj, err := v.NewObjectWithCap(8)
+	gitObj, err := v.NewObjectWithCap(10)
 	if err != nil {
 		v.PopPinOff(poLib)
 		return err
@@ -157,6 +158,7 @@ func (r *Runtime) bindGitHelpers(v *vm.VM, libObj value.Value) error {
 		{"log", r.opGitLog},
 		{"multiStatus", r.opGitMultiStatus},
 		{"diff", r.opGitDiff},
+		{"show", r.opGitShow},
 		{"worktrees", r.opGitWorktrees},
 		{"changedFiles", r.opGitChangedFiles},
 	}
@@ -192,22 +194,31 @@ func (r *Runtime) opGitStatus(v *vm.VM, args []value.Value) (value.Value, error)
 	return r.toValue(v, res)
 }
 
-func (r *Runtime) gitStatusDir(ctx context.Context, dir string) (host.OrderedObject, error) {
+const gitDirHint = "(hint: lib.git.* expects a repository directory path, not a file path)"
+
+func (r *Runtime) resolveGitRepoDir(dir string) (GitRunner, string, error) {
 	runner, err := r.requireGit()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	resolved, err := r.resolvePath(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	if info, serr := r.workspaceStat(resolved); serr == nil && !info.IsDir() {
+		return nil, "", fmt.Errorf("lib.git: %q is a file, not a directory %s", dir, gitDirHint)
+	}
+	return runner, resolved, nil
+}
+
+func (r *Runtime) gitStatusDir(ctx context.Context, dir string) (host.OrderedObject, error) {
+	runner, resolved, err := r.resolveGitRepoDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	stdout, stderr, err := runner.RunGit(ctx, resolved, []string{"status", "--porcelain=v1", "-b"})
 	if err != nil {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = err.Error()
-		}
-		return nil, fmt.Errorf("git status failed: %s", msg)
+		return nil, fmt.Errorf("git status failed: %s", gitErrMsg(stderr, err))
 	}
 
 	branch := ""
@@ -265,42 +276,21 @@ func (r *Runtime) gitStatusDir(ctx context.Context, dir string) (host.OrderedObj
 	}, nil
 }
 
-// lib.git.diffStat(dir = ".", opts?)
-// opts: { staged?: bool, ref?: string }
+// lib.git.diffStat(dir = ".", opts?) or lib.git.diffStat(opts)
+// opts: { dir?, staged?, cached?, ref?, base?, rev? }
 func (r *Runtime) opGitDiffStat(v *vm.VM, args []value.Value) (value.Value, error) {
-	runner, err := r.requireGit()
+	dir, opts, err := r.parseGitDirOpts(v, args)
 	if err != nil {
-		return value.Undefined(), v.ThrowError(err.Error())
+		return value.Undefined(), err
 	}
-	dir := "."
-	staged := false
-	ref := ""
-
-	if len(args) >= 1 && args[0].IsString() {
-		dir = v.Arena().ReadString(args[0].RefOffset())
-	}
-	if len(args) >= 2 && args[1].IsObject() {
-		opts, err := r.toGo(v, args[1])
-		if err != nil {
-			return value.Undefined(), err
-		}
-		if m, ok := opts.(map[string]any); ok {
-			if b, ok := optBool(m, "staged"); ok {
-				staged = b
-			}
-			if s, ok := optString(m, "ref"); ok {
-				ref = strings.TrimSpace(s)
-			}
-		}
-	}
-
-	if ref != "" && strings.HasPrefix(ref, "-") {
-		return value.Undefined(), v.ThrowTypeError("lib.git.diffStat: ref must not start with '-'")
-	}
-
-	resolved, err := r.resolvePath(dir)
+	staged := optAnyBool(opts, "staged", "cached")
+	ref, err := validateGitRefOpt(v, opts, "lib.git.diffStat")
 	if err != nil {
-		return value.Undefined(), v.ThrowError(err.Error())
+		return value.Undefined(), err
+	}
+	runner, resolved, err := r.resolveGitDir(v, dir)
+	if err != nil {
+		return value.Undefined(), err
 	}
 
 	gitArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--stat"}
@@ -313,11 +303,7 @@ func (r *Runtime) opGitDiffStat(v *vm.VM, args []value.Value) (value.Value, erro
 
 	stdout, stderr, err := runner.RunGit(context.Background(), resolved, gitArgs)
 	if err != nil {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = err.Error()
-		}
-		return value.Undefined(), v.ThrowError(fmt.Sprintf("git diff --stat failed: %s", msg))
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("git diff --stat failed: %s", gitErrMsg(stderr, err)))
 	}
 
 	trimmed := strings.TrimSpace(stdout)
@@ -346,24 +332,68 @@ func (r *Runtime) opGitDiffStat(v *vm.VM, args []value.Value) (value.Value, erro
 	})
 }
 
-// lib.git.log(dir = ".", n = 10)
+// lib.git.log(dir = ".", nOrOpts?) or lib.git.log(opts)
+// opts: { dir?, limit?, n?, since?, file? }
 func (r *Runtime) opGitLog(v *vm.VM, args []value.Value) (value.Value, error) {
 	dir := "."
 	limit := 10
-	if len(args) >= 1 && args[0].IsString() {
-		dir = v.Arena().ReadString(args[0].RefOffset())
+	since := ""
+	file := ""
+
+	applyLogOpts := func(opts map[string]any) {
+		if n, ok := optInt(opts, "limit"); ok {
+			limit = n
+		} else if n, ok := optInt(opts, "n"); ok {
+			limit = n
+		}
+		if s, ok := optString(opts, "since"); ok {
+			since = strings.TrimSpace(s)
+		}
+		if f, ok := optString(opts, "file"); ok {
+			file = strings.TrimSpace(f)
+		}
 	}
-	if len(args) >= 2 && args[1].IsNumber() {
-		limit = int(args[1].AsFloat64())
+
+	if len(args) >= 1 {
+		switch {
+		case args[0].IsObject():
+			opts, err := r.optsMap(v, args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if d, ok := optString(opts, "dir"); ok && d != "" {
+				dir = d
+			}
+			applyLogOpts(opts)
+		case args[0].IsNumber():
+			limit = int(args[0].AsFloat64())
+		case args[0].IsString():
+			dir = v.Arena().ReadString(args[0].RefOffset())
+			if len(args) >= 2 {
+				if args[1].IsNumber() {
+					limit = int(args[1].AsFloat64())
+				} else if args[1].IsObject() {
+					opts, err := r.optsMap(v, args[1])
+					if err != nil {
+						return value.Undefined(), err
+					}
+					applyLogOpts(opts)
+				}
+			}
+		}
 	}
+
 	if limit <= 0 {
 		limit = 1
 	}
 	if limit > 100 {
 		limit = 100
 	}
+	if since != "" && (strings.HasPrefix(since, "-") || strings.ContainsRune(since, 0)) {
+		return value.Undefined(), v.ThrowTypeError("lib.git.log: since must not start with '-' or contain NUL")
+	}
 
-	res, err := r.gitLogDir(context.Background(), dir, limit)
+	res, err := r.gitLogDirWithOpts(context.Background(), dir, limit, since, file)
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
@@ -371,22 +401,39 @@ func (r *Runtime) opGitLog(v *vm.VM, args []value.Value) (value.Value, error) {
 }
 
 func (r *Runtime) gitLogDir(ctx context.Context, dir string, limit int) (host.OrderedObject, error) {
-	runner, err := r.requireGit()
-	if err != nil {
-		return nil, err
-	}
-	resolved, err := r.resolvePath(dir)
+	return r.gitLogDirWithOpts(ctx, dir, limit, "", "")
+}
+
+func (r *Runtime) gitLogDirWithOpts(ctx context.Context, dir string, limit int, since, file string) (host.OrderedObject, error) {
+	runner, resolved, err := r.resolveGitRepoDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	gitArgs := []string{"log", "--no-ext-diff", "--no-textconv", "-n", strconv.Itoa(limit), "--format=%H\x1f%ad\x1f%s", "--date=short"}
+	if since != "" {
+		gitArgs = append(gitArgs, "--since="+since)
+	}
+	if file != "" {
+		target := file
+		if !filepath.IsAbs(file) && dir != "." && dir != "" {
+			joined := filepath.Join(dir, file)
+			if r.isExistingWorkspacePath(joined) {
+				target = joined
+			}
+		}
+		resolvedFile, ferr := r.resolvePath(target)
+		if ferr != nil {
+			return nil, ferr
+		}
+		relToRepo, rerr := filepath.Rel(resolved, resolvedFile)
+		if rerr != nil || relToRepo == ".." || strings.HasPrefix(relToRepo, ".."+string(os.PathSeparator)) {
+			relToRepo = r.relSlash(resolvedFile)
+		}
+		gitArgs = append(gitArgs, "--", filepath.ToSlash(relToRepo))
+	}
 	stdout, stderr, err := runner.RunGit(ctx, resolved, gitArgs)
 	if err != nil {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = err.Error()
-		}
-		return nil, fmt.Errorf("git log failed: %s", msg)
+		return nil, fmt.Errorf("git log failed: %s", gitErrMsg(stderr, err))
 	}
 
 	var commits []any
@@ -527,6 +574,16 @@ func (r *Runtime) opGitDiff(v *vm.VM, args []value.Value) (value.Value, error) {
 
 func (r *Runtime) parseGitDirOpts(v *vm.VM, args []value.Value) (string, map[string]any, error) {
 	dir := "."
+	if len(args) >= 1 && args[0].IsObject() {
+		opts, err := r.optsMap(v, args[0])
+		if err != nil {
+			return "", nil, err
+		}
+		if d, ok := optString(opts, "dir"); ok && d != "" {
+			dir = d
+		}
+		return dir, opts, nil
+	}
 	if len(args) >= 1 && args[0].IsString() {
 		dir = v.Arena().ReadString(args[0].RefOffset())
 	}
@@ -541,15 +598,173 @@ func (r *Runtime) parseGitDirOpts(v *vm.VM, args []value.Value) (string, map[str
 }
 
 func (r *Runtime) resolveGitDir(v *vm.VM, dir string) (GitRunner, string, error) {
-	runner, err := r.requireGit()
-	if err != nil {
-		return nil, "", v.ThrowError(err.Error())
-	}
-	resolved, err := r.resolvePath(dir)
+	runner, resolved, err := r.resolveGitRepoDir(dir)
 	if err != nil {
 		return nil, "", v.ThrowError(err.Error())
 	}
 	return runner, resolved, nil
+}
+
+// lib.git.show(dir = ".", rev = "HEAD", opts?) or lib.git.show(opts)
+// opts: { dir?, rev?, ref?, stat?: bool, patch?: bool, maxBytes?: number }
+func (r *Runtime) opGitShow(v *vm.VM, args []value.Value) (value.Value, error) {
+	dir := "."
+	rev := "HEAD"
+	opts := map[string]any{}
+
+	if len(args) >= 1 {
+		switch {
+		case args[0].IsObject():
+			parsed, err := r.optsMap(v, args[0])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			opts = parsed
+			if d, ok := optString(opts, "dir"); ok && d != "" {
+				dir = d
+			}
+			if rv, ok := optString(opts, "rev"); ok && rv != "" {
+				rev = rv
+			} else if rv, ok := optString(opts, "ref"); ok && rv != "" {
+				rev = rv
+			}
+		case args[0].IsString():
+			s0 := v.Arena().ReadString(args[0].RefOffset())
+			if len(args) >= 2 && args[1].IsString() {
+				dir = s0
+				rev = v.Arena().ReadString(args[1].RefOffset())
+				if len(args) >= 3 && args[2].IsObject() {
+					parsed, err := r.optsMap(v, args[2])
+					if err != nil {
+						return value.Undefined(), err
+					}
+					opts = parsed
+				}
+			} else if len(args) >= 2 && args[1].IsObject() {
+				parsed, err := r.optsMap(v, args[1])
+				if err != nil {
+					return value.Undefined(), err
+				}
+				opts = parsed
+				if r.isLikelyGitDirArg(s0) {
+					dir = s0
+					if rv, ok := optString(opts, "rev"); ok && rv != "" {
+						rev = rv
+					} else if rv, ok := optString(opts, "ref"); ok && rv != "" {
+						rev = rv
+					}
+				} else {
+					rev = s0
+					if d, ok := optString(opts, "dir"); ok && d != "" {
+						dir = d
+					}
+				}
+			} else {
+				if strings.HasPrefix(s0, "-") || !r.isLikelyGitDirArg(s0) {
+					rev = s0
+				} else {
+					dir = s0
+				}
+			}
+		}
+	}
+
+	if err := validateGitShowRev(rev); err != nil {
+		if errors.Is(err, ErrSandboxEscape) || errors.Is(err, ErrBlockedPath) {
+			return value.Undefined(), v.ThrowError(err.Error())
+		}
+		return value.Undefined(), v.ThrowTypeError(err.Error())
+	}
+
+	runner, resolved, err := r.resolveGitDir(v, dir)
+	if err != nil {
+		return value.Undefined(), err
+	}
+
+	gitArgs := []string{"show", "--no-ext-diff"}
+	stat, _ := optBool(opts, "stat")
+	patch, hasPatch := optBool(opts, "patch")
+	if stat {
+		gitArgs = append(gitArgs, "--stat")
+		if hasPatch && patch {
+			gitArgs = append(gitArgs, "--patch")
+		}
+	} else if hasPatch {
+		if patch {
+			gitArgs = append(gitArgs, "--patch")
+		} else {
+			gitArgs = append(gitArgs, "--no-patch")
+		}
+	}
+	gitArgs = append(gitArgs, rev)
+
+	stdout, stderr, runErr := runner.RunGit(context.Background(), resolved, gitArgs)
+	if runErr != nil {
+		return value.Undefined(), v.ThrowError(fmt.Sprintf("git show failed: %s", gitErrMsg(stderr, runErr)))
+	}
+
+	maxBytes := r.cfg.MaxOutputBytes
+	if n, ok := optInt(opts, "maxBytes"); ok && n > 0 && n < maxBytes {
+		maxBytes = n
+	}
+	out := clampStringBytes(stdout, maxBytes)
+	return r.toValue(v, host.OrderedObject{
+		{Key: "dir", Value: r.relSlash(resolved)},
+		{Key: "rev", Value: rev},
+		{Key: "output", Value: out},
+		{Key: "truncated", Value: len(out) < len(stdout)},
+	})
+}
+
+func (r *Runtime) isLikelyGitDirArg(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return true
+	}
+	if strings.ContainsRune(s, ':') {
+		return false
+	}
+	if filepath.IsAbs(s) || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.Contains(s, "/../") {
+		return true
+	}
+	return r.isExistingWorkspacePath(s)
+}
+
+func validateGitShowRev(rev string) error {
+	rev = strings.TrimSpace(rev)
+	if rev == "" {
+		return errors.New("lib.git.show: rev must not be empty")
+	}
+	if strings.HasPrefix(rev, "-") || strings.ContainsRune(rev, 0) {
+		return errors.New("lib.git.show: rev must not start with '-' or contain NUL")
+	}
+	if idx := strings.IndexByte(rev, ':'); idx >= 0 {
+		specPath := rev[idx+1:]
+		if idx == 0 && len(specPath) >= 2 && specPath[0] >= '0' && specPath[0] <= '3' && specPath[1] == ':' {
+			specPath = specPath[2:]
+		}
+		if specPath != "" {
+			for _, seg := range strings.Split(filepath.ToSlash(specPath), "/") {
+				if seg == ".." {
+					return fmt.Errorf("%w: %q", ErrSandboxEscape, rev)
+				}
+			}
+			if isBlockedSecretRelPath(specPath) {
+				return fmt.Errorf("%w: %q", ErrBlockedPath, specPath)
+			}
+		}
+	}
+	return nil
+}
+
+func clampStringBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && (s[n]&0xC0) == 0x80 {
+		n--
+	}
+	return s[:n]
 }
 
 func (r *Runtime) buildGitDiffArgs(v *vm.VM, opts map[string]any, dir string) ([]string, error) {
@@ -580,7 +795,11 @@ func (r *Runtime) buildGitDiffArgs(v *vm.VM, opts map[string]any, dir string) ([
 
 func (r *Runtime) collectGitDiffPaths(v *vm.VM, opts map[string]any, dir string) ([]string, error) {
 	var out []string
-	if spec, _ := optString(opts, "path"); spec != "" {
+	spec, _ := optString(opts, "path")
+	if spec == "" {
+		spec, _ = optString(opts, "file")
+	}
+	if spec != "" {
 		resolved, err := r.resolvePath(spec)
 		if err != nil {
 			return nil, v.ThrowError(err.Error())
@@ -637,6 +856,9 @@ func validateGitRefOpt(v *vm.VM, opts map[string]any, fnName string) (string, er
 	if ref == "" {
 		ref, _ = optString(opts, "base")
 	}
+	if ref == "" {
+		ref, _ = optString(opts, "rev")
+	}
 	if ref != "" && (strings.HasPrefix(ref, "-") || strings.ContainsRune(ref, 0)) {
 		return "", v.ThrowTypeError(fnName + ": ref/base must not start with '-' or contain NUL")
 	}
@@ -644,10 +866,16 @@ func validateGitRefOpt(v *vm.VM, opts map[string]any, fnName string) (string, er
 }
 
 func gitErrMsg(stderr string, err error) string {
-	if msg := strings.TrimSpace(stderr); msg != "" {
-		return msg
+	msg := strings.TrimSpace(stderr)
+	if msg == "" && err != nil {
+		msg = err.Error()
 	}
-	return err.Error()
+	if errors.Is(err, syscall.ENOTDIR) || strings.Contains(strings.ToLower(msg), "not a directory") {
+		if !strings.Contains(msg, gitDirHint) {
+			msg += " " + gitDirHint
+		}
+	}
+	return msg
 }
 
 // lib.git.worktrees(dir = ".")

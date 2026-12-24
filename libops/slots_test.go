@@ -44,8 +44,8 @@ func buildLibopsBaseImage(t testing.TB) (*vm.BaseImage, *libops.BaseSlots) {
 	if err != nil {
 		t.Fatalf("BuildBaseImageWithInit(PrepareBaseImage): %v", err)
 	}
-	if slots.SlotCount() != 43 {
-		t.Fatalf("expected 43 libops host slots, got %d", slots.SlotCount())
+	if slots.SlotCount() != 45 {
+		t.Fatalf("expected 45 libops host slots, got %d", slots.SlotCount())
 	}
 	return img, slots
 }

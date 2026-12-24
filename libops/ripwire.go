@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -389,6 +390,152 @@ func (r *Runtime) opRWBlast(v *vm.VM, args []value.Value) (value.Value, error) {
 	})
 }
 
+type rwRegression struct {
+	Kind   string
+	Sym    string
+	File   string
+	Was    string
+	Now    string
+	Sev    string
+	Origin string
+	Gating bool
+}
+
+func (reg rwRegression) toObject() host.OrderedObject {
+	return host.OrderedObject{
+		{Key: "kind", Value: reg.Kind},
+		{Key: "sym", Value: reg.Sym},
+		{Key: "file", Value: reg.File},
+		{Key: "was", Value: reg.Was},
+		{Key: "now", Value: reg.Now},
+		{Key: "sev", Value: reg.Sev},
+		{Key: "origin", Value: reg.Origin},
+	}
+}
+
+func ripwireExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	var coder interface{ ExitCode() int }
+	if errors.As(err, &coder) {
+		return coder.ExitCode()
+	}
+	return 1
+}
+
+func parseQualityDelta(cleaned string, exitCode int) (gating int, regressions []rwRegression) {
+	dec := xml.NewDecoder(strings.NewReader(cleaned))
+	dec.Strict = false
+	sawRootGating := false
+	gatingRows := 0
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF || err != nil {
+			break
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		tag := strings.ToLower(se.Name.Local)
+		attrs := make(map[string]string, len(se.Attr))
+		for _, a := range se.Attr {
+			attrs[strings.ToLower(a.Name.Local)] = a.Value
+		}
+		switch tag {
+		case "quality-delta", "quality_delta", "delta":
+			if gStr, ok := attrs["gating"]; ok {
+				if n, nerr := strconv.Atoi(strings.TrimSpace(gStr)); nerr == nil && n >= 0 {
+					gating = n
+					sawRootGating = true
+				}
+			}
+		case "r":
+			sev := attrs["sev"]
+			if sev == "" {
+				sev = "major"
+			}
+			origin := attrs["origin"]
+			if origin == "" {
+				origin = "preexisting-worse"
+			}
+			isGating := attrs["gating"] == "1" || strings.EqualFold(attrs["gating"], "true")
+			if isGating {
+				gatingRows++
+			}
+			regressions = append(regressions, rwRegression{
+				Kind:   attrs["kind"],
+				Sym:    firstAttr(attrs, "sym", "members"),
+				File:   firstAttr(attrs, "p", "file", "path"),
+				Was:    attrs["was"],
+				Now:    attrs["now"],
+				Sev:    sev,
+				Origin: origin,
+				Gating: isGating,
+			})
+		}
+	}
+
+	if !sawRootGating {
+		if gatingRows > 0 {
+			gating = gatingRows
+		} else if exitCode == 2 {
+			gating = len(regressions)
+		}
+	}
+	return gating, regressions
+}
+
+func capRegressions(regs []rwRegression, limit int) ([]any, bool) {
+	if len(regs) == 0 || limit <= 0 {
+		return []any{}, len(regs) > 0 && limit <= 0
+	}
+	if len(regs) <= limit {
+		out := make([]any, len(regs))
+		for i, r := range regs {
+			out[i] = r.toObject()
+		}
+		return out, false
+	}
+	out := make([]any, 0, limit)
+	for _, r := range regs {
+		if r.Gating {
+			out = append(out, r.toObject())
+			if len(out) >= limit {
+				return out, true
+			}
+		}
+	}
+	for _, r := range regs {
+		if !r.Gating {
+			out = append(out, r.toObject())
+			if len(out) >= limit {
+				return out, true
+			}
+		}
+	}
+	return out, true
+}
+
+func classifyQualityDelta(exitCode, gating int) (status string, partial bool) {
+	switch {
+	case exitCode == 6:
+		return "partial", true
+	case exitCode == 2 || gating > 0:
+		return "gating_regressions", false
+	case exitCode == 0 && gating == 0:
+		return "ok", false
+	default:
+		return "error", false
+	}
+}
+
 // lib.rw.check(dir = ".", symbols?)
 func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 	runner, err := r.requireRipwire()
@@ -402,17 +549,23 @@ func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 	var symbols []string
 	truncated := false
 	if len(args) >= 2 && !args[1].IsUndefined() && !args[1].IsNull() {
-		raw, err := r.toGo(v, args[1])
-		if err != nil {
-			return value.Undefined(), err
-		}
-		if arr, ok := raw.([]any); ok {
-			if len(arr) > r.cfg.MaxFiles {
-				arr = arr[:r.cfg.MaxFiles]
-				truncated = true
+		if args[1].IsString() {
+			if s := strings.TrimSpace(v.Arena().ReadString(args[1].RefOffset())); s != "" {
+				symbols = []string{s}
 			}
-			for _, elem := range arr {
-				symbols = append(symbols, fmt.Sprint(elem))
+		} else {
+			raw, err := r.toGo(v, args[1])
+			if err != nil {
+				return value.Undefined(), err
+			}
+			if arr, ok := raw.([]any); ok {
+				if len(arr) > r.cfg.MaxFiles {
+					arr = arr[:r.cfg.MaxFiles]
+					truncated = true
+				}
+				for _, elem := range arr {
+					symbols = append(symbols, fmt.Sprint(elem))
+				}
 			}
 		}
 	}
@@ -424,13 +577,20 @@ func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.CommandTimeout)
 	defer cancel()
-	stdout, stderr, runErr := runner.RunRipwire(ctx, resolved, []string{"--quality-delta"})
-	okFlag := runErr == nil
+	stdout, stderr, runErr := runner.RunRipwire(ctx, resolved, []string{"--quality-delta", "--legend=compact"})
+	exitCode := ripwireExitCode(runErr)
 	cleaned := r.clampOutput(stripRipwireLegend(stdout))
 	if cleaned == "" && stderr != "" {
 		cleaned = r.clampOutput(strings.TrimSpace(stderr))
 	}
+	gating, allRegs := parseQualityDelta(cleaned, exitCode)
+	status, partial := classifyQualityDelta(exitCode, gating)
+	regressions, regsTrunc := capRegressions(allRegs, 20)
+	if regsTrunc {
+		truncated = true
+	}
 
+	allChecksOK := true
 	checks := make([]any, 0, len(symbols))
 	for _, sym := range symbols {
 		if ctx.Err() != nil {
@@ -439,7 +599,7 @@ func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 		ecOut, ecErrOut, ecErr := runner.RunRipwire(ctx, resolved, []string{"--edit-check=" + sym})
 		ecOK := ecErr == nil
 		if !ecOK {
-			okFlag = false
+			allChecksOK = false
 		}
 		outStr := r.clampOutput(stripRipwireLegend(ecOut))
 		if outStr == "" && ecErrOut != "" {
@@ -452,9 +612,16 @@ func (r *Runtime) opRWCheck(v *vm.VM, args []value.Value) (value.Value, error) {
 		})
 	}
 
+	okFlag := exitCode == 0 && gating == 0 && allChecksOK
+
 	return r.toValue(v, host.OrderedObject{
 		{Key: "dir", Value: r.relSlash(resolved)},
 		{Key: "ok", Value: okFlag},
+		{Key: "status", Value: status},
+		{Key: "partial", Value: partial},
+		{Key: "exitCode", Value: exitCode},
+		{Key: "gating", Value: gating},
+		{Key: "regressions", Value: regressions},
 		{Key: "truncated", Value: truncated},
 		{Key: "output", Value: cleaned},
 		{Key: "checks", Value: checks},
@@ -720,6 +887,16 @@ func (r *Runtime) opRWMultiCheck(v *vm.VM, args []value.Value) (value.Value, err
 	if !ok {
 		return value.Undefined(), v.ThrowTypeError("lib.rw.multiCheck(dirs[], opts?) requires an array of directories")
 	}
+	verbose := false
+	if len(args) >= 2 && args[1].IsObject() {
+		m, optErr := r.optsMap(v, args[1])
+		if optErr != nil {
+			return value.Undefined(), optErr
+		}
+		if b, ok := optBool(m, "verbose"); ok {
+			verbose = b
+		}
+	}
 	runner, err := r.requireRipwire()
 	if err != nil {
 		return value.Undefined(), v.ThrowError(err.Error())
@@ -735,7 +912,7 @@ func (r *Runtime) opRWMultiCheck(v *vm.VM, args []value.Value) (value.Value, err
 		if ctx.Err() != nil {
 			return value.Undefined(), v.ThrowError(ctx.Err().Error())
 		}
-		results = append(results, r.runMultiCheckItem(ctx, runner, resolved))
+		results = append(results, r.runMultiCheckItem(ctx, runner, resolved, verbose))
 	}
 	return r.toValue(v, results)
 }
@@ -761,18 +938,36 @@ func (r *Runtime) resolveMultiCheckDirs(v *vm.VM, elems []value.Value) ([]string
 	return resolvedDirs, nil
 }
 
-func (r *Runtime) runMultiCheckItem(ctx context.Context, runner RipwireRunner, resolved string) host.OrderedObject {
-	stdout, stderr, runErr := runner.RunRipwire(ctx, resolved, []string{"--quality-delta"})
+func (r *Runtime) runMultiCheckItem(ctx context.Context, runner RipwireRunner, resolved string, verbose bool) host.OrderedObject {
+	stdout, stderr, runErr := runner.RunRipwire(ctx, resolved, []string{"--quality-delta", "--legend=compact"})
+	exitCode := ripwireExitCode(runErr)
 	cleaned := r.clampOutput(stripRipwireLegend(stdout))
 	if cleaned == "" && stderr != "" {
 		cleaned = r.clampOutput(strings.TrimSpace(stderr))
 	}
+	gating, allRegs := parseQualityDelta(cleaned, exitCode)
+	status, partial := classifyQualityDelta(exitCode, gating)
+	okFlag := exitCode == 0 && gating == 0
+
 	item := host.OrderedObject{
 		{Key: "dir", Value: r.relSlash(resolved)},
-		{Key: "ok", Value: runErr == nil},
-		{Key: "output", Value: cleaned},
+		{Key: "ok", Value: okFlag},
+		{Key: "status", Value: status},
+		{Key: "partial", Value: partial},
+		{Key: "exitCode", Value: exitCode},
+		{Key: "gating", Value: gating},
+		{Key: "regressionsCount", Value: len(allRegs)},
 	}
-	if runErr != nil {
+	if gating > 0 && len(allRegs) > 0 {
+		regs, _ := capRegressions(allRegs, 10)
+		item = append(item, host.KV{Key: "regressions", Value: regs})
+	}
+	if verbose {
+		item = append(item, host.KV{Key: "output", Value: cleaned})
+	} else if status == "error" && cleaned != "" {
+		item = append(item, host.KV{Key: "output", Value: truncateText(cleaned, 500, 500, "...")})
+	}
+	if status == "error" && runErr != nil {
 		item = append(item, host.KV{Key: "error", Value: ripwireErrMsg(stderr, runErr)})
 	}
 	return item

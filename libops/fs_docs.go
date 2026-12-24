@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"github.com/mjabbur/libcm"
@@ -28,6 +29,7 @@ func (r *Runtime) bindFSDocsHelpers(v *vm.VM, libObj value.Value) error {
 	}{
 		{"read", r.opRead},
 		{"readFile", r.opRead},
+		{"exists", r.opExists},
 		{"range", r.opRange},
 		{"slices", r.opSlices},
 		{"aroundLine", r.opAroundLine},
@@ -48,16 +50,55 @@ func (r *Runtime) bindFSDocsHelpers(v *vm.VM, libObj value.Value) error {
 	return nil
 }
 
-// lib.read(path, opts?) / lib.readFile(path, opts?)
-// opts: { start?, end?, startLine?, endLine?, maxBytes? }
+// lib.read(path, opts?) / lib.read({ path|file, start|startLine?, end|endLine?, maxBytes? }) / lib.readFile(...)
 func (r *Runtime) opRead(v *vm.VM, args []value.Value) (value.Value, error) {
-	if len(args) < 1 || !args[0].IsString() {
-		return value.Undefined(), v.ThrowTypeError("lib.read(path, opts?) requires a string path")
+	if len(args) < 1 {
+		return value.Undefined(), v.ThrowTypeError("lib.read(path, opts?) requires a string path or { path|file } object")
 	}
-	path := v.Arena().ReadString(args[0].RefOffset())
+	var path string
 	maxBytes := r.cfg.MaxBytes
 	startLine := 0
 	endLine := 0
+
+	applyReadOpts := func(m map[string]any) {
+		if n, ok := optInt(m, "maxBytes"); ok && n > 0 && n < maxBytes {
+			maxBytes = n
+		}
+		if n, ok := optInt(m, "start"); ok && n > 0 {
+			startLine = n
+		} else if n, ok := optInt(m, "startLine"); ok && n > 0 {
+			startLine = n
+		}
+		if n, ok := optInt(m, "end"); ok && n > 0 {
+			endLine = n
+		} else if n, ok := optInt(m, "endLine"); ok && n > 0 {
+			endLine = n
+		}
+	}
+
+	if args[0].IsString() {
+		path = v.Arena().ReadString(args[0].RefOffset())
+	} else if args[0].IsObject() {
+		raw, err := r.toGo(v, args[0])
+		if err != nil {
+			return value.Undefined(), err
+		}
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return value.Undefined(), v.ThrowTypeError("lib.read(path, opts?) requires a string path or { path|file } object")
+		}
+		p, ok := optString(m, "path")
+		if !ok || p == "" {
+			p, ok = optString(m, "file")
+		}
+		if !ok || p == "" {
+			return value.Undefined(), v.ThrowTypeError("lib.read({ path|file }) requires a non-empty path or file")
+		}
+		path = p
+		applyReadOpts(m)
+	} else {
+		return value.Undefined(), v.ThrowTypeError("lib.read(path, opts?) requires a string path or { path|file } object")
+	}
 
 	if len(args) >= 2 && args[1].IsObject() {
 		opts, err := r.toGo(v, args[1])
@@ -65,19 +106,7 @@ func (r *Runtime) opRead(v *vm.VM, args []value.Value) (value.Value, error) {
 			return value.Undefined(), err
 		}
 		if m, ok := opts.(map[string]any); ok {
-			if n, ok := optInt(m, "maxBytes"); ok && n > 0 && n < maxBytes {
-				maxBytes = n
-			}
-			if n, ok := optInt(m, "start"); ok && n > 0 {
-				startLine = n
-			} else if n, ok := optInt(m, "startLine"); ok && n > 0 {
-				startLine = n
-			}
-			if n, ok := optInt(m, "end"); ok && n > 0 {
-				endLine = n
-			} else if n, ok := optInt(m, "endLine"); ok && n > 0 {
-				endLine = n
-			}
+			applyReadOpts(m)
 		}
 	}
 
@@ -99,6 +128,35 @@ func (r *Runtime) opRead(v *vm.VM, args []value.Value) (value.Value, error) {
 		}
 	}
 	return v.NewString(content)
+}
+
+// lib.exists(path) returns true for an existing file or directory within WorkspaceRoot,
+// false when absent, and throws SecurityError on workspace escape or blocked secret paths.
+func (r *Runtime) opExists(v *vm.VM, args []value.Value) (value.Value, error) {
+	if len(args) < 1 || !args[0].IsString() {
+		return value.Undefined(), v.ThrowTypeError("lib.exists(path) requires a string path")
+	}
+	path := v.Arena().ReadString(args[0].RefOffset())
+	resolved, err := r.resolvePath(path)
+	if err != nil {
+		msg := err.Error()
+		if !strings.Contains(msg, "SecurityError") {
+			msg = "SecurityError: " + msg
+		}
+		return value.Undefined(), v.ThrowError(msg)
+	}
+	root, rel, err := r.openWorkspacePath(resolved)
+	if err != nil {
+		return value.Undefined(), v.ThrowError("SecurityError: " + err.Error())
+	}
+	_, statErr := root.Stat(rel)
+	if statErr == nil {
+		return value.Bool(true), nil
+	}
+	if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENOTDIR) {
+		return value.Bool(false), nil
+	}
+	return value.Undefined(), v.ThrowError(statErr.Error())
 }
 
 // lib.range(path, start, end)
@@ -722,11 +780,14 @@ func (r *Runtime) globFiles(v *vm.VM, patternOrDir, cwd string, maxDepth, limit 
 		if maxDepth > 0 && depth > maxDepth {
 			return nil
 		}
+		outPath := relSlash
+		if searchRoot != r.resolvedRoot {
+			outPath = r.relSlash(path)
+		}
+		if isBlockedSecretRelPath(outPath) {
+			return nil
+		}
 		if gm.match(relSlash) {
-			outPath := relSlash
-			if searchRoot != r.resolvedRoot {
-				outPath = r.relSlash(path)
-			}
 			results = append(results, outPath)
 			if len(results) >= limit {
 				return errLimit
@@ -807,6 +868,9 @@ func (r *Runtime) opTree(v *vm.VM, args []value.Value) (value.Value, error) {
 				continue
 			}
 			full := filepath.Join(cur, name)
+			if isBlockedSecretRelPath(r.relSlash(full)) {
+				continue
+			}
 			if !e.IsDir() && !e.Type().IsRegular() {
 				continue
 			}

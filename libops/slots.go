@@ -37,9 +37,10 @@ var (
 		{"__dedupeKey", "lib.__dedupeKey", func(r *Runtime) vm.HostFunc { return r.opDedupeKey }},
 		{"compact", "lib.compact", func(r *Runtime) vm.HostFunc { return r.opCompact }},
 		{"text", "lib.text", func(r *Runtime) vm.HostFunc { return r.opText }},
-		// FS & docs helpers (11)
+		// FS & docs helpers (12)
 		{"read", "lib.read", func(r *Runtime) vm.HostFunc { return r.opRead }},
 		{"readFile", "lib.readFile", func(r *Runtime) vm.HostFunc { return r.opRead }},
+		{"exists", "lib.exists", func(r *Runtime) vm.HostFunc { return r.opExists }},
 		{"range", "lib.range", func(r *Runtime) vm.HostFunc { return r.opRange }},
 		{"slices", "lib.slices", func(r *Runtime) vm.HostFunc { return r.opSlices }},
 		{"aroundLine", "lib.aroundLine", func(r *Runtime) vm.HostFunc { return r.opAroundLine }},
@@ -61,12 +62,13 @@ var (
 	}
 
 	libGitSlotSpecs = []slotSpec{
-		// Read-only git helpers (7)
+		// Read-only git helpers (8)
 		{"status", "lib.git.status", func(r *Runtime) vm.HostFunc { return r.opGitStatus }},
 		{"diffStat", "lib.git.diffStat", func(r *Runtime) vm.HostFunc { return r.opGitDiffStat }},
 		{"log", "lib.git.log", func(r *Runtime) vm.HostFunc { return r.opGitLog }},
 		{"multiStatus", "lib.git.multiStatus", func(r *Runtime) vm.HostFunc { return r.opGitMultiStatus }},
 		{"diff", "lib.git.diff", func(r *Runtime) vm.HostFunc { return r.opGitDiff }},
+		{"show", "lib.git.show", func(r *Runtime) vm.HostFunc { return r.opGitShow }},
 		{"worktrees", "lib.git.worktrees", func(r *Runtime) vm.HostFunc { return r.opGitWorktrees }},
 		{"changedFiles", "lib.git.changedFiles", func(r *Runtime) vm.HostFunc { return r.opGitChangedFiles }},
 	}
@@ -93,7 +95,7 @@ func (s *BaseSlots) SlotCount() int {
 	return len(s.entries)
 }
 
-// PrepareBaseImage installs stateless HostSlotID trampolines for all 43 lib.*
+// PrepareBaseImage installs stateless HostSlotID trampolines for all 45 lib.*
 // methods (including lib.git.* and lib.rw.*) onto v and executes the JS prelude
 // once so the resulting VM can be sealed via vm.BuildBaseImageWithInit.
 //
@@ -118,7 +120,7 @@ func PrepareBaseImage(v *vm.VM) (*BaseSlots, error) {
 		return nil, err
 	}
 
-	gitObj, err := v.NewObjectWithCap(8)
+	gitObj, err := v.NewObjectWithCap(10)
 	if err != nil {
 		v.PopPinOff(poLib)
 		return nil, err

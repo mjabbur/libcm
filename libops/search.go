@@ -337,7 +337,12 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 		}
 	}
 
-	resObj, err := v.NewObjectWithCap(5)
+	resCap := uint32(5)
+	addRegexHint := !ga.isRegex && totalMatches == 0 && looksLikeRegex(ga.queryText)
+	if addRegexHint {
+		resCap = 6
+	}
+	resObj, err := v.NewObjectWithCap(resCap)
 	if err != nil {
 		v.PopPinOff(poArr)
 		return value.Undefined(), err
@@ -374,6 +379,19 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 		v.PopPinOff(poRes)
 		v.PopPinOff(poArr)
 		return value.Undefined(), err
+	}
+	if addRegexHint {
+		hStr, err := v.NewString(grepRegexHint)
+		if err != nil {
+			v.PopPinOff(poRes)
+			v.PopPinOff(poArr)
+			return value.Undefined(), err
+		}
+		if err := v.ObjectSetPinned(poRes, "hint", hStr); err != nil {
+			v.PopPinOff(poRes)
+			v.PopPinOff(poArr)
+			return value.Undefined(), err
+		}
 	}
 	resOut := value.ObjectRef(v.PopPinOff(poRes))
 	v.PopPinOff(poArr)
@@ -428,13 +446,37 @@ func (r *Runtime) grepSummaryFromFiles(ga grepArgs, files []string, filesTrunc b
 		}
 	}
 
-	return host.OrderedObject{
+	out := host.OrderedObject{
 		{Key: "query", Value: ga.queryText},
 		{Key: "totalMatches", Value: totalMatches},
 		{Key: "totalFiles", Value: len(matchedFiles)},
 		{Key: "truncated", Value: truncated},
 		{Key: "files", Value: matchedFiles},
-	}, nil
+	}
+	if !ga.isRegex && totalMatches == 0 && looksLikeRegex(ga.queryText) {
+		out = append(out, host.KV{Key: "hint", Value: grepRegexHint})
+	}
+	return out, nil
+}
+
+const grepRegexHint = "0 literal matches; query looks like a regex — pass /regex/ or {isRegex: true}"
+
+func looksLikeRegex(q string) bool {
+	if q == "" {
+		return false
+	}
+	if strings.ContainsAny(q, "|^$") {
+		return true
+	}
+	for _, tok := range []string{`\b`, `\d`, `\s`, `\w`, `\B`, `\D`, `\S`, `\W`, `.*`, `.+`} {
+		if strings.Contains(q, tok) {
+			return true
+		}
+	}
+	if i := strings.IndexByte(q, '['); i >= 0 && strings.IndexByte(q[i+1:], ']') > 0 {
+		return true
+	}
+	return false
 }
 
 func (r *Runtime) scanFileMatchesBuf(relPath string, matcher *textMatcher, literalQuery string, maxMatches int, bp *[]byte) (count, firstLine int, preview string, hitCap, fileTrunc bool) {
@@ -442,7 +484,7 @@ func (r *Runtime) scanFileMatchesBuf(relPath string, matcher *textMatcher, liter
 	if rerr != nil {
 		return 0, 0, "", false, false
 	}
-	data, fileTrunc, rerr := r.readResolvedFileBoundedInto(resolved, relPath, r.cfg.MaxBytes, *bp)
+	data, fileTrunc, rerr := r.readResolvedFileBoundedInto(resolved, relPath, min(r.cfg.MaxBytes, maxTextBytes), *bp)
 	if rerr == nil && cap(data) >= cap(*bp) {
 		*bp = data[:0]
 	}
@@ -760,7 +802,7 @@ func (r *Runtime) opGrepContext(v *vm.VM, args []value.Value) (value.Value, erro
 }
 
 func (r *Runtime) scanContextFile(relPath string, matcher *textMatcher, ga grepArgs, st *contextScanState) {
-	data, fileTrunc, _, rerr := r.readFileBounded(relPath, r.cfg.MaxBytes)
+	data, fileTrunc, _, rerr := r.readFileBounded(relPath, min(r.cfg.MaxBytes, maxTextBytes))
 	if rerr != nil || bytes.IndexByte(data, 0) >= 0 {
 		return
 	}

@@ -1170,7 +1170,7 @@ func (r *Runtime) opText(v *vm.VM, args []value.Value) (value.Value, error) {
 	case string:
 		return r.toValue(v, r.clampOutput(x))
 	case []any:
-		if blocks, ok := sliceTextBlocks(x); ok {
+		if blocks, ok := sliceTextBlocks(x, ""); ok {
 			return r.toValue(v, r.clampOutput(formatSliceTextBlocks(blocks)))
 		}
 		s, jerr := marshalIndentNoEscape(x)
@@ -1179,6 +1179,9 @@ func (r *Runtime) opText(v *vm.VM, args []value.Value) (value.Value, error) {
 		}
 		return r.toValue(v, r.clampOutput(s))
 	case map[string]any:
+		if formatted, ok := formatObjectTextBlocks(x); ok {
+			return r.toValue(v, r.clampOutput(formatted))
+		}
 		s, jerr := marshalIndentNoEscape(x)
 		if jerr != nil {
 			return r.toValue(v, r.clampOutput(v.ToString(arg)))
@@ -1195,7 +1198,91 @@ type textSliceBlock struct {
 	text       string
 }
 
-func sliceTextBlocks(gv []any) ([]textSliceBlock, bool) {
+func formatObjectTextBlocks(m map[string]any) (string, bool) {
+	fallbackPath, _ := optString(m, "path")
+	if fallbackPath == "" {
+		fallbackPath, _ = optString(m, "file")
+	}
+	for _, listKey := range []string{"sections", "hits", "slices"} {
+		if rawList, exists := m[listKey]; exists {
+			if arr, ok := rawList.([]any); ok {
+				if len(arr) == 0 {
+					return "", true
+				}
+				if blocks, ok := sliceTextBlocks(arr, fallbackPath); ok {
+					return formatSliceTextBlocks(blocks), true
+				}
+			}
+		}
+	}
+	if blk, ok := extractTextBlock(m, ""); ok {
+		return formatSliceTextBlocks([]textSliceBlock{blk}), true
+	}
+	return "", false
+}
+
+func extractTextBlock(m map[string]any, fallbackPath string) (textSliceBlock, bool) {
+	var rawText any
+	var okText bool
+	for _, key := range []string{"text", "content", "snippet", "context"} {
+		if v, ok := m[key]; ok {
+			rawText = v
+			okText = true
+			break
+		}
+	}
+	if !okText {
+		return textSliceBlock{}, false
+	}
+
+	p, okPath := optString(m, "path")
+	if !okPath || p == "" {
+		p, okPath = optString(m, "file")
+	}
+	if (!okPath || p == "") && fallbackPath != "" {
+		p = fallbackPath
+		okPath = true
+	}
+	if !okPath || p == "" {
+		if title, ok := optString(m, "title"); ok && title != "" {
+			_, hasLine := m["line"]
+			_, hasEnd := m["endLine"]
+			_, hasLevel := m["level"]
+			_, hasStart := m["start"]
+			if hasLine || hasEnd || hasLevel || hasStart {
+				p = title
+				okPath = true
+			}
+		}
+	}
+	if !okPath || p == "" {
+		return textSliceBlock{}, false
+	}
+
+	start := ""
+	for _, sk := range []string{"start", "startLine", "line"} {
+		if sv, ok := m[sk]; ok && sv != nil {
+			start = scalarText(sv)
+			break
+		}
+	}
+	end := ""
+	for _, ek := range []string{"end", "endLine"} {
+		if ev, ok := m[ek]; ok && ev != nil {
+			end = scalarText(ev)
+			break
+		}
+	}
+
+	return textSliceBlock{
+		path:  p,
+		start: start,
+		end:   end,
+		text:  scalarText(rawText),
+	}, true
+}
+
+func sliceTextBlocks(gv []any, fallbackPath string) ([]textSliceBlock, bool) {
 	if len(gv) == 0 {
 		return nil, false
 	}
@@ -1205,25 +1292,11 @@ func sliceTextBlocks(gv []any) ([]textSliceBlock, bool) {
 		if !ok {
 			return nil, false
 		}
-		p, okPath := optString(m, "path")
-		rawText, okText := m["text"]
-		if !okPath || !okText {
+		blk, ok := extractTextBlock(m, fallbackPath)
+		if !ok {
 			return nil, false
 		}
-		start := ""
-		if sv, ok := m["start"]; ok {
-			start = scalarText(sv)
-		}
-		end := ""
-		if ev, ok := m["end"]; ok {
-			end = scalarText(ev)
-		}
-		blocks = append(blocks, textSliceBlock{
-			path:  p,
-			start: start,
-			end:   end,
-			text:  scalarText(rawText),
-		})
+		blocks = append(blocks, blk)
 	}
 	return blocks, true
 }
@@ -1252,7 +1325,16 @@ func scalarText(x any) string {
 func formatSliceTextBlocks(blocks []textSliceBlock) string {
 	parts := make([]string, 0, len(blocks))
 	for _, b := range blocks {
-		parts = append(parts, fmt.Sprintf("--- %s:%s-%s ---\n%s", b.path, b.start, b.end, b.text))
+		var header string
+		switch {
+		case b.start != "" && b.end != "":
+			header = fmt.Sprintf("--- %s:%s-%s ---", b.path, b.start, b.end)
+		case b.start != "":
+			header = fmt.Sprintf("--- %s:%s ---", b.path, b.start)
+		default:
+			header = fmt.Sprintf("--- %s ---", b.path)
+		}
+		parts = append(parts, header+"\n"+b.text)
 	}
 	return strings.Join(parts, "\n\n")
 }

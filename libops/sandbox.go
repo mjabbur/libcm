@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -62,6 +63,9 @@ func (r *Runtime) resolvePath(relOrAbs string) (string, error) {
 	if !isWithinRoot(r.resolvedRoot, candidate) {
 		return "", fmt.Errorf("%w: %q", ErrSandboxEscape, relOrAbs)
 	}
+	if isBlockedSecretRelPath(r.relSlash(candidate)) {
+		return "", fmt.Errorf("%w: %q", ErrBlockedPath, relOrAbs)
+	}
 	if err := r.checkWorkspaceRoot(); err != nil {
 		return "", err
 	}
@@ -71,8 +75,17 @@ func (r *Runtime) resolvePath(relOrAbs string) (string, error) {
 	}
 	// Check existing symlinks through Root for consistent escape errors. This
 	// check is not authorization: every caller must also perform I/O via Root.
-	if _, err := root.Stat(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if _, err := root.Stat(rel); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return "", fmt.Errorf("%w: %q: %v", ErrSandboxEscape, relOrAbs, err)
+	} else if err == nil {
+		if resolved, rerr := filepath.EvalSymlinks(candidate); rerr == nil {
+			if !isWithinRoot(r.resolvedRoot, resolved) {
+				return "", fmt.Errorf("%w: symlink %q resolves outside workspace", ErrSandboxEscape, relOrAbs)
+			}
+			if isBlockedSecretRelPath(r.relSlash(resolved)) {
+				return "", fmt.Errorf("%w: %q", ErrBlockedPath, relOrAbs)
+			}
+		}
 	}
 	return candidate, nil
 }
@@ -188,12 +201,61 @@ func (r *Runtime) readRootFile(root *os.Root, rel, origLabel string, maxBytes in
 
 // isDefaultSkippedDir reports directories skipped by default during recursive workspace walks.
 func isDefaultSkippedDir(name string) bool {
-	switch name {
-	case ".git", "node_modules":
+	switch strings.ToLower(name) {
+	case ".git", ".ssh", ".aws", "node_modules":
 		return true
 	default:
 		return false
 	}
+}
+
+// isBlockedSecretRelPath reports whether a workspace-relative path references a
+// protected secret/sensitive directory (.ssh, .aws, .git) or file (.env, .env.*
+// except safe templates, id_rsa*, id_ed25519*, id_dsa*, id_ecdsa*, *.pem, *.key,
+// *.crt, *.cer, *.der, *.p12, *.pfx, and explicit credential files).
+func isBlockedSecretRelPath(rel string) bool {
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "" || rel == "." {
+		return false
+	}
+	segs := strings.Split(rel, "/")
+	for _, seg := range segs {
+		lower := strings.ToLower(seg)
+		if lower == ".ssh" || lower == ".aws" || lower == ".git" {
+			return true
+		}
+	}
+	return isBlockedSecretName(strings.ToLower(segs[len(segs)-1]))
+}
+
+func isBlockedSecretName(lowerBase string) bool {
+	lowerBase = strings.ToLower(lowerBase)
+	if lowerBase == ".env" {
+		return true
+	}
+	if strings.HasPrefix(lowerBase, ".env.") {
+		for _, safe := range []string{".example", ".sample", ".template", ".dist", ".schema"} {
+			if strings.HasSuffix(lowerBase, safe) {
+				return false
+			}
+		}
+		return true
+	}
+	switch lowerBase {
+	case "credentials", "credentials.json", ".credentials", ".credentials.json":
+		return true
+	}
+	for _, prefix := range []string{"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa"} {
+		if strings.HasPrefix(lowerBase, prefix) {
+			return true
+		}
+	}
+	for _, suffix := range []string{".pem", ".key", ".crt", ".cer", ".der", ".p12", ".pfx", ".credentials", ".credentials.json"} {
+		if strings.HasSuffix(lowerBase, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 type globMatcher struct {
@@ -346,6 +408,9 @@ type limitedBuffer struct {
 
 func (lb *limitedBuffer) Write(p []byte) (int, error) {
 	if lb.maxBytes <= 0 {
+		if len(p) > 0 {
+			lb.truncated = true
+		}
 		return len(p), nil
 	}
 	remain := lb.maxBytes - lb.buf.Len()

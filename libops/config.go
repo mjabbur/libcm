@@ -33,6 +33,9 @@ var (
 	// ErrSandboxEscape is returned when a guest path escapes WorkspaceRoot.
 	ErrSandboxEscape = errors.New("libcm/libops: path escapes workspace root")
 
+	// ErrBlockedPath is returned when a guest path targets a protected secret/sensitive file or directory.
+	ErrBlockedPath = errors.New("SecurityError: access to sensitive path is blocked")
+
 	// ErrDisabled is returned when a gated subsystem (git, ripwire, or filesystem) is not enabled.
 	ErrDisabled = errors.New("libcm/libops: capability disabled")
 
