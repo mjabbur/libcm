@@ -188,6 +188,31 @@ Verified end-to-end CLI medians comparing the legacy Rust `0.3.0` (`rquickjs`) b
 - **Portability trade-off:** `10.57 MiB` fully static `CGO_ENABLED=0` binary (zero shared libraries) vs. `2.86 MiB` dynamic `glibc`-linked Rust binary.
 - **Extra capabilities:** Native TypeScript execution (`E1`), strict unknown-flag exit `2` (`E2`), and full `--max-output` range compliance up to `1 MiB` (`E3`).
 
+### Pure-Go Runtime Comparison: `libcm` vs. `goja`
+
+Side-by-side embedded VM comparison against [`dop251/goja`](https://github.com/dop251/goja) (`61795315d335`, Go `1.27.5`, `linux/amd64`, Intel Core i7-14650HX, medians of `-count=5 -benchmem`), isolated in [`bench/goja/`](bench/goja/) so root `libcm/go.mod` remains strictly zero-dependency:
+
+```bash
+go test -C bench/goja -run='^$' -bench=. -benchmem -count=5 .
+```
+
+| Benchmark | `goja` (time) | `libcm` (time) | Speedup | `goja` (Go heap / allocs) | `libcm` (Go heap / allocs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Object Churn (`1k` objs)** | `297.4 µs` | **`69.4 µs`** | **`4.28×`** | `199.7 KB` / `5,880` | **`22 B` / `0`** |
+| **Closure Loop (`100` closures)** | `51.8 µs` | **`15.5 µs`** | **`3.35×`** | `44.1 KB` / `622` | **`6 B` / `0`** |
+| **JSON Round-Trip** | `9.28 µs` | **`3.82 µs`** | **`2.43×`** | `6.5 KB` / `218` | **`1 B` / `0`** |
+| **Arithmetic Loop (`100k` ops)** | `35.96 ms` | **`19.47 ms`** | **`1.85×`** | `13.16 MB` / `645,163` | **`0 B` / `0`** |
+| **RegExp Match (`500` lines)** | `623.9 µs` | **`377.2 µs`** | **`1.65×`** | `531.0 KB` / `8,525` | **`230 B` / `0`** |
+| **Richards (`COUNT=1000`, V8 v7)** | **`8.03 ms`** | `11.26 ms` | `0.71×` | `36.1 KB` / `1,381` | **`4.3 KB` / `0`** |
+| **DeltaBlue (`50`, V8 v7)** | **`3.91 ms`** | `5.27 ms` | `0.74×` | `257.2 KB` / `4,227` | **`9.2 KB` / `659`** |
+| **Host Bridge (Go↔JS map)** | **`1.71 µs`** | `2.03 µs` | `0.84×` | `2.2 KB` / `34` | **`348 B` / `3`** |
+| **Cold Start (`New` + `1+1`)** | **`2.56 µs`** | `21.16 µs` | `0.12×` | `5.2 KB` / `50` | `138.1 KB` / **`16`** |
+
+**Honest architectural summary:**
+- **Execution & Go GC pressure:** `libcm` is **`1.65×`–`4.28×` faster** on arithmetic, closures, JSON, RegExp, and object-allocation workloads with **`0` Go heap allocs/op** (vs. up to `645,163 allocs/op` / `13.16 MB/op` in `goja`). On classic polymorphic OOP suites (`Richards`, `DeltaBlue`), `goja` leads in wall time (`~1.35×`–`1.40×`) while `libcm` cuts Go heap pressure by **`8.5×`–`27.9×`** and enforces deterministic fuel metering + hard arena caps on every step.
+- **Cold start & host bridge:** `goja` initializes intrinsics lazily on the Go heap (`2.56 µs` empty cold start) and wraps Go maps directly, whereas `libcm` clones a pre-hardened ES2026 arena image (`21.16 µs`, `16` allocs) and deep-marshals across the isolation boundary (`11.3×` fewer allocs).
+- **Feature delta:** `libcm` adds **ES2026 (`100%` Test262)**, **native TypeScript type erasure**, **hard contiguous memory limits**, **fuel metering**, **idle-point durable snapshots**, and **zero external dependencies**.
+
 <details>
 <summary><strong>Embedded Engine Microbenchmarks (Go 1.27.5, linux/amd64, Intel Core i7-14650HX)</strong></summary>
 
