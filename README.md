@@ -1,156 +1,200 @@
-# `libcm` & `cm` CLI
+<p align="center">
+  <img src="extensions/agy/assets/logo.svg" alt="libcm logo" width="76" height="76" />
+</p>
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Go: 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8.svg)](go.mod)
+<h1 align="center">libcm</h1>
 
-Pure-Go (`CGO_ENABLED=0`), zero-dependency engine (`libcm`) and zero-MCP codemode CLI (`cm run`) for executing an agent-codemode JS/TS subset inside a single contiguous memory arena with deterministic fuel metering, native TypeScript type erasure, hardened `libops` workspace sandboxing, idle-point durable snapshots, and first-class agent plugins for **Google Antigravity** and **Mistral Vibe**.
+<p align="center">
+  <strong>A pure-Go, zero-dependency, arena-isolated JavaScript/TypeScript engine and zero-MCP codemode CLI built for AI agents.</strong>
+</p>
 
-See [docs/SPEC.md](docs/SPEC.md) for the complete engine architecture, subset definition, fail-closed cut-list, and phased implementation plan.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27%2B%20%7C%20CGO__ENABLED%3D0-00ADD8.svg" alt="Go 1.27+ CGO_ENABLED=0" /></a>
+  <a href="#ecmascript-conformance-test262"><img src="https://img.shields.io/badge/Test262-100%25%20(39%2C802%2F39%2C802)-22c55e.svg" alt="Test262 100% (39,802/39,802)" /></a>
+  <a href="#benchmarks-1313-wins-vs-rust--quickjs"><img src="https://img.shields.io/badge/vs%20Rust%2FQuickJS-13%2F13%20wins%20(up%20to%202.74x)-6366f1.svg" alt="13/13 wins vs Rust/QuickJS" /></a>
+  <a href="#why-libcm"><img src="https://img.shields.io/badge/Dependencies-0-0f172a.svg" alt="Zero Dependencies" /></a>
+</p>
 
-## Installation
+---
 
-### Go Library
+AI coding agents burn context windows and latency making 10–20 sequential `read_file`, `grep`, and `git` tool calls — or pulling in Node, Python, Docker, or heavy MCP servers just to run a 5-line script.
 
-Requires Go 1.27+ (see [`mise.toml`](mise.toml)):
+**`libcm`** solves both problems in one zero-dependency Go repository:
+
+1. **`libcm` (Embeddable Go Runtime):** A stackless, arena-bounded ES2026 + TypeScript VM (`CGO_ENABLED=0`, zero external dependencies) with deterministic fuel metering, hard memory caps, fail-closed security boundaries, and idle-point durable coroutine snapshots.
+2. **`cm` (Zero-MCP Codemode CLI + Agent Plugins):** A single static binary with built-in `lib.*` filesystem/search/refactor helpers, `lib.rw.*` [Ripwire](https://github.com/mjabbur/agy-ripwire) code-intelligence helpers, and `lib.git.*` read-only Git helpers — shipping with first-class plugins for **Google Antigravity** (`extensions/agy`) and **Mistral Vibe** (`extensions/vibe`).
+
+> **Zero Node. Zero Python. Zero WASM. Zero CGO. Zero MCP. Zero external Go dependencies.**
+
+---
+
+## Why `libcm`?
+
+| Metric | Verified Result | What It Means for You |
+| --- | --- | --- |
+| **External Go Dependencies** | **`0`** (`CGO_ENABLED=0`) | Static cross-compiled binaries for Linux, macOS, and Windows* with zero host runtime or `glibc` requirements. |
+| **Embedded VM Cold Start** | **`16.2 µs/op`** (`3 allocs/op`) | Spin up isolated per-request sandboxes inside Go services without pool warm-up pain. |
+| **CLI End-to-End vs. Rust/QuickJS** | **`13 / 13` wins** (`1.03×`–`2.74×`) | Beats legacy Rust `0.3.0` (`rquickjs`) on every microbenchmark and agent workflow (`4.0 ms` full CLI cold start). |
+| **ECMAScript Conformance** | **`100.00%` Test262** (`39,802 / 39,802`) | **`0` failures, `0` panics, `0` OOMs, `0` OOFs** across all executed strict ES2026 tests in `22.7s` (only explicit fail-closed cut-list items skipped). |
+| **Arena GC & Arithmetic** | **`0 B/op`, `0 allocs/op`** | All guest objects, strings, closures, and call frames live in one `uint32`-addressed `[]byte` arena with safepoint mark-compact GC. |
+| **Native TypeScript** | **Single-pass inline erasure** | Run `.ts` directly (`: Type`, `<T>`, `as`, `satisfies`, `interface`, `type`, `import type`) with no transpiler step. |
+| **Durable Snapshots** | **`60.2 µs` encode / `133.2 µs` restore** | Serialize a suspended agent VM/coroutine at an idle point and resume it later or on another machine. |
+
+---
+
+## Quick Start
+
+### 1. Install `cm` CLI + Agent Plugins (30 Seconds)
+
+Download the SHA-256 verified prebuilt static binary into `~/.local/bin` and install your agent plugin(s):
 
 ```bash
-go get github.com/mjabbur/libcm
-```
-
-### `cm` CLI + Agent Plugins (Prebuilt Static Binaries)
-
-Install the SHA-256 verified prebuilt static `cm` binary (`CGO_ENABLED=0`) into `~/.local/bin` and optionally configure your AI agent plugin(s):
-
-```bash
-# Antigravity binary + plugin (extensions/agy)
+# Google Antigravity (binary + extensions/agy plugin)
 curl -fsSL https://raw.githubusercontent.com/mjabbur/libcm/main/scripts/install.sh | bash -s -- --agy
 
-# Mistral Vibe binary + plugin (${VIBE_HOME:-~/.vibe}/plugins/cm)
+# Mistral Vibe (binary + ${VIBE_HOME:-~/.vibe}/plugins/cm)
 curl -fsSL https://raw.githubusercontent.com/mjabbur/libcm/main/scripts/install.sh | bash -s -- --vibe
 
 # Both Antigravity and Mistral Vibe
 curl -fsSL https://raw.githubusercontent.com/mjabbur/libcm/main/scripts/install.sh | bash -s -- --all
 ```
 
-From a local checkout, run `./scripts/install.sh --agy`, `--vibe`, or `--all` (optional flags: `--version vX.Y.Z`, `--bin-dir DIR`).
-
-> [!NOTE]
-> Prebuilt release binaries are published for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`. **Windows (`windows/amd64`) prebuilt binaries are experimental** (cross-compiled on Linux and not yet tested on native Windows CI).
-
-### Build `cm` from Source
+Or install directly from Go source (requires Go 1.27+, see [`mise.toml`](mise.toml)):
 
 ```bash
 go install github.com/mjabbur/libcm/cmd/cm@latest
 ```
 
-Or build a stripped static binary from a local checkout:
-
-```bash
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/cm ./cmd/cm
-```
-
-## `cm` CLI Usage
-
-```bash
-# Run a one-shot JS/TS script locally (12 KiB default output cap)
-cm run --workspace /path/to/repo 'return lib.rw.orient()'
-
-# Multi-line script via stdin + apply staged edits atomically
-cm run --apply - <<'EOF'
-return lib.batchReplace("src/**/*.go", "oldName", "newName");
-EOF
-
-# Inspect git status across multiple repositories in one call
-cm run 'return lib.git.multiStatus(["repos/a", "repos/b"])'
-
-# Inspect local non-sensitive telemetry
-cm stats --days 7 --json
-
-# Optional flags: --max-output BYTES (512..1048576) | --timeout MS | --verbose
-```
-
 > [!NOTE]
-> `lib.rw.*` helpers invoke the `ripwire` CLI when available (for example via [`agy-ripwire`](https://github.com/mjabbur/agy-ripwire)). All `lib.*` and `lib.git.*` helpers work standalone without Ripwire.
+> Prebuilt release binaries are published for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`. **Windows (`windows/amd64`) prebuilt binaries are currently experimental** (cross-compiled on Linux and not yet tested on native Windows CI).
 
-## Guarantees
+---
 
-- **Pure Go (`CGO_ENABLED=0`)**: Zero external Go dependencies and zero C/WASM/FFI bindings.
-- **Hard Arena Memory Cap**: All VM objects, strings, call frames, and closures live in a single `uint32`-addressed `[]byte` arena with safepoint mark-compact GC (`ErrOutOfMemory`).
-- **Stackless Iterative VM & Fuel Metering**: Zero Go call-stack recursion on guest calls; bounded execution (`ErrOutOfFuel`) and unsettled-promise deadlock detection (`ErrDeadlock`).
-- **Native TypeScript Type Erasure**: Single-pass inline erasure for `: Type`, `<T>`, `as`, `satisfies`, `!`, `interface`, `type`, and `import type`.
-- **Fail-Closed Cut-List**: Excluded dynamic or unbounded constructs (`eval`, `new Function` — global `Function` exists as a frozen fail-closed stub — `with`, sloppy mode/`noStrict`, Annex B, `Intl`/`Temporal`, `SharedArrayBuffer`/`Atomics`, and Node/browser I/O APIs) fail closed with `ErrUnsupportedSyntax` / `ErrSyntax`. Runtime ES modules (`import`/`export`, dynamic `import()`) require an explicit host-supplied `Config.ModuleResolver` and fail closed when unset.
+### 2. Replace 10+ Agent Tool Calls with One Bounded Script
 
-## Implemented Scope (Phases 0–5 + A1–A3 + Conformance & Perf Waves)
-
-Beyond the core stackless arena VM, fuel metering, host bridge, `libops` codemode prelude, and idle-point durable snapshots, `libcm` includes:
-- **Language & Classes**: ES classes (`extends`, `super`, private/static fields & methods, static blocks, getters/setters), `Symbol` and property descriptors, `async function*` / `for await..of`, and static/dynamic/deferred ESM (`import`/`export`, `import defer`, `import()` via `Config.ModuleResolver`).
-- **Stdlib & Binary Types**: `BigInt`, `ArrayBuffer` (resizable & immutable), `DataView`, `TypedArray` (including `Float16Array` and `Uint8Array` Base64/Hex), `Iterator` helpers (`Iterator.from`/`concat`/`zip`/`zipKeyed`), `Promise` (`try`/`allKeyed`), `Proxy`, `Reflect`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, plus frozen built-in intrinsics.
-
-## Package Layout
-
-- `cmd/cm/` — Zero-MCP `cm` CLI entrypoint (`cm run`, `cm stats`, `cm --version`).
-- `internal/cmcli/` — CLI parser, strict flag validation, bounded output cap (`512 B`–`1 MiB`), and local telemetry.
-- `extensions/agy/` — Google Antigravity plugin (`plugin.json`, `rules/AGENTS.md`, `skills/codemode/`).
-- `extensions/vibe/` — Mistral Vibe plugin (`plugin.json`, `skills/cm/SKILL.md`).
-- `scripts/install.sh` — SHA-256 verified prebuilt binary + Antigravity/Vibe plugin installer.
-- `bench/` — Portable A/B engine benchmark harness (`compare-engines.ts`, `codemode-bench.ts`, `compare-ab.ts`) and full Rust vs. Go analysis (`bench/README.md`).
-- `value/` — 64-bit NaN-boxed `Value` representation and immediate/arena tag helpers.
-- `arena/` — Contiguous `[]byte` arena allocator, cell headers, interned atoms, and safepoint mark-compact GC.
-- `compiler/` — Single-pass lexer with TS type erasure, recursive-descent bytecode emitter, ESM parser, and deferred upvalue resolver.
-- `vm/` — Stackless iterative bytecode VM, arena frames, continuations, fuel metering, ESM loader, and built-in stdlib intrinsics (`stdlib*.go`).
-- `host/` — Direct `GoToValue` / `ValueToGo` marshaling, host tool bridge, and base-image cloning.
-- `libops/` — Built-in `lib.*` codemode prelude and host adapter contracts.
-- `snapshot/` — Idle-point durable heap/coroutine serializer and validator (`FormatVersion = 3`).
-- `internal/jsregexp/` — Pure-Go ECMAScript RegExp parser, compiler, and iterative backtracking VM with fuel metering.
-- `internal/oracle/` — Behavioral differential test harness and golden agent-codemode corpus (`testdata/corpus/`).
-- `internal/test262/` — Opt-in pure-Go ECMAScript Test262 conformance runner.
-
-## ECMAScript Conformance (Test262)
-
-`internal/test262` provides an opt-in pure-Go Test262 runner (no Node or external harness dependencies):
+Every `cm run` call executes inside a hardened `libops` sandbox (`os.Root` workspace containment, symlink escape blocking, `.git`/`.ssh`/`.aws`/`.env*`/`*.pem`/`*.key` protection) and enforces a `12 KiB` default output cap (`--max-output 512..1048576`) so noisy outputs never blow up your LLM context window.
 
 ```bash
-LIBCM_TEST262_DIR=/path/to/test262 go test -v -run Test262Baseline ./internal/test262
+# 1. Read exact slices from multiple files as raw, unescaped text
+cm run 'return lib.text(lib.slices([
+  { path: "vm/vm.go", start: 1, end: 40 },
+  { path: "arena/gc.go", start: 1, end: 40 }
+]))'
+
+# 2. Check git status + latest commit across an entire multi-repo workspace in 1 call
+cm run 'return lib.git.multiStatus(["repos/api", "repos/web", "repos/worker"])'
+
+# 3. Map a codebase or compute transitive blast radius (via optional Ripwire CLI)
+cm run 'return lib.rw.open("session recovery", "packages/core", { top: 3 })'
+
+# 4. Dry-run a mechanical refactor first, then commit atomically with --apply
+cm run 'return lib.batchReplace("src/**/*.go", "oldSymbol", "newSymbol")'
+cm run --apply 'return lib.batchReplace("src/**/*.go", "oldSymbol", "newSymbol")'
+
+# 5. Track local non-sensitive token/helper adoption metrics
+cm stats --days 7 --json
 ```
 
-Verified baseline against `tc39/test262` (24 workers, `testFuelLimit = 5_000_000`):
-- **Discovered:** `53,999` · **Skipped (cut-list):** `15,628` · **Executed:** `38,371`
-- **Passed:** `37,747 / 38,371` (**`98.37%`**)
-  - `language`: **`98.93%`** (`21,029 / 21,257`)
-  - `built-ins`: **`97.70%`** (`16,606 / 16,997`)
-  - `harness`: **`95.73%`** (`112 / 117`)
-- **Panics:** **`0`** · **Out-of-memory:** **`0`** · **Out-of-fuel:** `15`
+> [!TIP]
+> `lib.*` (FS, docs, grep, glob, tree, atomic `batchReplace`) and `lib.git.*` work completely standalone with zero extra tools. `lib.rw.*` integrates automatically when the `ripwire` CLI is on `PATH` (e.g. via [`agy-ripwire`](https://github.com/mjabbur/agy-ripwire)).
 
-Skipped tests reflect the explicit security/scope cut-list (`Temporal`, `intl402`, `staging`, `annexB`, `noStrict`, `eval`, `new Function`, `with`, `Atomics`, `SharedArrayBuffer`, `cross-realm`). Of the `624` remaining non-passing tests (`609` failures + `15` OOFs), `594` exercise fail-closed/out-of-scope constructs (`eval`, `new Function`, `Function`-family constructors, `ShadowRealm`, omitted `$262` realm/eval hooks, `import.meta`, `import-attributes`), `12` exercise the unskipped `/v` RegExp flag (`CharacterClassEscapes`), `3` are harness/runner-locked items, and `15` hit the `5M`-step fuel cap (0 in-scope engine/stdlib failures remaining).
+---
 
-## End-to-End CLI Benchmarks: Rust `0.3.0` vs. Pure-Go `libcm`
+### 3. Embed `libcm` in Go
 
-Verified median timings (`libcm` vs. legacy Rust `0.3.0` `rquickjs` — **13/13 wins** across all microbenchmarks and workflows; full dataset and RSS/p95 analysis in [`bench/README.md`](bench/README.md)):
+```bash
+go get github.com/mjabbur/libcm
+```
 
-| Workload | Rust `0.3.0` | Go / `libcm` | Speedup |
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/mjabbur/libcm"
+	"github.com/mjabbur/libcm/compiler"
+	"github.com/mjabbur/libcm/host"
+	"github.com/mjabbur/libcm/vm"
+)
+
+func main() {
+	cfg := libcm.DefaultConfig()
+	cfg.MemoryLimitBytes = 16 * 1024 * 1024 // 16 MiB hard contiguous arena cap
+	cfg.FuelLimit = 5_000_000               // 5M deterministic VM steps
+
+	v, err := vm.NewDirect(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Native TypeScript type erasure + ES2026 execution, zero external deps
+	val, err := v.Eval(`
+		const scores: number[] = [10, 20, 30];
+		scores.reduce((acc: number, n: number) => acc + n, 0);
+	`, compiler.CompileOptions{Mode: compiler.ModeScript})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	out, err := host.ValueToGo(v, val, host.DefaultConvertLimits())
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(out) // 60
+}
+```
+
+Want to expose workspace-sandboxed `lib.*` helpers to embedded scripts? Bind `libops.Bind(v, libops.DefaultConfig(workspaceDir))` (see [`internal/cmcli/runner.go`](internal/cmcli/runner.go) for a complete production example).
+
+---
+
+## Security & Isolation Guarantees
+
+`libcm` is engineered **fail-closed by default** for untrusted or LLM-generated code:
+
+- **Hard Contiguous Memory Cap (`ErrOutOfMemory`):** All JS objects, strings, closures, typed arrays, and call frames live inside one bounded `[]byte` arena with safepoint mark-compact GC. Guest code cannot trigger unbounded Go heap growth.
+- **Stackless Iterative VM & Fuel Metering (`ErrOutOfFuel` / `ErrDeadlock`):** Zero Go call-stack recursion on guest calls; infinite loops, catastrophic regex backtracking (`internal/jsregexp`), and unsettled promise deadlocks terminate deterministically.
+- **Explicit Fail-Closed Language Cut-List:** Dynamic code generation and unsafe/unbounded surfaces (`eval`, `new Function`, `with`, sloppy mode/`noStrict`, Annex B, `Intl`/`Temporal`, `SharedArrayBuffer`/`Atomics`, and Node/browser I/O globals) fail closed with `ErrUnsupportedSyntax` / `ErrSyntax`. ES modules (`import`/`export`, dynamic `import()`) require an explicit host `Config.ModuleResolver`.
+- **Hardened `libops` Workspace Sandbox:** Strict `os.Root` containment, symlink escape prevention, secret/sensitive path filtering (`.git`, `.ssh`, `.aws`, `.env*`, `*.pem`, `*.key`, `id_rsa*`) across FS, Git, and Ripwire outputs, and staging-first atomic writes (`--apply`).
+- **Frozen Built-in Intrinsics:** Built-in prototypes and constructors are locked against prototype pollution across host/guest boundaries.
+
+See [`docs/SPEC.md`](docs/SPEC.md) for the complete architecture, bytecode specification, and fail-closed cut-list.
+
+---
+
+## Benchmarks: 13/13 Wins vs. Rust / QuickJS
+
+Verified end-to-end CLI medians comparing the legacy Rust `0.3.0` (`rquickjs`) binary against Pure-Go `libcm` (`CGO_ENABLED=0`) under identical `--workspace` and `--max-output 12288` flags (full dataset, p95, peak RSS, and reproducible scripts in [`bench/README.md`](bench/README.md)):
+
+| Workload | Rust `0.3.0` (`rquickjs`) | Pure-Go `libcm` | Speedup |
 | --- | ---: | ---: | ---: |
-| `M0` Cold start (`return 1+1`) | `4.7 ms` | `4.0 ms` | `1.16x` |
-| `M1` CPU loop (100k ops) | `10.2 ms` | `7.0 ms` | `1.46x` |
-| `M2` JSON stringify+parse (1k objs) | `8.6 ms` | `7.9 ms` | `1.09x` |
-| `M3` RegExp match (500 lines) | `5.5 ms` | `4.2 ms` | `1.33x` |
-| `M4` FS `lib.tree` + `lib.slices` | `5.7 ms` | `4.5 ms` | `1.26x` |
-| `S1` `lib.rw.orient` | `26.0 ms` | `22.3 ms` | `1.16x` |
-| `S2` `lib.rw.open` | `46.1 ms` | `39.1 ms` | `1.18x` |
-| `S3` `lib.rw.blast` | `46.7 ms` | `17.1 ms` | `2.74x` |
-| `S4` Multi-file `lib.grep*` | `6.6 ms` | `5.5 ms` | `1.19x` |
-| `S5` Markdown `lib.sections` | `5.4 ms` | `4.1 ms` | `1.32x` |
-| `S6` `lib.git.multiStatus` | `47.5 ms` | `43.4 ms` | `1.09x` |
-| `S7` `lib.rw.multiCheck` | `197.1 ms` | `190.9 ms` | `1.03x` |
-| `S8` `lib.batchReplace` (dry-run) | `10.1 ms` | `6.0 ms` | `1.68x` |
+| `M0` Cold start (`return 1 + 1`) | `4.70 ms` | **`4.04 ms`** | **`1.16×`** |
+| `M1` CPU loop (100k int ops) | `10.19 ms` | **`6.97 ms`** | **`1.46×`** |
+| `M2` JSON stringify + parse (1k objs) | `8.62 ms` | **`7.89 ms`** | **`1.09×`** |
+| `M3` RegExp match (500 lines) | `5.54 ms` | **`4.16 ms`** | **`1.33×`** |
+| `M4` FS `lib.tree` + `lib.slices` | `5.65 ms` | **`4.48 ms`** | **`1.26×`** |
+| `S1` `lib.rw.orient` | `25.99 ms` | **`22.32 ms`** | **`1.16×`** |
+| `S2` `lib.rw.open` | `46.09 ms` | **`39.09 ms`** | **`1.18×`** |
+| `S3` `lib.rw.blast` | `46.72 ms` | **`17.08 ms`** | **`2.74×`** |
+| `S4` Multi-file `lib.grep*` | `6.60 ms` | **`5.53 ms`** | **`1.19×`** |
+| `S5` Markdown `lib.sections` | `5.41 ms` | **`4.09 ms`** | **`1.32×`** |
+| `S6` `lib.git.multiStatus` | `47.45 ms` | **`43.44 ms`** | **`1.09×`** |
+| `S7` `lib.rw.multiCheck` | `197.07 ms` | **`190.86 ms`** | **`1.03×`** |
+| `S8` `lib.batchReplace` (dry-run) | `10.06 ms` | **`5.98 ms`** | **`1.68×`** |
 
-- **Binary**: `10.57 MiB` static (`CGO_ENABLED=0`, zero deps) vs. `2.86 MiB` dynamic (`glibc`).
+- **Portability trade-off:** `10.57 MiB` fully static `CGO_ENABLED=0` binary (zero shared libraries) vs. `2.86 MiB` dynamic `glibc`-linked Rust binary.
+- **Extra capabilities:** Native TypeScript execution (`E1`), strict unknown-flag exit `2` (`E2`), and full `--max-output` range compliance up to `1 MiB` (`E3`).
 
-## Engine Microbenchmarks (Perf Wave 3)
+<details>
+<summary><strong>Embedded Engine Microbenchmarks (Go 1.27.5, linux/amd64, Intel Core i7-14650HX)</strong></summary>
 
-Median results (`go test -run='^$' -bench=. -benchmem -count=6`, Go 1.27.5 `linux/amd64`, Intel Core i7-14650HX):
+Median results from `go test -run='^$' -bench=. -benchmem -count=6`:
 
 | Benchmark | Time | Memory | Allocs |
-|---|---:|---:|---:|
+| --- | ---: | ---: | ---: |
 | `BenchmarkVM_ColdStart_New` | `16.2 µs/op` | `98.6 KiB/op` | `3 allocs/op` |
 | `BenchmarkVM_ColdStart_NewFromBase` | `17.1 µs/op` | `98.6 KiB/op` | `3 allocs/op` |
 | `BenchmarkVM_LocalArithmetic` | `29.2 µs/op` | `0 B/op` | `0 allocs/op` |
@@ -165,6 +209,57 @@ Median results (`go test -run='^$' -bench=. -benchmem -count=6`, Go 1.27.5 `linu
 | `BenchmarkGC_DenseObjectGraph` | `17.7 µs/op` | `0 B/op` | `0 allocs/op` |
 | `BenchmarkGC_HighMortality` | `3.6 µs/op` | `0 B/op` | `0 allocs/op` |
 
+</details>
+
+---
+
+## ECMAScript Conformance (Test262)
+
+`libcm` ships an opt-in pure-Go Test262 runner (`internal/test262`) with zero Node or external harness dependencies:
+
+```bash
+LIBCM_TEST262_DIR=/path/to/test262 go test -v -run Test262Baseline ./internal/test262
+```
+
+Verified live against `tc39/test262` (`24` workers, **`22.7s`** wall time):
+- **Discovered:** `53,999` · **Skipped (explicit fail-closed cut-list):** `14,197` · **Executed:** `39,802`
+- **Passed:** **`39,802 / 39,802` (`100.00%` of executed)**
+  - `language`: **`100.00%`** (`21,661 / 21,661`)
+  - `built-ins`: **`100.00%`** (`18,026 / 18,026`)
+  - `harness`: **`100.00%`** (`115 / 115`)
+- **Failed:** **`0`** · **Panics:** **`0`** · **Out-of-memory:** **`0`** · **Out-of-fuel:** **`0`**
+- **Skipped cut-list categories:** `Temporal` (`4,628`), `intl402` (`3,421`), `noStrict` (`1,745`), `staging` (`1,487`), `annexB` (`1,086`), `eval` (`654`), `Atomics` (`389`), `Function` (`233`), `cross-realm` (`173`), `SharedArrayBuffer` (`216`), `ShadowRealm` (`64`), and other explicit fail-closed/out-of-scope features.
+- **Implemented ES2026 & Stdlib Scope:** ES classes (`extends`, `super`, private/static fields & blocks), `Symbol`, `async function*` / `for await..of`, static/dynamic/deferred ESM (`import defer`), RegExp `/v` & ES2026 features, `BigInt`, resizable/immutable `ArrayBuffer`, `DataView`, `TypedArray` (incl. `Float16Array` & `Uint8Array` Base64/Hex), `Iterator` helpers, `Promise.{try,allKeyed}`, `Proxy`, `Reflect`, `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`, `URL`/`URLSearchParams`, and `TextEncoder`/`TextDecoder`.
+
+---
+
+## Repository Layout
+
+| Path | Role |
+| --- | --- |
+| `cmd/cm/` & `internal/cmcli/` | Zero-MCP `cm` CLI (`cm run`, `cm stats`, `cm --version`), strict flag validation, output cap, telemetry. |
+| `extensions/agy/` | Google Antigravity plugin (`plugin.json`, `rules/AGENTS.md`, `skills/codemode/`). |
+| `extensions/vibe/` | Mistral Vibe plugin (`plugin.json`, `skills/cm/SKILL.md`). |
+| `scripts/install.sh` | SHA-256 verified prebuilt binary + Antigravity/Vibe plugin installer. |
+| `bench/` | Portable A/B engine benchmark harness (`compare-engines.ts`, `codemode-bench.ts`, `compare-ab.ts`). |
+| `value/` & `arena/` | 64-bit NaN-boxed `Value`, contiguous `[]byte` arena, interned atoms, safepoint mark-compact GC. |
+| `compiler/` & `vm/` | Single-pass TS-erasing lexer/compiler, stackless bytecode VM, fuel metering, ESM loader, stdlib. |
+| `host/` & `libops/` | `GoToValue`/`ValueToGo` marshaling, host tool bridge, and workspace-sandboxed `lib.*` prelude. |
+| `snapshot/` | Idle-point durable heap/coroutine serializer and validator (`FormatVersion = 3`). |
+| `internal/jsregexp/` | Pure-Go ECMAScript RegExp compiler & fuel-metered iterative backtracking VM. |
+| `internal/oracle/` & `internal/test262/` | Differential behavioral harness and pure-Go Test262 conformance runner. |
+
+---
+
+## Testing & Validation
+
+```bash
+go vet ./...
+CGO_ENABLED=0 go build ./...
+go test -race ./...
+agy plugin validate --strict extensions/agy
+```
+
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE) (Copyright 2026 Marlon Jabbur).
+Licensed under the [Apache License, Version 2.0](LICENSE). Copyright 2026 Marlon Jabbur.
