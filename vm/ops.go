@@ -15,17 +15,17 @@ import (
 	"github.com/mjabbur/libcm/value"
 )
 
-func leU16(b []byte) uint16         { return arena.LEU16(b) }
-func leU32(b []byte) uint32         { return arena.LEU32(b) }
-func leU64(b []byte) uint64         { return arena.LEU64(b) }
-func lePutU32(b []byte, v uint32)   { arena.LEPutU32(b, v) }
-func lePutU64(b []byte, v uint64)   { arena.LEPutU64(b, v) }
+func leU16(b []byte) uint16       { return arena.LEU16(b) }
+func leU32(b []byte) uint32       { return arena.LEU32(b) }
+func leU64(b []byte) uint64       { return arena.LEU64(b) }
+func lePutU32(b []byte, v uint32) { arena.LEPutU32(b, v) }
+func lePutU64(b []byte, v uint64) { arena.LEPutU64(b, v) }
 
 func (vm *VM) tryGetOwnPropIC(protoKey, opPC, constsOff, off uint32) (value.Value, bool) {
 	ic := &vm.hot.propIC[((protoKey*2654435761)^opPC)&255]
 	siteKey := (uint64(protoKey) << 32) | uint64(opPC)
 	envKey := (uint64(vm.gcEpoch) << 32) | uint64(constsOff)
-	if ((ic.siteKey^siteKey) | (ic.envKey^envKey)) != 0 {
+	if ((ic.siteKey ^ siteKey) | (ic.envKey ^ envKey)) != 0 {
 		return 0, false
 	}
 	buf := vm.arena.Bytes()
@@ -1279,7 +1279,7 @@ frames:
 						ic := &vm.hot.propIC[icIdx]
 						siteKey := (uint64(protoKey) << 32) | uint64(opPC)
 						envKey := (uint64(vm.gcEpoch) << 32) | uint64(f.constsOff)
-						if ((ic.siteKey^siteKey)|(ic.envKey^envKey)) == 0 {
+						if ((ic.siteKey ^ siteKey) | (ic.envKey ^ envKey)) == 0 {
 							tableOff := leU32(buf[off+arena.ObjPropTableOff:])
 							if off > vm.arena.MaxWatchedPrototype() && tableOff >= vm.arena.BaseEnd() {
 								slot := ic.slot

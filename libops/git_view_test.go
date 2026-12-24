@@ -14,6 +14,9 @@ import (
 
 func viewTestGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	if len(args) > 0 && args[0] == "commit" {
+		args = append([]string{"-c", "user.name=Libops Test", "-c", "user.email=libops@example.test"}, args...)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, stderr, err := runBoundedCommand(ctx, dir, "git", args, nil, 64<<10)

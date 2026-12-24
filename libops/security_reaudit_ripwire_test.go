@@ -143,10 +143,10 @@ func TestSecurityReauditRipwire_FilterXMLAndFileURLs(t *testing.T) {
 
 	t.Run("xml_procinst_directive_comment_filtered", func(t *testing.T) {
 		cases := []struct {
-			name    string
-			in      string
-			leaked  []string
-			want    []string
+			name   string
+			in     string
+			leaked []string
+			want   []string
 		}{
 			{
 				name:   "procinst_blocked_xml_decl_preserved",

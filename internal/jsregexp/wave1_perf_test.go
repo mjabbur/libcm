@@ -293,3 +293,83 @@ func TestWave1FindIndexIntoZeroAllocs(t *testing.T) {
 		}
 	}
 }
+
+func TestWave1ASCIIPrefixAndStartByteDifferential(t *testing.T) {
+	patterns := []struct {
+		pattern     string
+		flags       string
+		wantPrefix  string
+		wantByte    byte
+		wantHasByte bool
+	}{
+		{`\[WARN\]\s+svc=([\w-]+)\s+lat=(\d+)ms`, `g`, `[WARN]`, 0, false},
+		{`(svc=)(\w+)`, `g`, `svc=`, 0, false},
+		{`\[(\w+)\]`, `g`, ``, '[', true},
+		{`a+b`, `g`, ``, 'a', true},
+		{`[x](\d+)`, `g`, ``, 'x', true},
+	}
+
+	inputs := []string{
+		"",
+		"[INFO] svc=a lat=1ms",
+		"2026-12-19T08:00:05Z [WARN] svc=worker-0 lat=27ms msg=retry_ok",
+		strings.Repeat("x", 5000) + "[WARN] svc=w1 lat=9ms" + strings.Repeat("y", 4100) + "[WARN] svc=w2 lat=10ms",
+		"aaaab [tag] svc=foo aab [x] x99",
+	}
+
+	for _, pt := range patterns {
+		prog, err := Compile(pt.pattern, pt.flags)
+		if err != nil {
+			t.Fatalf("Compile(%q, %q): %v", pt.pattern, pt.flags, err)
+		}
+		if string(prog.asciiPrefix) != pt.wantPrefix {
+			t.Fatalf("/%s/: asciiPrefix=%q, want %q", pt.pattern, string(prog.asciiPrefix), pt.wantPrefix)
+		}
+		if prog.hasStartByte != pt.wantHasByte || (pt.wantHasByte && prog.startByte != pt.wantByte) {
+			t.Fatalf("/%s/: hasStartByte=%v startByte=%q, want (%v, %q)", pt.pattern, prog.hasStartByte, prog.startByte, pt.wantHasByte, pt.wantByte)
+		}
+
+		refProg := *prog
+		refProg.asciiPrefix = nil
+		refProg.hasStartByte = false
+		refProg.startFilter = startCharFilter{}
+
+		var scFast, scRef MatchScratch
+		for _, in := range inputs {
+			ascii := []byte(in)
+			u16, _ := DecodeWTF8ToUTF16(in)
+			for _, sticky := range []bool{false, true} {
+				starts := []int{0}
+				if len(ascii) > 10 {
+					starts = append(starts, 1, 20, len(ascii)-5, len(ascii))
+				}
+				for _, start := range starts {
+					if start > len(ascii) {
+						continue
+					}
+					gotCaps, gotOK, gotErr := prog.FindIndexASCIIInto(ascii, start, sticky, &scFast, nil)
+					wantCaps, wantOK, wantErr := refProg.FindIndexInto(u16, start, sticky, &scRef, nil)
+					if gotErr != wantErr || gotOK != wantOK || !slices.Equal(gotCaps, wantCaps) {
+						t.Fatalf("mismatch /%s/%s len=%d start=%d sticky=%v: fast=(%v,%v,%v) ref=(%v,%v,%v)",
+							pt.pattern, pt.flags, len(ascii), start, sticky, gotCaps, gotOK, gotErr, wantCaps, wantOK, wantErr)
+					}
+				}
+			}
+		}
+
+		// Low fuel limit must trigger ErrOutOfFuel on long non-matching ASCII input.
+		longASCII := []byte(strings.Repeat("z", 10000))
+		var used uint64
+		consume := func(cost uint64) error {
+			used += cost
+			if used > 50 {
+				return ErrOutOfFuel
+			}
+			return nil
+		}
+		var scFuel MatchScratch
+		if _, _, err := prog.FindIndexASCIIInto(longASCII, 0, false, &scFuel, consume); err != ErrOutOfFuel {
+			t.Fatalf("/%s/: expected ErrOutOfFuel on long ASCII input, got %v (used=%d)", pt.pattern, err, used)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,22 +20,36 @@ import (
 
 var errPathIsDir = errors.New("path is a directory")
 
-var fileBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 4096)
-		return &b
-	},
-}
+var (
+	fileBufMu   sync.Mutex
+	fileBufList []*[]byte
+)
 
 func getFileBuf() *[]byte {
-	return fileBufPool.Get().(*[]byte)
+	fileBufMu.Lock()
+	if n := len(fileBufList); n > 0 {
+		bp := fileBufList[n-1]
+		fileBufList[n-1] = nil
+		fileBufList = fileBufList[:n-1]
+		fileBufMu.Unlock()
+		*bp = (*bp)[:0]
+		return bp
+	}
+	fileBufMu.Unlock()
+	b := make([]byte, 0, 64*1024)
+	return &b
 }
 
 func putFileBuf(bp *[]byte) {
-	if cap(*bp) <= 64*1024 {
-		*bp = (*bp)[:0]
-		fileBufPool.Put(bp)
+	if cap(*bp) > 512*1024 {
+		return
 	}
+	*bp = (*bp)[:0]
+	fileBufMu.Lock()
+	if len(fileBufList) < 2 {
+		fileBufList = append(fileBufList, bp)
+	}
+	fileBufMu.Unlock()
 }
 
 // resolvePath confines relOrAbs strictly inside r.resolvedRoot.
@@ -69,6 +84,12 @@ func (r *Runtime) resolvePath(relOrAbs string) (string, error) {
 	if err := r.checkWorkspaceRoot(); err != nil {
 		return "", err
 	}
+	// Fast path: when every component of candidate inside the pinned workspace
+	// Root exists and is not a symlink, candidate is already canonical without
+	// re-lstat'ing ancestor directories above WorkspaceRoot via EvalSymlinks.
+	if r.root != nil && r.verifyCanonicalInRoot(candidate) {
+		return candidate, nil
+	}
 	resolved, err := r.resolveLongestAncestor(candidate, relOrAbs)
 	if err != nil {
 		return "", err
@@ -83,6 +104,41 @@ func (r *Runtime) resolvePath(relOrAbs string) (string, error) {
 		return "", fmt.Errorf("%w: %q: %v", ErrSandboxEscape, relOrAbs, err)
 	}
 	return resolved, nil
+}
+
+func (r *Runtime) verifyCanonicalInRoot(candidate string) bool {
+	if candidate == r.resolvedRoot {
+		_, err := r.root.Stat(".")
+		return err == nil
+	}
+	if len(candidate) <= len(r.resolvedRoot) || r.resolvedRoot == "/" ||
+		candidate[len(r.resolvedRoot)] != os.PathSeparator || !strings.HasPrefix(candidate, r.resolvedRoot) {
+		return false
+	}
+	rel := candidate[len(r.resolvedRoot)+1:]
+	for i := 0; i < len(rel); {
+		sep := strings.IndexByte(rel[i:], os.PathSeparator)
+		var end int
+		isLast := false
+		if sep < 0 {
+			end = len(rel)
+			isLast = true
+		} else {
+			end = i + sep
+		}
+		info, err := r.root.Lstat(rel[:end])
+		if err != nil {
+			return false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		if !isLast && !info.IsDir() {
+			return false
+		}
+		i = end + 1
+	}
+	return true
 }
 
 // resolveLongestAncestor walks from candidate up to r.resolvedRoot, resolving
@@ -212,6 +268,17 @@ func (r *Runtime) readResolvedFileBoundedInto(resolved, origLabel string, maxByt
 	if err != nil {
 		return nil, false, err
 	}
+	slash := filepath.ToSlash(filepath.Clean(rel))
+	if isBlockedSecretRelPath(slash) {
+		return nil, false, fmt.Errorf("%w: %q", ErrBlockedPath, origLabel)
+	}
+	if slash != "" && slash != "." && slash != ".." && !strings.HasPrefix(slash, "/") && !strings.HasPrefix(slash, "../") {
+		var cache dirRootCache
+		defer cache.close()
+		if d, tr, ferr, handled := r.readRelFileFast(slash, origLabel, maxBytes, scratch, &cache); handled {
+			return d, tr, ferr
+		}
+	}
 	return r.readRootFile(root, rel, origLabel, maxBytes, scratch)
 }
 
@@ -221,47 +288,132 @@ func (r *Runtime) readRootFile(root *os.Root, rel, origLabel string, maxBytes in
 		return nil, false, err
 	}
 	defer f.Close()
+	return readOpenedRegularFile(f, info, origLabel, maxBytes, scratch)
+}
+
+func readOpenedRegularFile(f *os.File, info fs.FileInfo, origLabel string, maxBytes int, scratch []byte) ([]byte, bool, error) {
 	if info.IsDir() {
 		return nil, false, fmt.Errorf("%w: %q", errPathIsDir, origLabel)
 	}
 
-	size := info.Size()
-	if size <= 0 {
-		lr := io.LimitReader(f, int64(maxBytes)+1)
-		buf, err := io.ReadAll(lr)
+	return readBounded(f.Read, info.Size(), maxBytes, scratch)
+}
+
+// Stat is only a sizing hint. Always probe for growth, without overflowing
+// the limit for callers using MaxInt or preallocating an entire sparse file.
+func readBounded(read func([]byte) (int, error), size int64, maxBytes int, scratch []byte) ([]byte, bool, error) {
+	limit := maxBytes
+	if limit < int(^uint(0)>>1) {
+		limit++
+	}
+	hint := 512
+	if size > 0 {
+		hint = int(min(size, 1<<20)) + 1
+	}
+	buf := scratch[:0]
+	if cap(buf) < min(hint, limit) {
+		buf = make([]byte, 0, min(hint, limit))
+	}
+	for len(buf) < limit {
+		if len(buf) == cap(buf) {
+			newCap := len(buf) + min(len(buf), limit-len(buf))
+			next := make([]byte, len(buf), newCap)
+			copy(next, buf)
+			buf = next
+		}
+		n, err := read(buf[len(buf):min(cap(buf), limit)])
+		if n > 0 {
+			buf = buf[:len(buf)+n]
+		}
+		if err == io.EOF || (err == nil && n == 0) {
+			break
+		}
 		if err != nil {
 			return nil, false, err
-		}
-		if len(buf) > maxBytes {
-			return buf[:maxBytes], true, nil
-		}
-		return buf, false, nil
-	}
-
-	capHint := int(min(size, int64(maxBytes)))
-	var buf []byte
-	if cap(scratch) >= capHint+1 {
-		buf = scratch[:0]
-	} else {
-		buf = make([]byte, 0, capHint+1)
-	}
-	for len(buf) < capHint+1 {
-		if len(buf) == cap(buf) {
-			break
-		}
-		n, rerr := f.Read(buf[len(buf) : capHint+1])
-		buf = buf[:len(buf)+n]
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return nil, false, rerr
 		}
 	}
 	if len(buf) > maxBytes {
 		return buf[:maxBytes], true, nil
 	}
 	return buf, false, nil
+}
+
+type dirRootCache struct {
+	r       *Runtime
+	dirRel  string
+	root    *os.Root
+	cleanup func()
+	fd      int
+	hasFD   bool
+	fdDir   string
+}
+
+func (c *dirRootCache) close() {
+	c.closeFD()
+	if c.cleanup != nil {
+		c.cleanup()
+		c.cleanup = nil
+	}
+	c.root = nil
+	c.dirRel = ""
+}
+
+func (c *dirRootCache) rootFor(relSlash, origLabel string) (*os.Root, string, error) {
+	slash := filepath.ToSlash(relSlash)
+	dir := "."
+	leaf := slash
+	if i := strings.LastIndexByte(slash, '/'); i >= 0 {
+		dir = slash[:i]
+		leaf = slash[i+1:]
+	}
+	if c.root != nil && dir == c.dirRel {
+		return c.root, leaf, nil
+	}
+	c.close()
+	if dir == "." || dir == "" {
+		c.root = c.r.root
+		c.dirRel = "."
+		return c.root, leaf, nil
+	}
+	root, cleanup, err := walkWorkspaceDirs(c.r.root, strings.Split(dir, "/"), origLabel)
+	if err != nil {
+		return nil, "", err
+	}
+	c.root = root
+	c.cleanup = cleanup
+	c.dirRel = dir
+	return c.root, leaf, nil
+}
+
+// readRelFileBoundedInto reads a clean workspace-relative path produced by a
+// validated workspace walk, reusing a cached pinned directory root across
+// consecutive files in the same directory. Leaf symlink and identity checks
+// are still enforced via openLeafInRoot.
+func (r *Runtime) readRelFileBoundedInto(rel, origLabel string, maxBytes int, scratch []byte, cache *dirRootCache) ([]byte, bool, error) {
+	if maxBytes <= 0 || maxBytes > r.cfg.MaxBytes {
+		maxBytes = r.cfg.MaxBytes
+	}
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") || strings.ContainsRune(clean, 0) {
+		return nil, false, fmt.Errorf("%w: %q", ErrSandboxEscape, origLabel)
+	}
+	if isBlockedSecretRelPath(clean) {
+		return nil, false, fmt.Errorf("%w: %q", ErrBlockedPath, origLabel)
+	}
+	cache.r = r
+	if data, trunc, err, handled := r.readRelFileFast(clean, origLabel, maxBytes, scratch, cache); handled {
+		return data, trunc, err
+	}
+	root, leaf, err := cache.rootFor(clean, clean)
+	if err != nil {
+		return nil, false, err
+	}
+	f, info, err := openLeafInRoot(root, filepath.FromSlash(leaf), clean, true)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	return readOpenedRegularFile(f, info, origLabel, maxBytes, scratch)
 }
 
 // isDefaultSkippedDir reports directories skipped by default during recursive workspace walks.
@@ -278,22 +430,47 @@ func isDefaultSkippedDir(name string) bool {
 // protected secret/sensitive directory (.ssh, .aws, .git) or file (.env, .env.*
 // except safe templates, id_rsa*, id_ed25519*, id_dsa*, id_ecdsa*, *.pem, *.key,
 // *.crt, *.cer, *.der, *.p12, *.pfx, and explicit credential files).
+// blockLower returns s lowercased without allocating for already-lowercase ASCII.
+func blockLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				} else if b[j] >= 0x80 {
+					return strings.ToLower(s)
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
 func isBlockedSecretRelPath(rel string) bool {
 	rel = filepath.ToSlash(filepath.Clean(rel))
 	if rel == "" || rel == "." {
 		return false
 	}
-	segs := strings.Split(rel, "/")
-	for _, seg := range segs {
-		if isBlockedSecretDir(seg) || isBlockedSecretName(seg) {
-			return true
+	start := 0
+	for i := 0; i <= len(rel); i++ {
+		if i == len(rel) || rel[i] == '/' {
+			if seg := rel[start:i]; seg != "" && (isBlockedSecretDir(seg) || isBlockedSecretName(seg)) {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false
 }
 
 func isBlockedSecretDir(seg string) bool {
-	lower := strings.ToLower(seg)
+	lower := blockLower(seg)
 	norm := strings.TrimRight(lower, ". ")
 	if norm == ".ssh" || norm == ".aws" || norm == ".git" {
 		return true
@@ -308,7 +485,7 @@ func isBlockedSecretDir(seg string) bool {
 }
 
 func isBlockedSecretName(name string) bool {
-	lower := strings.ToLower(name)
+	lower := blockLower(name)
 	if matchBlockedSecretName(strings.TrimRight(lower, ". ")) {
 		return true
 	}
@@ -409,6 +586,47 @@ func (m globMatcher) matchWithSteps(relPath string) (bool, int) {
 	return matchSegmentsDP(m.pSegs, sSegs)
 }
 
+// canMatchDirPrefix reports whether any regular file inside the directory at
+// relDir (slash-separated, relative to searchRoot) can possibly match m.
+// Returning false guarantees no descendant file can match, enabling fs.SkipDir.
+func (m globMatcher) canMatchDirPrefix(relDir string) bool {
+	if m.matchAll || m.extSuffix != "" {
+		return true
+	}
+	if len(m.pSegs) == 0 {
+		return false
+	}
+	segIdx := 0
+	for pos := 0; pos < len(relDir); {
+		slash := strings.IndexByte(relDir[pos:], '/')
+		var seg string
+		if slash < 0 {
+			seg = relDir[pos:]
+			pos = len(relDir)
+		} else {
+			seg = relDir[pos : pos+slash]
+			pos += slash + 1
+		}
+		if seg == "" || seg == "." {
+			continue
+		}
+		if segIdx >= len(m.pSegs) {
+			return false
+		}
+		p := m.pSegs[segIdx]
+		if p == "**" {
+			return true
+		}
+		ok, err := filepath.Match(p, seg)
+		if err != nil || !ok {
+			return false
+		}
+		segIdx++
+	}
+	// A file inside this directory has at least segIdx+1 segments.
+	return segIdx < len(m.pSegs)
+}
+
 // matchGlob matches a slash-separated relative path against a glob pattern supporting
 // '*', '?', and '**' path segments.
 func matchGlob(pattern, relPath string) bool {
@@ -425,8 +643,15 @@ func matchSegments(pSegs, sSegs []string) bool {
 // patterns with multiple '**' segments.
 func matchSegmentsDP(pSegs, sSegs []string) (bool, int) {
 	sLen := len(sSegs)
-	prev := make([]bool, sLen+1)
-	curr := make([]bool, sLen+1)
+	var prevArr, currArr [33]bool
+	var prev, curr []bool
+	if sLen < len(prevArr) {
+		prev = prevArr[:sLen+1]
+		curr = currArr[:sLen+1]
+	} else {
+		prev = make([]bool, sLen+1)
+		curr = make([]bool, sLen+1)
+	}
 	prev[0] = true
 	steps := 0
 
@@ -486,7 +711,7 @@ func (r *Runtime) validateGlobPattern(pattern, cwd, baseDir string) (string, err
 	if err != nil {
 		return "", err
 	}
-	if err := r.resolveStaticGlobPrefix(patternBase, cwd); err != nil {
+	if _, _, _, err := r.resolveStaticGlobPrefix(patternBase, cwd); err != nil {
 		return "", err
 	}
 	return filepath.ToSlash(patternBase), nil
@@ -531,26 +756,86 @@ func (r *Runtime) normalizeGlobBase(pattern, clean, baseDir string) (string, err
 	return rel, nil
 }
 
-func (r *Runtime) resolveStaticGlobPrefix(patternBase, cwd string) error {
+func (r *Runtime) resolveStaticGlobPrefix(patternBase, cwd string) (resolvedPrefix string, staticSegs []string, restSegs []string, err error) {
 	// Resolve everything before the first metacharacter. This catches both
 	// lexical escapes and a static directory symlink that escapes the root.
 	parts := strings.Split(filepath.ToSlash(patternBase), "/")
-	static := make([]string, 0, len(parts))
-	for _, part := range parts {
+	splitAt := 0
+	for splitAt < len(parts) {
+		part := parts[splitAt]
 		if hasGlobMeta(part) {
 			break
 		}
-		static = append(static, part)
+		splitAt++
 	}
+	static := parts[:splitAt]
+	rest := parts[splitAt:]
 	if len(static) == 0 {
-		return nil
+		return "", nil, rest, nil
 	}
 	prefix := filepath.FromSlash(strings.Join(static, "/"))
 	if cwd != "." && cwd != "" && !filepath.IsAbs(prefix) {
 		prefix = filepath.Join(cwd, prefix)
 	}
-	_, err := r.resolvePath(prefix)
-	return err
+	resolved, err := r.resolvePath(prefix)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return resolved, static, rest, nil
+}
+
+// narrowGlobRoot validates a glob pattern and narrows searchRoot to its static
+// non-symlink directory prefix (e.g. "src/**/*.rs" -> searchRoot=".../src",
+// pattern="**/*.rs") so unrelated sibling trees (like target/) are never walked.
+func (r *Runtime) narrowGlobRoot(pattern, cwd, baseDir string) (searchRoot, globPat, singleFile string, depthOffset int, empty bool, err error) {
+	if err := checkGlobLexicalSafety(pattern); err != nil {
+		return "", "", "", 0, false, err
+	}
+	clean := filepath.Clean(pattern)
+	patternBase, err := r.normalizeGlobBase(pattern, clean, baseDir)
+	if err != nil {
+		return "", "", "", 0, false, err
+	}
+	resolvedPrefix, staticSegs, restSegs, err := r.resolveStaticGlobPrefix(patternBase, cwd)
+	if err != nil {
+		return "", "", "", 0, false, err
+	}
+	patSlash := filepath.ToSlash(patternBase)
+	if len(staticSegs) == 0 || len(restSegs) == 0 {
+		return baseDir, patSlash, "", 0, false, nil
+	}
+	for _, seg := range staticSegs {
+		if seg == "" || seg == "." {
+			return baseDir, patSlash, "", 0, false, nil
+		}
+		if isDefaultSkippedDir(seg) {
+			return "", "", "", 0, true, nil
+		}
+	}
+	staticSlash := strings.Join(staticSegs, "/")
+	expectedPrefix := filepath.Clean(filepath.Join(baseDir, filepath.FromSlash(staticSlash)))
+	if resolvedPrefix != expectedPrefix {
+		// Static prefix traversed a workspace-internal symlink; keep walking from
+		// baseDir to preserve exact non-symlink-following walk semantics.
+		return baseDir, patSlash, "", 0, false, nil
+	}
+	info, serr := r.workspaceStat(resolvedPrefix)
+	if serr != nil {
+		if errors.Is(serr, os.ErrNotExist) || errors.Is(serr, syscall.ENOTDIR) {
+			return "", "", "", 0, true, nil
+		}
+		return "", "", "", 0, false, serr
+	}
+	if !info.IsDir() {
+		if info.Mode().IsRegular() && compileGlobMatcher(patSlash).match(staticSlash) {
+			rel := r.relSlash(resolvedPrefix)
+			if !isBlockedSecretRelPath(rel) {
+				return "", "", rel, 0, false, nil
+			}
+		}
+		return "", "", "", 0, true, nil
+	}
+	return resolvedPrefix, strings.Join(restSegs, "/"), "", len(staticSegs), false, nil
 }
 
 func hasGlobMeta(s string) bool {
@@ -841,14 +1126,159 @@ func (w workspaceFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	return entries, nil
 }
 
-func (r *Runtime) workspaceWalkDir(abs string, charge func(uint64) error, visit fs.WalkDirFunc) error {
+type walkDirEntry struct {
+	name  string
+	mode  fs.FileMode
+	known bool
+	info  fs.FileInfo
+}
+
+func (d walkDirEntry) Name() string      { return d.name }
+func (d walkDirEntry) IsDir() bool       { return d.mode.IsDir() }
+func (d walkDirEntry) Type() fs.FileMode { return d.mode }
+func (d walkDirEntry) Info() (fs.FileInfo, error) {
+	if d.info != nil {
+		return d.info, nil
+	}
+	return nil, fs.ErrInvalid
+}
+
+func walkDirEntryFromInfo(name string, info fs.FileInfo) walkDirEntry {
+	return walkDirEntry{name: name, mode: info.Mode().Type(), known: true, info: info}
+}
+
+func openWalkStartRoot(root *os.Root, rel string) (*os.Root, func(), error) {
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	if clean == "" || clean == "." {
+		return root, func() {}, nil
+	}
+	return walkWorkspaceDirs(root, strings.Split(clean, "/"), rel)
+}
+
+func (r *Runtime) workspaceWalkDir(abs string, charge func(uint64) error, visit func(string, walkDirEntry, error) error) error {
 	root, rel, err := r.openWorkspacePath(abs)
 	if err != nil {
 		return err
 	}
-	return fs.WalkDir(workspaceFS{root: root, charge: charge}, filepath.ToSlash(rel), func(name string, d fs.DirEntry, err error) error {
-		return visit(filepath.Join(r.resolvedRoot, filepath.FromSlash(name)), d, err)
-	})
+	relSlash, err := filepath.Rel(r.resolvedRoot, abs)
+	if err != nil {
+		return err
+	}
+	relSlash = filepath.ToSlash(relSlash)
+	if relSlash == "" {
+		relSlash = "."
+	}
+	if handled, ferr := r.walkDirFast(relSlash, charge, visit); handled {
+		return ferr
+	}
+	startRoot, cleanup, err := openWalkStartRoot(root, rel)
+	if err != nil {
+		// Preserve fs.WalkDir behavior when abs is a regular file or error.
+		info, serr := statWorkspaceEntry(root, rel)
+		if serr != nil {
+			return visit(relSlash, walkDirEntry{}, serr)
+		}
+		err = visit(relSlash, walkDirEntryFromInfo(pathBaseName(relSlash), info), nil)
+		if errors.Is(err, fs.SkipDir) || errors.Is(err, fs.SkipAll) {
+			return nil
+		}
+		return err
+	}
+	defer cleanup()
+
+	info, err := startRoot.Stat(".")
+	if err != nil {
+		return visit(relSlash, walkDirEntry{}, err)
+	}
+	if err := visit(relSlash, walkDirEntryFromInfo(pathBaseName(relSlash), info), nil); err != nil {
+		if errors.Is(err, fs.SkipDir) || errors.Is(err, fs.SkipAll) {
+			return nil
+		}
+		return err
+	}
+	err = walkWorkspaceRootDir(startRoot, relSlash, charge, visit)
+	if errors.Is(err, fs.SkipAll) {
+		return nil
+	}
+	return err
+}
+
+func readDirEntriesFallback(f *os.File, charge func(uint64) error) ([]walkDirEntry, error) {
+	var out []walkDirEntry
+	for {
+		batch, err := f.ReadDir(64)
+		if charge != nil && len(batch) != 0 {
+			if cerr := charge(uint64(len(batch))); cerr != nil {
+				return nil, cerr
+			}
+		}
+		for _, de := range batch {
+			out = append(out, walkDirEntry{name: de.Name(), mode: de.Type(), known: true})
+		}
+		if err == io.EOF { return out, nil }
+		if err != nil { return nil, err }
+	}
+}
+
+func walkWorkspaceRootDir(curRoot *os.Root, curRel string, charge func(uint64) error, visit func(string, walkDirEntry, error) error) error {
+	if charge != nil {
+		if err := charge(1); err != nil {
+			return err
+		}
+	}
+	f, err := curRoot.OpenFile(".", os.O_RDONLY|workspaceNonblock, 0)
+	if err != nil {
+		err = visit(curRel, walkDirEntry{}, err)
+		if errors.Is(err, fs.SkipDir) {
+			return nil
+		}
+		return err
+	}
+	entries, rerr := func() ([]walkDirEntry, error) {
+		defer f.Close()
+		return readDirEntries(f, curRoot, charge)
+	}()
+	if rerr != nil {
+		err = visit(curRel, walkDirEntry{}, rerr)
+		if errors.Is(err, fs.SkipDir) {
+			return nil
+		}
+		return err
+	}
+
+	slices.SortFunc(entries, func(a, b walkDirEntry) int { return strings.Compare(a.name, b.name) })
+	for _, d := range entries {
+		name := d.name
+		childRel := joinRelSlash(curRel, name)
+		err := visit(childRel, d, nil)
+		if err != nil {
+			if errors.Is(err, fs.SkipDir) {
+				if d.IsDir() {
+					continue
+				}
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() {
+			nextRoot, oerr := openWorkspaceDir(curRoot, name, childRel)
+			if oerr != nil {
+				verr := visit(childRel, d, oerr)
+				if verr != nil && !errors.Is(verr, fs.SkipDir) {
+					return verr
+				}
+				continue
+			}
+			werr := func() error {
+				defer nextRoot.Close()
+				return walkWorkspaceRootDir(nextRoot, childRel, charge, visit)
+			}()
+			if werr != nil {
+				return werr
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Runtime) openCommandDir(abs string) (*os.File, string, error) {

@@ -92,9 +92,12 @@ func (r *Runtime) scanGlob(v *vm.VM, patternOrDir, cwd string, limit int) ([]str
 	if limit <= 0 {
 		limit = r.cfg.MaxFiles
 	}
-	searchRoot, globPat, singleFile, err := r.resolveScanRoot(patternOrDir, cwd)
+	searchRoot, globPat, singleFile, empty, err := r.resolveScanRoot(patternOrDir, cwd)
 	if err != nil {
 		return nil, false, err
+	}
+	if empty {
+		return []string{}, false, nil
 	}
 	if singleFile != "" {
 		if v != nil {
@@ -111,31 +114,31 @@ func (r *Runtime) scanGlob(v *vm.VM, patternOrDir, cwd string, limit int) ([]str
 	return r.walkGlobMatches(searchRoot, globPat, limit, charge)
 }
 
-func (r *Runtime) resolveScanRoot(patternOrDir, cwd string) (searchRoot, globPat, singleFile string, err error) {
+func (r *Runtime) resolveScanRoot(patternOrDir, cwd string) (searchRoot, globPat, singleFile string, empty bool, err error) {
 	baseDir, err := r.resolvePath(cwd)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	if hasGlobMeta(patternOrDir) {
-		pat, err := r.validateGlobPattern(patternOrDir, cwd, baseDir)
+		sr, pat, sf, _, isEmpty, err := r.narrowGlobRoot(patternOrDir, cwd, baseDir)
 		if err != nil {
-			return "", "", "", err
+			return "", "", "", false, err
 		}
-		return baseDir, pat, "", nil
+		return sr, pat, sf, isEmpty, nil
 	}
 	target := joinScanCWD(patternOrDir, cwd)
 	resolved, err := r.resolvePath(target)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	info, err := r.workspaceStat(resolved)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	if !info.IsDir() {
-		return "", "", r.relSlash(resolved), nil
+		return "", "", r.relSlash(resolved), false, nil
 	}
-	return resolved, "**/*", "", nil
+	return resolved, "**/*", "", false, nil
 }
 
 func joinScanCWD(p, cwd string) string {
@@ -145,13 +148,27 @@ func joinScanCWD(p, cwd string) string {
 	return p
 }
 
+func relUnderSearchRoot(searchRootRel, rel string) (string, bool) {
+	if searchRootRel == "." || searchRootRel == "" {
+		return rel, true
+	}
+	if rel == searchRootRel {
+		return ".", true
+	}
+	if len(rel) > len(searchRootRel) && rel[len(searchRootRel)] == '/' && strings.HasPrefix(rel, searchRootRel) {
+		return rel[len(searchRootRel)+1:], true
+	}
+	return "", false
+}
+
 func (r *Runtime) walkGlobMatches(searchRoot, globPat string, limit int, charge func(uint64) error) ([]string, bool, error) {
 	gm := compileGlobMatcher(globPat)
 	results := make([]string, 0, min(limit, 64))
 	truncated := false
 	errLimit := errors.New("limit reached")
-	walkErr := r.workspaceWalkDir(searchRoot, charge, func(path string, d fs.DirEntry, err error) error {
-		return r.visitGlobEntry(searchRoot, gm, charge, path, d, err, limit, &results, &truncated, errLimit)
+	searchRootRel := r.relSlash(searchRoot)
+	walkErr := r.workspaceWalkDir(searchRoot, charge, func(rel string, d walkDirEntry, err error) error {
+		return r.visitGlobEntry(searchRootRel, gm, charge, rel, d, err, limit, &results, &truncated, errLimit)
 	})
 	if walkErr != nil && !errors.Is(walkErr, errLimit) {
 		return nil, false, walkErr
@@ -160,42 +177,44 @@ func (r *Runtime) walkGlobMatches(searchRoot, globPat string, limit int, charge 
 	return results, truncated, nil
 }
 
-func (r *Runtime) visitGlobEntry(searchRoot string, gm globMatcher, charge func(uint64) error, path string, d fs.DirEntry, err error, limit int, results *[]string, truncated *bool, errLimit error) error {
-	relFromBase, ok, walkErr := r.prepareGlobEntry(searchRoot, path, d, err)
+func (r *Runtime) visitGlobEntry(searchRootRel string, gm globMatcher, charge func(uint64) error, rel string, d walkDirEntry, err error, limit int, results *[]string, truncated *bool, errLimit error) error {
+	relFromBase, ok, walkErr := r.prepareGlobEntry(searchRootRel, gm, rel, d, err)
 	if !ok {
 		return walkErr
 	}
-	matched, merr := gm.matchMetered(filepath.ToSlash(relFromBase), charge)
+	matched, merr := gm.matchMetered(relFromBase, charge)
 	if merr != nil {
 		return merr
 	}
 	if !matched {
 		return nil
 	}
-	relRoot := r.relSlash(path)
-	if isBlockedSecretRelPath(relRoot) {
+	if isBlockedSecretRelPath(rel) {
 		return nil
 	}
 	if len(*results) >= limit {
 		*truncated = true
 		return errLimit
 	}
-	*results = append(*results, relRoot)
+	*results = append(*results, rel)
 	return nil
 }
 
-func (r *Runtime) prepareGlobEntry(searchRoot, path string, d fs.DirEntry, err error) (string, bool, error) {
+func (r *Runtime) prepareGlobEntry(searchRootRel string, gm globMatcher, rel string, d walkDirEntry, err error) (string, bool, error) {
 	if err != nil {
 		if isFuelError(err) {
 			return "", false, err
 		}
 		return "", false, nil
 	}
-	if path == searchRoot {
+	if rel == searchRootRel {
 		return "", false, nil
 	}
 	if d.IsDir() {
-		if isDefaultSkippedDir(d.Name()) || isBlockedSecretRelPath(r.relSlash(path)) {
+		if isDefaultSkippedDir(d.Name()) || isBlockedSecretRelPath(rel) {
+			return "", false, fs.SkipDir
+		}
+		if relDir, ok := relUnderSearchRoot(searchRootRel, rel); ok && !gm.canMatchDirPrefix(relDir) {
 			return "", false, fs.SkipDir
 		}
 		return "", false, nil
@@ -203,7 +222,7 @@ func (r *Runtime) prepareGlobEntry(searchRoot, path string, d fs.DirEntry, err e
 	if !d.Type().IsRegular() {
 		return "", false, nil
 	}
-	relFromBase, ok := relPathFromBase(searchRoot, path)
+	relFromBase, ok := relUnderSearchRoot(searchRootRel, rel)
 	if !ok {
 		return "", false, nil
 	}
@@ -899,12 +918,17 @@ func (r *Runtime) buildBatchPlanLocked(v *vm.VM, relPaths []string, regex *bound
 	proj := r.newStagedProjectionLocked(capHint)
 	remainingMatches := r.cfg.MaxMatches
 	truncated := false
+	literalBytes := []byte(literal)
+	bp := getFileBuf()
+	defer putFileBuf(bp)
+	var cache dirRootCache
+	defer cache.close()
 	for _, rel := range relPaths {
 		if remainingMatches == 0 {
 			truncated = true
 			break
 		}
-		pw, changed, fileTrunc, err := r.planBatchFileLocked(v, rel, regex, literal, replaceStr, isRegex, remainingMatches)
+		pw, changed, fileTrunc, err := r.planBatchFileLocked(v, rel, regex, literal, literalBytes, replaceStr, isRegex, remainingMatches, bp, &cache)
 		if err != nil {
 			return nil, false, err
 		}
@@ -923,18 +947,55 @@ func (r *Runtime) buildBatchPlanLocked(v *vm.VM, relPaths []string, regex *bound
 	return plan, truncated, nil
 }
 
-func (r *Runtime) planBatchFileLocked(v *vm.VM, rel string, regex *boundedRE2, literal, replaceStr string, isRegex bool, remainingMatches int) (plannedWrite, bool, bool, error) {
-	resolved, err := r.resolvePath(rel)
-	if err != nil {
-		return plannedWrite{}, false, false, err
-	}
-	info, err := r.workspaceStat(resolved)
-	if err != nil || info.IsDir() {
-		return plannedWrite{}, false, false, err
-	}
-	original, data, tr, err := r.readBatchTargetLocked(rel)
-	if err != nil {
-		return plannedWrite{}, false, false, err
+func (r *Runtime) planBatchFileLocked(v *vm.VM, rel string, regex *boundedRE2, literal string, literalBytes []byte, replaceStr string, isRegex bool, remainingMatches int, bp *[]byte, cache *dirRootCache) (plannedWrite, bool, bool, error) {
+	var (
+		prevStaged *stagedEntry
+		data       []byte
+		tr         bool
+		mode       os.FileMode
+		reusable   bool
+		err        error
+	)
+	if prev := r.staged[filepath.ToSlash(rel)]; prev != nil {
+		resolved, rerr := r.resolvePath(rel)
+		if rerr != nil {
+			return plannedWrite{}, false, false, rerr
+		}
+		info, ierr := r.workspaceStat(resolved)
+		if ierr != nil || info.IsDir() {
+			return plannedWrite{}, false, false, ierr
+		}
+		prevStaged, data, mode = prev, cloneBytes(prev.content), info.Mode().Perm()
+	} else {
+		usedFast := false
+		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+		if isBlockedSecretRelPath(clean) {
+			return plannedWrite{}, false, false, fmt.Errorf("%w: %q", ErrBlockedPath, rel)
+		}
+		if clean != "" && clean != "." && clean != ".." && !strings.HasPrefix(clean, "/") && !strings.HasPrefix(clean, "../") {
+			d, t, perm, ferr, handled := r.readRelFileFastMode(clean, rel, r.cfg.MaxBytes, *bp, cache)
+			if handled && ferr == nil {
+				if cap(d) >= cap(*bp) {
+					*bp = d[:0]
+				}
+				data, tr, mode, usedFast, reusable = d, t, os.FileMode(perm), true, true
+			}
+		}
+		if !usedFast {
+			resolved, rerr := r.resolvePath(rel)
+			if rerr != nil {
+				return plannedWrite{}, false, false, rerr
+			}
+			info, ierr := r.workspaceStat(resolved)
+			if ierr != nil || info.IsDir() {
+				return plannedWrite{}, false, false, ierr
+			}
+			prevStaged, data, tr, err = r.readBatchTargetLocked(resolved, rel)
+			if err != nil {
+				return plannedWrite{}, false, false, err
+			}
+			mode = info.Mode().Perm()
+		}
 	}
 	if err := v.ChargeFuel(1 + uint64(len(data))/32); err != nil {
 		return plannedWrite{}, false, false, err
@@ -950,6 +1011,9 @@ func (r *Runtime) planBatchFileLocked(v *vm.VM, rel string, regex *boundedRE2, l
 	if !m.allow(len(data)) {
 		return plannedWrite{}, false, false, m.err
 	}
+	if !isRegex && (literal == "" || !bytes.Contains(data, literalBytes)) {
+		return plannedWrite{}, false, false, nil
+	}
 	content := string(data)
 	newContent, count, wasTruncated, err := applyReplaceText(regex, literal, content, replaceStr, isRegex, remainingMatches, r.cfg.MaxBytes)
 	if err != nil {
@@ -958,22 +1022,32 @@ func (r *Runtime) planBatchFileLocked(v *vm.VM, rel string, regex *boundedRE2, l
 	if count == 0 || newContent == content {
 		return plannedWrite{}, false, wasTruncated, nil
 	}
-	pw := plannedWrite{rel: rel, original: original, base: data, content: []byte(newContent), mode: info.Mode().Perm(), count: count}
+	var original []byte
+	if prevStaged != nil {
+		original = cloneBytes(prevStaged.original)
+	} else {
+		original = cloneBytes(data)
+	}
+	base := data
+	if reusable {
+		base = cloneBytes(data)
+	}
+	pw := plannedWrite{rel: rel, original: original, base: base, content: []byte(newContent), mode: mode, count: count}
 	return pw, true, wasTruncated, nil
 }
 
-func (r *Runtime) readBatchTargetLocked(rel string) (original, data []byte, truncated bool, err error) {
+func (r *Runtime) readBatchTargetLocked(resolved, rel string) (prevStaged *stagedEntry, data []byte, truncated bool, err error) {
 	if prev := r.staged[filepath.ToSlash(rel)]; prev != nil {
-		return cloneBytes(prev.original), cloneBytes(prev.content), false, nil
+		return prev, cloneBytes(prev.content), false, nil
 	}
-	data, tr, _, err := r.readFileBounded(rel, r.cfg.MaxBytes)
+	data, tr, err := r.readResolvedFileBounded(resolved, rel, r.cfg.MaxBytes)
 	if err != nil {
 		return nil, nil, tr, err
 	}
 	if tr {
 		return nil, data, true, nil
 	}
-	return cloneBytes(data), data, false, nil
+	return nil, data, false, nil
 }
 
 func applyReplaceText(regex *boundedRE2, literal, content, replaceStr string, isRegex bool, limit, maxBytes int) (string, int, bool, error) {

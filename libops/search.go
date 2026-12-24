@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -267,19 +268,17 @@ func (r *Runtime) opGrepSummary(v *vm.VM, args []value.Value) (value.Value, erro
 	matchedCount := 0
 	truncated := filesTrunc
 
-	literalQuery := ""
-	if !ga.isRegex && ga.caseSensitive && len(ga.queryText) > 0 {
-		literalQuery = ga.queryText
-	}
 	bp := getFileBuf()
 	defer putFileBuf(bp)
+	var dirCache dirRootCache
+	defer dirCache.close()
 
 	for _, relPath := range files {
 		fileLimit := ga.maxMatches - totalMatches
 		if matchedCount >= ga.maxFiles {
 			fileLimit = 0
 		}
-		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
+		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, fileLimit, bp, &dirCache)
 		if matcher.err != nil {
 			v.PopPinOff(poArr)
 			return value.Undefined(), matcher.err
@@ -417,17 +416,15 @@ func (r *Runtime) grepSummaryFromFiles(ga grepArgs, files []string, filesTrunc b
 
 	bp := getFileBuf()
 	defer putFileBuf(bp)
-	literalQuery := ""
-	if !ga.isRegex && ga.caseSensitive && len(ga.queryText) > 0 {
-		literalQuery = ga.queryText
-	}
+	var dirCache dirRootCache
+	defer dirCache.close()
 
 	for _, relPath := range files {
 		fileLimit := ga.maxMatches - totalMatches
 		if len(matchedFiles) >= ga.maxFiles {
 			fileLimit = 0
 		}
-		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
+		fileCount, firstLine, preview, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, fileLimit, bp, &dirCache)
 		if matcher.err != nil {
 			return nil, matcher.err
 		}
@@ -482,12 +479,9 @@ func looksLikeRegex(q string) bool {
 	return false
 }
 
-func (r *Runtime) scanFileMatchesBuf(relPath string, matcher *textMatcher, literalQuery string, maxMatches int, bp *[]byte) (count, firstLine int, preview string, hitCap, fileTrunc bool) {
-	resolved, rerr := r.resolvePath(relPath)
-	if rerr != nil {
-		return 0, 0, "", false, false
-	}
-	data, fileTrunc, rerr := r.readResolvedFileBoundedInto(resolved, relPath, min(r.cfg.MaxBytes, maxTextBytes), *bp)
+func (r *Runtime) scanFileMatchesBuf(relPath string, matcher *textMatcher, maxMatches int, bp *[]byte, cache *dirRootCache) (count, firstLine int, preview string, hitCap, fileTrunc bool) {
+	literalBytes := matcher.literalBytes
+	data, fileTrunc, rerr := r.readRelFileBoundedInto(relPath, relPath, min(r.cfg.MaxBytes, maxTextBytes), *bp, cache)
 	if rerr == nil && cap(data) >= cap(*bp) {
 		*bp = data[:0]
 	}
@@ -507,11 +501,8 @@ func (r *Runtime) scanFileMatchesBuf(relPath string, matcher *textMatcher, liter
 	if !matcher.allow(len(data)) {
 		return
 	}
-	if literalQuery != "" {
-		sAll := unsafe.String(unsafe.SliceData(data), len(data))
-		if !strings.Contains(sAll, literalQuery) {
-			return 0, 0, "", false, fileTrunc
-		}
+	if len(literalBytes) > 0 && !bytes.Contains(data, literalBytes) {
+		return 0, 0, "", false, fileTrunc
 	}
 	lineNum := 0
 	for pos := 0; pos <= len(data); {
@@ -542,8 +533,10 @@ func (r *Runtime) scanFileMatchesBuf(relPath string, matcher *textMatcher, liter
 			line = unsafe.String(unsafe.SliceData(lineBytes), len(lineBytes))
 		}
 		var matched bool
-		if literalQuery != "" {
-			matched = strings.Contains(line, literalQuery)
+		if len(literalBytes) > 0 {
+			matched = bytes.Contains(lineBytes, literalBytes)
+		} else if len(lineBytes) == 0 {
+			matched = matcher.match("")
 		} else {
 			matched = matcher.match(line)
 		}
@@ -634,16 +627,14 @@ func (r *Runtime) grepCountFiles(files []string, matcher *textMatcher, ga grepAr
 	breakdown = make([]any, 0)
 	bp := getFileBuf()
 	defer putFileBuf(bp)
-	literalQuery := ""
-	if !ga.isRegex && ga.caseSensitive && len(ga.queryText) > 0 {
-		literalQuery = ga.queryText
-	}
+	var dirCache dirRootCache
+	defer dirCache.close()
 	for _, relPath := range files {
 		fileLimit := ga.maxMatches - count
 		if matchedFiles >= ga.maxFiles {
 			fileLimit = 0
 		}
-		fileCount, _, _, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, literalQuery, fileLimit, bp)
+		fileCount, _, _, hitCap, fileTrunc := r.scanFileMatchesBuf(relPath, matcher, fileLimit, bp, &dirCache)
 		if matcher.err != nil {
 			return
 		}
@@ -774,11 +765,37 @@ func (r *Runtime) runMultiGrepQuery(v *vm.VM, el value.Value, opts multiGrepOpts
 }
 
 type contextScanState struct {
-	hits         []any
+	hitCount     int
 	matchedFiles int
 	totalBytes   int
 	truncated    bool
 	stop         bool
+	lineStarts   []int
+	ctxBuf       []byte
+	hitsPin      int
+	err          error
+	keyAtoms     [6]uint32
+	keyAtomGC    [6]uint64
+}
+
+func (st *contextScanState) setFreshProp(v *vm.VM, poObj int, idx int, key string, val value.Value) error {
+	gc := v.Arena().GCCount()
+	if st.keyAtoms[idx] != 0 && st.keyAtomGC[idx] == gc {
+		if err := v.ObjectSetPinnedFreshWithAtom(poObj, st.keyAtoms[idx], len(key), val); err != nil {
+			return err
+		}
+		if v.Arena().GCCount() != gc {
+			st.keyAtoms[idx] = 0
+		}
+		return nil
+	}
+	atom, err := v.ObjectSetPinnedFreshAtom(poObj, key, val)
+	if err != nil {
+		return err
+	}
+	st.keyAtoms[idx] = atom
+	st.keyAtomGC[idx] = v.Arena().GCCount()
+	return nil
 }
 
 // lib.grepContext(query, opts?) or lib.grepContext(dir, query, opts?)
@@ -800,60 +817,157 @@ func (r *Runtime) opGrepContext(v *vm.VM, args []value.Value) (value.Value, erro
 		return value.Undefined(), v.ThrowError(err.Error())
 	}
 
-	st := contextScanState{hits: make([]any, 0), truncated: filesTrunc}
+	hitsArrVal, err := v.NewArray(uint32(min(len(files), ga.maxMatches)))
+	if err != nil {
+		return value.Undefined(), err
+	}
+	poHits := v.PushPinOff(hitsArrVal.RefOffset())
+	defer v.PopPinOff(poHits)
+
+	st := contextScanState{truncated: filesTrunc, hitsPin: poHits}
+	bp := getFileBuf()
+	defer putFileBuf(bp)
+	var dirCache dirRootCache
+	defer dirCache.close()
 	for _, relPath := range files {
-		r.scanContextFile(relPath, matcher, ga, &st)
+		r.scanContextFile(v, relPath, matcher, ga, &st, bp, &dirCache)
 		if matcher.err != nil {
 			return value.Undefined(), matcher.err
+		}
+		if st.err != nil {
+			return value.Undefined(), st.err
 		}
 		if st.stop {
 			break
 		}
 	}
 
-	res := host.OrderedObject{
-		{Key: "query", Value: ga.queryText},
-		{Key: "totalHits", Value: len(st.hits)},
-		{Key: "truncated", Value: st.truncated},
-		{Key: "hits", Value: st.hits},
+	resVal, err := v.NewObjectWithCap(4)
+	if err != nil {
+		return value.Undefined(), err
 	}
-	return r.toValue(v, res)
+	poRes := v.PushPinOff(resVal.RefOffset())
+	defer v.PopPinOff(poRes)
+	if qVal, qerr := v.NewString(ga.queryText); qerr != nil {
+		return value.Undefined(), qerr
+	} else if qerr := v.ObjectSetPinned(poRes, "query", qVal); qerr != nil {
+		return value.Undefined(), qerr
+	}
+	if err := v.ObjectSetPinned(poRes, "totalHits", value.NumberOrInt32(float64(st.hitCount))); err != nil {
+		return value.Undefined(), err
+	}
+	if err := v.ObjectSetPinned(poRes, "truncated", value.Bool(st.truncated)); err != nil {
+		return value.Undefined(), err
+	}
+	hitsVal := value.ObjectRef(v.GetPinOff(poHits))
+	if err := v.ObjectSetPinned(poRes, "hits", hitsVal); err != nil {
+		return value.Undefined(), err
+	}
+	return value.ObjectRef(v.GetPinOff(poRes)), nil
 }
 
-func (r *Runtime) scanContextFile(relPath string, matcher *textMatcher, ga grepArgs, st *contextScanState) {
-	data, fileTrunc, _, rerr := r.readFileBounded(relPath, min(r.cfg.MaxBytes, maxTextBytes))
+func (r *Runtime) readContextFileBuf(relPath string, matcher *textMatcher, st *contextScanState, bp *[]byte, cache *dirRootCache) ([]byte, bool) {
+	data, fileTrunc, rerr := r.readRelFileBoundedInto(relPath, relPath, min(r.cfg.MaxBytes, maxTextBytes), *bp, cache)
+	if rerr == nil && cap(data) >= cap(*bp) {
+		*bp = data[:0]
+	}
 	if rerr != nil {
-		return
+		return nil, false
 	}
 	if ferr := matcher.v.ChargeFuel(1 + uint64(len(data))/32); ferr != nil {
 		matcher.err = ferr
-		return
+		return nil, false
 	}
 	if bytes.IndexByte(data, 0) >= 0 {
-		return
+		return nil, false
 	}
 	if fileTrunc {
 		st.truncated = true
 	}
 	if !matcher.allow(len(data)) {
+		return nil, false
+	}
+	return data, true
+}
+
+const contextCRByte = byte(13)
+
+func contextLineBytes(data []byte, starts []int, i int) []byte {
+	s := starts[i]
+	var e int
+	if i+1 < len(starts) {
+		e = starts[i+1] - 1
+		if e > s && data[e-1] == contextCRByte {
+			e--
+		}
+	} else {
+		e = len(data)
+	}
+	return data[s:e]
+}
+
+func (r *Runtime) scanContextFile(v *vm.VM, relPath string, matcher *textMatcher, ga grepArgs, st *contextScanState, bp *[]byte, cache *dirRootCache) {
+	data, ok := r.readContextFileBuf(relPath, matcher, st, bp, cache)
+	if !ok {
 		return
 	}
-	lines, err := meteredSplitLines(matcher.v, string(data))
-	if err != nil {
+	literalBytes := matcher.literalBytes
+	if len(literalBytes) > 0 && !bytes.Contains(data, literalBytes) {
+		return
+	}
+	if len(data) > maxTextBytes {
+		matcher.err = matcher.v.ThrowRangeError("text input exceeds byte limit")
+		return
+	}
+	if err := matcher.v.ChargeFuel(1 + uint64(len(data))/64); err != nil {
 		matcher.err = err
 		return
 	}
+	starts := st.lineStarts[:0]
+	if len(data) > 0 {
+		starts = append(starts, 0)
+		nNewlines := 0
+		for pos := 0; pos < len(data); {
+			nl := bytes.IndexByte(data[pos:], '\n')
+			if nl < 0 {
+				break
+			}
+			pos += nl + 1
+			starts = append(starts, pos)
+			nNewlines++
+			if nNewlines >= maxSplitLines {
+				st.lineStarts = starts
+				matcher.err = matcher.v.ThrowRangeError("text input exceeds line limit")
+				return
+			}
+		}
+	}
+	st.lineStarts = starts
 	fileMatched := false
-	for i, line := range lines {
-		if !matcher.match(line) {
+	for i := range starts {
+		lb := contextLineBytes(data, starts, i)
+		var matched bool
+		if len(literalBytes) > 0 {
+			matched = bytes.Contains(lb, literalBytes)
+		} else if len(lb) == 0 {
+			matched = matcher.match("")
+		} else {
+			matched = matcher.match(unsafe.String(unsafe.SliceData(lb), len(lb)))
+		}
+		if !matched {
 			continue
 		}
-		if (!fileMatched && st.matchedFiles >= ga.maxFiles) || len(st.hits) >= ga.maxMatches {
+		if (!fileMatched && st.matchedFiles >= ga.maxFiles) || st.hitCount >= ga.maxMatches {
 			st.truncated = true
 			st.stop = true
 			return
 		}
-		if !r.appendContextHit(relPath, lines, i, line, ga.radius, st) {
+		ok, err := r.appendContextHit(v, relPath, data, starts, i, ga.radius, st)
+		if err != nil {
+			st.err = err
+			return
+		}
+		if !ok {
 			return
 		}
 		if !fileMatched {
@@ -863,23 +977,76 @@ func (r *Runtime) scanContextFile(relPath string, matcher *textMatcher, ga grepA
 	}
 }
 
-func (r *Runtime) appendContextHit(relPath string, lines []string, idx int, line string, radius int, st *contextScanState) bool {
+func (r *Runtime) appendContextHit(v *vm.VM, relPath string, data []byte, starts []int, idx int, radius int, st *contextScanState) (bool, error) {
 	lineNum := idx + 1
-	s, e := clampLineRange(lineNum-radius, lineNum+radius, len(lines))
-	ctxStr := formatNumberedLines(lines[s-1:e], s, ": ", false)
-	if st.totalBytes+len(ctxStr) > r.cfg.MaxOutputBytes {
+	s, e := clampLineRange(lineNum-radius, lineNum+radius, len(starts))
+	buf := st.ctxBuf[:0]
+	for i := s - 1; i < e; i++ {
+		if i > s-1 {
+			buf = append(buf, '\n')
+		}
+		buf = strconv.AppendInt(buf, int64(s+(i-(s-1))), 10)
+		buf = append(buf, ':', ' ')
+		buf = append(buf, contextLineBytes(data, starts, i)...)
+	}
+	st.ctxBuf = buf[:0]
+	if st.totalBytes+len(buf) > r.cfg.MaxOutputBytes {
 		st.truncated = true
 		st.stop = true
-		return false
+		return false, nil
 	}
-	st.totalBytes += len(ctxStr)
-	st.hits = append(st.hits, host.OrderedObject{
-		{Key: "path", Value: relPath},
-		{Key: "line", Value: lineNum},
-		{Key: "match", Value: line},
-		{Key: "start", Value: s},
-		{Key: "end", Value: e},
-		{Key: "context", Value: ctxStr},
-	})
-	return true
+	st.totalBytes += len(buf)
+
+	objVal, err := v.NewObjectWithCap(6)
+	if err != nil {
+		return false, err
+	}
+	poObj := v.PushPinOff(objVal.RefOffset())
+	pathVal, err := v.NewString(relPath)
+	if err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	if err := st.setFreshProp(v, poObj, 0, "path", pathVal); err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	if err := st.setFreshProp(v, poObj, 1, "line", value.NumberOrInt32(float64(lineNum))); err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	matchOff, err := v.AllocStringBytes(contextLineBytes(data, starts, idx))
+	if err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	if err := st.setFreshProp(v, poObj, 2, "match", value.StringRef(matchOff)); err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	if err := st.setFreshProp(v, poObj, 3, "start", value.NumberOrInt32(float64(s))); err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	if err := st.setFreshProp(v, poObj, 4, "end", value.NumberOrInt32(float64(e))); err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	ctxOff, err := v.AllocStringBytes(buf)
+	if err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	if err := st.setFreshProp(v, poObj, 5, "context", value.StringRef(ctxOff)); err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	objVal = value.ObjectRef(v.GetPinOff(poObj))
+	if err := v.ArrayPushPinned(st.hitsPin, objVal); err != nil {
+		v.PopPinOff(poObj)
+		return false, err
+	}
+	v.PopPinOff(poObj)
+	st.hitCount++
+	return true, nil
 }

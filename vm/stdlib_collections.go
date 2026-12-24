@@ -3007,29 +3007,42 @@ func toLengthFromNumber(v value.Value) int64 {
 	return int64(math.Trunc(lf))
 }
 
-func (vm *VM) ensureRegExpProtoCache() (reProto uint32, execOK, flagsOK, replaceOK bool) {
+func (vm *VM) ensureRegExpProtoCache() (reProto uint32, execOK, flagsOK, replaceOK, matchOK bool) {
 	hot := vm.hot
 	if hot == nil {
-		return arena.NullOffset, false, false, false
+		return arena.NullOffset, false, false, false, false
 	}
 	gcEpoch := vm.gcEpoch
 	protoEpoch := vm.arena.PrototypeEpoch()
 	if hot.reProtoGCEpoch == gcEpoch && hot.reProtoEpoch == protoEpoch && hot.methodProtoGC == gcEpoch {
-		return hot.methodProtos[7], hot.reProtoExecOK, hot.reProtoFlagsOK, hot.reProtoReplaceOK
+		return hot.methodProtos[7], hot.reProtoExecOK, hot.reProtoFlagsOK, hot.reProtoReplaceOK, hot.reProtoMatchOK
 	}
 	return vm.fillRegExpProtoCache(gcEpoch)
 }
 
+func (vm *VM) regExpProtoHasNativeSymbol(rp uint32, wkSym uint32, nativeID int32) bool {
+	if nativeID < 0 {
+		return false
+	}
+	sym := vm.getWellKnown(wkSym)
+	if sym == arena.NullOffset {
+		return false
+	}
+	v, fl, ok := vm.arena.ObjectGetEntry(rp, sym)
+	return ok && (fl&arena.PropFlagAccessor) == 0 && v.IsObject() && vm.isNativeWithID(v.RefOffset(), nativeID)
+}
+
 //go:noinline
-func (vm *VM) fillRegExpProtoCache(gcEpoch uint32) (uint32, bool, bool, bool) {
+func (vm *VM) fillRegExpProtoCache(gcEpoch uint32) (uint32, bool, bool, bool, bool) {
 	hot := vm.hot
 	if !vm.ensureMethodProtosWatched(gcEpoch) {
-		return arena.NullOffset, false, false, false
+		return arena.NullOffset, false, false, false, false
 	}
 	rp := hot.methodProtos[7]
 	execOK := false
 	flagsOK := false
 	replaceOK := false
+	matchOK := false
 	if rp != arena.NullOffset && vm.reExecNativeID >= 0 {
 		if execAtom, ok := vm.findHotAtom(&hot.execAtom, &hot.execEpoch, "exec"); ok {
 			if ev, ef, hasExec := vm.arena.ObjectGetEntry(rp, execAtom); hasExec && (ef&arena.PropFlagAccessor) == 0 && ev.IsObject() && vm.isNativeWithID(ev.RefOffset(), vm.reExecNativeID) {
@@ -3065,20 +3078,18 @@ func (vm *VM) fillRegExpProtoCache(gcEpoch uint32) (uint32, bool, bool, bool) {
 				}
 			}
 		}
-		if flagsOK && vm.reSymReplaceNativeID >= 0 {
-			if symReplace := vm.getWellKnown(wkSymReplace); symReplace != arena.NullOffset {
-				if rv, rf, hasR := vm.arena.ObjectGetEntry(rp, symReplace); hasR && (rf&arena.PropFlagAccessor) == 0 && rv.IsObject() && vm.isNativeWithID(rv.RefOffset(), vm.reSymReplaceNativeID) {
-					replaceOK = true
-				}
-			}
+		if flagsOK {
+			replaceOK = vm.regExpProtoHasNativeSymbol(rp, wkSymReplace, vm.reSymReplaceNativeID)
+			matchOK = vm.regExpProtoHasNativeSymbol(rp, wkSymMatch, vm.reSymMatchNativeID)
 		}
 	}
 	hot.reProtoExecOK = execOK
 	hot.reProtoFlagsOK = flagsOK
 	hot.reProtoReplaceOK = replaceOK
+	hot.reProtoMatchOK = matchOK
 	hot.reProtoGCEpoch = gcEpoch
 	hot.reProtoEpoch = vm.arena.PrototypeEpoch()
-	return rp, execOK, flagsOK, replaceOK
+	return rp, execOK, flagsOK, replaceOK, matchOK
 }
 
 // lookupRegExpHot returns the cached reProgHotEntry for reOff if present in the
@@ -3147,7 +3158,7 @@ func (vm *VM) isUnmodifiedRegExp(reOff uint32, checkFlags bool) (value.Value, bo
 	if reOff == arena.NullOffset || vm.arena.CellKindOf(reOff) != arena.KindObject || (vm.arena.CellFlagsOf(reOff)&objFlagRegExp) == 0 {
 		return value.Undefined(), false
 	}
-	rp, execOK, flagsOK, _ := vm.ensureRegExpProtoCache()
+	rp, execOK, flagsOK, _, _ := vm.ensureRegExpProtoCache()
 	if !execOK || (checkFlags && !flagsOK) || vm.arena.ObjectProto(reOff) != rp {
 		return value.Undefined(), false
 	}
@@ -3209,7 +3220,7 @@ func (vm *VM) isUnmodifiedRegExpForStringReplace(reOff uint32) (value.Value, boo
 	if reOff == arena.NullOffset || vm.arena.CellKindOf(reOff) != arena.KindObject || (vm.arena.CellFlagsOf(reOff)&objFlagRegExp) == 0 {
 		return value.Undefined(), false
 	}
-	rp, _, _, replaceOK := vm.ensureRegExpProtoCache()
+	rp, _, _, replaceOK, _ := vm.ensureRegExpProtoCache()
 	if !replaceOK || vm.arena.ObjectProto(reOff) != rp {
 		return value.Undefined(), false
 	}
@@ -3232,6 +3243,198 @@ func (vm *VM) isUnmodifiedRegExpForStringReplace(reOff uint32) (value.Value, boo
 		return value.Undefined(), false
 	}
 	return liVal, true
+}
+
+func (vm *VM) isUnmodifiedRegExpForStringMatch(reOff uint32) (value.Value, bool) {
+	if reOff == arena.NullOffset || vm.arena.CellKindOf(reOff) != arena.KindObject || (vm.arena.CellFlagsOf(reOff)&objFlagRegExp) == 0 {
+		return value.Undefined(), false
+	}
+	rp, _, _, _, matchOK := vm.ensureRegExpProtoCache()
+	if !matchOK || vm.arena.ObjectProto(reOff) != rp {
+		return value.Undefined(), false
+	}
+	if vm.arena.ObjectCount(reOff) == 3 {
+		if e := vm.lookupRegExpHot(reOff); e != nil && e.liSlot != math.MaxUint32 {
+			if liVal, ok := vm.arena.ObjectGetOwnSlotWritable(reOff, e.liSlot, vm.atoms.lastIndex); ok && (liVal.IsInt32() || liVal.IsFloat()) {
+				return liVal, true
+			}
+		}
+	}
+	liVal, ok := vm.isUnmodifiedRegExp(reOff, true)
+	if !ok {
+		return value.Undefined(), false
+	}
+	if vm.hasRegExpStandard3Props(reOff) {
+		return liVal, true
+	}
+	symMatch := vm.getWellKnown(wkSymMatch)
+	if symMatch == arena.NullOffset || vm.arena.ObjectHas(reOff, symMatch) {
+		return value.Undefined(), false
+	}
+	return liVal, true
+}
+
+func (vm *VM) regExpSymbolMatchUnmodified(thisVal, sVal, _ value.Value) (value.Value, error) {
+	pv := len(vm.pinVals)
+	vm.pinVals = append(vm.pinVals, thisVal, sVal)
+
+	reOff := thisVal.RefOffset()
+	prog, liSlot, hasLISlot, err := vm.getCompiledRegExpProgHot(reOff)
+	if err != nil {
+		vm.pinVals = vm.pinVals[:pv]
+		return value.Undefined(), err
+	}
+	thisVal = vm.pinVals[pv]
+	sVal = vm.pinVals[pv+1]
+	reOff = thisVal.RefOffset()
+
+	if !prog.ParsedFlags.Global {
+		vm.pinVals = vm.pinVals[:pv]
+		return vm.regExpBuiltinExecVal(thisVal, sVal, "")
+	}
+
+	sticky := prog.ParsedFlags.Sticky
+	fullUnicode := prog.ParsedFlags.FullUnicode()
+	if hasLISlot && vm.arena.ObjectSetOwnSlotWritable(reOff, liSlot, vm.atoms.lastIndex, value.Int32(0)) {
+		// fast updated lastIndex = 0
+	} else {
+		vm.arena.ObjectUpdateWritable(reOff, vm.atoms.lastIndex, value.Int32(0))
+	}
+
+	srcOff := sVal.RefOffset()
+	srcBytes := vm.arena.StringBytes(srcOff)
+	srcUnsafe := unsafeBytesString(srcBytes)
+	if err := vm.chargeFuel(1 + uint64(len(srcBytes))/32); err != nil {
+		vm.pinVals = vm.pinVals[:pv]
+		return value.Undefined(), err
+	}
+	if len(srcUnsafe) > int(vm.memoryBudget())/2 {
+		vm.pinVals = vm.pinVals[:pv]
+		return value.Undefined(), libcm.ErrOutOfMemory
+	}
+
+	sc, scIdx := vm.acquireRegExpScratch()
+	_, isASCII := vm.arena.StringASCIILen(srcOff)
+	var u16 []uint16
+	var relCache bool
+	var srcLenU16 int
+	if isASCII {
+		srcLenU16 = len(srcBytes)
+	} else {
+		u16, relCache = vm.decodeRegExpUTF16(srcOff, true, srcUnsafe, sc)
+		srcLenU16 = len(u16)
+	}
+
+	po := len(vm.pinOffs)
+	vm.pinOffs = append(vm.pinOffs, arena.NullOffset)
+
+	rs := vm.reScratch
+	memBudget := int(vm.memoryBudget())
+	curPos := 0
+	var arrLen uint32
+
+	for {
+		if err := vm.chargeFuel(1); err != nil {
+			vm.pinOffs = vm.pinOffs[:po]
+			vm.releaseRegExpScratchWithCache(scIdx, relCache)
+			vm.pinVals = vm.pinVals[:pv]
+			return value.Undefined(), err
+		}
+		if curPos > srcLenU16 {
+			break
+		}
+		var caps []int
+		var matched bool
+		if isASCII {
+			srcBytes = vm.arena.StringBytes(vm.pinVals[pv+1].RefOffset())
+			caps, matched, err = prog.FindIndexASCIIInto(srcBytes, curPos, sticky, sc, rs.chargeFuel, memBudget)
+		} else {
+			caps, matched, err = prog.FindIndexInto(u16, curPos, sticky, sc, rs.chargeFuel, memBudget)
+		}
+		if err != nil {
+			vm.pinOffs = vm.pinOffs[:po]
+			vm.releaseRegExpScratchWithCache(scIdx, relCache)
+			vm.pinVals = vm.pinVals[:pv]
+			if err == jsregexp.ErrOutOfFuel || err == libcm.ErrOutOfFuel || errors.Is(err, jsregexp.ErrOutOfFuel) || errors.Is(err, libcm.ErrOutOfFuel) {
+				return value.Undefined(), libcm.ErrOutOfFuel
+			}
+			if err == jsregexp.ErrBacktrackLimit || errors.Is(err, jsregexp.ErrBacktrackLimit) {
+				return value.Undefined(), vm.throwNewError("RangeError", "Regular expression backtrack limit exceeded")
+			}
+			return value.Undefined(), err
+		}
+		if !matched {
+			break
+		}
+		mStart, mEnd := caps[0], caps[1]
+		if vm.pinOffs[po] == arena.NullOffset {
+			arrOff, err := vm.allocArrayWithCapHint(0, 4)
+			if err != nil {
+				vm.pinOffs = vm.pinOffs[:po]
+				vm.releaseRegExpScratchWithCache(scIdx, relCache)
+				vm.pinVals = vm.pinVals[:pv]
+				return value.Undefined(), err
+			}
+			vm.pinOffs[po] = arrOff
+		}
+		var mVal value.Value
+		curSVal := vm.pinVals[pv+1]
+		if mStart == 0 && mEnd == srcLenU16 {
+			mVal = curSVal
+		} else if isASCII {
+			mOff, err := vm.allocSubStringFromCell(curSVal.RefOffset(), uint32(mStart), uint32(mEnd))
+			if err != nil {
+				vm.pinOffs = vm.pinOffs[:po]
+				vm.releaseRegExpScratchWithCache(scIdx, relCache)
+				vm.pinVals = vm.pinVals[:pv]
+				return value.Undefined(), err
+			}
+			mVal = value.StringRef(mOff)
+		} else {
+			sCur := vm.arena.ReadString(curSVal.RefOffset())
+			mOff, err := vm.allocString(sliceWTF8ByUTF16Fast(sCur, srcLenU16, mStart, mEnd))
+			if err != nil {
+				vm.pinOffs = vm.pinOffs[:po]
+				vm.releaseRegExpScratchWithCache(scIdx, relCache)
+				vm.pinVals = vm.pinVals[:pv]
+				return value.Undefined(), err
+			}
+			mVal = value.StringRef(mOff)
+		}
+		if err := vm.chargeFuel(1); err != nil {
+			vm.pinOffs = vm.pinOffs[:po]
+			vm.releaseRegExpScratchWithCache(scIdx, relCache)
+			vm.pinVals = vm.pinVals[:pv]
+			return value.Undefined(), err
+		}
+		if !vm.arena.TryAppendDense(vm.pinOffs[po], arrLen, mVal) {
+			vm.fuelUsed--
+			if _, err := vm.arrayPush(vm.pinOffs[po], mVal); err != nil {
+				vm.pinOffs = vm.pinOffs[:po]
+				vm.releaseRegExpScratchWithCache(scIdx, relCache)
+				vm.pinVals = vm.pinVals[:pv]
+				return value.Undefined(), err
+			}
+		}
+		arrLen++
+		if mEnd == mStart {
+			if mEnd >= srcLenU16 || isASCII {
+				curPos = mEnd + 1
+			} else {
+				curPos = jsregexp.AdvanceStringIndex(u16, mEnd, fullUnicode)
+			}
+		} else {
+			curPos = mEnd
+		}
+	}
+	arrOff := vm.pinOffs[po]
+	vm.pinOffs = vm.pinOffs[:po]
+	vm.releaseRegExpScratchWithCache(scIdx, relCache)
+	vm.pinVals = vm.pinVals[:pv]
+	if arrOff == arena.NullOffset {
+		return value.Null(), nil
+	}
+	return value.ObjectRef(arrOff), nil
 }
 
 func (vm *VM) regExpSymbolReplaceUnmodified(thisVal, sVal, replArg value.Value, replStr string, liVal value.Value) (value.Value, error) {
@@ -4807,6 +5010,11 @@ func (vm *VM) initRegExpStdlib() error {
 			if !thisVal.IsObject() {
 				return value.Undefined(), vm.throwNewError("TypeError", "RegExp.prototype[Symbol.match] called on non-object")
 			}
+			if len(args) > 0 && args[0].IsString() {
+				if liVal, ok := vm.isUnmodifiedRegExp(thisVal.RefOffset(), true); ok {
+					return vm.regExpSymbolMatchUnmodified(thisVal, args[0], liVal)
+				}
+			}
 			uT := vm.pinVal(&thisVal)
 			defer uT()
 			var argVal value.Value = value.Undefined()
@@ -4907,6 +5115,7 @@ func (vm *VM) initRegExpStdlib() error {
 		if err != nil {
 			return err
 		}
+		vm.reSymMatchNativeID = int32(vm.nativeCount() - 1)
 		if err := vm.objectDefineProp(rp, symMatch, value.ObjectRef(matchFn), arena.PropFlagWritable|arena.PropFlagConfigurable); err != nil {
 			return err
 		}

@@ -122,6 +122,8 @@ type Runtime struct {
 	resolvedRoot  string
 	root          *os.Root
 	rootInfo      os.FileInfo
+	rootFD        int
+	rootFDMu      sync.RWMutex
 	gitRunner     GitRunner
 	ripwireRunner RipwireRunner
 
@@ -144,12 +146,15 @@ func (r *Runtime) Close() error {
 	if r == nil || r.root == nil {
 		return nil
 	}
+	r.rootFDMu.Lock()
+	r.closeWorkspaceRootFD()
+	r.rootFDMu.Unlock()
 	return r.root.Close()
 }
 
 func newRuntime(cfg Config) (*Runtime, error) {
 	norm := normalizeConfig(cfg)
-	rt := &Runtime{cfg: norm}
+	rt := &Runtime{cfg: norm, rootFD: -1}
 
 	if norm.WorkspaceRoot != "" {
 		abs, err := filepath.Abs(norm.WorkspaceRoot)
@@ -171,6 +176,9 @@ func newRuntime(cfg Config) (*Runtime, error) {
 			return nil, fmt.Errorf("libcm/libops: stat WorkspaceRoot: %w", err)
 		}
 		rt.root = root
+		if fd, ferr := openWorkspaceRootFD(rt.resolvedRoot, rt.rootInfo); ferr == nil {
+			rt.rootFD = fd
+		}
 	}
 
 	if norm.GitRunner != nil {

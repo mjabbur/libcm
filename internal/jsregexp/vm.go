@@ -875,7 +875,164 @@ func isASCIIWordByte(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
+func (p *Program) scanASCIIStart(ascii []byte, tryStart int, sticky bool, fm *fuelMeter) (int, bool, error) {
+	n := len(ascii)
+	if len(p.asciiPrefix) >= 2 {
+		return scanASCIIPrefix(ascii, p.asciiPrefix, tryStart, sticky, fm)
+	}
+	if p.hasStartByte {
+		return scanASCIIByte(ascii, p.startByte, tryStart, sticky, fm)
+	}
+	if !p.startFilter.enabled {
+		return tryStart, true, nil
+	}
+	sf0, sf1 := p.startFilter.ascii[0], p.startFilter.ascii[1]
+	if sticky {
+		if tryStart >= n {
+			return tryStart, false, nil
+		}
+		c := ascii[tryStart]
+		var bit uint64
+		if c < 64 {
+			bit = sf0 & (1 << c)
+		} else {
+			bit = sf1 & (1 << (c - 64))
+		}
+		if bit == 0 {
+			if err := fm.charge(1); err != nil {
+				return tryStart, false, err
+			}
+			return tryStart, false, nil
+		}
+		return tryStart, true, nil
+	}
+	scanStart := tryStart
+	for tryStart < n {
+		c := ascii[tryStart]
+		var bit uint64
+		if c < 64 {
+			bit = sf0 & (1 << c)
+		} else {
+			bit = sf1 & (1 << (c - 64))
+		}
+		if bit != 0 {
+			break
+		}
+		tryStart++
+		if (tryStart-scanStart)&255 == 0 {
+			if err := fm.charge(256); err != nil {
+				return tryStart, false, err
+			}
+		}
+	}
+	if rem := uint64((tryStart - scanStart) & 255); rem > 0 {
+		if err := fm.charge(rem); err != nil {
+			return tryStart, false, err
+		}
+	}
+	return tryStart, tryStart < n, nil
+}
+
+func scanASCIIPrefix(ascii, pref []byte, tryStart int, sticky bool, fm *fuelMeter) (int, bool, error) {
+	n := len(ascii)
+	prefLen := len(pref)
+	if sticky {
+		if n-tryStart < prefLen || !bytes.Equal(ascii[tryStart:tryStart+prefLen], pref) {
+			if err := fm.charge(1); err != nil {
+				return tryStart, false, err
+			}
+			return tryStart, false, nil
+		}
+		return tryStart, true, nil
+	}
+	if n-tryStart < prefLen {
+		if rem := n - tryStart; rem > 0 {
+			if err := fm.charge(uint64(rem)); err != nil {
+				return tryStart, false, err
+			}
+		}
+		return tryStart, false, nil
+	}
+	for tryStart+prefLen <= n {
+		end := n
+		if end-tryStart > 4096 {
+			end = tryStart + 4096
+			if end-tryStart < prefLen {
+				end = tryStart + prefLen
+			}
+		}
+		idx := bytes.Index(ascii[tryStart:end], pref)
+		if idx >= 0 {
+			if idx > 0 {
+				if err := fm.charge(uint64(idx)); err != nil {
+					return tryStart, false, err
+				}
+			}
+			return tryStart + idx, true, nil
+		}
+		if end == n {
+			if err := fm.charge(uint64(end - tryStart)); err != nil {
+				return tryStart, false, err
+			}
+			return n, false, nil
+		}
+		step := end - tryStart - prefLen + 1
+		if err := fm.charge(uint64(step)); err != nil {
+			return tryStart, false, err
+		}
+		tryStart += step
+	}
+	return tryStart, false, nil
+}
+
+func scanASCIIByte(ascii []byte, sb byte, tryStart int, sticky bool, fm *fuelMeter) (int, bool, error) {
+	n := len(ascii)
+	if sticky {
+		if tryStart >= n || ascii[tryStart] != sb {
+			if err := fm.charge(1); err != nil {
+				return tryStart, false, err
+			}
+			return tryStart, false, nil
+		}
+		return tryStart, true, nil
+	}
+	for tryStart < n {
+		end := n
+		if end-tryStart > 4096 {
+			end = tryStart + 4096
+		}
+		idx := bytes.IndexByte(ascii[tryStart:end], sb)
+		if idx >= 0 {
+			if idx > 0 {
+				if err := fm.charge(uint64(idx)); err != nil {
+					return tryStart, false, err
+				}
+			}
+			return tryStart + idx, true, nil
+		}
+		if err := fm.charge(uint64(end - tryStart)); err != nil {
+			return tryStart, false, err
+		}
+		tryStart = end
+	}
+	return tryStart, false, nil
+}
+
 func (p *Program) findVMASCIIInto(ascii []byte, startPos int, sticky bool, scratch *MatchScratch, fm *fuelMeter) ([]int, bool, error) {
+	n := len(ascii)
+	tryStart := startPos
+	// Fast pre-scan before allocating/clearing caps & loops so trailing /g
+	// calls and non-matching lines exit immediately on SIMD prefix/byte miss.
+	hasFastPreScan := len(p.asciiPrefix) >= 2 || p.hasStartByte
+	if hasFastPreScan {
+		var found bool
+		var err error
+		tryStart, found, err = p.scanASCIIStart(ascii, tryStart, sticky, fm)
+		if err != nil || !found {
+			return nil, false, err
+		}
+	}
+
 	numSlots := 2 * (p.NumCaptures + 1)
 	if err := fm.charge(1 + uint64(numSlots+p.numLoops)); err != nil {
 		return nil, false, err
@@ -917,58 +1074,20 @@ func (p *Program) findVMASCIIInto(ascii []byte, startPos int, sticky bool, scrat
 		fuel:    fm,
 	}
 
-	n := len(ascii)
-	tryStart := startPos
+	firstIter := true
 	for {
-		if p.startFilter.enabled {
-			sf0, sf1 := p.startFilter.ascii[0], p.startFilter.ascii[1]
-			if !sticky {
-				scanStart := tryStart
-				for tryStart < n {
-					c := ascii[tryStart]
-					var bit uint64
-					if c < 64 {
-						bit = sf0 & (1 << c)
-					} else {
-						bit = sf1 & (1 << (c - 64))
-					}
-					if bit != 0 {
-						break
-					}
-					tryStart++
-					if (tryStart-scanStart)&255 == 0 {
-						if err := fm.charge(256); err != nil {
-							return nil, false, err
-						}
-					}
-				}
-				if rem := uint64((tryStart - scanStart) & 255); rem > 0 {
-					if err := fm.charge(rem); err != nil {
-						return nil, false, err
-					}
-				}
-				if tryStart >= n {
-					break
-				}
-			} else {
-				if tryStart >= n {
-					break
-				}
-				c := ascii[tryStart]
-				var bit uint64
-				if c < 64 {
-					bit = sf0 & (1 << c)
-				} else {
-					bit = sf1 & (1 << (c - 64))
-				}
-				if bit == 0 {
-					if err := fm.charge(1); err != nil {
-						return nil, false, err
-					}
-					break
-				}
+		if !firstIter || !hasFastPreScan {
+			var found bool
+			var err error
+			tryStart, found, err = p.scanASCIIStart(ascii, tryStart, sticky, fm)
+			if err != nil {
+				return nil, false, err
+			}
+			if !found {
+				break
 			}
 		}
+		firstIter = false
 
 		if err := fm.charge(1); err != nil {
 			return nil, false, err
@@ -1484,7 +1603,7 @@ func (st *runState) pushBranch(frame backtrackFrame) error {
 	return nil
 }
 
-func (st *runState) matchAtomAt(in inst, at int) (width int, ok bool) {
+func (st *runState) matchAtomAt(in *inst, at int) (width int, ok bool) {
 	if uint(at) >= uint(len(st.u16)) {
 		return 0, false
 	}
@@ -1510,13 +1629,13 @@ func (st *runState) matchAtomAt(in inst, at int) (width int, ok bool) {
 		}
 		return 0, false
 	}
-	return st.p.matchAtomSlow(in, st.u16, at, st.unicodeMode)
+	return st.p.matchAtomSlow(*in, st.u16, at, st.unicodeMode)
 }
 
 func (st *runState) matchSeqAt(firstPC, seqLen, at int) (width int, ok bool) {
 	p := at
 	for i := 0; i < seqLen; i++ {
-		w, matched := st.matchAtomAt(st.insts[firstPC+i], p)
+		w, matched := st.matchAtomAt(&st.insts[firstPC+i], p)
 		if !matched {
 			return 0, false
 		}
@@ -1603,7 +1722,7 @@ func (st *runState) doBacktrack() (cont bool, err error) {
 			if err := st.fuel.charge(1); err != nil {
 				return false, err
 			}
-			atom := st.insts[f.pc+1]
+			atom := &st.insts[f.pc+1]
 			w, ok := st.matchAtomAt(atom, f.pos)
 			if !ok {
 				continue
@@ -1835,7 +1954,7 @@ func (st *runState) runAt(startPos int) (bool, error) {
 					}
 				}
 			} else {
-				w, ok = st.matchAtomAt(in, st.pos)
+				w, ok = st.matchAtomAt(&in, st.pos)
 			}
 			if !ok {
 				cont, err := st.doBacktrack()
@@ -2143,7 +2262,7 @@ func (st *runState) runAt(startPos int) (bool, error) {
 			st.pc = in.arg2
 
 		case opRepeatAtomGreedy:
-			atom := insts[st.pc+1]
+			atom := &insts[st.pc+1]
 			rem := uint64(len(u16) - st.pos)
 			if in.minQ > rem {
 				cont, err := st.doBacktrack()
@@ -2206,7 +2325,7 @@ func (st *runState) runAt(startPos int) (bool, error) {
 			st.pc += 2
 
 		case opRepeatAtomLazy:
-			atom := insts[st.pc+1]
+			atom := &insts[st.pc+1]
 			rem := uint64(len(u16) - st.pos)
 			if in.minQ > rem {
 				cont, err := st.doBacktrack()
@@ -2516,7 +2635,7 @@ func (st *runState) runAtASCIIForward(startPos int) (bool, error) {
 		if err := fm.charge(1); err != nil {
 			return false, err
 		}
-		in := insts[st.pc]
+		in := &insts[st.pc]
 		switch in.op {
 		case opMatch:
 			return true, nil
@@ -2655,7 +2774,7 @@ func (st *runState) runAtASCIIForward(startPos int) (bool, error) {
 			st.pc++
 
 		case opRepeatAtomGreedy:
-			atom := insts[st.pc+1]
+			atom := &insts[st.pc+1]
 			rem := uint64(n - st.pos)
 			if in.minQ > rem {
 				cont, err := st.doBacktrackASCII()
@@ -2775,7 +2894,7 @@ func (st *runState) runAtASCIIForward(startPos int) (bool, error) {
 			st.pc += 2
 
 		case opRepeatAtomLazy:
-			atom := insts[st.pc+1]
+			atom := &insts[st.pc+1]
 			rem := uint64(n - st.pos)
 			if in.minQ > rem {
 				cont, err := st.doBacktrackASCII()
@@ -2991,7 +3110,7 @@ func (st *runState) runAtForward(startPos int) (bool, error) {
 		if err := fm.charge(1); err != nil {
 			return false, err
 		}
-		in := insts[st.pc]
+		in := &insts[st.pc]
 		switch in.op {
 		case opMatch:
 			return true, nil
@@ -3300,7 +3419,7 @@ func (st *runState) runAtForward(startPos int) (bool, error) {
 			st.pc = in.arg2
 
 		case opRepeatAtomGreedy:
-			atom := insts[st.pc+1]
+			atom := &insts[st.pc+1]
 			rem := uint64(len(u16) - st.pos)
 			if in.minQ > rem {
 				cont, err := st.doBacktrack()
@@ -3363,7 +3482,7 @@ func (st *runState) runAtForward(startPos int) (bool, error) {
 			st.pc += 2
 
 		case opRepeatAtomLazy:
-			atom := insts[st.pc+1]
+			atom := &insts[st.pc+1]
 			rem := uint64(len(u16) - st.pos)
 			if in.minQ > rem {
 				cont, err := st.doBacktrack()

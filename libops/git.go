@@ -53,11 +53,94 @@ type execGitRunner struct {
 	workspace      *Runtime
 }
 
-func (g *execGitRunner) RunGit(ctx context.Context, dir string, args []string) (string, string, error) {
+type preparedGitView struct {
+	g        *execGitRunner
+	dir      string
+	top      string
+	view     gitView
+	cwd      string
+	worktree string
+	cwdFile  *os.File
+	topFile  *os.File
+}
+
+func (p *preparedGitView) Close() {
+	if p == nil {
+		return
+	}
+	if p.topFile != nil {
+		_ = p.topFile.Close()
+		p.topFile = nil
+	}
+	if p.cwdFile != nil {
+		_ = p.cwdFile.Close()
+		p.cwdFile = nil
+	}
+	if p.view.dir != "" {
+		_ = os.RemoveAll(p.view.dir)
+		p.view.dir = ""
+	}
+}
+
+func (g *execGitRunner) prepareView(ctx context.Context, dir string, listWorktrees bool) (*preparedGitView, error) {
+	runCtx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	root, rel, err := g.workspace.openWorkspacePath(dir)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := findGitRepository(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	top := filepath.Join(g.workspace.resolvedRoot, repo.top)
+	view, err := gitReadOnlyView(runCtx, root, repo, listWorktrees, fuelChargerFromContext(ctx))
+	if err != nil {
+		return nil, wrapSanitizedGitErr(err, g.workspace.resolvedRoot, "", g.workspace.cfg.WorkspaceRoot)
+	}
+	p := &preparedGitView{
+		g:        g,
+		dir:      dir,
+		top:      top,
+		view:     view,
+		cwd:      view.dir,
+		worktree: view.dir,
+	}
+	// Listing uses only the private metadata. For working-tree operations,
+	// pin the top and cwd separately (on Linux these are handle-based paths).
+	if !listWorktrees {
+		f, path, err := g.workspace.openCommandDir(dir)
+		if err != nil {
+			p.Close()
+			return nil, wrapSanitizedGitErr(err, g.workspace.resolvedRoot, view.dir, g.workspace.cfg.WorkspaceRoot)
+		}
+		p.cwdFile = f
+		p.cwd, p.worktree = path, path
+		if dir != top {
+			tf, tpath, err := g.workspace.openCommandDir(top)
+			if err != nil {
+				p.Close()
+				return nil, wrapSanitizedGitErr(err, g.workspace.resolvedRoot, view.dir, g.workspace.cfg.WorkspaceRoot, path)
+			}
+			p.topFile = tf
+			p.worktree = tpath
+		}
+	}
+	return p, nil
+}
+
+func (p *preparedGitView) RunGit(ctx context.Context, _ string, args []string) (string, string, error) {
 	if err := validateReadOnlyGitArgs(args); err != nil {
 		return "", "", err
 	}
-	runCtx, cancel := context.WithTimeout(ctx, g.timeout)
+	if i := slices.Index(args, "--"); i >= 0 {
+		for _, pattern := range args[i+1:] {
+			if filepath.IsAbs(pattern) || !isWithinRoot(p.top, filepath.Join(p.dir, filepath.FromSlash(pattern))) {
+				return "", "", fmt.Errorf("%w: git path is not contained in the repository", ErrSandboxEscape)
+			}
+		}
+	}
+	runCtx, cancel := context.WithTimeout(ctx, p.g.timeout)
 	defer cancel()
 	safeArgs := []string{"--no-optional-locks", "--no-pager", "--literal-pathspecs",
 		"-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "diff.external=",
@@ -65,47 +148,7 @@ func (g *execGitRunner) RunGit(ctx context.Context, dir string, args []string) (
 		"-c", "core.sshCommand=false", "-c", "credential.helper=", "-c", "maintenance.auto=false",
 		"-c", "log.showSignature=false", "-c", "core.attributesFile=" + os.DevNull}
 	extraEnv := []string{"GIT_ALLOW_PROTOCOL=", "GIT_ATTR_NOSYSTEM=1"}
-	root, rel, err := g.workspace.openWorkspacePath(dir)
-	if err != nil {
-		return "", "", err
-	}
-	repo, err := findGitRepository(root, rel)
-	if err != nil {
-		return "", "", err
-	}
-	top := filepath.Join(g.workspace.resolvedRoot, repo.top)
-	if i := slices.Index(args, "--"); i >= 0 {
-		for _, pattern := range args[i+1:] {
-			if filepath.IsAbs(pattern) || !isWithinRoot(top, filepath.Join(dir, filepath.FromSlash(pattern))) {
-				return "", "", fmt.Errorf("%w: git path is not contained in the repository", ErrSandboxEscape)
-			}
-		}
-	}
-	view, err := gitReadOnlyView(runCtx, root, repo, args[0] == "worktree", fuelChargerFromContext(ctx))
-	if err != nil {
-		return "", "", wrapSanitizedGitErr(err, g.workspace.resolvedRoot, "", g.workspace.cfg.WorkspaceRoot)
-	}
-	defer os.RemoveAll(view.dir)
-	// Listing uses only the private metadata. For working-tree operations,
-	// pin the top and cwd separately (on Linux these are handle-based paths).
-	cwd, worktree := view.dir, view.dir
-	if args[0] != "worktree" {
-		f, path, err := g.workspace.openCommandDir(dir)
-		if err != nil {
-			return "", "", wrapSanitizedGitErr(err, g.workspace.resolvedRoot, view.dir, g.workspace.cfg.WorkspaceRoot)
-		}
-		defer f.Close()
-		cwd, worktree = path, path
-		if dir != top {
-			f, path, err := g.workspace.openCommandDir(top)
-			if err != nil {
-				return "", "", wrapSanitizedGitErr(err, g.workspace.resolvedRoot, view.dir, g.workspace.cfg.WorkspaceRoot, cwd)
-			}
-			defer f.Close()
-			worktree = path
-		}
-	}
-	fullArgs := append(safeArgs, "--git-dir="+filepath.Join(view.dir, ".git"), "--work-tree="+worktree)
+	fullArgs := append(safeArgs, "--git-dir="+filepath.Join(p.view.dir, ".git"), "--work-tree="+p.worktree)
 	fullArgs = append(fullArgs, args[0])
 	switch args[0] {
 	case "diff", "show", "log":
@@ -114,19 +157,49 @@ func (g *execGitRunner) RunGit(ctx context.Context, dir string, args []string) (
 		fullArgs = append(fullArgs, "--ignore-submodules=all")
 	}
 	fullArgs = append(fullArgs, args[1:]...)
-	maxOut := g.maxOutputBytes
+	maxOut := p.g.maxOutputBytes
 	if maxOut > 0 {
 		maxOut++
 	}
-	stdout, stderr, err := runBoundedCommand(runCtx, cwd, "git", fullArgs, extraEnv, maxOut)
-	stderr = sanitizeGitStderr(stderr, g.workspace.resolvedRoot, view.dir, g.workspace.cfg.WorkspaceRoot, cwd, worktree)
+	stdout, stderr, err := runBoundedCommand(runCtx, p.cwd, "git", fullArgs, extraEnv, maxOut)
+	stderr = sanitizeGitStderr(stderr, p.g.workspace.resolvedRoot, p.view.dir, p.g.workspace.cfg.WorkspaceRoot, p.cwd, p.worktree)
 	if err != nil {
-		err = wrapSanitizedGitErr(err, g.workspace.resolvedRoot, view.dir, g.workspace.cfg.WorkspaceRoot, cwd, worktree)
+		err = wrapSanitizedGitErr(err, p.g.workspace.resolvedRoot, p.view.dir, p.g.workspace.cfg.WorkspaceRoot, p.cwd, p.worktree)
 	}
 	if args[0] == "worktree" && err == nil {
-		stdout = view.restoreWorktreePaths(stdout)
+		stdout = p.view.restoreWorktreePaths(stdout)
 	}
 	return stdout, stderr, err
+}
+
+func (g *execGitRunner) RunGit(ctx context.Context, dir string, args []string) (string, string, error) {
+	if err := validateReadOnlyGitArgs(args); err != nil {
+		return "", "", err
+	}
+	// Validate pathspec containment before building the read-only view so
+	// rejected paths fail fast without copying metadata.
+	if i := slices.Index(args, "--"); i >= 0 {
+		root, rel, err := g.workspace.openWorkspacePath(dir)
+		if err != nil {
+			return "", "", err
+		}
+		repo, err := findGitRepository(root, rel)
+		if err != nil {
+			return "", "", err
+		}
+		top := filepath.Join(g.workspace.resolvedRoot, repo.top)
+		for _, pattern := range args[i+1:] {
+			if filepath.IsAbs(pattern) || !isWithinRoot(top, filepath.Join(dir, filepath.FromSlash(pattern))) {
+				return "", "", fmt.Errorf("%w: git path is not contained in the repository", ErrSandboxEscape)
+			}
+		}
+	}
+	p, err := g.prepareView(ctx, dir, args[0] == "worktree")
+	if err != nil {
+		return "", "", err
+	}
+	defer p.Close()
+	return p.RunGit(ctx, dir, args)
 }
 
 // validateReadOnlyGitArgs enforces a default-deny, read-only git subcommand
@@ -256,6 +329,10 @@ func (r *Runtime) gitStatusDir(v *vm.VM, ctx context.Context, dir string) (host.
 	if err != nil {
 		return nil, err
 	}
+	return r.gitStatusWithRunner(v, ctx, runner, resolved)
+}
+
+func (r *Runtime) gitStatusWithRunner(v *vm.VM, ctx context.Context, runner GitRunner, resolved string) (host.OrderedObject, error) {
 	stdout, stderr, err := r.runGitMetered(v, ctx, runner, resolved, []string{"status", "--porcelain=v1", "-b"})
 	if err != nil {
 		if isFuelError(err) {
@@ -475,6 +552,10 @@ func (r *Runtime) gitLogDirWithOpts(v *vm.VM, ctx context.Context, dir string, l
 	if err != nil {
 		return nil, err
 	}
+	return r.gitLogWithRunner(v, ctx, runner, dir, resolved, limit, since, file)
+}
+
+func (r *Runtime) gitLogWithRunner(v *vm.VM, ctx context.Context, runner GitRunner, dir, resolved string, limit int, since, file string) (host.OrderedObject, error) {
 	gitArgs := []string{"log", "--no-ext-diff", "--no-textconv", "-n", strconv.Itoa(limit), "--format=%H\x1f%ad\x1f%s", "--date=short"}
 	if since != "" {
 		gitArgs = append(gitArgs, "--since="+since)
@@ -585,6 +666,27 @@ func (r *Runtime) parseMultiStatusArgs(v *vm.VM, args []value.Value) ([]value.Va
 	return dirElems, logCount, nil
 }
 
+func (r *Runtime) prepareSharedGitRunner(v *vm.VM, ctx context.Context, runner GitRunner, resolvedDir string) (GitRunner, func(), error) {
+	execRunner, ok := runner.(*execGitRunner)
+	if !ok {
+		return runner, func() {}, nil
+	}
+	prepCtx := ctx
+	if v != nil {
+		prepCtx = withFuelCharger(ctx, v.ChargeFuel)
+	}
+	prep, err := execRunner.prepareView(prepCtx, resolvedDir, false)
+	if err != nil {
+		if !isFuelError(err) && v != nil {
+			if ferr := v.ChargeFuel(subprocessFuelCost); ferr != nil {
+				return nil, func() {}, ferr
+			}
+		}
+		return nil, func() {}, err
+	}
+	return prep, prep.Close, nil
+}
+
 func (r *Runtime) gitMultiStatusItem(v *vm.VM, ctx context.Context, el value.Value, logCount int) (host.OrderedObject, error) {
 	dirStr := v.ToString(el)
 	if err := v.ChargeFuel(1); err != nil {
@@ -598,7 +700,31 @@ func (r *Runtime) gitMultiStatusItem(v *vm.VM, ctx context.Context, el value.Val
 	if ctx.Err() != nil {
 		return nil, v.ThrowError(ctx.Err().Error())
 	}
-	st, err := r.gitStatusDir(v, ctx, dirStr)
+	runner, err := r.requireGit()
+	if err != nil {
+		return nil, v.ThrowError(r.sanitizeHostPaths(err.Error()))
+	}
+	if info, serr := r.workspaceStat(resolvedDir); serr == nil && !info.IsDir() {
+		return host.OrderedObject{
+			{Key: "dir", Value: r.relSlash(resolvedDir)},
+			{Key: "error", Value: r.sanitizeHostPaths(fmt.Sprintf("lib.git: %q is a file, not a directory %s", dirStr, gitDirHint))},
+		}, nil
+	}
+	if logCount > 0 {
+		shared, closeShared, perr := r.prepareSharedGitRunner(v, ctx, runner, resolvedDir)
+		if perr != nil {
+			if isFuelError(perr) {
+				return nil, perr
+			}
+			return host.OrderedObject{
+				{Key: "dir", Value: r.relSlash(resolvedDir)},
+				{Key: "error", Value: r.sanitizeHostPaths(fmt.Sprintf("git status failed: %s", r.gitErrMsg("", perr)))},
+			}, nil
+		}
+		defer closeShared()
+		runner = shared
+	}
+	st, err := r.gitStatusWithRunner(v, ctx, runner, resolvedDir)
 	if err != nil {
 		if isFuelError(err) {
 			return nil, err
@@ -611,7 +737,7 @@ func (r *Runtime) gitMultiStatusItem(v *vm.VM, ctx context.Context, el value.Val
 	if logCount <= 0 {
 		return st, nil
 	}
-	lg, lerr := r.gitLogDir(v, ctx, dirStr, logCount)
+	lg, lerr := r.gitLogWithRunner(v, ctx, runner, dirStr, resolvedDir, logCount, "", "")
 	if lerr != nil {
 		if isFuelError(lerr) {
 			return nil, lerr
@@ -921,6 +1047,15 @@ func (r *Runtime) opGitShow(v *vm.VM, args []value.Value) (value.Value, error) {
 	}
 
 	if !isGitBlobSpec(rev) && !strings.Contains(rev, "..") {
+		shared, closeShared, perr := r.prepareSharedGitRunner(v, context.Background(), runner, resolved)
+		if perr != nil {
+			if isFuelError(perr) {
+				return value.Undefined(), perr
+			}
+			return value.Undefined(), v.ThrowError(fmt.Sprintf("git show failed: %s", r.gitErrMsg("", perr)))
+		}
+		defer closeShared()
+		runner = shared
 		if err := r.validateGitShowObjectType(v, runner, resolved, rev); err != nil {
 			if isFuelError(err) {
 				return value.Undefined(), err

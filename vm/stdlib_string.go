@@ -812,9 +812,15 @@ func (vm *VM) initStringStdlib() error {
 		return err
 	}
 
+	vm.collectionIDs.strMatch = int32(vm.nativeCount())
 	if err := vm.setMethodLen(sp, "match", 1, func(vm *VM, thisVal value.Value, args []value.Value, _ bool) (value.Value, error) {
 		if thisVal.IsNull() || thisVal.IsUndefined() {
 			return value.Undefined(), vm.throwNewError("TypeError", "String.prototype.match called on null or undefined")
+		}
+		if thisVal.IsString() && len(args) > 0 && args[0].IsObject() {
+			if liVal, ok := vm.isUnmodifiedRegExpForStringMatch(args[0].RefOffset()); ok {
+				return vm.regExpSymbolMatchUnmodified(args[0], thisVal, liVal)
+			}
 		}
 		uThis := vm.pinVal(&thisVal)
 		defer uThis()

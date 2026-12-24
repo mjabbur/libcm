@@ -100,13 +100,13 @@ func TestWave3D_TaggedTemplatesAndStringRaw(t *testing.T) {
 			};
 		}
 		function runSite(x) {
-			return capture` + "`a\\nb${x}\\u0065`" + `;
+			return capture`+"`a\\nb${x}\\u0065`"+`;
 		}
 		const r1 = runSite(42);
 		const r2 = runSite(99);
 
 		// Invalid escape in tagged template: cooked is undefined, raw is intact.
-		const inv = capture` + "`\\00${1}\\u{xyz}`" + `;
+		const inv = capture`+"`\\00${1}\\u{xyz}`"+`;
 
 		// Method receiver this binding for tagged templates.
 		const obj = {
@@ -115,7 +115,7 @@ func TestWave3D_TaggedTemplatesAndStringRaw(t *testing.T) {
 		};
 
 		// String.raw tests.
-		const srTag = String.raw` + "`123\\u0065\\n${\"X\"}`" + `;
+		const srTag = String.raw`+"`123\\u0065\\n${\"X\"}`"+`;
 		const srObj = String.raw({ raw: { 0: "a", 1: "b", 2: "c", length: 3 } }, 1, 2);
 		const srEmpty = String.raw({ raw: [] });
 		let srNullThrew = false;
@@ -142,7 +142,7 @@ func TestWave3D_TaggedTemplatesAndStringRaw(t *testing.T) {
 			invCooked1Undef: inv.cooked1 === undefined,
 			invRaw0: inv.raw0,
 			invRaw1: inv.raw1,
-			methodTag: obj.tag` + "`ok=${7}`" + `,
+			methodTag: obj.tag`+"`ok=${7}`"+`,
 			srTag,
 			srObj,
 			srEmpty,

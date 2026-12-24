@@ -203,7 +203,7 @@ func TestWave7D_BigIntWrapperOrdinaryToPrimitive(t *testing.T) {
 		if (!(obj == 42n) || !(obj == 42) || !(obj == "42") || !(Object(1n) == true) || !(obj < 43n)) {
 			throw new Error("BigInt wrapper comparison");
 		}
-		if (String(obj) !== "42" || ("" + obj) !== "42" || ` + "`" + `${obj}` + "`" + ` !== "42") {
+		if (String(obj) !== "42" || ("" + obj) !== "42" || `+"`"+`${obj}`+"`"+` !== "42") {
 			throw new Error("BigInt wrapper string conversion");
 		}
 		if (parseInt(obj, 10) !== 42 || parseFloat(obj) !== 42 || Symbol(obj).description !== "42" || !"x42y".includes(obj)) {

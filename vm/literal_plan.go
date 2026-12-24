@@ -2,6 +2,7 @@ package vm
 
 import (
 	"math"
+	"strconv"
 
 	"github.com/mjabbur/libcm/arena"
 	"github.com/mjabbur/libcm/compiler"
@@ -137,9 +138,29 @@ func (p *literalPlan) decodeValue(a *arena.Arena, field *literalField, code []by
 
 // Only the caller can observe this new table. It clears the entries on any
 // guard failure, then resumes normal execution immediately after NewObject.
+func prefixInt32Digits(buf []byte, n int32) []byte {
+	switch {
+	case uint32(n) < 10:
+		return append(buf, byte('0'+n))
+	case uint32(n) < 100:
+		return append(buf, byte('0'+n/10), byte('0'+n%10))
+	case uint32(n) < 1000:
+		return append(buf, byte('0'+n/100), byte('0'+(n/10)%10), byte('0'+n%10))
+	case uint32(n) < 10000:
+		return append(buf, byte('0'+n/1000), byte('0'+(n/100)%10), byte('0'+(n/10)%10), byte('0'+n%10))
+	default:
+		return strconv.AppendInt(buf, int64(n), 10)
+	}
+}
+
 func (vm *VM) fillLiteral(p *literalPlan, t *literalTemplate, f *callFrame, pt []byte, fuel uint64) (uint64, bool) {
 	cost := uint64(p.fuel)
 	fields := p.fields[:t.count]
+	var vals [8]value.Value
+	var prefixN [8]int32
+	var prefixMiss [8]bool
+	var prefixCosts [8]uint64
+	var prefixExtra uint32
 	for i := range fields {
 		field := &fields[i]
 		v := field.constant
@@ -185,24 +206,80 @@ func (vm *VM) fillLiteral(p *literalPlan, t *literalTemplate, f *callFrame, pt [
 		}
 		if field.prefix {
 			hot := vm.hot
-			if !v.IsInt32() || uint32(v) > 255 || hot.strIntEpoch != vm.gcEpoch || vm.promiseOOM {
+			if !v.IsInt32() || vm.promiseOOM {
 				return 0, false
 			}
-			strOff, n := uint32(field.constant), uint32(v)
-			e := &hot.strIntCache[((strOff>>3)+n)&255]
-			if e.strOff != strOff || uint32(e.n) != n {
+			strOff := uint32(field.constant)
+			n := v.AsInt32()
+			if uint32(n) <= 255 && hot != nil && hot.strIntEpoch == vm.gcEpoch {
+				e := &hot.strIntCache[((strOff>>3)+uint32(n))&255]
+				if e.strOff == strOff && uint32(e.n) == uint32(n) {
+					cost += uint64(e.cost)
+					vals[i] = value.StringRef(e.resOff)
+					continue
+				}
+			}
+			if vm.arena.GCZeal() != 0 {
 				return 0, false
 			}
-			cost += uint64(e.cost)
-			v = value.StringRef(e.resOff)
+			var numBuf [12]byte
+			digits := prefixInt32Digits(numBuf[:0], n)
+			totalLen := uint64(vm.arena.StringLen(strOff)) + uint64(len(digits))
+			if totalLen > uint64(math.MaxUint32-arena.StrDataOff-7) {
+				return 0, false
+			}
+			ccost := 1 + totalLen/32
+			cellSize := arena.Align8(arena.StrDataOff + uint32(totalLen))
+			if prefixExtra > math.MaxUint32-cellSize {
+				return 0, false
+			}
+			cost += ccost
+			prefixExtra += cellSize
+			prefixN[i] = n
+			prefixCosts[i] = ccost
+			prefixMiss[i] = true
+			continue
 		}
-		start := uint32(field.entry)
-		e := pt[start : start+arena.PtEntrySize]
-		lePutU64(e[:8], field.header)
-		lePutU64(e[8:], uint64(v))
+		vals[i] = v
 	}
 	if cost > fuel || vm.interrupted.Load() {
 		return 0, false
+	}
+	if prefixExtra > 0 && !vm.arena.HasBumpHeadroom(prefixExtra) {
+		return 0, false
+	}
+	for i := range fields {
+		if !prefixMiss[i] {
+			continue
+		}
+		field := &fields[i]
+		strOff := uint32(field.constant)
+		var numBuf [12]byte
+		digits := prefixInt32Digits(numBuf[:0], prefixN[i])
+		off, ok := vm.arena.TryAllocStringConcatASCII(strOff, digits)
+		if !ok {
+			return 0, false
+		}
+		vals[i] = value.StringRef(off)
+		if hot := vm.hot; hot != nil && uint32(prefixN[i]) <= 255 && prefixCosts[i] <= 255 {
+			if hot.strIntEpoch != vm.gcEpoch {
+				clear(hot.strIntCache[:])
+				hot.strIntEpoch = vm.gcEpoch
+			}
+			hot.strIntCache[((strOff>>3)+uint32(prefixN[i]))&255] = strIntCacheEntry{
+				strOff: strOff,
+				resOff: off,
+				n:      uint8(prefixN[i]),
+				cost:   uint8(prefixCosts[i]),
+			}
+		}
+	}
+	for i := range fields {
+		field := &fields[i]
+		start := uint32(field.entry)
+		e := pt[start : start+arena.PtEntrySize]
+		lePutU64(e[:8], field.header)
+		lePutU64(e[8:], uint64(vals[i]))
 	}
 	lePutU32(pt[arena.PtCountOff:], uint32(t.count))
 	lePutU32(pt[arena.PtNextOrderOff:], uint32(t.count))

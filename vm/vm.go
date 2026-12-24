@@ -720,6 +720,7 @@ type vmHotCaches struct {
 	reProtoExecOK          bool
 	reProtoFlagsOK         bool
 	reProtoReplaceOK       bool
+	reProtoMatchOK         bool
 	collHot                [4]collHotEntry
 	collHotNext            uint8
 	arrIterPristine        bool
@@ -885,6 +886,7 @@ type VM struct {
 	reFlagsGetNativeID     int32
 	reFlagGetNativeIDs     [8]int32
 	reSymReplaceNativeID   int32
+	reSymMatchNativeID     int32
 	arrayIterNativeID      int32
 	arrayBatch             arrayCallbackBatch
 	abortedArrayBatch      arrayCallbackBatch
@@ -966,6 +968,7 @@ func getDefaultStdlibTemplate() (*BaseImage, error) {
 			reFlagsGetNativeID:     v.reFlagsGetNativeID,
 			reFlagGetNativeIDs:     v.reFlagGetNativeIDs,
 			reSymReplaceNativeID:   v.reSymReplaceNativeID,
+			reSymMatchNativeID:     v.reSymMatchNativeID,
 			arrayIterNativeID:      v.arrayIterNativeID,
 			collectionIDs:          v.collectionIDs,
 			mapIterNativeID:        v.mapIterNativeID,
@@ -973,6 +976,24 @@ func getDefaultStdlibTemplate() (*BaseImage, error) {
 		}
 	})
 	return defaultStdlibTmpl, defaultStdlibErr
+}
+
+// NewDirect creates a new VM instance directly without constructing or cloning
+// the process-wide default stdlib BaseImage template. Use for one-shot CLI
+// processes that instantiate a single VM per process to avoid template GC,
+// card-table sealing, ABI hashing, and duplicate arena allocation.
+func NewDirect(cfg libcm.Config, opts ...Option) (*VM, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	v, err := newRawVMWithArenaCap(cfg, 640*1024, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if defaultGCZeal > 0 && v.arena.GCZeal() == 0 {
+		v.SetGCZeal(defaultGCZeal)
+	}
+	return v, nil
 }
 
 // New creates a new VM instance with the given Config and initializes the core JS stdlib.
@@ -1023,7 +1044,11 @@ func (vm *VM) SetGCZeal(every uint32) {
 }
 
 func newRawVM(cfg libcm.Config, opts ...Option) (*VM, error) {
-	a, err := arena.NewWithInitialCap(cfg.MemoryLimitBytes, 144*1024)
+	return newRawVMWithArenaCap(cfg, 320*1024, opts...)
+}
+
+func newRawVMWithArenaCap(cfg libcm.Config, initialCap uint32, opts ...Option) (*VM, error) {
+	a, err := arena.NewWithInitialCap(cfg.MemoryLimitBytes, initialCap)
 	if err != nil {
 		return nil, err
 	}
@@ -1043,6 +1068,7 @@ func newRawVM(cfg libcm.Config, opts ...Option) (*VM, error) {
 		reFlagsGetNativeID:     -1,
 		reFlagGetNativeIDs:     [8]int32{-1, -1, -1, -1, -1, -1, -1, -1},
 		reSymReplaceNativeID:   -1,
+		reSymMatchNativeID:     -1,
 		arrayIterNativeID:      -1,
 		mapIterNativeID:        -1,
 		setIterNativeID:        -1,

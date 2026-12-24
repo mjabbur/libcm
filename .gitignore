@@ -1,0 +1,7 @@
+.code-proof/
+.test262-corpus/
+docs/handoff-*.md
+*.prof
+*.test
+coverage.out
+.DS_Store

@@ -951,4 +951,3 @@ func TestTest262Regression_SEC37_OrdinarySetPrototypeOf(t *testing.T) {
 		}
 	}
 }
-

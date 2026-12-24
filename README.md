@@ -1,8 +1,16 @@
 # `libcm`
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 Pure-Go (`CGO_ENABLED=0`), zero-dependency engine for executing an agent-codemode JS/TS subset inside a single contiguous memory arena with deterministic fuel metering, native TypeScript type erasure, and idle-point durable snapshots.
 
 See [docs/SPEC.md](docs/SPEC.md) for the complete architecture, subset definition, fail-closed cut-list, and phased implementation plan.
+
+## Installation
+
+```bash
+go get github.com/mjabbur/libcm
+```
 
 ## Guarantees
 
@@ -68,3 +76,7 @@ Median results (`go test -run='^$' -bench=. -benchmem -count=6`, Go 1.27.5 `linu
 | `BenchmarkArenaClone` | `4.7 µs/op` | `40.4 KiB/op` | `2 allocs/op` |
 | `BenchmarkGC_DenseObjectGraph` | `17.7 µs/op` | `0 B/op` | `0 allocs/op` |
 | `BenchmarkGC_HighMortality` | `3.6 µs/op` | `0 B/op` | `0 allocs/op` |
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (Copyright 2026 Marlon Jabbur).

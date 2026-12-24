@@ -3,6 +3,7 @@ package jsregexp
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/mjabbur/libcm"
@@ -337,6 +338,9 @@ type Program struct {
 	pureLiteralMods  Modifiers
 	hasPureLiteral   bool
 	pureLiteralASCII bool
+	asciiPrefix      []byte
+	startByte        byte
+	hasStartByte     bool
 	startFilter      startCharFilter
 	simpleGreedyRun  bool
 	simpleGreedyMin  uint64
@@ -350,7 +354,7 @@ func (p *Program) ApproxBytes() int {
 	if p == nil {
 		return 0
 	}
-	n := 256 + len(p.Flags) + len(p.Instructions)*80 + len(p.pureLiteral)*4 + cap(p.pureLiteralBytes)
+	n := 256 + len(p.Flags) + len(p.Instructions)*80 + len(p.pureLiteral)*4 + cap(p.pureLiteralBytes) + cap(p.asciiPrefix)
 	for i := range p.classes {
 		cc := &p.classes[i]
 		n += 96 + len(cc.ranges)*8 + len(cc.builtins)*4 + len(cc.props)*24
@@ -459,6 +463,25 @@ func compile(pattern, flags string, w *compileWork) (*Program, error) {
 	prog.hasReverse = hasReverse
 	prog.canFastASCII = canFastASCII
 	prog.startFilter = computeStartFilter(prog)
+	if canFastASCII {
+		prog.asciiPrefix = computeASCIIPrefix(prog)
+		if len(prog.asciiPrefix) == 1 {
+			prog.startByte = prog.asciiPrefix[0]
+			prog.hasStartByte = true
+			prog.asciiPrefix = nil
+		} else if len(prog.asciiPrefix) == 0 && prog.startFilter.enabled && !prog.startFilter.matchNonASCII {
+			c0 := bits.OnesCount64(prog.startFilter.ascii[0])
+			c1 := bits.OnesCount64(prog.startFilter.ascii[1])
+			if c0+c1 == 1 {
+				if c0 == 1 {
+					prog.startByte = byte(bits.TrailingZeros64(prog.startFilter.ascii[0]))
+				} else {
+					prog.startByte = byte(64 + bits.TrailingZeros64(prog.startFilter.ascii[1]))
+				}
+				prog.hasStartByte = true
+			}
+		}
+	}
 	if prog.NumCaptures == 0 && len(prog.Instructions) == 5 &&
 		prog.Instructions[0].op == opSaveStart && prog.Instructions[0].arg == 0 &&
 		prog.Instructions[1].op == opRepeatAtomGreedy && prog.Instructions[1].minQ >= 1 &&
@@ -471,6 +494,41 @@ func compile(pattern, flags string, w *compileWork) (*Program, error) {
 		prog.simpleGreedyAtom = prog.Instructions[2]
 	}
 	return prog, nil
+}
+
+// computeASCIIPrefix extracts the longest unconditional leading sequence of
+// case-sensitive ASCII opChar instructions (skipping zero-width capture saves).
+// Only called when prog.canFastASCII is true (!FullUnicode, no IgnoreCase, no reverse).
+func computeASCIIPrefix(prog *Program) []byte {
+	const maxPrefix = 64
+	var buf [maxPrefix]byte
+	n := 0
+	for i := range prog.Instructions {
+		in := &prog.Instructions[i]
+		switch in.op {
+		case opSaveStart, opSaveEnd:
+			continue
+		case opChar:
+			if in.cp >= 128 || in.mods.IgnoreCase || in.reverse {
+				goto done
+			}
+			if n < maxPrefix {
+				buf[n] = byte(in.cp)
+				n++
+			} else {
+				goto done
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	if n == 0 {
+		return nil
+	}
+	out := make([]byte, n)
+	copy(out, buf[:n])
+	return out
 }
 
 // computeStartFilter derives a conservative first-code-unit filter from the

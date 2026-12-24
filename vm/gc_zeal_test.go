@@ -64,11 +64,11 @@ func runAsyncUnderGCZeal(t *testing.T, zeal uint32, src string, want string) {
 
 func TestGCZealTrickyPaths(t *testing.T) {
 	type zealCase struct {
-		name      string
-		async     bool
-		knownBug  string // non-empty => skipped unless LIBCM_GC_ZEAL_STRICT=1
-		src       string
-		want      string
+		name     string
+		async    bool
+		knownBug string // non-empty => skipped unless LIBCM_GC_ZEAL_STRICT=1
+		src      string
+		want     string
 	}
 
 	cases := []zealCase{

@@ -26,7 +26,7 @@ func TestSecurityReauditGit_ShowRevisionSearchBypass(t *testing.T) {
 	v, _ := bindAuditRuntime(t, Config{WorkspaceRoot: ws, AllowGit: true})
 
 	for _, rev := range []string{":/initial", "HEAD..:/initial", "HEAD...:/initial", ":0:.env", "HEAD:.env"} {
-		_, err := v.Eval(`lib.git.show(".", ` + `"` + rev + `"` + `)`, compiler.CompileOptions{})
+		_, err := v.Eval(`lib.git.show(".", `+`"`+rev+`"`+`)`, compiler.CompileOptions{})
 		if err == nil {
 			t.Fatalf("expected lib.git.show(%q) to fail, but it succeeded", rev)
 		}

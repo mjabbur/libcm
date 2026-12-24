@@ -166,7 +166,7 @@ func TestPhase2_SEC09_RegExpReplaceSubstitutionOOM(t *testing.T) {
 	}
 
 	// Verify valid substitution with ASCII and non-ASCII still produces exact output.
-	res, err := v.Eval(`"😀ab😀ab".replace(/a/g, "[$` + "`" + `|$']")`, compiler.CompileOptions{Mode: compiler.ModeScript})
+	res, err := v.Eval(`"😀ab😀ab".replace(/a/g, "[$`+"`"+`|$']")`, compiler.CompileOptions{Mode: compiler.ModeScript})
 	if err != nil {
 		t.Fatalf("valid RegExp replace failed: %v", err)
 	}

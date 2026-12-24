@@ -487,38 +487,71 @@ type stringifyState struct {
 	jsMutGen         uint64
 	maxOut           int
 	activePins       []int
+	keyCache         [16]stringifyKeyCacheEntry
+	keyBuf           []byte
 }
 
-var stringifyStatePool = sync.Pool{
-	New: func() any {
-		return &stringifyState{
-			buf:        make([]byte, 0, 512),
-			activePins: make([]int, 0, 16),
-		}
-	},
+type stringifyKeyCacheEntry struct {
+	keyOff  uint32
+	gcCount uint64
+	start   uint32
+	n       uint32
+}
+
+var (
+	stringifyFreeMu   sync.Mutex
+	stringifyFreeList []*stringifyState
+)
+
+func newStringifyState() *stringifyState {
+	return &stringifyState{
+		buf:        make([]byte, 0, 128*1024),
+		activePins: make([]int, 0, 16),
+		keyBuf:     make([]byte, 0, 512),
+	}
 }
 
 func getStringifyState() *stringifyState {
-	st := stringifyStatePool.Get().(*stringifyState)
+	stringifyFreeMu.Lock()
+	n := len(stringifyFreeList)
+	if n == 0 {
+		stringifyFreeMu.Unlock()
+		return newStringifyState()
+	}
+	st := stringifyFreeList[n-1]
+	stringifyFreeList[n-1] = nil
+	stringifyFreeList = stringifyFreeList[:n-1]
+	stringifyFreeMu.Unlock()
 	st.buf = st.buf[:0]
 	st.activePins = st.activePins[:0]
+	st.keyBuf = st.keyBuf[:0]
+	clear(st.keyCache[:])
 	return st
 }
 
 func putStringifyState(st *stringifyState) {
 	st.vm = nil
 	st.indent = ""
-	if cap(st.buf) > 64*1024 {
-		st.buf = make([]byte, 0, 512)
+	if cap(st.buf) > 512*1024 {
+		st.buf = make([]byte, 0, 4096)
 	} else {
 		st.buf = st.buf[:0]
 	}
-	if cap(st.activePins) > 256 {
+	if cap(st.activePins) > 512 {
 		st.activePins = make([]int, 0, 16)
 	} else {
 		st.activePins = st.activePins[:0]
 	}
-	stringifyStatePool.Put(st)
+	if cap(st.keyBuf) > 4096 {
+		st.keyBuf = make([]byte, 0, 512)
+	} else {
+		st.keyBuf = st.keyBuf[:0]
+	}
+	stringifyFreeMu.Lock()
+	if len(stringifyFreeList) < 4 {
+		stringifyFreeList = append(stringifyFreeList, st)
+	}
+	stringifyFreeMu.Unlock()
 }
 
 //go:noinline
@@ -1051,7 +1084,7 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 					st.buf = append(st.buf, '\n')
 					st.buf = appendIndent(st.buf, st.indent, depth+1)
 				}
-				st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(entries[i].KeyOff))
+				st.appendJSONKey(entries[i].KeyOff)
 				if st.indent != "" {
 					st.buf = append(st.buf, ':', ' ')
 				} else {
@@ -1193,7 +1226,7 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 					st.buf = append(st.buf, '\n')
 					st.buf = appendIndent(st.buf, st.indent, depth+1)
 				}
-				st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
+				st.appendJSONKey(ka)
 				if st.indent != "" {
 					st.buf = append(st.buf, ':', ' ')
 				} else {
@@ -1226,7 +1259,7 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 				st.buf = append(st.buf, '\n')
 				st.buf = appendIndent(st.buf, st.indent, depth+1)
 			}
-			st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
+			st.appendJSONKey(ka)
 			if st.indent != "" {
 				st.buf = append(st.buf, ':', ' ')
 			} else {
@@ -1278,7 +1311,7 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 				st.buf = append(st.buf, '\n')
 				st.buf = appendIndent(st.buf, st.indent, depth+1)
 			}
-			st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
+			st.appendJSONKey(ka)
 			if st.indent != "" {
 				st.buf = append(st.buf, ':', ' ')
 			} else {
@@ -1307,7 +1340,7 @@ func (st *stringifyState) writeObject(objPin int, depth int) error {
 			st.buf = append(st.buf, '\n')
 			st.buf = appendIndent(st.buf, st.indent, depth+1)
 		}
-		st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
+		st.appendJSONKey(ka)
 		if st.indent != "" {
 			st.buf = append(st.buf, ':', ' ')
 		} else {
@@ -1397,7 +1430,7 @@ func (st *stringifyState) writeProxyObject(objPin int, depth int) error {
 			st.buf = append(st.buf, '\n')
 			st.buf = appendIndent(st.buf, st.indent, depth+1)
 		}
-		st.buf = writeJSONStringBytes(st.buf, vm.arena.StringBytes(ka))
+		st.appendJSONKey(ka)
 		if st.indent != "" {
 			st.buf = append(st.buf, ':', ' ')
 		} else {
@@ -1416,7 +1449,57 @@ func (st *stringifyState) writeProxyObject(objPin int, depth int) error {
 	return st.checkMaxOut()
 }
 
+func (st *stringifyState) grow(extra int) {
+	if extra <= 0 || cap(st.buf)-len(st.buf) >= extra {
+		return
+	}
+	need := len(st.buf) + extra
+	newCap := cap(st.buf) * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap < 512 {
+		newCap = 512
+	}
+	nb := make([]byte, len(st.buf), newCap)
+	copy(nb, st.buf)
+	st.buf = nb
+}
+
+func (st *stringifyState) appendJSONKey(keyOff uint32) {
+	if keyOff == arena.NullOffset {
+		st.buf = append(st.buf, '"', '"')
+		return
+	}
+	gc := st.vm.arena.GCCount()
+	idx := ((keyOff >> 3) * 2654435761 >> 28) & 15
+	e := &st.keyCache[idx]
+	if e.keyOff == keyOff && e.gcCount == gc {
+		st.grow(int(e.n))
+		st.buf = append(st.buf, st.keyBuf[e.start:e.start+e.n]...)
+		return
+	}
+	kb := st.vm.arena.StringBytes(keyOff)
+	if len(kb) <= 48 {
+		start := len(st.keyBuf)
+		st.keyBuf = writeJSONStringBytes(st.keyBuf, kb)
+		n := len(st.keyBuf) - start
+		*e = stringifyKeyCacheEntry{keyOff: keyOff, gcCount: gc, start: uint32(start), n: uint32(n)}
+		st.grow(n)
+		st.buf = append(st.buf, st.keyBuf[start:start+n]...)
+		return
+	}
+	st.grow(len(kb) + 2)
+	st.buf = writeJSONStringBytes(st.buf, kb)
+}
+
+func (st *stringifyState) writeString(s []byte) {
+	st.grow(len(s) + 2)
+	st.buf = writeJSONStringBytes(st.buf, s)
+}
+
 func (st *stringifyState) writePrimitive(v value.Value) {
+	st.grow(32)
 	if v.IsNull() {
 		st.buf = append(st.buf, "null"...)
 		return
@@ -1434,7 +1517,7 @@ func (st *stringifyState) writePrimitive(v value.Value) {
 		return
 	}
 	if v.IsString() {
-		st.buf = writeJSONStringBytes(st.buf, st.vm.arena.StringBytes(v.RefOffset()))
+		st.writeString(st.vm.arena.StringBytes(v.RefOffset()))
 		return
 	}
 }
@@ -1572,12 +1655,23 @@ type jsonParser struct {
 	sourceBytes uint64
 }
 
-var jsonParserPool = sync.Pool{
-	New: func() any {
-		return &jsonParser{
-			rawBuf: make([]byte, 0, 512),
-		}
-	},
+var (
+	jsonParserFreeMu   sync.Mutex
+	jsonParserFreeList []*jsonParser
+)
+
+func getFreeJSONParser() *jsonParser {
+	jsonParserFreeMu.Lock()
+	n := len(jsonParserFreeList)
+	if n == 0 {
+		jsonParserFreeMu.Unlock()
+		return &jsonParser{rawBuf: make([]byte, 0, 512)}
+	}
+	p := jsonParserFreeList[n-1]
+	jsonParserFreeList[n-1] = nil
+	jsonParserFreeList = jsonParserFreeList[:n-1]
+	jsonParserFreeMu.Unlock()
+	return p
 }
 
 func getJSONParser(vm *VM, raw string, trackSrc bool) *jsonParser {
@@ -1587,7 +1681,7 @@ func getJSONParser(vm *VM, raw string, trackSrc bool) *jsonParser {
 	} else if scanBudget < 4096 {
 		scanBudget = 4096
 	}
-	p := jsonParserPool.Get().(*jsonParser)
+	p := getFreeJSONParser()
 	p.vm = vm
 	p.s = raw
 	p.pos = 0
@@ -1602,21 +1696,25 @@ func putJSONParser(p *jsonParser) {
 	p.vm = nil
 	p.s = ""
 	p.lastNode = nil
-	if cap(p.rawBuf) > 64*1024 {
+	if cap(p.rawBuf) > 512*1024 {
 		p.rawBuf = make([]byte, 0, 512)
 	} else {
 		p.rawBuf = p.rawBuf[:0]
 	}
-	if cap(p.buf) > 64*1024 {
+	if cap(p.buf) > 512*1024 {
 		p.buf = nil
 	} else {
 		p.buf = p.buf[:0]
 	}
-	jsonParserPool.Put(p)
+	jsonParserFreeMu.Lock()
+	if len(jsonParserFreeList) < 4 {
+		jsonParserFreeList = append(jsonParserFreeList, p)
+	}
+	jsonParserFreeMu.Unlock()
 }
 
 func (vm *VM) parseJSONArenaStringBytes(rb []byte) (value.Value, error) {
-	p := jsonParserPool.Get().(*jsonParser)
+	p := getFreeJSONParser()
 	if cap(p.rawBuf) < len(rb) {
 		p.rawBuf = make([]byte, len(rb))
 	} else {
@@ -1664,7 +1762,7 @@ func (p *jsonParser) internKeyCached(key string) (uint32, error) {
 			vm.jsonKeys = cache
 		}
 		h := uint32(key[0]) ^ uint32(n)*31 ^ uint32(key[n-1])*131 ^ uint32(key[n>>1])*17
-		slot := &cache.slots[((h * 2654435761) >> 25) & 127]
+		slot := &cache.slots[((h*2654435761)>>25)&127]
 		ep := vm.gcEpoch
 		if slot.epoch == ep && int(slot.keyLen) == n && slot.atomOff != arena.NullOffset &&
 			string(slot.key[:n]) == key {
@@ -1828,6 +1926,12 @@ func (p *jsonParser) syntaxError(msg string) error {
 	return p.vm.throwNewError("SyntaxError", msg)
 }
 
+func (p *jsonParser) skipWSFast() {
+	if p.pos < len(p.s) && p.s[p.pos] <= ' ' {
+		p.skipWS()
+	}
+}
+
 func (p *jsonParser) skipWS() {
 	s := p.s
 	i := p.pos
@@ -1853,7 +1957,7 @@ func (p *jsonParser) parseValue(depth int) (value.Value, error) {
 	if err := p.vm.chargeFuel(1); err != nil {
 		return value.Undefined(), err
 	}
-	p.skipWS()
+	p.skipWSFast()
 	if p.pos >= len(p.s) {
 		return value.Undefined(), p.syntaxError("Unexpected end of JSON input")
 	}
@@ -1930,7 +2034,7 @@ func (p *jsonParser) parseValue(depth int) (value.Value, error) {
 
 func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 	p.pos++ // consume '['
-	p.skipWS()
+	p.skipWSFast()
 	if p.pos >= len(p.s) {
 		return value.Undefined(), p.syntaxError("Unterminated JSON array")
 	}
@@ -1988,7 +2092,7 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 			arrOff = p.vm.pinOffs[po]
 		}
 		arrIdx++
-		p.skipWS()
+		p.skipWSFast()
 		if p.pos >= len(p.s) {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), p.syntaxError("Unterminated JSON array")
@@ -2012,7 +2116,7 @@ func (p *jsonParser) parseArray(depth int) (value.Value, error) {
 
 func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 	p.pos++ // consume '{'
-	p.skipWS()
+	p.skipWSFast()
 	if p.pos >= len(p.s) {
 		return value.Undefined(), p.syntaxError("Unterminated JSON object")
 	}
@@ -2053,7 +2157,7 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 	po := len(p.vm.pinOffs)
 	p.vm.pinOffs = append(p.vm.pinOffs, objOff)
 	for {
-		p.skipWS()
+		p.skipWSFast()
 		if p.pos >= len(p.s) || p.s[p.pos] != '"' {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), p.syntaxError("Expected property name in JSON object")
@@ -2063,7 +2167,7 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), err
 		}
-		p.skipWS()
+		p.skipWSFast()
 		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), p.syntaxError("Expected ':' after property name in JSON object")
@@ -2105,7 +2209,7 @@ func (p *jsonParser) parseObject(depth int) (value.Value, error) {
 			}
 			objOff = p.vm.pinOffs[po]
 		}
-		p.skipWS()
+		p.skipWSFast()
 		if p.pos >= len(p.s) {
 			p.vm.pinOffs = p.vm.pinOffs[:po]
 			return value.Undefined(), p.syntaxError("Unterminated JSON object")

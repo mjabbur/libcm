@@ -708,6 +708,54 @@ func (r *Runtime) opGlob(v *vm.VM, args []value.Value) (value.Value, error) {
 	return r.toValue(v, files)
 }
 
+func (r *Runtime) resolveGlobSearchRoot(v *vm.VM, patternOrDir, cwd, baseDir string, maxDepth int) (searchRoot, globPat string, depthOffset int, immediate []string, done bool, err error) {
+	if !hasGlobMeta(patternOrDir) {
+		target := patternOrDir
+		if cwd != "." && cwd != "" && !filepath.IsAbs(patternOrDir) {
+			target = filepath.Join(cwd, patternOrDir)
+		}
+		resolved, err := r.resolvePath(target)
+		if err != nil {
+			return "", "", 0, nil, false, err
+		}
+		info, err := r.workspaceStat(resolved)
+		if err != nil {
+			return "", "", 0, nil, false, err
+		}
+		if !info.IsDir() {
+			return "", "", 0, []string{r.relSlash(resolved)}, true, v.ChargeFuel(1)
+		}
+		return resolved, "**/*", 0, nil, false, nil
+	}
+	sr, pat, singleFile, dOff, empty, err := r.narrowGlobRoot(patternOrDir, cwd, baseDir)
+	if err != nil {
+		return "", "", 0, nil, false, err
+	}
+	if empty {
+		return "", "", 0, []string{}, true, nil
+	}
+	if singleFile != "" {
+		if maxDepth > 0 && r.singleFileDepthFromBase(baseDir, singleFile) > maxDepth {
+			return "", "", 0, []string{}, true, v.ChargeFuel(1)
+		}
+		return "", "", 0, []string{singleFile}, true, v.ChargeFuel(1)
+	}
+	if maxDepth > 0 && dOff >= maxDepth {
+		return "", "", 0, []string{}, true, nil
+	}
+	return sr, pat, dOff, nil, false, nil
+}
+
+func (r *Runtime) singleFileDepthFromBase(baseDir, singleFile string) int {
+	relFromBase := singleFile
+	if baseDir != r.resolvedRoot {
+		if rel, rerr := filepath.Rel(baseDir, filepath.Join(r.resolvedRoot, filepath.FromSlash(singleFile))); rerr == nil {
+			relFromBase = filepath.ToSlash(rel)
+		}
+	}
+	return strings.Count(relFromBase, "/") + 1
+}
+
 func (r *Runtime) globFiles(v *vm.VM, patternOrDir, cwd string, maxDepth, limit int) ([]string, error) {
 	if limit <= 0 || limit > r.cfg.MaxFiles {
 		limit = r.cfg.MaxFiles
@@ -716,72 +764,39 @@ func (r *Runtime) globFiles(v *vm.VM, patternOrDir, cwd string, maxDepth, limit 
 	if err != nil {
 		return nil, err
 	}
-
-	var searchRoot string
-	var globPat string
-	if hasGlobMeta(patternOrDir) {
-		searchRoot = baseDir
-		globPat, err = r.validateGlobPattern(patternOrDir, cwd, baseDir)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		target := patternOrDir
-		if cwd != "." && cwd != "" && !filepath.IsAbs(patternOrDir) {
-			target = filepath.Join(cwd, patternOrDir)
-		}
-		resolved, err := r.resolvePath(target)
-		if err != nil {
-			return nil, err
-		}
-		info, err := r.workspaceStat(resolved)
-		if err != nil {
-			return nil, err
-		}
-		if !info.IsDir() {
-			return []string{r.relSlash(resolved)}, v.ChargeFuel(1)
-		}
-		searchRoot = resolved
-		globPat = "**/*"
+	searchRoot, globPat, depthOffset, immediate, done, err := r.resolveGlobSearchRoot(v, patternOrDir, cwd, baseDir, maxDepth)
+	if err != nil || done {
+		return immediate, err
 	}
 
 	gm := compileGlobMatcher(globPat)
 	results := make([]string, 0, min(limit, 64))
 	errLimit := errors.New("limit reached")
-	walkErr := r.workspaceWalkDir(searchRoot, v.ChargeFuel, func(path string, d fs.DirEntry, err error) error {
+	searchRootRel := r.relSlash(searchRoot)
+	walkErr := r.workspaceWalkDir(searchRoot, v.ChargeFuel, func(rel string, d walkDirEntry, err error) error {
 		if err != nil {
 			if isFuelError(err) {
 				return err
 			}
 			return nil
 		}
-		if path == searchRoot {
+		if rel == searchRootRel {
 			return nil
 		}
-		var relFromBase string
-		if len(path) > len(searchRoot) && searchRoot != "/" && path[len(searchRoot)] == os.PathSeparator && strings.HasPrefix(path, searchRoot) {
-			relFromBase = path[len(searchRoot)+1:]
-		} else {
-			var relErr error
-			relFromBase, relErr = filepath.Rel(searchRoot, path)
-			if relErr != nil {
-				return nil
-			}
+		relSlash, ok := relUnderSearchRoot(searchRootRel, rel)
+		if !ok {
+			return nil
 		}
-		relSlash := filepath.ToSlash(relFromBase)
-		depth := strings.Count(relSlash, "/") + 1
+		depth := depthOffset + strings.Count(relSlash, "/") + 1
 
 		if !d.IsDir() && !d.Type().IsRegular() {
 			return nil
 		}
 
+		outPath := rel
 		if d.IsDir() {
 			if isDefaultSkippedDir(d.Name()) {
 				return fs.SkipDir
-			}
-			outPath := relSlash
-			if searchRoot != r.resolvedRoot {
-				outPath = r.relSlash(path)
 			}
 			if isBlockedSecretRelPath(outPath) {
 				return fs.SkipDir
@@ -789,14 +804,13 @@ func (r *Runtime) globFiles(v *vm.VM, patternOrDir, cwd string, maxDepth, limit 
 			if maxDepth > 0 && depth > maxDepth {
 				return fs.SkipDir
 			}
+			if !gm.canMatchDirPrefix(relSlash) {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if maxDepth > 0 && depth > maxDepth {
 			return nil
-		}
-		outPath := relSlash
-		if searchRoot != r.resolvedRoot {
-			outPath = r.relSlash(path)
 		}
 		if isBlockedSecretRelPath(outPath) {
 			return nil
@@ -868,15 +882,19 @@ func (r *Runtime) opTree(v *vm.VM, args []value.Value) (value.Value, error) {
 
 	var lines []string
 	truncated := false
-	var walk func(cur string, depth int) error
-	walk = func(cur string, depth int) error {
+	relRoot := r.relSlash(root)
+	var walk func(relCur string, depth int) error
+	walk = func(relCur string, depth int) error {
 		if depth > maxDepth || truncated {
 			return nil
 		}
-		entries, err := r.workspaceReadDir(cur, v.ChargeFuel)
+		entries, err := r.treeReadDir(relCur, v.ChargeFuel)
 		if err != nil {
 			if isFuelError(err) {
 				return err
+			}
+			if relCur == relRoot {
+				return nil
 			}
 			return nil
 		}
@@ -885,8 +903,8 @@ func (r *Runtime) opTree(v *vm.VM, args []value.Value) (value.Value, error) {
 			if e.IsDir() && isDefaultSkippedDir(name) {
 				continue
 			}
-			full := filepath.Join(cur, name)
-			if isBlockedSecretRelPath(r.relSlash(full)) {
+			fullRel := joinRelSlash(relCur, name)
+			if isBlockedSecretRelPath(fullRel) {
 				continue
 			}
 			if !e.IsDir() && !e.Type().IsRegular() {
@@ -900,7 +918,7 @@ func (r *Runtime) opTree(v *vm.VM, args []value.Value) (value.Value, error) {
 			indent := strings.Repeat("  ", depth-1)
 			if e.IsDir() {
 				lines = append(lines, indent+name+"/")
-				if err := walk(full, depth+1); err != nil {
+				if err := walk(fullRel, depth+1); err != nil {
 					return err
 				}
 			} else {
@@ -909,13 +927,29 @@ func (r *Runtime) opTree(v *vm.VM, args []value.Value) (value.Value, error) {
 		}
 		return nil
 	}
-	if err := walk(root, 1); err != nil {
+	if err := walk(relRoot, 1); err != nil {
 		return value.Undefined(), err
 	}
 	if truncated {
 		lines = append(lines, fmt.Sprintf("... (truncated at %d entries)", limit))
 	}
 	return v.NewString(r.clampOutput(strings.Join(lines, "\n")))
+}
+
+func (r *Runtime) treeReadDir(relSlash string, charge func(uint64) error) ([]walkDirEntry, error) {
+	if entries, handled, err := r.readDirRelFast(relSlash, charge); handled {
+		return entries, err
+	}
+	abs := filepath.Join(r.resolvedRoot, filepath.FromSlash(relSlash))
+	des, err := r.workspaceReadDir(abs, charge)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]walkDirEntry, 0, len(des))
+	for _, e := range des {
+		out = append(out, walkDirEntry{name: e.Name(), mode: e.Type(), known: true})
+	}
+	return out, nil
 }
 
 type mdHeading struct {
@@ -936,18 +970,10 @@ func (r *Runtime) resolveMarkdownInput(mdPathOrText string) (string, error) {
 	if trimmed == "" {
 		return "", nil
 	}
-	// If it looks like a path escape attempt, enforce sandbox fail-closed rather than treating as markdown.
-	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") {
-		if r.resolvedRoot != "" {
-			if _, err := r.resolvePath(trimmed); err != nil {
-				return "", err
-			}
-		}
-	}
 	if r.resolvedRoot != "" {
 		resolved, err := r.resolvePath(trimmed)
 		if err != nil {
-			if errors.Is(err, ErrSandboxEscape) {
+			if errors.Is(err, ErrSandboxEscape) || strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") {
 				return "", err
 			}
 			return mdPathOrText, nil
@@ -972,17 +998,10 @@ func (r *Runtime) resolveMarkdownHeadings(v *vm.VM, mdPathOrText string) ([]mdHe
 	if trimmed == "" {
 		return nil, nil
 	}
-	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") {
-		if r.resolvedRoot != "" {
-			if _, err := r.resolvePath(trimmed); err != nil {
-				return nil, err
-			}
-		}
-	}
 	if r.resolvedRoot != "" {
 		resolved, err := r.resolvePath(trimmed)
 		if err != nil {
-			if errors.Is(err, ErrSandboxEscape) {
+			if errors.Is(err, ErrSandboxEscape) || strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") {
 				return nil, err
 			}
 			return parseMarkdownHeadingsOnly(mdPathOrText, false), nil
@@ -1325,10 +1344,12 @@ func matcherTypeError(v *vm.VM, err error) error {
 
 // Charge once per input buffer before matching potentially many lines.
 type textMatcher struct {
-	v          *vm.VM
-	match      func(string) bool
-	complexity int
-	err        error
+	v            *vm.VM
+	match        func(string) bool
+	complexity   int
+	err          error
+	literal      string
+	literalBytes []byte
 }
 
 func (m *textMatcher) allow(n int) bool {
@@ -1374,6 +1395,8 @@ func buildMatcher(v *vm.VM, val value.Value, forceRegex, caseSensitive bool) (*t
 		return nil, err
 	}
 	if caseSensitive {
+		m.literal = pattern
+		m.literalBytes = []byte(pattern)
 		m.match = func(s string) bool { return strings.Contains(s, pattern) }
 	} else {
 		q := strings.ToLower(pattern)

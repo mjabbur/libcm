@@ -8,12 +8,12 @@ import (
 )
 
 type collectionMethodIDs struct {
-	mapGet, mapSet, mapHas, mapDelete int32
-	setAdd, setHas, setDelete         int32
-	arrayPush, arraySpecies           int32
-	strTrim, strSplit, strReplace     int32
-	reTest                            int32
-	ready                             bool
+	mapGet, mapSet, mapHas, mapDelete       int32
+	setAdd, setHas, setDelete               int32
+	arrayPush, arraySpecies                 int32
+	strTrim, strSplit, strReplace, strMatch int32
+	reTest                                  int32
+	ready                                   bool
 }
 
 //go:noinline
@@ -236,6 +236,18 @@ func (vm *VM) execCallMethod(constsOff uint32, nameIdx uint16, argc int) error {
 								}
 								return err
 							}
+						}
+					}
+				case vm.collectionIDs.strMatch:
+					if argc == 1 && vm.stack[base+1].IsObject() {
+						rxVal := vm.stack[base+1]
+						if liVal, ok := vm.isUnmodifiedRegExpForStringMatch(rxVal.RefOffset()); ok {
+							res, err := vm.regExpSymbolMatchUnmodified(rxVal, recv, liVal)
+							vm.stack = vm.stack[:base]
+							if err == nil {
+								vm.stack = append(vm.stack, res)
+							}
+							return err
 						}
 					}
 				}

@@ -41,6 +41,7 @@ type BaseImage struct {
 	reFlagsGetNativeID     int32
 	reFlagGetNativeIDs     [8]int32
 	reSymReplaceNativeID   int32
+	reSymMatchNativeID     int32
 	arrayIterNativeID      int32
 	collectionIDs          collectionMethodIDs
 	mapIterNativeID        int32
@@ -150,6 +151,7 @@ func BuildBaseImageWithInit(cfg libcm.Config, initFn func(*VM) error) (*BaseImag
 		reFlagsGetNativeID:     v.reFlagsGetNativeID,
 		reFlagGetNativeIDs:     v.reFlagGetNativeIDs,
 		reSymReplaceNativeID:   v.reSymReplaceNativeID,
+		reSymMatchNativeID:     v.reSymMatchNativeID,
 		arrayIterNativeID:      v.arrayIterNativeID,
 		collectionIDs:          v.collectionIDs,
 		mapIterNativeID:        v.mapIterNativeID,
@@ -242,6 +244,7 @@ func (vm *VM) applyBaseImageFields(img *BaseImage, cfg libcm.Config) {
 	vm.reFlagsGetNativeID = img.reFlagsGetNativeID
 	vm.reFlagGetNativeIDs = img.reFlagGetNativeIDs
 	vm.reSymReplaceNativeID = img.reSymReplaceNativeID
+	vm.reSymMatchNativeID = img.reSymMatchNativeID
 	vm.arrayIterNativeID = img.arrayIterNativeID
 	vm.collectionIDs = img.collectionIDs
 	vm.mapIterNativeID = img.mapIterNativeID

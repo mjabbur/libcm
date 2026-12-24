@@ -214,3 +214,123 @@ func TestWave1_StringReplaceFastDispatchAndMonkeyPatchFallbacks(t *testing.T) {
 		}
 	}
 }
+
+func TestWave1_StringMatchFastDispatchAndMonkeyPatchFallbacks(t *testing.T) {
+	const src = `(() => {
+		let ok = 0;
+
+		// 1. Unmodified global /g match with multiple matches, single match, and no match.
+		const m1 = "a1 b22 c333".match(/\d+/g);
+		if (Array.isArray(m1) && m1.join(",") === "1,22,333") ok++;
+
+		const reLog = /\[WARN\]\s+svc=([\w-]+)\s+lat=(\d+)ms/g;
+		reLog.lastIndex = 99;
+		const m2 = "2026-12-19T08:00:05Z [WARN] svc=worker-0 lat=27ms msg=retry_ok".match(reLog);
+		if (Array.isArray(m2) && m2.length === 1 && m2[0] === "[WARN] svc=worker-0 lat=27ms" && reLog.lastIndex === 0) ok++;
+
+		if ("no match here".match(reLog) === null && reLog.lastIndex === 0) ok++;
+
+		// 2. Non-global match returns full match array with captures, index, input.
+		const m3 = "svc=worker-7 lat=42ms".match(/svc=([\w-]+)\s+lat=(\d+)ms/);
+		if (m3 && m3[0] === "svc=worker-7 lat=42ms" && m3[1] === "worker-7" && m3[2] === "42" && m3.index === 0) ok++;
+
+		// 3. Global + sticky /gy and zero-width /g and Unicode /gu surrogate advancement.
+		const mGY = "ab12ab34".match(/ab\d+/gy);
+		if (Array.isArray(mGY) && mGY.join(",") === "ab12,ab34") ok++;
+
+		const mZero = "ab".match(/a*/g);
+		if (Array.isArray(mZero) && mZero.length === 3 && mZero[0] === "a" && mZero[1] === "" && mZero[2] === "") ok++;
+
+		const mUni = "A\u{1F600}B".match(/(?:)/gu);
+		if (Array.isArray(mUni) && mUni.length === 4) ok++;
+
+		// 4. Full-string match reuses input cleanly.
+		const mFull = "exact".match(/exact/g);
+		if (Array.isArray(mFull) && mFull.length === 1 && mFull[0] === "exact") ok++;
+
+		// 5. Own [Symbol.match] override on RegExp instance.
+		const ownRe = /abc/g;
+		ownRe[Symbol.match] = function(s) { return ["OWN:" + s]; };
+		if ("abc".match(ownRe)[0] === "OWN:abc") ok++;
+
+		// 6. Own [Symbol.match] = undefined falls back to RegExp(String(rx)).
+		const disRe = /abc/;
+		disRe[Symbol.match] = undefined;
+		const mDis = "x/abc/y".match(disRe);
+		if (mDis && mDis[0] === "/abc/") ok++;
+
+		// 7. Own exec override must be respected.
+		const execRe = /abc/g;
+		let execCalls = 0;
+		execRe.exec = function(s) {
+			execCalls++;
+			return RegExp.prototype.exec.call(this, s);
+		};
+		const mExec = "zabc".match(execRe);
+		if (Array.isArray(mExec) && mExec[0] === "abc" && execCalls === 2) ok++;
+
+		// 8. Side-effectful receiver toString mutating exec before execution.
+		const sideRe = /foo/g;
+		let order = "";
+		const recv = {
+			toString() {
+				order += "T";
+				sideRe.exec = function(s) {
+					order += "E";
+					return RegExp.prototype.exec.call(this, s);
+				};
+				return "foo";
+			}
+		};
+		const mSide = String.prototype.match.call(recv, sideRe);
+		if (Array.isArray(mSide) && mSide[0] === "foo" && order === "TEE") ok++;
+
+		// 9. Monkey-patched and deleted RegExp.prototype[Symbol.match].
+		const origSymMatch = RegExp.prototype[Symbol.match];
+		try {
+			RegExp.prototype[Symbol.match] = function(s) { return ["PROTO:" + s]; };
+			if ("abc".match(/abc/g)[0] === "PROTO:abc") ok++;
+
+			delete RegExp.prototype[Symbol.match];
+			let delThrew = false;
+			try { "x/abc/y".match(/abc/); } catch (e) { delThrew = e instanceof TypeError; }
+			if (delThrew) ok++;
+		} finally {
+			RegExp.prototype[Symbol.match] = origSymMatch;
+		}
+
+		// 10. Restored fast path + direct re[Symbol.match](s).
+		const mRest = "x1y2".match(/\d/g);
+		const mDir = (/\d/g)[Symbol.match]("p9q8");
+		if (mRest.join(",") === "1,2" && mDir.join(",") === "9,8") ok++;
+
+		return ok;
+	})()`
+
+	for _, zeal := range []uint32{0, 1, 7} {
+		cfg := libcm.DefaultConfig()
+		cfg.MemoryLimitBytes = 4 * 1024 * 1024
+		got, _, err := evalWaveB(t, src, cfg, zeal)
+		if err != nil {
+			t.Fatalf("GCZeal=%d unexpected error: %v", zeal, err)
+		}
+		if got != "15" {
+			t.Fatalf("GCZeal=%d got %q, want 15", zeal, got)
+		}
+	}
+
+	// Verify vm.NewDirect produces identical execution results.
+	cfg := libcm.DefaultConfig()
+	cfg.MemoryLimitBytes = 4 * 1024 * 1024
+	vd, err := vm.NewDirect(cfg)
+	if err != nil {
+		t.Fatalf("NewDirect: %v", err)
+	}
+	res, err := vd.Eval(src, compiler.CompileOptions{Mode: compiler.ModeScript})
+	if err != nil {
+		t.Fatalf("NewDirect Eval: %v", err)
+	}
+	if vd.ToString(res) != "15" {
+		t.Fatalf("NewDirect got %q, want 15", vd.ToString(res))
+	}
+}

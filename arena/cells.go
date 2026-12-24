@@ -369,6 +369,53 @@ func (a *Arena) AllocStringConcatASCII(strOff uint32, extra []byte, strFirst boo
 	return off, nil
 }
 
+// HasBumpHeadroom reports whether extra bytes can be bump-allocated without
+// growing the backing buffer, with the 1 KiB safety margin used by Try helpers.
+func (a *Arena) HasBumpHeadroom(extra uint32) bool {
+	if extra == 0 {
+		return true
+	}
+	end := uint64(a.top) + uint64(extra) + 1024
+	return end <= uint64(len(a.buf)) && end <= uint64(a.heapLimit())
+}
+
+// TryAllocStringConcatASCII allocates the concatenation of strOff and pure-ASCII
+// extra bytes in a single bounds-checked bump without GC or buffer growth.
+func (a *Arena) TryAllocStringConcatASCII(strOff uint32, extra []byte) (uint32, bool) {
+	if a.gcZeal != 0 || len(extra) == 0 || strOff == NullOffset || uint64(strOff)+uint64(strDataOff) > uint64(len(a.buf)) {
+		return NullOffset, false
+	}
+	buf := a.buf
+	sLen := binary.LittleEndian.Uint32(buf[strOff+strLenOff : strOff+strLenOff+4])
+	if uint64(strOff)+uint64(strDataOff)+uint64(sLen) > uint64(len(buf)) {
+		return NullOffset, false
+	}
+	totalLen64 := uint64(sLen) + uint64(len(extra))
+	if totalLen64 > uint64(math.MaxUint32-strBaseSize-7) {
+		return NullOffset, false
+	}
+	totalLen := uint32(totalLen64)
+	size := Align8(strBaseSize + totalLen)
+	top := a.top
+	needed := uint64(top) + uint64(size)
+	if needed+1024 > uint64(len(buf)) || needed+1024 > uint64(a.heapLimit()) {
+		return NullOffset, false
+	}
+	a.writeHeader(top, KindString, 0, size)
+	dst := buf[top+strDataOff : top+strDataOff+totalLen]
+	copy(dst[:sLen], buf[strOff+strDataOff:strOff+strDataOff+sLen])
+	copy(dst[sLen:], extra)
+	sHash := binary.LittleEndian.Uint32(buf[strOff+strHashOff : strOff+strHashOff+4])
+	h := fnv1aStringContinue(sHash, extra)
+	binary.LittleEndian.PutUint32(buf[top+strLenOff:top+strLenOff+4], totalLen)
+	binary.LittleEndian.PutUint32(buf[top+strHashOff:top+strHashOff+4], h)
+	a.top = uint32(needed)
+	if a.top >= a.gcThreshold {
+		a.gcPending = true
+	}
+	return top, true
+}
+
 // AllocStringConcatBytes allocates a KindString cell storing the WTF-8
 // concatenation of an existing KindString cell and extra bytes (in order
 // str+extra when strFirst is true, or extra+str when false) without Go heap
@@ -3007,7 +3054,7 @@ func (a *Arena) TryAllocClosure1(template, proto uint32, uv0 value.Value) (uint3
 	if a.gcZeal != 0 {
 		return NullOffset, false
 	}
-	const va1Size = vaBaseSize + 8 // 24 bytes
+	const va1Size = vaBaseSize + 8         // 24 bytes
 	const totalSize = va1Size + clCellSize // 48 bytes
 	top := a.top
 	needed := top + totalSize

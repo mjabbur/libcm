@@ -54,7 +54,7 @@ func DetectRuntimes() []DetectedRuntime {
 	var found []DetectedRuntime
 	for _, c := range candidates {
 		path, err := exec.LookPath(string(c.name))
-		if err != nil {
+		if err != nil || !oracleRuntimeWorks(path, c.name) {
 			continue
 		}
 		found = append(found, DetectedRuntime{
@@ -64,6 +64,20 @@ func DetectRuntimes() []DetectedRuntime {
 		})
 	}
 	return found
+}
+
+// oracleRuntimeWorks rejects stale shims/wrappers that exist on $PATH but cannot
+// actually execute a trivial snippet (e.g. offline toolchain bootstrappers).
+func oracleRuntimeWorks(path string, name RuntimeName) bool {
+	args, err := harnessArgs(name, ModeJS)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Stdin = strings.NewReader("")
+	return cmd.Run() == nil
 }
 
 // Runner executes JS/TS snippets against a single detected external oracle runtime.

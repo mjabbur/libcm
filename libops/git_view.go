@@ -103,7 +103,7 @@ func gitMetadataPath(root *os.Root, name, prefix string) (string, error) {
 }
 
 func readGitMetadata(root *os.Root, name string, limit int64) ([]byte, error) {
-	f, err := openGitMetadata(root, name, false)
+	f, _, err := openGitMetadata(root, name, false)
 	if err != nil {
 		return nil, err
 	}
@@ -115,28 +115,52 @@ func readGitMetadata(root *os.Root, name string, limit int64) ([]byte, error) {
 	return data, err
 }
 
-func openGitMetadata(root *os.Root, name string, dir bool) (*os.File, error) {
+func openGitMetadata(root *os.Root, name string, dir bool) (*os.File, os.FileInfo, error) {
 	before, err := root.Lstat(name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if dir && !before.IsDir() || !dir && !before.Mode().IsRegular() {
-		return nil, gitMetadataTypeError(name)
+		return nil, nil, gitMetadataTypeError(name)
 	}
 	f, err := root.OpenFile(name, os.O_RDONLY|workspaceNonblock, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	after, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	if !os.SameFile(before, after) {
 		f.Close()
+		return nil, nil, gitMetadataTypeError(name)
+	}
+	return f, after, nil
+}
+
+func openGitSubRoot(parent *os.Root, name string) (*os.Root, error) {
+	before, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !before.IsDir() {
 		return nil, gitMetadataTypeError(name)
 	}
-	return f, nil
+	sub, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	after, err := sub.Stat(".")
+	if err != nil {
+		sub.Close()
+		return nil, err
+	}
+	if !os.SameFile(before, after) || !after.IsDir() {
+		sub.Close()
+		return nil, gitMetadataTypeError(name)
+	}
+	return sub, nil
 }
 
 // Only recognize inert values in exact, unsubsectioned sections. Never copy
@@ -204,18 +228,20 @@ type gitViewBuilder struct {
 	disableHardLink bool
 	entries         int
 	copiedBytes     int64
+	copyBuf         []byte
 }
 
 // Create a private Git directory containing only allowlisted metadata. In
 // particular, there are no alternates, config includes, hooks, or info files.
 func gitReadOnlyView(ctx context.Context, root *os.Root, repo gitRepository, listWorktrees bool, charge func(uint64) error) (_ gitView, err error) {
 	var view gitView
-	view.dir, err = os.MkdirTemp("", "libcm-git-*")
+	view.dir, err = mkGitViewTempDir(root)
 	if err != nil {
 		return gitView{}, err
 	}
+	committed := false
 	defer func() {
-		if err != nil {
+		if !committed {
 			os.RemoveAll(view.dir)
 		}
 	}()
@@ -244,7 +270,7 @@ func gitReadOnlyView(ctx context.Context, root *os.Root, repo gitRepository, lis
 		return gitView{}, err
 	}
 	for _, name := range []string{"packed-refs", "shallow"} {
-		if err := b.includeFile(filepath.Join(repo.commonDir, name), filepath.Join(dst, name), true); err != nil {
+		if err := b.includeFileWithMtime(filepath.Join(repo.commonDir, name), filepath.Join(dst, name), true, false); err != nil {
 			return gitView{}, err
 		}
 	}
@@ -271,11 +297,12 @@ func gitReadOnlyView(ctx context.Context, root *os.Root, repo gitRepository, lis
 			return gitView{}, err
 		}
 	}
+	committed = true
 	return view, nil
 }
 
 func (b *gitViewBuilder) eachEntry(src string, optional bool, visit func(string) error) error {
-	f, err := openGitMetadata(b.root, src, true)
+	f, _, err := openGitMetadata(b.root, src, true)
 	if optional && errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -283,6 +310,10 @@ func (b *gitViewBuilder) eachEntry(src string, optional bool, visit func(string)
 		return err
 	}
 	defer f.Close()
+	return b.eachDirFileEntry(f, visit)
+}
+
+func (b *gitViewBuilder) eachDirFileEntry(f *os.File, visit func(string) error) error {
 	for {
 		if err := b.ctx.Err(); err != nil {
 			return err
@@ -322,7 +353,11 @@ func (b *gitViewBuilder) copyText(src, dst string, optional bool) error {
 // hand a link to Git unless its private destination matches the rooted Lstat.
 // If linking fails (e.g. across volumes), copy via the rooted file handle.
 func (b *gitViewBuilder) includeFile(src, dst string, optional bool) error {
-	f, err := openGitMetadata(b.root, src, false)
+	return b.includeFileWithMtime(src, dst, optional, true)
+}
+
+func (b *gitViewBuilder) includeFileWithMtime(src, dst string, optional, preserveMtime bool) error {
+	f, info, err := openGitMetadata(b.root, src, false)
 	if optional && errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -330,25 +365,52 @@ func (b *gitViewBuilder) includeFile(src, dst string, optional bool) error {
 		return err
 	}
 	defer f.Close()
-	if !b.disableHardLink && linkGitMetadata(b.root, src, dst) {
-		linked, err := os.Lstat(dst)
-		if err != nil {
-			return err
+	if !b.disableHardLink {
+		linked, disable := linkGitMetadata(b.root, src, dst)
+		if disable {
+			b.disableHardLink = true
 		}
-		info, err := f.Stat()
-		if err != nil {
-			return err
+		if linked {
+			linkedInfo, err := os.Lstat(dst)
+			if err != nil {
+				return err
+			}
+			if !linkedInfo.Mode().IsRegular() || !os.SameFile(info, linkedInfo) {
+				return gitMetadataTypeError(src)
+			}
+			return nil
 		}
-		if !linked.Mode().IsRegular() || !os.SameFile(info, linked) {
-			return gitMetadataTypeError(src)
-		}
-		return nil
 	}
-	if err := b.ctx.Err(); err != nil {
+	return b.copyOpenedFile(f, info, dst, preserveMtime)
+}
+
+func (b *gitViewBuilder) includeFileFromRoot(dirRoot *os.Root, pinnedDir, name, dst string, preserveMtime bool) error {
+	f, info, err := openGitMetadata(dirRoot, name, false)
+	if err != nil {
 		return err
 	}
-	info, err := f.Stat()
-	if err != nil {
+	defer f.Close()
+	if !b.disableHardLink && pinnedDir != "" {
+		linked, disable := linkGitMetadataPinned(pinnedDir, name, dst)
+		if disable {
+			b.disableHardLink = true
+		}
+		if linked {
+			linkedInfo, err := os.Lstat(dst)
+			if err != nil {
+				return err
+			}
+			if !linkedInfo.Mode().IsRegular() || !os.SameFile(info, linkedInfo) {
+				return gitMetadataTypeError(name)
+			}
+			return nil
+		}
+	}
+	return b.copyOpenedFile(f, info, dst, preserveMtime)
+}
+
+func (b *gitViewBuilder) copyOpenedFile(f *os.File, info os.FileInfo, dst string, preserveMtime bool) error {
+	if err := b.ctx.Err(); err != nil {
 		return err
 	}
 	if info.Size() > maxGitMetadataCopy-b.copiedBytes {
@@ -367,13 +429,19 @@ func (b *gitViewBuilder) includeFile(src, dst string, optional bool) error {
 	if closeErr != nil {
 		return closeErr
 	}
+	if !preserveMtime {
+		return nil
+	}
 	// In particular, Git uses the index mtime to detect racily clean files.
 	return os.Chtimes(dst, info.ModTime(), info.ModTime())
 }
 
 func (b *gitViewBuilder) copyFileChunked(dst io.Writer, src io.Reader) (int64, error) {
 	const chunkSize = 32 * 1024
-	buf := make([]byte, chunkSize)
+	if len(b.copyBuf) != chunkSize {
+		b.copyBuf = make([]byte, chunkSize)
+	}
+	buf := b.copyBuf
 	var total int64
 	for {
 		if err := b.ctx.Err(); err != nil {
@@ -431,7 +499,7 @@ func (b *gitViewBuilder) includeRefs(src, dst string, depth int) error {
 		if info.IsDir() {
 			return b.includeRefs(from, to, depth+1)
 		}
-		return b.includeFile(from, to, false)
+		return b.includeFileWithMtime(from, to, false, false)
 	})
 }
 
@@ -439,26 +507,56 @@ func (b *gitViewBuilder) includeObjects(src, dst string) error {
 	if err := os.Mkdir(dst, 0700); err != nil {
 		return err
 	}
-	return b.eachEntry(src, false, func(name string) error {
+	objRoot, err := openGitSubRoot(b.root, src)
+	if err != nil {
+		return err
+	}
+	defer objRoot.Close()
+	objDir, err := objRoot.OpenFile(".", os.O_RDONLY|workspaceNonblock, 0)
+	if err != nil {
+		return err
+	}
+	defer objDir.Close()
+	return b.eachDirFileEntry(objDir, func(name string) error {
 		if name != "pack" && !isGitHex(name, 2, 2) {
 			return nil // includes objects/info and all alternate stores
 		}
-		from, to := filepath.Join(src, name), filepath.Join(dst, name)
+		to := filepath.Join(dst, name)
 		if err := os.Mkdir(to, 0700); err != nil {
 			return err
 		}
-		return b.eachEntry(from, false, func(file string) error {
-			if name == "pack" {
-				stem, ext, _ := strings.Cut(file, ".")
-				hash, ok := strings.CutPrefix(stem, "pack-")
-				if !ok || !isGitHex(hash, 40, 64) || ext != "pack" && ext != "idx" && ext != "rev" && ext != "bitmap" {
-					return nil
-				}
-			} else if !isGitHex(file, 38, 62) {
+		return b.includeObjectSubdir(objRoot, name, to)
+	})
+}
+
+// includeObjectSubdir closes each opened subdirectory root before returning so
+// enumerating hundreds of loose-object fan-out directories never accumulates fds.
+func (b *gitViewBuilder) includeObjectSubdir(objRoot *os.Root, name, to string) error {
+	subRoot, err := openGitSubRoot(objRoot, name)
+	if err != nil {
+		return err
+	}
+	defer subRoot.Close()
+	subDir, err := subRoot.OpenFile(".", os.O_RDONLY|workspaceNonblock, 0)
+	if err != nil {
+		return err
+	}
+	defer subDir.Close()
+	pinnedSub := ""
+	if !b.disableHardLink {
+		pinnedSub, _ = pinnedCommandDir(subDir, "", nil)
+	}
+	return b.eachDirFileEntry(subDir, func(file string) error {
+		if name == "pack" {
+			stem, ext, _ := strings.Cut(file, ".")
+			hash, ok := strings.CutPrefix(stem, "pack-")
+			if !ok || !isGitHex(hash, 40, 64) || ext != "pack" && ext != "idx" && ext != "rev" && ext != "bitmap" {
 				return nil
 			}
-			return b.includeFile(filepath.Join(from, file), filepath.Join(to, file), false)
-		})
+		} else if !isGitHex(file, 38, 62) {
+			return nil
+		}
+		return b.includeFileFromRoot(subRoot, pinnedSub, file, filepath.Join(to, file), false)
 	})
 }
 

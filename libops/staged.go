@@ -464,6 +464,42 @@ func diffLinesBounded(a, b []diffLine, workLimit int) []diffOp {
 	if n == 0 && m == 0 {
 		return nil
 	}
+	// Trim identical leading and trailing lines before running Myers so localized
+	// edits in large files avoid O((N+M)^2) trace work.
+	prefix := 0
+	for prefix < n && prefix < m && a[prefix] == b[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < n-prefix && suffix < m-prefix && a[n-1-suffix] == b[m-1-suffix] {
+		suffix++
+	}
+	midA := a[prefix : n-suffix]
+	midB := b[prefix : m-suffix]
+
+	var midOps []diffOp
+	if len(midA) > 0 || len(midB) > 0 {
+		midOps = diffLinesCore(midA, midB, workLimit)
+	}
+	if prefix == 0 && suffix == 0 {
+		return midOps
+	}
+	ops := make([]diffOp, 0, prefix+len(midOps)+suffix)
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, diffOp{kind: ' ', line: a[i]})
+	}
+	ops = append(ops, midOps...)
+	for i := n - suffix; i < n; i++ {
+		ops = append(ops, diffOp{kind: ' ', line: a[i]})
+	}
+	return ops
+}
+
+func diffLinesCore(a, b []diffLine, workLimit int) []diffOp {
+	n, m := len(a), len(b)
+	if n == 0 && m == 0 {
+		return nil
+	}
 	maxD := n + m
 	vectorBytes := (2*maxD + 1) * 8
 	if workLimit < 0 || vectorBytes > workLimit {

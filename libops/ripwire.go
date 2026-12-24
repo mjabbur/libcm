@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mjabbur/libcm"
@@ -92,13 +93,24 @@ func (r *Runtime) requireRipwire() (RipwireRunner, error) {
 }
 
 var (
-	reXMLLegendBlock    = regexp.MustCompile(`(?is)<(legend|help|key)\b[^>]*>.*?</(?:legend|help|key)>`)
-	reXMLComment        = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reMultiBlank        = regexp.MustCompile(`\n{3,}`)
-	reRipwireLineSuffix = regexp.MustCompile(`:\d+(?:[:\-]\d+)*(?::.*)?$`)
+	ripwireRegexOnce    sync.Once
+	reXMLLegendBlock    *regexp.Regexp
+	reXMLComment        *regexp.Regexp
+	reMultiBlank        *regexp.Regexp
+	reRipwireLineSuffix *regexp.Regexp
 )
 
+func initRipwireRegexes() {
+	ripwireRegexOnce.Do(func() {
+		reXMLLegendBlock = regexp.MustCompile(`(?is)<(legend|help|key)\b[^>]*>.*?</(?:legend|help|key)>`)
+		reXMLComment = regexp.MustCompile(`(?s)<!--.*?-->`)
+		reMultiBlank = regexp.MustCompile(`\n{3,}`)
+		reRipwireLineSuffix = regexp.MustCompile(`:\d+(?:[:\-]\d+)*(?::.*)?$`)
+	})
+}
+
 func stripRipwireLineSuffix(p string) string {
+	initRipwireRegexes()
 	return reRipwireLineSuffix.ReplaceAllString(p, "")
 }
 
@@ -168,7 +180,7 @@ func hasBlockedRipwirePathAttr(attrs []xml.Attr, baseRelDir string) bool {
 		if isBlockedRipwirePath(a.Value, baseRelDir) {
 			return true
 		}
-		for _, line := range strings.Split(a.Value, "\n") {
+		for line := range strings.SplitSeq(a.Value, "\n") {
 			if lineShouldBeFiltered(line, baseRelDir) {
 				return true
 			}
@@ -182,6 +194,7 @@ func filterRipwireOutput(cleaned, baseRelDir string) string {
 	if strings.TrimSpace(cleaned) == "" {
 		return cleaned
 	}
+	initRipwireRegexes()
 	if xmlFiltered, ok := filterRipwireXML(cleaned, baseRelDir); ok {
 		res := reMultiBlank.ReplaceAllString(xmlFiltered, "\n\n")
 		return strings.TrimSpace(res)
@@ -439,6 +452,7 @@ func (r *Runtime) cleanRipwireOutput(raw, resolvedDir string) string {
 // stripRipwireLegend removes verbose XML legend/help/key blocks and comments
 // emitted by ripwire so agent scripts get compact, token-efficient output.
 func stripRipwireLegend(raw string) string {
+	initRipwireRegexes()
 	s := strings.ReplaceAll(raw, "\r\n", "\n")
 	s = reXMLLegendBlock.ReplaceAllString(s, "")
 	s = reXMLComment.ReplaceAllString(s, "")
