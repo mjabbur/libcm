@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "cm",
+  "displayName": "Codemode (cm)",
+  "version": "0.5.0",
+  "description": "Zero-MCP CLI-first Pure-Go + libcm sandbox (`cm run`) with built-in `lib.*` FS/docs helpers, `lib.rw.*` Ripwire helpers, `lib.git.*` read-only git helpers, atomic multi-file staging, and local adoption telemetry (`cm stats`).",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Map this repository architecture with `cm run 'return lib.rw.orient()'`",
+    "Locate and open top functions with `cm run 'return lib.rw.open(\"SYMBOL_OR_TASK\")'`",
+    "Inspect multi-repo git status with `cm run 'return lib.git.multiStatus([\"repos/a\",\"repos/b\"])'`"
+  ],
+  "author": {
+    "name": "Marlon Jabbur",
+    "url": "https://github.com/mjabbur"
+  },
+  "homepage": "https://github.com/mjabbur/libcm",
+  "repository": "https://github.com/mjabbur/libcm",
+  "license": "Apache-2.0",
+  "keywords": [
+    "antigravity",
+    "codemode",
+    "libcm",
+    "ripwire",
+    "sandbox",
+    "cli"
+  ]
+}

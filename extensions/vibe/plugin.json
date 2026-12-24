@@ -1,0 +1,13 @@
+{
+  "name": "cm",
+  "version": "0.5.0",
+  "description": "Zero-MCP pure-Go Codemode CLI (`cm run`) powered by libcm with built-in lib.* FS/docs/grep/batch helpers, lib.rw.* Ripwire helpers, and lib.git.* read-only git helpers.",
+  "author": {
+    "name": "Marlon Jabbur",
+    "url": "https://github.com/mjabbur"
+  },
+  "homepage": "https://github.com/mjabbur/libcm",
+  "repository": "https://github.com/mjabbur/libcm",
+  "license": "Apache-2.0",
+  "defaultEnabled": false
+}
