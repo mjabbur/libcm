@@ -1,4 +1,5 @@
 .code-proof/
+.skillcheck/
 .test262-corpus/
 docs/handoff-*.md
 *.prof

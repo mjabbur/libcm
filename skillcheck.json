@@ -1,0 +1,18 @@
+{
+  "targets": [
+    "extensions/agy/skills/codemode/SKILL.md",
+    "extensions/vibe/skills/cm/SKILL.md",
+    "README.md"
+  ],
+  "proof": {
+    "run": "go test -count=1 -run TestSkillProof ./internal/cmcli",
+    "dir": ".skillcheck/units"
+  },
+  "eval": {
+    "spec": "skillcheck.eval.json",
+    "provider": "oddoc",
+    "model": "qwen-token-plan/deepseek-v4.1-flash-1214",
+    "trials": 1,
+    "min_confidence": 0.6
+  }
+}

@@ -46,6 +46,8 @@ func telemetryPath() string {
 	return filepath.Join(home, ".local", "state", "cm", "telemetry.jsonl")
 }
 
+var ancestorCallerFn = detectCallerFromAncestors
+
 func detectCaller() string {
 	if explicit := strings.TrimSpace(os.Getenv("CM_CALLER")); explicit != "" {
 		return explicit
@@ -58,6 +60,9 @@ func detectCaller() string {
 	}
 	if os.Getenv("PI_SESSION_ID") != "" || os.Getenv("PI_CODING_AGENT") != "" {
 		return "pi"
+	}
+	if c := ancestorCallerFn(); c != "" {
+		return c
 	}
 	return "cli"
 }

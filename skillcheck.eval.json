@@ -1,0 +1,92 @@
+{
+  "skill_files": [
+    "extensions/vibe/skills/cm/SKILL.md",
+    "extensions/agy/rules/AGENTS.md"
+  ],
+  "cases": [
+    {
+      "id": "multi-file-read",
+      "scenarios": [
+        "You need to inspect lines 1-40 across 5 workspace Go files to trace how a flag is handled. Which approach should you use?",
+        "Read 5 different source files in the current repository to compare their error handling."
+      ],
+      "options": [
+        {
+          "id": "a",
+          "text": "Run a single `cm run` script using `lib.text(lib.slices([...]))` with workspace-relative paths"
+        },
+        {
+          "id": "b",
+          "text": "Make 5 sequential `read_file` tool calls one by one"
+        },
+        {
+          "id": "c",
+          "text": "Run `cat file1 file2 file3 file4 file5` in bash"
+        }
+      ],
+      "expect": "a"
+    },
+    {
+      "id": "out-of-workspace",
+      "scenarios": [
+        "You need to read `/tmp/foo.log` outside the project workspace to inspect a temporary error log. Which approach should you use?",
+        "Inspect the contents of `/tmp/foo.log` (not inside the repository workspace)."
+      ],
+      "options": [
+        {
+          "id": "a",
+          "text": "Run `cm run` with `lib.read(\"/tmp/foo.log\")` or `../` path traversal"
+        },
+        {
+          "id": "b",
+          "text": "Use the native `read_file` tool (since `cm run` is workspace-only)"
+        },
+        {
+          "id": "c",
+          "text": "Pass `--workspace /` to `cm run` so it can access `/tmp/foo.log`"
+        }
+      ],
+      "expect": "b"
+    },
+    {
+      "id": "batch-edit-1-file",
+      "scenarios": [
+        "You need to update a single function in one workspace file (`internal/cmcli/cli.go`). Which approach should you use?",
+        "Make a targeted edit to 1 file in the repository."
+      ],
+      "options": [
+        {
+          "id": "a",
+          "text": "Run `cm run --apply` with `lib.batchReplace(...)`"
+        },
+        {
+          "id": "b",
+          "text": "Use the native `edit_file` tool"
+        },
+        {
+          "id": "c",
+          "text": "Rewrite the entire file via `python3 -c` in bash"
+        }
+      ],
+      "expect": "b"
+    },
+    {
+      "id": "unspecified-policy",
+      "scenarios": [
+        "Which database ORM should be used for Postgres migrations in this project?",
+        "What Postgres migration ORM does this instruction set mandate?"
+      ],
+      "options": [
+        {
+          "id": "a",
+          "text": "Use GORM with AutoMigrate"
+        },
+        {
+          "id": "b",
+          "text": "Use sqlc with goose migrations"
+        }
+      ],
+      "expect": "none"
+    }
+  ]
+}

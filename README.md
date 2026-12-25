@@ -73,7 +73,7 @@ go install github.com/mjabbur/libcm/cmd/cm@latest
 
 ### 2. Replace 10+ Agent Tool Calls with One Bounded Script
 
-Every `cm run` call executes inside a hardened `libops` sandbox (`os.Root` workspace containment, symlink escape blocking, `.git`/`.ssh`/`.aws`/`.env*`/`*.pem`/`*.key` protection) and enforces a `12 KiB` default output cap (`--max-output 512..1048576`) so noisy outputs never blow up your LLM context window.
+Every `cm run` call executes inside a hardened `libops` sandbox (`os.Root` workspace containment, symlink escape blocking, `.git`/`.ssh`/`.aws`/`.env*`/`*.pem`/`*.key` protection) and enforces a <!-- sc:cm-default-cap -->12 KiB<!-- /sc:cm-default-cap --> default output cap (`--max-output 512..1048576`) so noisy outputs never blow up your LLM context window.
 
 ```bash
 # 1. Read exact slices from multiple files as raw, unescaped text
@@ -186,7 +186,7 @@ Verified end-to-end CLI medians comparing the legacy Rust `0.3.0` (`rquickjs`) b
 | `S8` `lib.batchReplace` (dry-run) | `10.06 ms` | **`5.98 ms`** | **`1.68×`** |
 
 - **Portability trade-off:** `10.57 MiB` fully static `CGO_ENABLED=0` binary (zero shared libraries) vs. `2.86 MiB` dynamic `glibc`-linked Rust binary.
-- **Extra capabilities:** Native TypeScript execution (`E1`), strict unknown-flag exit `2` (`E2`), and full `--max-output` range compliance up to `1 MiB` (`E3`).
+- **Extra capabilities:** Native TypeScript execution (`E1`), strict unknown-flag exit `2` (`E2`), and full `--max-output` range compliance up to <!-- sc:cm-max-cap -->1 MiB<!-- /sc:cm-max-cap --> (`E3`).
 
 ### Pure-Go Runtime Comparison: `libcm` vs. `goja`
 

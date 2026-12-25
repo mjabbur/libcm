@@ -10,7 +10,7 @@ description: >-
 
 # `cm` — Zero-MCP Codemode CLI for Mistral Vibe
 
-Run ES2023/TypeScript scripts inside an isolated pure-Go `libcm` VM (`0.5.0-libcm`) — **no MCP, no `fs` global, no runtime dependencies** (synchronous or `await` supported, with native TS type erasure).
+Run ES2023/TypeScript scripts inside an isolated pure-Go `libcm` VM (<!-- sc:cm-version -->0.5.0-libcm<!-- /sc:cm-version -->) — **no MCP, no `fs` global, no runtime dependencies** (synchronous or `await` supported, with native TS type erasure).
 
 ## Binary Verification & Invocation Contract
 
@@ -73,7 +73,8 @@ Invalid, repeated or conflicting flags, extra positionals, flags after the scrip
 - **`lib.grepSummary(...)` and `lib.grepContext(...)` return wrapper objects**, not arrays — access `.files` on `grepSummary` and `.hits` on `grepContext`.
 - **`lib.toc` / `lib.sections` expect a file path** (e.g. `lib.toc("SPEC.md")`, not `lib.toc(lib.read("SPEC.md"))`).
 - **`lib.git.*` expects a repository directory path** (`"."`, `"repos/a"`), never a file path. To scope a diff to specific files, pass `{ paths: ["src/foo.go"] }` to `lib.git.diff(dir, opts)`.
-- **`lib.multiGrep(queries, opts)` requires an array** of queries (`["TODO", /FIXME/i]`).
+- **`lib.multiGrep(queries, opts)` requires an array** of queries (`["TODO", /FIXME/i]`) **and returns an array of `grepSummary` wrapper objects** (one per query) — access `.query` / `.totalMatches` / `.files` / `.truncated` on each element, not on the outer array. See `references/search.md` for the full return-shape table.
+- **Telemetry attribution:** caller detection uses env vars (`CM_CALLER`, `VIBE_*`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_*`, `CODEX_*`) with a Linux parent-process ancestor fallback for Vibe. When invoking `cm` from hooks, scripts, or other agents that do not export caller env vars, set `CM_CALLER=<agent-name>` explicitly so `cm stats` `by_caller` stays accurate.
 - **No `fs` global, no `tools.*`, no `lib.lines`** — use `lib.read`, `lib.exists`, `lib.slices`, and `lib.aroundLine`.
 
 ## Reference Index (Consult Only What You Need)

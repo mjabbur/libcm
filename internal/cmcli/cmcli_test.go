@@ -542,6 +542,10 @@ func TestHelperAndAwaitExtractionParity(t *testing.T) {
 }
 
 func TestDetectCaller(t *testing.T) {
+	origAncestor := ancestorCallerFn
+	ancestorCallerFn = func() string { return "" }
+	t.Cleanup(func() { ancestorCallerFn = origAncestor })
+
 	clear := func(t *testing.T) {
 		for _, k := range []string{"CM_CALLER", "ANTIGRAVITY_CONVERSATION_ID", "VIBE_SESSION_ID", "VIBE_HOME", "VIBE_CWD", "MISTRAL_VIBE", "PI_SESSION_ID", "PI_CODING_AGENT"} {
 			t.Setenv(k, "")
@@ -574,6 +578,18 @@ func TestDetectCaller(t *testing.T) {
 		t.Setenv("CM_CALLER", "custom")
 		if got := detectCaller(); got != "custom" {
 			t.Fatalf("detectCaller() = %q, want custom", got)
+		}
+	})
+	t.Run("ancestor_fallback", func(t *testing.T) {
+		clear(t)
+		ancestorCallerFn = func() string { return "vibe" }
+		t.Cleanup(func() { ancestorCallerFn = func() string { return "" } })
+		if got := detectCaller(); got != "vibe" {
+			t.Fatalf("detectCaller() = %q, want vibe", got)
+		}
+		t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-1")
+		if got := detectCaller(); got != "antigravity" {
+			t.Fatalf("detectCaller() with env = %q, want antigravity", got)
 		}
 	})
 }

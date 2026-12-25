@@ -11,7 +11,7 @@ description: >-
 
 # `cm` — Zero-MCP Codemode CLI (Go `libcm`)
 
-Run ES2023/TypeScript scripts inside an isolated pure-Go `libcm` VM (`0.5.0-libcm`) directly from the terminal sandbox — **no MCP, no `BypassSandbox`, no `fs` global** (synchronous or `await` supported, with native TS type erasure). Always use workspace-relative paths.
+Run ES2023/TypeScript scripts inside an isolated pure-Go `libcm` VM (<!-- sc:cm-version -->0.5.0-libcm<!-- /sc:cm-version -->) directly from the terminal sandbox — **no MCP, no `BypassSandbox`, no `fs` global** (synchronous or `await` supported, with native TS type erasure). Always use workspace-relative paths.
 
 ```bash
 # Multi-file slice formatted as raw unescaped text (default 12 KiB cap)
@@ -28,7 +28,7 @@ cm stats --days 7 --json
 ```
 
 Subcommands: `cm run` · `cm stats [--days N] [--json]` · `cm --version`
-Run flags: `--workspace DIR` (alias `--cwd`) · `--apply` · `--verbose|-v` · `--max-output BYTES` (default `12288`, range `512`..`1048576` / `1 MiB`) · `--timeout MS` (default `60000`, max `300000`).
+Run flags: `--workspace DIR` (alias `--cwd`) · `--apply` · `--verbose|-v` · `--max-output BYTES` (default `12288`, range `512`..`1048576` / <!-- sc:cm-max-cap -->1 MiB<!-- /sc:cm-max-cap -->) · `--timeout MS` (default `60000`, max `300000`).
 
 Invalid, repeated or conflicting flags, extra positionals, flags after the script, and out-of-range values are rejected with exit 2; values are not silently clamped. `-` remains supported for stdin. Calls from Vibe must pass an absolute canonical `--workspace DIR` and keep `--max-output` within `512..32768`; the environment fallback without the flag remains only for Antigravity compatibility.
 
@@ -54,7 +54,8 @@ Invalid, repeated or conflicting flags, extra positionals, flags after the scrip
 - **`lib.grepSummary(...)` and `lib.grepContext(...)` return wrapper objects**, not arrays — access `.files` on `grepSummary` and `.hits` on `grepContext`.
 - **`lib.toc` / `lib.sections` expect a file path** (e.g. `lib.toc("SPEC.md")`, not `lib.toc(lib.read("SPEC.md"))`). Inline markdown is tolerated as a fallback, but passing the path directly avoids double work.
 - **`lib.git.*` expects a repository directory path** (`"."`, `"repos/a"`), never a file path. To scope a diff to specific files, pass `{ paths: ["src/foo.go"] }` to `lib.git.diff(dir, opts)`.
-- **`lib.multiGrep(queries, opts)` requires an array** of queries (`["TODO", /FIXME/i]`).
+- **`lib.multiGrep(queries, opts)` requires an array** of queries (`["TODO", /FIXME/i]`) **and returns an array of `grepSummary` wrapper objects** (one per query) — access `.query` / `.totalMatches` / `.files` / `.truncated` on each element, not on the outer array. See `references/search.md` for the full return-shape table.
+- **Telemetry attribution:** caller detection uses env vars (`CM_CALLER`, `VIBE_*`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_*`, `CODEX_*`) with a Linux parent-process ancestor fallback for Vibe. When invoking `cm` from hooks, scripts, or other agents that do not export caller env vars, set `CM_CALLER=<agent-name>` explicitly so `cm stats` `by_caller` stays accurate.
 - **No `fs` global, no `tools.*`, no `lib.lines`** — use `lib.read`, `lib.exists`, `lib.slices`, and `lib.aroundLine`.
 
 ## Reference Index (Consult Only What You Need)
