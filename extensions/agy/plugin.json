@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "cm",
   "displayName": "Codemode (cm)",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Zero-MCP CLI-first Pure-Go + libcm sandbox (`cm run`) with built-in `lib.*` FS/docs helpers, `lib.rw.*` Ripwire helpers, `lib.git.*` read-only git helpers, atomic multi-file staging, and local adoption telemetry (`cm stats`).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

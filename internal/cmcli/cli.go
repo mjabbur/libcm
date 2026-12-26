@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const Version = "0.5.0-libcm"
+const Version = "0.5.1-libcm"
 
 // Main executes the cm CLI and returns a POSIX exit code.
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

@@ -2,7 +2,7 @@
 name: cm
 description: >-
   Run compact JavaScript/TypeScript scripts via the zero-MCP `cm run` CLI (pure-Go
-  `libcm` engine, `0.5.0-libcm`) with built-in `lib.*` FS/docs/grep/batch helpers,
+  `libcm` engine, `0.5.1-libcm`) with built-in `lib.*` FS/docs/grep/batch helpers,
   `lib.rw.*` Ripwire helpers (XML-legend-stripped), and `lib.git.*` read-only git
   helpers. Use for multi-file reads, filtered searches, Ripwire+FS pipelines,
   multi-repo git status, and mechanical refactors without context bloat.
@@ -10,7 +10,7 @@ description: >-
 
 # `cm` — Zero-MCP Codemode CLI for Mistral Vibe
 
-Run ES2023/TypeScript scripts inside an isolated pure-Go `libcm` VM (<!-- sc:cm-version -->0.5.0-libcm<!-- /sc:cm-version -->) — **no MCP, no `fs` global, no runtime dependencies** (synchronous or `await` supported, with native TS type erasure).
+Run ES2023/TypeScript scripts inside an isolated pure-Go `libcm` VM (<!-- sc:cm-version -->0.5.1-libcm<!-- /sc:cm-version -->) — **no MCP, no `fs` global, no runtime dependencies** (synchronous or `await` supported, with native TS type erasure).
 
 ## Binary Verification & Invocation Contract
 

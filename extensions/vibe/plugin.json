@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "cm",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Zero-MCP pure-Go Codemode CLI (`cm run`) powered by libcm with built-in lib.* FS/docs/grep/batch helpers, lib.rw.* Ripwire helpers, and lib.git.* read-only git helpers.",
   "author": {
     "name": "Marlon Jabbur",
